@@ -1,0 +1,49 @@
+namespace Pino.Compiler.IR.Passes;
+
+/// <summary>
+/// Options controlling which Perceus RC optimization passes run in <see cref="IrPassPipeline"/>.
+/// </summary>
+public sealed record IrPassOptions(
+    bool OptimizeRc = true,
+    bool EnableMoves = true,
+    bool EnableBorrowInference = true,
+    bool EnableFusion = true,
+    bool EnableUniqueness = true);
+
+/// <summary>
+/// Ordered IR pass pipeline executing Step 1 RC insertion (<see cref="RcInsertPass"/>) followed
+/// by the four Step 2 Perceus optimization passes (2a moves, 2b SCC borrow inference, 2c dup/drop
+/// fusion &amp; loop-invariant RC elimination, and 2f uniqueness propagation).
+/// </summary>
+public static class IrPassPipeline {
+  public static IrModule Run(IrModule module, IrPassOptions? options = null) {
+    ArgumentNullException.ThrowIfNull(module);
+    IrPassOptions opts = options ?? new IrPassOptions();
+
+    if (module.Stage == IrPassStage.PreRc) {
+      RcInsertPass.Run(module);
+    }
+
+    if (!opts.OptimizeRc) {
+      return module;
+    }
+
+    if (opts.EnableMoves) {
+      RcMovePass.Run(module);
+    }
+
+    if (opts.EnableBorrowInference) {
+      BorrowInferencePass.Run(module);
+    }
+
+    if (opts.EnableFusion) {
+      RcFusionPass.Run(module);
+    }
+
+    if (opts.EnableUniqueness) {
+      UniquenessPass.Run(module);
+    }
+
+    return module;
+  }
+}

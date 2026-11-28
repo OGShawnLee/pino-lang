@@ -70,7 +70,7 @@ public sealed partial class CEmitter {
   public static string Emit(IrModule module, Compilation? compilation = null, CEmitOptions? options = null) {
     ArgumentNullException.ThrowIfNull(module);
     if (module.Stage == IrPassStage.PreRc) {
-      RcInsertPass.Run(module);
+      IrPassPipeline.Run(module);
     }
 
     var emitter = new CEmitter(module, compilation, options ?? new CEmitOptions());

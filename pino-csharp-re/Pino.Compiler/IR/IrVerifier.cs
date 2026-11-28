@@ -2187,15 +2187,26 @@ public static class IrVerifier {
     MaybeInit = 2,
   }
 
+  private enum BorrowSourceKind : byte {
+    Slot,
+    Param,
+    Temp,
+    Ptr,
+  }
+
+  private readonly record struct BorrowSource(BorrowSourceKind Kind, int Index);
+
   private sealed class PostRcBlockState {
     public required int[] ParamBalance { get; init; }
     public required Dictionary<int, int> TempBalance { get; init; }
     public required VerifierSlotState[] SlotStates { get; init; }
+    public required Dictionary<int, BorrowSource> BorrowedTemps { get; init; }
 
     public PostRcBlockState Clone() => new() {
       ParamBalance = (int[]) ParamBalance.Clone(),
       TempBalance = new Dictionary<int, int>(TempBalance),
       SlotStates = (VerifierSlotState[]) SlotStates.Clone(),
+      BorrowedTemps = new Dictionary<int, BorrowSource>(BorrowedTemps),
     };
   }
 
@@ -2353,7 +2364,11 @@ public static class IrVerifier {
       ParamBalance = initParamBalance,
       TempBalance = [],
       SlotStates = new VerifierSlotState[fn.Slots.Count],
+      BorrowedTemps = [],
     };
+
+    bool[] strictlyReadOnlyFns = IrPassHelpers.ComputeStrictlyReadOnlyFunctions(module);
+    PointerAliasInfo verifierAliases = PointerAliasInfo.Analyze(fn);
 
     var worklist = new Queue<int>();
     var inQueue = new bool[blockCount];
@@ -2424,6 +2439,7 @@ public static class IrVerifier {
             && instrs[i + 1] is StoreSlot owStore && owStore.Slot == owLoad.Slot
             && instrs[i + 2] is RcDec owDec && owDec.Value.IsTemp && owDec.Value.Index == owLoad.Dest.Index) {
           ConsumeOperand(fn, types, state, owStore.Value, b, i + 1, "store", ReportOnce);
+          InvalidateSlotBorrows(state, owStore.Slot.Index, verifierAliases);
           state.SlotStates[owStore.Slot.Index] = VerifierSlotState.Init;
           state.TempBalance[owLoad.Dest.Index] = 0;
           i += 3;
@@ -2435,8 +2451,22 @@ public static class IrVerifier {
             && types.GetType(fn.Slots[dropLoad.Slot.Index].Type).IsRcManaged
             && i + 1 < instrs.Count
             && instrs[i + 1] is RcDec slotDec && slotDec.Value.IsTemp && slotDec.Value.Index == dropLoad.Dest.Index) {
+          InvalidateSlotBorrows(state, dropLoad.Slot.Index, verifierAliases);
           state.SlotStates[dropLoad.Slot.Index] = VerifierSlotState.Uninit;
           state.TempBalance[dropLoad.Dest.Index] = 0;
+          i += 2;
+          continue;
+        }
+
+        // Idiom F: Slot move `%raw = load $s; %t = move %raw` (RC slot last-use move, Pass 2a)
+        if (instr is LoadSlot moveLoad
+            && types.GetType(fn.Slots[moveLoad.Slot.Index].Type).IsRcManaged
+            && i + 1 < instrs.Count
+            && instrs[i + 1] is Move slotMove && slotMove.Source.IsTemp && slotMove.Source.Index == moveLoad.Dest.Index) {
+          InvalidateSlotBorrows(state, moveLoad.Slot.Index, verifierAliases);
+          state.SlotStates[moveLoad.Slot.Index] = VerifierSlotState.Uninit;
+          state.TempBalance[moveLoad.Dest.Index] = 0;
+          state.TempBalance[slotMove.Dest.Index] = 1;
           i += 2;
           continue;
         }
@@ -2448,6 +2478,7 @@ public static class IrVerifier {
             && instrs[i + 1] is StorePtr owPtrStore && owPtrStore.Ptr == owPtrLoad.Ptr
             && instrs[i + 2] is RcDec owPtrDec && owPtrDec.Value.IsTemp && owPtrDec.Value.Index == owPtrLoad.Dest.Index) {
           ConsumeOperand(fn, types, state, owPtrStore.Value, b, i + 1, "store_ptr", ReportOnce);
+          InvalidatePtrMutationBorrows(state, verifierAliases);
           state.TempBalance[owPtrLoad.Dest.Index] = 0;
           i += 3;
           continue;
@@ -2461,6 +2492,7 @@ public static class IrVerifier {
             && instrs[i + 2] is RcDec owCellDec && owCellDec.Value.IsTemp && owCellDec.Value.Index == owCellGet.Dest.Index) {
           CheckBorrowOperand(fn, types, state, owCellGet.Cell, b, i, "cell.get", ReportOnce);
           ConsumeOperand(fn, types, state, owCellSet.Value, b, i + 1, "cell.set", ReportOnce);
+          InvalidatePtrMutationBorrows(state, verifierAliases);
           state.TempBalance[owCellGet.Dest.Index] = 0;
           i += 3;
           continue;
@@ -2495,9 +2527,15 @@ public static class IrVerifier {
           if (rcDec.Value.IsParam) {
             int pIdx = rcDec.Value.Index;
             if (state.ParamBalance[pIdx] <= 0) {
-              ReportOnce(b, i, "IR-RC-04", $"rc_dec on unowned or already-dropped parameter '%{fn.Parameters[pIdx].Name}'.");
+              string msg = fn.Parameters[pIdx].Ownership == IrParamOwnership.Borrowed
+                  ? $"rc_dec on @borrowed parameter '%{fn.Parameters[pIdx].Name}' without matching rc_inc."
+                  : $"rc_dec on unowned or already-dropped parameter '%{fn.Parameters[pIdx].Name}'.";
+              ReportOnce(b, i, "IR-RC-04", msg);
             } else {
               state.ParamBalance[pIdx]--;
+              if (state.ParamBalance[pIdx] == 0 && fn.Parameters[pIdx].Ownership != IrParamOwnership.Borrowed) {
+                InvalidateParamBorrows(state, pIdx);
+              }
             }
           } else if (rcDec.Value.IsTemp) {
             int tIdx = rcDec.Value.Index;
@@ -2506,6 +2544,9 @@ public static class IrVerifier {
               ReportOnce(b, i, "IR-RC-04", $"rc_dec on unowned or already-dropped temp {FormatTempName(fn, rcDec.Value.TempId)}.");
             } else {
               state.TempBalance[tIdx] = cur - 1;
+              if (cur - 1 == 0) {
+                InvalidateTempBorrows(state, tIdx);
+              }
             }
           }
 
@@ -2533,16 +2574,28 @@ public static class IrVerifier {
             ReportOnce(b, i, "IR-RC-05", $"store to initialized RC slot '${fn.Slots[ss.Slot.Index].Name}' overwrites live value without dropping old value.");
           }
 
+          InvalidateSlotBorrows(state, ss.Slot.Index, verifierAliases);
           state.SlotStates[ss.Slot.Index] = VerifierSlotState.Init;
+        } else if (instr is StrAppendSlot sasMut) {
+          InvalidateSlotBorrows(state, sasMut.Slot.Index, verifierAliases);
+        } else if (IrPassHelpers.MayMutateMemoryOrObserveRc(module, instr, strictlyReadOnlyFns)) {
+          InvalidatePtrMutationBorrows(state, verifierAliases);
         }
 
         // 5. Handle defined RC-managed temp.
         if (instr.DefinedTemp is { } defId && types.GetType(fn.Temps[defId.Index].Type).IsRcManaged) {
           if (RcInsertPass.IsReadOrProjection(instr)) {
-            // Read/projection starts at balance 0 and must be followed by RcInc(defId).
             state.TempBalance[defId.Index] = 0;
-            if (i + 1 >= instrs.Count || instrs[i + 1] is not RcInc nextInc || !nextInc.Value.IsTemp || nextInc.Value.Index != defId.Index) {
-              ReportOnce(b, i, "IR-RC-04", $"Read/projection {instr.GetType().Name} producing RC temp {FormatTempName(fn, defId)} must be followed by rc_inc.");
+            bool followedByInc = i + 1 < instrs.Count
+                && instrs[i + 1] is RcInc nextInc
+                && nextInc.Value.IsTemp
+                && nextInc.Value.Index == defId.Index;
+            if (!followedByInc) {
+              if (TryGetBorrowSource(instr, state, out BorrowSource source)) {
+                state.BorrowedTemps[defId.Index] = source;
+              } else {
+                ReportOnce(b, i, "IR-RC-04", $"Read/projection {instr.GetType().Name} producing RC temp {FormatTempName(fn, defId)} must be followed by rc_inc or borrow a live owner.");
+              }
             }
           } else {
             state.TempBalance[defId.Index] = 1;
@@ -2639,7 +2692,7 @@ public static class IrVerifier {
         reportOnce(blockIdx, instrIdx, "IR-RC-04", $"{opLabel} reads already-dropped @owned parameter '%{param.Name}'.");
       }
     } else if (op.IsTemp) {
-      if (state.TempBalance.GetValueOrDefault(op.Index, 0) <= 0) {
+      if (state.TempBalance.GetValueOrDefault(op.Index, 0) <= 0 && !state.BorrowedTemps.ContainsKey(op.Index)) {
         reportOnce(blockIdx, instrIdx, "IR-RC-04", $"{opLabel} reads unowned or already-dropped temp {FormatTempName(fn, op.TempId)}.");
       }
     }
@@ -2661,9 +2714,13 @@ public static class IrVerifier {
     if (op.IsParam) {
       int pIdx = op.Index;
       if (state.ParamBalance[pIdx] <= 0) {
-        reportOnce(blockIdx, instrIdx, "IR-RC-04", $"{opLabel} consumes unowned parameter '%{fn.Parameters[pIdx].Name}' without matching rc_inc.");
+        string kind = fn.Parameters[pIdx].Ownership == IrParamOwnership.Borrowed ? "@borrowed" : "unowned";
+        reportOnce(blockIdx, instrIdx, "IR-RC-04", $"{opLabel} consumes {kind} parameter '%{fn.Parameters[pIdx].Name}' without matching rc_inc.");
       } else {
         state.ParamBalance[pIdx]--;
+        if (state.ParamBalance[pIdx] == 0 && fn.Parameters[pIdx].Ownership != IrParamOwnership.Borrowed) {
+          InvalidateParamBorrows(state, pIdx);
+        }
       }
     } else if (op.IsTemp) {
       int tIdx = op.Index;
@@ -2672,6 +2729,154 @@ public static class IrVerifier {
         reportOnce(blockIdx, instrIdx, "IR-RC-04", $"{opLabel} consumes unowned or already-dropped temp {FormatTempName(fn, op.TempId)}.");
       } else {
         state.TempBalance[tIdx] = cur - 1;
+        if (cur - 1 == 0) {
+          InvalidateTempBorrows(state, tIdx);
+        }
+      }
+    }
+  }
+
+  private static bool TryGetBorrowSource(IrInstruction instr, PostRcBlockState state, out BorrowSource source) {
+    switch (instr) {
+      case LoadSlot ls:
+        source = new BorrowSource(BorrowSourceKind.Slot, ls.Slot.Index);
+        return true;
+
+      case LoadPtr lp:
+        source = new BorrowSource(BorrowSourceKind.Ptr, lp.Ptr.IsTemp ? lp.Ptr.Index : -1 - lp.Ptr.Index);
+        return true;
+
+      default: {
+          IrOperand? srcOp = instr switch {
+            FieldGet f => f.Target,
+            UnionField u => u.Union,
+            TupleField t => t.Tuple,
+            CellGet c => c.Cell,
+            EnvFieldGet e => e.Env,
+            IfaceFieldGet g => g.Iface,
+            VecGet v => v.Vec,
+            MapGet m => m.Map,
+            PoolGetOrPanic p => p.Pool,
+            PoolSlotValue p => p.Pool,
+            MapSlotKey m => m.Map,
+            MapSlotValue m => m.Map,
+            SetSlotElem s => s.Set,
+            Copy c => c.Source,
+            _ => null,
+          };
+
+          if (srcOp is not { } op) {
+            source = default;
+            return false;
+          }
+
+          if (op.IsParam) {
+            source = new BorrowSource(BorrowSourceKind.Param, op.Index);
+            return true;
+          }
+
+          if (op.IsTemp) {
+            if (state.BorrowedTemps.TryGetValue(op.Index, out BorrowSource rootSource)) {
+              source = rootSource;
+              return true;
+            }
+
+            if (state.TempBalance.GetValueOrDefault(op.Index, 0) > 0) {
+              source = new BorrowSource(BorrowSourceKind.Temp, op.Index);
+              return true;
+            }
+          }
+
+          source = default;
+          return false;
+        }
+    }
+  }
+
+  private static void InvalidateSlotBorrows(PostRcBlockState state, int slotIdx, PointerAliasInfo aliases) {
+    if (state.BorrowedTemps.Count == 0) {
+      return;
+    }
+
+    List<int>? toRemove = null;
+    foreach ((int tIdx, BorrowSource src) in state.BorrowedTemps) {
+      bool invalid = src.Kind == BorrowSourceKind.Slot && src.Index == slotIdx;
+      if (!invalid && src.Kind == BorrowSourceKind.Ptr && src.Index >= 0
+          && aliases.PtrToSlots.TryGetValue(src.Index, out HashSet<int>? aliased)
+          && aliased.Contains(slotIdx)) {
+        invalid = true;
+      }
+
+      if (invalid) {
+        toRemove ??= [];
+        toRemove.Add(tIdx);
+      }
+    }
+
+    if (toRemove is not null) {
+      foreach (int t in toRemove) {
+        state.BorrowedTemps.Remove(t);
+      }
+    }
+  }
+
+  private static void InvalidateParamBorrows(PostRcBlockState state, int paramIdx) {
+    if (state.BorrowedTemps.Count == 0) {
+      return;
+    }
+
+    List<int>? toRemove = null;
+    foreach ((int tIdx, BorrowSource src) in state.BorrowedTemps) {
+      if (src.Kind == BorrowSourceKind.Param && src.Index == paramIdx) {
+        toRemove ??= [];
+        toRemove.Add(tIdx);
+      }
+    }
+
+    if (toRemove is not null) {
+      foreach (int t in toRemove) {
+        state.BorrowedTemps.Remove(t);
+      }
+    }
+  }
+
+  private static void InvalidateTempBorrows(PostRcBlockState state, int tempIdx) {
+    if (state.BorrowedTemps.Count == 0) {
+      return;
+    }
+
+    List<int>? toRemove = null;
+    foreach ((int tIdx, BorrowSource src) in state.BorrowedTemps) {
+      if (src.Kind == BorrowSourceKind.Temp && src.Index == tempIdx) {
+        toRemove ??= [];
+        toRemove.Add(tIdx);
+      }
+    }
+
+    if (toRemove is not null) {
+      foreach (int t in toRemove) {
+        state.BorrowedTemps.Remove(t);
+      }
+    }
+  }
+
+  private static void InvalidatePtrMutationBorrows(PostRcBlockState state, PointerAliasInfo aliases) {
+    if (state.BorrowedTemps.Count == 0) {
+      return;
+    }
+
+    List<int>? toRemove = null;
+    foreach ((int tIdx, BorrowSource src) in state.BorrowedTemps) {
+      if (src.Kind == BorrowSourceKind.Ptr
+          || (src.Kind == BorrowSourceKind.Slot && aliases.AddressTakenSlots.Contains(src.Index))) {
+        toRemove ??= [];
+        toRemove.Add(tIdx);
+      }
+    }
+
+    if (toRemove is not null) {
+      foreach (int t in toRemove) {
+        state.BorrowedTemps.Remove(t);
       }
     }
   }
@@ -2685,7 +2890,8 @@ public static class IrVerifier {
       Action<int, int, string, string> reportOnce) {
     for (int p = 0; p < fn.Parameters.Length; p++) {
       if (state.ParamBalance[p] != 0) {
-        reportOnce(blockIdx, termIdx, "IR-RC-05", $"Leaked @owned parameter '%{fn.Parameters[p].Name}' at return (remaining RC balance: {state.ParamBalance[p]}).");
+        string ownerTag = fn.Parameters[p].Ownership == IrParamOwnership.Borrowed ? "@borrowed" : "@owned";
+        reportOnce(blockIdx, termIdx, "IR-RC-05", $"Leaked {ownerTag} parameter '%{fn.Parameters[p].Name}' at return (remaining RC balance: {state.ParamBalance[p]}).");
       }
     }
 
@@ -2737,6 +2943,26 @@ public static class IrVerifier {
       int inBal = incoming.TempBalance.GetValueOrDefault(tIdx, 0);
       if (!targetIsPanicOnly && exBal != inBal) {
         reportOnce(targetBlockIdx, 0, "IR-RC-04", $"Inconsistent RC balance for temp {FormatTempName(fn, new IrTempId(tIdx))} at bb{targetBlockIdx} ({exBal} vs {inBal}).");
+      }
+    }
+
+    // Intersect borrowed temps across incoming edges: a temp is guaranteed borrowed-valid
+    // only if it is borrowed-valid from the same source on all incoming paths.
+    if (existing.BorrowedTemps.Count > 0) {
+      List<int>? toRemove = null;
+      foreach ((int tIdx, BorrowSource exSrc) in existing.BorrowedTemps) {
+        if (!incoming.BorrowedTemps.TryGetValue(tIdx, out BorrowSource inSrc) || inSrc != exSrc) {
+          toRemove ??= [];
+          toRemove.Add(tIdx);
+        }
+      }
+
+      if (toRemove is not null) {
+        foreach (int t in toRemove) {
+          existing.BorrowedTemps.Remove(t);
+        }
+
+        changed = true;
       }
     }
 

@@ -34,6 +34,9 @@ public static partial class CliApp {
   private const string OptEmitC = "--emit-c";
   private const string OptStrict = "--strict";
   private const string OptFilter = "--filter";
+  private const string OptNoRcOpt = "--no-rc-opt";
+
+  private static readonly AsyncLocal<bool> s_noRcOpt = new();
 
   internal sealed record CliOptionSpec(string Name, string? ValueSyntax, string Description);
 
@@ -48,6 +51,7 @@ public static partial class CliApp {
     new CliOptionSpec(OptHelp, null, "Show this help message (alias: -h)."),
     new CliOptionSpec(OptHelpShort, null, "Short alias for --help."),
     new CliOptionSpec(OptVersion, null, "Print the Pino version."),
+    new CliOptionSpec(OptNoRcOpt, null, "Disable reference-counting optimizations (useful for debugging and benchmarking)."),
   ];
 
   internal static readonly ImmutableArray<CliCommandSpec> CommandSpecs = [
@@ -171,6 +175,7 @@ public static partial class CliApp {
 
     string colorMode = "auto";
     string voiceMode = "pino";
+    bool noRcOpt = false;
     string? command = null;
     var commandArgs = new List<string>();
 
@@ -189,6 +194,8 @@ public static partial class CliApp {
         colorMode = ReadOptionValue(args, ref i, ["auto", "always", "never"]);
       } else if (arg is OptVoice) {
         voiceMode = ReadOptionValue(args, ref i, ["pino", "plain"]);
+      } else if (arg is OptNoRcOpt) {
+        noRcOpt = true;
       } else if (command is null) {
         if (arg.StartsWith('-')) {
           throw new CliUsageException($"unknown option '{arg}'");
@@ -219,23 +226,29 @@ public static partial class CliApp {
       }
     }
 
-    return command switch {
-      "help" or "h" => PrintUsage(stdout),
-      "version" or "v" => RunVersion(commandArgs, stdout),
-      "init" => RunInit(commandArgs, stdout, stderr, environment),
-      "check" => RunCheck(commandArgs, options, stdout, environment),
-      "tree" => RunTree(commandArgs, options, stdout, environment),
-      "explain" => RunExplain(commandArgs, stdout, stderr),
-      "run" => RunProgram(commandArgs, options, stdin, stdout, stderr, environment),
-      "build" => RunBuild(commandArgs, options, stdout, stderr, environment),
-      "compile" or "c" => RunCompile(commandArgs, options, stdout, stderr, environment),
-      "watch" => RunWatch(commandArgs, options, stdin, stdout, stderr, environment),
-      "repl" => RunRepl(commandArgs, options, stdin, stdout, stderr, environment),
-      "play" => RunPlay(commandArgs, options, stdin, stdout, stderr, environment),
-      "test" => RunTest(commandArgs, options, stdout, stderr, environment),
-      "update" => RunUpdate(commandArgs, stdin, stdout, stderr, environment),
-      _ => throw new CliUsageException($"unknown command '{command}'"),
-    };
+    bool previousNoRcOpt = s_noRcOpt.Value;
+    s_noRcOpt.Value = noRcOpt;
+    try {
+      return command switch {
+        "help" or "h" => PrintUsage(stdout),
+        "version" or "v" => RunVersion(commandArgs, stdout),
+        "init" => RunInit(commandArgs, stdout, stderr, environment),
+        "check" => RunCheck(commandArgs, options, stdout, environment),
+        "tree" => RunTree(commandArgs, options, stdout, environment),
+        "explain" => RunExplain(commandArgs, stdout, stderr),
+        "run" => RunProgram(commandArgs, options, stdin, stdout, stderr, environment),
+        "build" => RunBuild(commandArgs, options, stdout, stderr, environment),
+        "compile" or "c" => RunCompile(commandArgs, options, stdout, stderr, environment),
+        "watch" => RunWatch(commandArgs, options, stdin, stdout, stderr, environment),
+        "repl" => RunRepl(commandArgs, options, stdin, stdout, stderr, environment),
+        "play" => RunPlay(commandArgs, options, stdin, stdout, stderr, environment),
+        "test" => RunTest(commandArgs, options, stdout, stderr, environment),
+        "update" => RunUpdate(commandArgs, stdin, stdout, stderr, environment),
+        _ => throw new CliUsageException($"unknown command '{command}'"),
+      };
+    } finally {
+      s_noRcOpt.Value = previousNoRcOpt;
+    }
   }
 
   private static int PrintUsage(TextWriter stdout) {
@@ -611,7 +624,7 @@ public static partial class CliApp {
     }
 
     IrModule ir = IrLowerer.Lower(compilation);
-    RcInsertPass.Run(ir);
+    IrPassPipeline.Run(ir, new IrPassOptions(OptimizeRc: !s_noRcOpt.Value));
     cSource = CEmitter.Emit(ir, compilation);
     return true;
   }
@@ -775,7 +788,7 @@ public static partial class CliApp {
     }
 
     IrModule module = IrLowerer.Lower(compilation);
-    RcInsertPass.Run(module);
+    IrPassPipeline.Run(module, new IrPassOptions(OptimizeRc: !s_noRcOpt.Value));
     IrVerificationResult verification = IrVerifier.VerifyAfterRc(module);
     if (!verification.IsValid) {
       stderr.Write("pino: the program could not be run because its IR failed verification: "
