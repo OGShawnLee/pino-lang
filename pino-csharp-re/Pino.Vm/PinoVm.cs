@@ -1165,9 +1165,61 @@ public sealed partial class PinoVm {
             break;
           }
 
-        case OpKind.Reset:
-        case OpKind.Reuse:
-          throw new PinoVmInternalException("The VM does not support the reset and reuse instructions because Step 1 never emits them.");
+        case OpKind.Reset: {
+            var i = (Reset) op.Instr!;
+            IrTypeId unionTypeId = func.OperandType(i.Value);
+            PinoValue val = Val(func, regs, i.Value);
+            var node = UseObject((PinoVmUnion) val.Obj!, "reset");
+            if (!node.IsImmortal && !node.IsArena && node.ShadowRc == 1) {
+              var ut = (IrUnionType) _types.GetType(unionTypeId);
+              IrUnionVariant variant = VariantByTag(ut, node.Tag);
+              for (int f = 0; f < variant.Fields.Length; f++) {
+                DecValue(node.Fields[f], variant.Fields[f].Type);
+              }
+
+              if (node.Fields.Length > 0) {
+                Array.Clear(node.Fields);
+              }
+
+              regs[Dest(func, i.Dest)] = PinoValue.FromObject(node);
+            } else {
+              DecObject(node);
+              regs[Dest(func, i.Dest)] = default;
+            }
+
+            break;
+          }
+
+        case OpKind.Reuse: {
+            var i = (Reuse) op.Instr!;
+            IrTypeId destType = func.Fn.Temps[i.Dest.Index].Type;
+            var ut = (IrUnionType) _types.GetType(destType);
+            int tag = ut.Variants[i.VariantIndex].TagOrdinal;
+            PinoValue tok = Val(func, regs, i.Token);
+            if (tok.Obj is PinoVmUnion reused) {
+              UseObject(reused, "reuse");
+              if (reused.Tag == tag && reused.Fields.Length == i.Fields.Length) {
+                for (int f = 0; f < i.Fields.Length; f++) {
+                  reused.Fields[f] = Val(func, regs, i.Fields[f]);
+                }
+
+                regs[Dest(func, i.Dest)] = PinoValue.FromObject(reused);
+              } else {
+                // Cross-variant reuse in VM: children were already dropped by Reset, so retire
+                // the old node's shadow RC directly and allocate a node for the new variant.
+                _rc.Dec(reused);
+                var fresh = new PinoVmUnion(tag, Gather(func, regs, i.Fields));
+                Alloc(fresh, destType, i.Region);
+                regs[Dest(func, i.Dest)] = PinoValue.FromObject(fresh);
+              }
+            } else {
+              var fresh = new PinoVmUnion(tag, Gather(func, regs, i.Fields));
+              Alloc(fresh, destType, i.Region);
+              regs[Dest(func, i.Dest)] = PinoValue.FromObject(fresh);
+            }
+
+            break;
+          }
 
         case OpKind.ArenaEnter:
         case OpKind.ArenaExit:

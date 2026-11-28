@@ -256,7 +256,7 @@ static void test_rc_and_allocator(void) {
   pino_dealloc(pino_cur_alloc, a, sizeof(TestObj));
 
   /* a pluggable allocator is really used, and the statistics follow */
-  PinoAlloc counting = {counting_alloc, counting_realloc, counting_dealloc, NULL};
+  static PinoAlloc counting = {counting_alloc, counting_realloc, counting_dealloc, NULL};
   uint64_t before_allocs = pino_stat_alloc_count;
   void* blk = PINO_ALLOC(&counting, 100, "counted block");
   CHECK(g_counting_allocs == 1);
@@ -275,6 +275,102 @@ static void test_rc_and_allocator(void) {
   CHECK(g_counting_allocs == allocs_seen + 1);
   pino_str_release(s);
   pino_cur_alloc = saved;
+}
+
+static void test_small_freelist(void) {
+  uint64_t allocs_before = pino_stat_alloc_count;
+  uint64_t frees_before = pino_stat_dealloc_count;
+#ifdef PINO_STATS
+  uint64_t live_before = pino_stat_live_bytes;
+#endif
+
+  /* Exercise every small size class (16, 32, 48, 64, 96, 128) plus >128 fallback. */
+  const size_t sizes[9] = {1u, 16u, 24u, 32u, 48u, 64u, 80u, 128u, 256u};
+  for (int i = 0; i < 9; i++) {
+    size_t sz = sizes[i];
+    unsigned char* p1 = (unsigned char*)PINO_ALLOC(pino_cur_alloc, sz, "fl class test");
+    CHECK(p1 != NULL);
+    memset(p1, (int)(0xA0 + i), sz);
+    pino_dealloc(pino_cur_alloc, p1, sz);
+
+    unsigned char* p2 = (unsigned char*)PINO_ALLOC(pino_cur_alloc, sz, "fl class reuse");
+    CHECK(p2 != NULL);
+#if !defined(PINO_DEBUG_RC) && !defined(__SANITIZE_ADDRESS__)
+    if (sz <= 128u) {
+      CHECK(p2 == p1); /* LIFO free-list reuse */
+    }
+#endif
+    memset(p2, (int)(0x50 + i), sz);
+    pino_dealloc(pino_cur_alloc, p2, sz);
+  }
+
+  /* Slab exhaustion and refill (>256 concurrent 32-byte blocks). */
+  enum { NSLOTS = 320 };
+  uint64_t* blocks[NSLOTS];
+  for (int i = 0; i < NSLOTS; i++) {
+    blocks[i] = (uint64_t*)PINO_ALLOC(pino_cur_alloc, 32u, "fl slab refill");
+    CHECK(blocks[i] != NULL);
+    blocks[i][0] = (uint64_t)i * 0x10001ull + 7ull;
+    blocks[i][3] = (uint64_t)(NSLOTS - i);
+  }
+  int intact = 1;
+  for (int i = 0; i < NSLOTS; i++) {
+    if (blocks[i][0] != (uint64_t)i * 0x10001ull + 7ull || blocks[i][3] != (uint64_t)(NSLOTS - i)) {
+      intact = 0;
+    }
+  }
+  CHECK(intact);
+  for (int i = 0; i < NSLOTS; i++) {
+    pino_dealloc(pino_cur_alloc, blocks[i], 32u);
+  }
+
+  /* Cross-class realloc: same class, small->small, small->large, large->large, large->small. */
+  unsigned char* r = (unsigned char*)PINO_ALLOC(pino_cur_alloc, 12u, "fl realloc");
+  for (int i = 0; i < 12; i++) r[i] = (unsigned char)(i + 1);
+  r = (unsigned char*)PINO_REALLOC(pino_cur_alloc, r, 12u, 16u, "fl realloc same");
+  int ok = 1;
+  for (int i = 0; i < 12; i++) {
+    if (r[i] != (unsigned char)(i + 1)) ok = 0;
+  }
+  CHECK(ok);
+
+  r = (unsigned char*)PINO_REALLOC(pino_cur_alloc, r, 16u, 64u, "fl realloc grow small");
+  for (int i = 0; i < 12; i++) {
+    if (r[i] != (unsigned char)(i + 1)) ok = 0;
+  }
+  for (int i = 12; i < 64; i++) r[i] = (unsigned char)(i + 3);
+  CHECK(ok);
+
+  r = (unsigned char*)PINO_REALLOC(pino_cur_alloc, r, 64u, 256u, "fl realloc small->large");
+  for (int i = 0; i < 12; i++) {
+    if (r[i] != (unsigned char)(i + 1)) ok = 0;
+  }
+  for (int i = 12; i < 64; i++) {
+    if (r[i] != (unsigned char)(i + 3)) ok = 0;
+  }
+  for (int i = 64; i < 256; i++) r[i] = (unsigned char)(i & 0xFF);
+  CHECK(ok);
+
+  r = (unsigned char*)PINO_REALLOC(pino_cur_alloc, r, 256u, 512u, "fl realloc large->large");
+  for (int i = 64; i < 256; i++) {
+    if (r[i] != (unsigned char)(i & 0xFF)) ok = 0;
+  }
+  CHECK(ok);
+
+  r = (unsigned char*)PINO_REALLOC(pino_cur_alloc, r, 512u, 24u, "fl realloc large->small");
+  for (int i = 0; i < 12; i++) {
+    if (r[i] != (unsigned char)(i + 1)) ok = 0;
+  }
+  for (int i = 12; i < 24; i++) {
+    if (r[i] != (unsigned char)(i + 3)) ok = 0;
+  }
+  CHECK(ok);
+  pino_dealloc(pino_cur_alloc, r, 24u);
+
+  CHECK(pino_stat_alloc_count - allocs_before == pino_stat_dealloc_count - frees_before);
+#ifdef PINO_STATS
+  CHECK(pino_stat_live_bytes == live_before);
+#endif
 }
 
 static void test_strings(void) {
@@ -879,6 +975,7 @@ int main(int argc, char** argv) {
 
   test_layout();
   test_rc_and_allocator();
+  test_small_freelist();
   test_strings();
   test_string_append_owned();
   test_formatting();

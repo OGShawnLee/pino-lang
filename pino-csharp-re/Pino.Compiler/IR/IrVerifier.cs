@@ -2201,12 +2201,16 @@ public static class IrVerifier {
     public required Dictionary<int, int> TempBalance { get; init; }
     public required VerifierSlotState[] SlotStates { get; init; }
     public required Dictionary<int, BorrowSource> BorrowedTemps { get; init; }
+    public required HashSet<int> LiveResetTokens { get; init; }
+    public required Dictionary<UnionTagAnalysis.OperandKey, int> KnownUnionTags { get; init; }
 
     public PostRcBlockState Clone() => new() {
       ParamBalance = (int[]) ParamBalance.Clone(),
       TempBalance = new Dictionary<int, int>(TempBalance),
       SlotStates = (VerifierSlotState[]) SlotStates.Clone(),
       BorrowedTemps = new Dictionary<int, BorrowSource>(BorrowedTemps),
+      LiveResetTokens = [.. LiveResetTokens],
+      KnownUnionTags = new Dictionary<UnionTagAnalysis.OperandKey, int>(KnownUnionTags),
     };
   }
 
@@ -2350,6 +2354,41 @@ public static class IrVerifier {
       }
     }
 
+    // Collect SSA tag-extraction, integer-constant, and tag-comparison definitions for inline-union drop specialization.
+    var tagTempToUnion = new Dictionary<int, IrOperand>();
+    var constInts = new Dictionary<int, long>();
+    var tagComparisons = new Dictionary<int, (IrOperand UnionOp, long TagOrdinal, bool IsEq)>();
+    for (int b = 0; b < blockCount; b++) {
+      if (!reachable[b]) {
+        continue;
+      }
+
+      foreach (IrInstruction instr in fn.Blocks[b].Instructions) {
+        switch (instr) {
+          case UnionTag utag:
+            tagTempToUnion[utag.Dest.Index] = utag.Union;
+            break;
+
+          case ConstInt ci:
+            constInts[ci.Dest.Index] = ci.Value;
+            break;
+
+          case Cmp cmp when cmp.Op is IrCmpOp.Eq or IrCmpOp.Ne: {
+              bool isEq = cmp.Op == IrCmpOp.Eq;
+              if (cmp.Left.IsTemp && tagTempToUnion.TryGetValue(cmp.Left.Index, out IrOperand leftUnion)
+                  && cmp.Right.IsTemp && constInts.TryGetValue(cmp.Right.Index, out long rightConst)) {
+                tagComparisons[cmp.Dest.Index] = (leftUnion, rightConst, isEq);
+              } else if (cmp.Right.IsTemp && tagTempToUnion.TryGetValue(cmp.Right.Index, out IrOperand rightUnion)
+                  && cmp.Left.IsTemp && constInts.TryGetValue(cmp.Left.Index, out long leftConst)) {
+                tagComparisons[cmp.Dest.Index] = (rightUnion, leftConst, isEq);
+              }
+
+              break;
+            }
+        }
+      }
+    }
+
     // Initialize bb0 entry state: @owned RC params start at balance 1, all slots Uninit.
     var entryStates = new PostRcBlockState?[blockCount];
     var initParamBalance = new int[fn.Parameters.Length];
@@ -2365,6 +2404,8 @@ public static class IrVerifier {
       TempBalance = [],
       SlotStates = new VerifierSlotState[fn.Slots.Count],
       BorrowedTemps = [],
+      LiveResetTokens = [],
+      KnownUnionTags = [],
     };
 
     bool[] strictlyReadOnlyFns = IrPassHelpers.ComputeStrictlyReadOnlyFunctions(module);
@@ -2510,6 +2551,47 @@ public static class IrVerifier {
           continue;
         }
 
+        // Idiom H: Specialized inline-union single-RC-field move-out (Pass 2d):
+        // `%raw = union.field %u, v, fi; %dst = move %raw` when %u is an inline union with known variant v
+        // whose sole RC-managed field is fi.
+        if (instr is UnionField moveUf
+            && i + 1 < instrs.Count
+            && instrs[i + 1] is Move fieldMove
+            && fieldMove.Source.IsTemp && fieldMove.Source.Index == moveUf.Dest.Index
+            && TryGetOperandIrType(fn, types, moveUf.Union, out IrType? moveUnionType)
+            && moveUnionType is IrUnionType { IsRecursiveUnion: false, IsRcManaged: true } moveUt
+            && state.KnownUnionTags.TryGetValue(UnionTagAnalysis.KeyOf(moveUf.Union), out int moveKnownVar)
+            && moveKnownVar == moveUf.VariantIndex
+            && HasSingleRcField(types, moveUt.Variants[moveKnownVar], moveUf.FieldIndex)) {
+          ConsumeOperand(fn, types, state, moveUf.Union, b, i, "union.field (drop spec move)", ReportOnce);
+          state.TempBalance[moveUf.Dest.Index] = 0;
+          state.TempBalance[fieldMove.Dest.Index] = 1;
+          UnionTagAnalysis.UpdateKnownTagsForInstruction(fn, types, moveUf, state.KnownUnionTags);
+          UnionTagAnalysis.UpdateKnownTagsForInstruction(fn, types, fieldMove, state.KnownUnionTags);
+          i += 2;
+          continue;
+        }
+
+        // Idiom G: Specialized inline-union direct field drops (Pass 2d):
+        // consecutive pairs `%d_j = union.field %u, v, fi_j; rc_dec %d_j` covering every RC-managed field
+        // of an inline union %u whose variant tag is statically known to be v.
+        if (instr is UnionField specUf
+            && TryGetOperandIrType(fn, types, specUf.Union, out IrType? specUnionType)
+            && specUnionType is IrUnionType { IsRecursiveUnion: false, IsRcManaged: true } specUt
+            && state.KnownUnionTags.TryGetValue(UnionTagAnalysis.KeyOf(specUf.Union), out int specKnownVar)
+            && specKnownVar == specUf.VariantIndex
+            && TryMatchSpecializedInlineUnionDrop(types, specUt.Variants[specKnownVar], specUf.Union, specKnownVar, instrs, i, out int specInstrCount)) {
+          ConsumeOperand(fn, types, state, specUf.Union, b, i, "rc_dec (drop spec)", ReportOnce);
+          for (int k = 0; k < specInstrCount; k += 2) {
+            var ufStep = (UnionField) instrs[i + k];
+            state.TempBalance[ufStep.Dest.Index] = 0;
+            UnionTagAnalysis.UpdateKnownTagsForInstruction(fn, types, ufStep, state.KnownUnionTags);
+          }
+
+          i += specInstrCount;
+          continue;
+        }
+
         // 3. Handle explicit RcInc and RcDec.
         if (instr is RcInc rcInc) {
           if (rcInc.Value.IsParam) {
@@ -2554,6 +2636,32 @@ public static class IrVerifier {
           continue;
         }
 
+        // 3b. Verify reset token usage and liveness (IR-RC-04).
+        if (instr is Reuse reuseInstr) {
+          if (!reuseInstr.Token.IsTemp || !state.LiveResetTokens.Remove(reuseInstr.Token.Index)) {
+            string tokLabel = reuseInstr.Token.IsTemp
+                ? FormatTempName(fn, reuseInstr.Token.TempId)
+                : $"%{fn.Parameters[reuseInstr.Token.Index].Name}";
+            ReportOnce(b, i, "IR-RC-04", $"reuse token {tokLabel} is not a live reset token or was already consumed.");
+          }
+
+          if (state.LiveResetTokens.Count > 0) {
+            foreach (IrOperand fieldOp in reuseInstr.Fields) {
+              if (fieldOp.IsTemp && state.LiveResetTokens.Contains(fieldOp.Index)) {
+                ReportOnce(b, i, "IR-RC-04", $"Reset token {FormatTempName(fn, fieldOp.TempId)} can only be consumed as the token operand of reuse.");
+              }
+            }
+          }
+        } else if (state.LiveResetTokens.Count > 0) {
+          var tokenReads = new List<IrOperand>();
+          instr.CollectReadOperands(tokenReads);
+          foreach (IrOperand op in tokenReads) {
+            if (op.IsTemp && state.LiveResetTokens.Contains(op.Index)) {
+              ReportOnce(b, i, "IR-RC-04", $"Reset token {FormatTempName(fn, op.TempId)} can only be consumed by reuse.");
+            }
+          }
+        }
+
         // 4. Generic instruction: verify borrowed operands are live and consume owned operands.
         consumingOps.Clear();
         borrowingOps.Clear();
@@ -2582,7 +2690,11 @@ public static class IrVerifier {
           InvalidatePtrMutationBorrows(state, verifierAliases);
         }
 
-        // 5. Handle defined RC-managed temp.
+        // 5. Handle defined RC-managed temp and Reset token creation.
+        if (instr is Reset resetInstr) {
+          state.LiveResetTokens.Add(resetInstr.Dest.Index);
+        }
+
         if (instr.DefinedTemp is { } defId && types.GetType(fn.Temps[defId.Index].Type).IsRcManaged) {
           if (RcInsertPass.IsReadOrProjection(instr)) {
             state.TempBalance[defId.Index] = 0;
@@ -2602,12 +2714,23 @@ public static class IrVerifier {
           }
         }
 
+        UnionTagAnalysis.UpdateKnownTagsForInstruction(fn, types, instr, state.KnownUnionTags);
         i++;
       }
 
       // 6. Verify terminator & exit balances.
       int termIdx = instrs.Count;
       IrTerminator? term = block.Terminator;
+
+      if (term is not null && state.LiveResetTokens.Count > 0) {
+        var termReads = new List<IrOperand>();
+        term.CollectReadOperands(termReads);
+        foreach (IrOperand op in termReads) {
+          if (op.IsTemp && state.LiveResetTokens.Contains(op.Index)) {
+            ReportOnce(b, termIdx, "IR-RC-04", $"Reset token {FormatTempName(fn, op.TempId)} can only be consumed by reuse.");
+          }
+        }
+      }
 
       if (term is Ret retTerm) {
         if (TryGetOperandIrType(fn, types, retTerm.Value, out IrType? retIrType) && retIrType.IsRcManaged) {
@@ -2627,7 +2750,8 @@ public static class IrVerifier {
         continue;
       }
 
-      // 7. Propagate state to non-panic successors, narrowing MaybeInit on InitFlagSlot BrIf edges.
+      // 7. Propagate state to non-panic successors, narrowing MaybeInit on InitFlagSlot BrIf edges
+      //    and union variant tags on Switch/BrIf edges.
       termTargets.Clear();
       term.CollectTargets(termTargets);
 
@@ -2639,6 +2763,8 @@ public static class IrVerifier {
         trueTarget = brIf.TrueTarget;
         falseTarget = brIf.FalseTarget;
       }
+
+      var edgeUnionNarrow = ComputeEdgeUnionTagNarrowing(fn, types, term, tagTempToUnion, tagComparisons);
 
       var processedTargets = new HashSet<int>();
       foreach (IrBlockId targetId in termTargets) {
@@ -2654,6 +2780,10 @@ public static class IrVerifier {
           } else if (targetId == falseTarget && targetId != trueTarget) {
             outState.SlotStates[narrowedSlot] = VerifierSlotState.Uninit;
           }
+        }
+
+        if (edgeUnionNarrow is not null && edgeUnionNarrow.TryGetValue(t, out var uNarrow)) {
+          outState.KnownUnionTags[uNarrow.Key] = uNarrow.VariantIndex;
         }
 
         if (entryStates[t] is null) {
@@ -2889,14 +3019,16 @@ public static class IrVerifier {
       int termIdx,
       Action<int, int, string, string> reportOnce) {
     for (int p = 0; p < fn.Parameters.Length; p++) {
-      if (state.ParamBalance[p] != 0) {
+      if (state.ParamBalance[p] != 0
+          && !(state.ParamBalance[p] > 0 && IsKnownZeroRcInlineUnion(fn, types, state, IrOperand.FromParam(p)))) {
         string ownerTag = fn.Parameters[p].Ownership == IrParamOwnership.Borrowed ? "@borrowed" : "@owned";
         reportOnce(blockIdx, termIdx, "IR-RC-05", $"Leaked {ownerTag} parameter '%{fn.Parameters[p].Name}' at return (remaining RC balance: {state.ParamBalance[p]}).");
       }
     }
 
     foreach ((int tIdx, int bal) in state.TempBalance) {
-      if (bal != 0) {
+      if (bal != 0
+          && !(bal > 0 && IsKnownZeroRcInlineUnion(fn, types, state, IrOperand.FromTemp(new IrTempId(tIdx))))) {
         reportOnce(blockIdx, termIdx, "IR-RC-05", $"Leaked RC-managed temp {FormatTempName(fn, new IrTempId(tIdx))} at return (remaining RC balance: {bal}).");
       }
     }
@@ -2905,6 +3037,10 @@ public static class IrVerifier {
       if (types.GetType(fn.Slots[s].Type).IsRcManaged && state.SlotStates[s] != VerifierSlotState.Uninit) {
         reportOnce(blockIdx, termIdx, "IR-RC-05", $"Leaked RC-managed local slot '${fn.Slots[s].Name}' at return (state: {state.SlotStates[s]}).");
       }
+    }
+
+    foreach (int tokIdx in state.LiveResetTokens) {
+      reportOnce(blockIdx, termIdx, "IR-RC-05", $"Leaked unconsumed reset token {FormatTempName(fn, new IrTempId(tokIdx))} at return.");
     }
   }
 
@@ -2919,8 +3055,21 @@ public static class IrVerifier {
     bool changed = false;
 
     for (int p = 0; p < existing.ParamBalance.Length; p++) {
-      if (!targetIsPanicOnly && existing.ParamBalance[p] != incoming.ParamBalance[p]) {
-        reportOnce(targetBlockIdx, 0, "IR-RC-04", $"Inconsistent RC balance for parameter '%{fn.Parameters[p].Name}' at bb{targetBlockIdx} ({existing.ParamBalance[p]} vs {incoming.ParamBalance[p]}).");
+      int exBal = existing.ParamBalance[p];
+      int inBal = incoming.ParamBalance[p];
+      if (!targetIsPanicOnly && exBal != inBal) {
+        IrOperand pOp = IrOperand.FromParam(p);
+        if (exBal == 0 && inBal > 0 && IsKnownZeroRcInlineUnion(fn, types, incoming, pOp)) {
+          continue;
+        }
+
+        if (inBal == 0 && exBal > 0 && IsKnownZeroRcInlineUnion(fn, types, existing, pOp)) {
+          existing.ParamBalance[p] = 0;
+          changed = true;
+          continue;
+        }
+
+        reportOnce(targetBlockIdx, 0, "IR-RC-04", $"Inconsistent RC balance for parameter '%{fn.Parameters[p].Name}' at bb{targetBlockIdx} ({exBal} vs {inBal}).");
       }
     }
 
@@ -2942,8 +3091,23 @@ public static class IrVerifier {
       int exBal = existing.TempBalance.GetValueOrDefault(tIdx, 0);
       int inBal = incoming.TempBalance.GetValueOrDefault(tIdx, 0);
       if (!targetIsPanicOnly && exBal != inBal) {
+        IrOperand tOp = IrOperand.FromTemp(new IrTempId(tIdx));
+        if (exBal == 0 && inBal > 0 && IsKnownZeroRcInlineUnion(fn, types, incoming, tOp)) {
+          continue;
+        }
+
+        if (inBal == 0 && exBal > 0 && IsKnownZeroRcInlineUnion(fn, types, existing, tOp)) {
+          existing.TempBalance[tIdx] = 0;
+          changed = true;
+          continue;
+        }
+
         reportOnce(targetBlockIdx, 0, "IR-RC-04", $"Inconsistent RC balance for temp {FormatTempName(fn, new IrTempId(tIdx))} at bb{targetBlockIdx} ({exBal} vs {inBal}).");
       }
+    }
+
+    if (!targetIsPanicOnly && !existing.LiveResetTokens.SetEquals(incoming.LiveResetTokens)) {
+      reportOnce(targetBlockIdx, 0, "IR-RC-04", $"Inconsistent live reset tokens at bb{targetBlockIdx}.");
     }
 
     // Intersect borrowed temps across incoming edges: a temp is guaranteed borrowed-valid
@@ -2966,7 +3130,178 @@ public static class IrVerifier {
       }
     }
 
+    // Intersect known union variant tags across incoming edges.
+    if (existing.KnownUnionTags.Count > 0) {
+      List<UnionTagAnalysis.OperandKey>? toRemove = null;
+      foreach ((UnionTagAnalysis.OperandKey k, int exVar) in existing.KnownUnionTags) {
+        if (!incoming.KnownUnionTags.TryGetValue(k, out int inVar) || inVar != exVar) {
+          toRemove ??= [];
+          toRemove.Add(k);
+        }
+      }
+
+      if (toRemove is not null) {
+        foreach (UnionTagAnalysis.OperandKey k in toRemove) {
+          existing.KnownUnionTags.Remove(k);
+        }
+
+        changed = true;
+      }
+    }
+
     return changed;
+  }
+
+  private static bool IsKnownZeroRcInlineUnion(
+      IrFunction fn,
+      IrTypeTable types,
+      PostRcBlockState state,
+      IrOperand op) {
+    if (!TryGetOperandIrType(fn, types, op, out IrType? opType)
+        || opType is not IrUnionType { IsRecursiveUnion: false, IsRcManaged: true } ut) {
+      return false;
+    }
+
+    if (!state.KnownUnionTags.TryGetValue(UnionTagAnalysis.KeyOf(op), out int vIdx)) {
+      return false;
+    }
+
+    IrUnionVariant variant = ut.Variants[vIdx];
+    foreach (IrUnionVariantField f in variant.Fields) {
+      if (types.TryGetType(f.Type, out IrType? ft) && ft.IsRcManaged) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  private static bool HasSingleRcField(IrTypeTable types, IrUnionVariant variant, int expectedFieldIndex) {
+    int rcCount = 0;
+    int soleIdx = -1;
+    for (int f = 0; f < variant.Fields.Length; f++) {
+      if (types.TryGetType(variant.Fields[f].Type, out IrType? ft) && ft.IsRcManaged) {
+        rcCount++;
+        soleIdx = f;
+      }
+    }
+
+    return rcCount == 1 && soleIdx == expectedFieldIndex;
+  }
+
+  private static bool TryMatchSpecializedInlineUnionDrop(
+      IrTypeTable types,
+      IrUnionVariant variant,
+      IrOperand unionOp,
+      int variantIndex,
+      List<IrInstruction> instrs,
+      int startIdx,
+      out int matchedCount) {
+    matchedCount = 0;
+    var rcFields = new List<int>();
+    for (int f = 0; f < variant.Fields.Length; f++) {
+      if (types.TryGetType(variant.Fields[f].Type, out IrType? ft) && ft.IsRcManaged) {
+        rcFields.Add(f);
+      }
+    }
+
+    if (rcFields.Count == 0 || startIdx + (rcFields.Count * 2) > instrs.Count) {
+      return false;
+    }
+
+    for (int j = 0; j < rcFields.Count; j++) {
+      int pos = startIdx + (j * 2);
+      if (instrs[pos] is not UnionField uf
+          || uf.Union != unionOp
+          || uf.VariantIndex != variantIndex
+          || uf.FieldIndex != rcFields[j]) {
+        return false;
+      }
+
+      if (instrs[pos + 1] is not RcDec dec
+          || !dec.Value.IsTemp
+          || dec.Value.Index != uf.Dest.Index) {
+        return false;
+      }
+    }
+
+    matchedCount = rcFields.Count * 2;
+    return true;
+  }
+
+  private static Dictionary<int, (UnionTagAnalysis.OperandKey Key, int VariantIndex)>? ComputeEdgeUnionTagNarrowing(
+      IrFunction fn,
+      IrTypeTable types,
+      IrTerminator term,
+      Dictionary<int, IrOperand> tagTempToUnion,
+      Dictionary<int, (IrOperand UnionOp, long TagOrdinal, bool IsEq)> tagComparisons) {
+    if (term is Switch sw
+        && sw.Scrutinee.IsTemp
+        && tagTempToUnion.TryGetValue(sw.Scrutinee.Index, out IrOperand swUnion)
+        && TryGetOperandIrType(fn, types, swUnion, out IrType? swType)
+        && swType is IrUnionType swUt) {
+      var result = new Dictionary<int, (UnionTagAnalysis.OperandKey, int)>();
+      UnionTagAnalysis.OperandKey uKey = UnionTagAnalysis.KeyOf(swUnion);
+      var targetCount = new Dictionary<int, int>();
+      var covered = new HashSet<int>();
+      foreach (var sc in sw.Cases) {
+        targetCount[sc.Target.Index] = targetCount.GetValueOrDefault(sc.Target.Index) + 1;
+        int vIdx = UnionTagAnalysis.FindVariantIndexByTag(swUt, sc.CaseValue);
+        if (vIdx >= 0) {
+          covered.Add(vIdx);
+        }
+      }
+
+      if (sw.DefaultTarget is { } defTarget) {
+        targetCount[defTarget.Index] = targetCount.GetValueOrDefault(defTarget.Index) + 1;
+      }
+
+      foreach (var sc in sw.Cases) {
+        if (targetCount.GetValueOrDefault(sc.Target.Index) == 1) {
+          int vIdx = UnionTagAnalysis.FindVariantIndexByTag(swUt, sc.CaseValue);
+          if (vIdx >= 0) {
+            result[sc.Target.Index] = (uKey, vIdx);
+          }
+        }
+      }
+
+      if (sw.DefaultTarget is { } defId
+          && targetCount.GetValueOrDefault(defId.Index) == 1
+          && swUt.Variants.Length - covered.Count == 1) {
+        for (int v = 0; v < swUt.Variants.Length; v++) {
+          if (!covered.Contains(v)) {
+            result[defId.Index] = (uKey, v);
+            break;
+          }
+        }
+      }
+
+      return result.Count > 0 ? result : null;
+    }
+
+    if (term is BrIf brIf
+        && brIf.TrueTarget != brIf.FalseTarget
+        && brIf.Condition.IsTemp
+        && tagComparisons.TryGetValue(brIf.Condition.Index, out var cmpInfo)
+        && TryGetOperandIrType(fn, types, cmpInfo.UnionOp, out IrType? cmpType)
+        && cmpType is IrUnionType cmpUt) {
+      int vIdx = UnionTagAnalysis.FindVariantIndexByTag(cmpUt, cmpInfo.TagOrdinal);
+      if (vIdx >= 0) {
+        UnionTagAnalysis.OperandKey uKey = UnionTagAnalysis.KeyOf(cmpInfo.UnionOp);
+        int eqTarget = cmpInfo.IsEq ? brIf.TrueTarget.Index : brIf.FalseTarget.Index;
+        int neTarget = cmpInfo.IsEq ? brIf.FalseTarget.Index : brIf.TrueTarget.Index;
+        var result = new Dictionary<int, (UnionTagAnalysis.OperandKey, int)> {
+          [eqTarget] = (uKey, vIdx),
+        };
+        if (cmpUt.Variants.Length == 2) {
+          result[neTarget] = (uKey, 1 - vIdx);
+        }
+
+        return result;
+      }
+    }
+
+    return null;
   }
 
   private static bool[] ComputeVerifierPanicOnlyBlocks(IrFunction fn, bool[] reachable, List<int>[] succs) {

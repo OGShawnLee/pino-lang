@@ -6,14 +6,17 @@ namespace Pino.Compiler.IR.Passes;
 public sealed record IrPassOptions(
     bool OptimizeRc = true,
     bool EnableMoves = true,
+    bool EnableResetReuse = true,
     bool EnableBorrowInference = true,
     bool EnableFusion = true,
+    bool EnableDropSpec = true,
     bool EnableUniqueness = true);
 
 /// <summary>
 /// Ordered IR pass pipeline executing Step 1 RC insertion (<see cref="RcInsertPass"/>) followed
-/// by the four Step 2 Perceus optimization passes (2a moves, 2b SCC borrow inference, 2c dup/drop
-/// fusion &amp; loop-invariant RC elimination, and 2f uniqueness propagation).
+/// by the Step 2 Perceus optimization passes (2a moves, 2e reset/reuse, 2b SCC borrow inference,
+/// 2c dup/drop fusion &amp; loop-invariant RC elimination, 2d drop specialization, and 2f uniqueness
+/// propagation).
 /// </summary>
 public static class IrPassPipeline {
   public static IrModule Run(IrModule module, IrPassOptions? options = null) {
@@ -32,12 +35,20 @@ public static class IrPassPipeline {
       RcMovePass.Run(module);
     }
 
+    if (opts.EnableResetReuse) {
+      ResetReusePass.Run(module);
+    }
+
     if (opts.EnableBorrowInference) {
       BorrowInferencePass.Run(module);
     }
 
     if (opts.EnableFusion) {
       RcFusionPass.Run(module);
+    }
+
+    if (opts.EnableDropSpec) {
+      DropSpecPass.Run(module);
     }
 
     if (opts.EnableUniqueness) {

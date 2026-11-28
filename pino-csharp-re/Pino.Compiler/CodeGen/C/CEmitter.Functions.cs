@@ -1378,11 +1378,90 @@ public sealed partial class CEmitter {
           break;
         }
 
-      case Reset:
-      case Reuse:
+      case Reset rst: {
+          IrTypeId uTypeId = GetOperandType(fn, rst.Value);
+          var ut = (IrUnionType) _types.GetType(uTypeId);
+          string uStruct = UnionCName(uTypeId);
+          _sb.Append("  {\n");
+          _sb.Append("    ").Append(uStruct).Append("* _rst = ").Append(OperandExpr(fn, rst.Value)).Append(";\n");
+          _sb.Append("    if (_rst != NULL && _rst->hdr.rc == 1) {\n");
+          _sb.Append("      switch (_rst->tag) {\n");
+          foreach (IrUnionVariant variant in ut.Variants) {
+            bool hasRc = false;
+            foreach (IrUnionVariantField vf in variant.Fields) {
+              if (_types.GetType(vf.Type).IsRcManaged) {
+                hasRc = true;
+                break;
+              }
+            }
+
+            if (!hasRc) {
+              continue;
+            }
+
+            _sb.Append("        case ").Append(variant.TagOrdinal).Append(":\n");
+            for (int f = 0; f < variant.Fields.Length; f++) {
+              if (_types.GetType(variant.Fields[f].Type).IsRcManaged) {
+                _sb.Append("          ").Append(DropFnName(variant.Fields[f].Type))
+                    .Append("(_rst->u.v").Append(variant.TagOrdinal).Append(".f").Append(f).Append(");\n");
+              }
+            }
+
+            _sb.Append("          break;\n");
+          }
+          _sb.Append("        default: break;\n");
+          _sb.Append("      }\n");
+          _sb.Append("      ").Append(TempCName(rst.Dest)).Append(" = (").Append(uStruct).Append("**)(void*)_rst;\n");
+          _sb.Append("    } else {\n");
+          _sb.Append("      ").Append(DropFnName(uTypeId)).Append("(_rst);\n");
+          _sb.Append("      ").Append(TempCName(rst.Dest)).Append(" = NULL;\n");
+          _sb.Append("    }\n");
+          _sb.Append("  }\n");
+          break;
+        }
+
+      case Reuse ru: {
+          IrTypeId utId = fn.Temps[ru.Dest.Index].Type;
+          var ut = (IrUnionType) _types.GetType(utId);
+          IrUnionVariant variant = ut.Variants[ru.VariantIndex];
+          string uStruct = UnionCName(utId);
+          if (!HasRuntimeFields(variant)) {
+            _sb.Append("  {\n");
+            _sb.Append("    ").Append(uStruct).Append("* _tok = (").Append(uStruct)
+                .Append("*)(void*)(").Append(OperandExpr(fn, ru.Token)).Append(");\n");
+            _sb.Append("    if (_tok != NULL) pino_dealloc(pino_cur_alloc, _tok, sizeof(").Append(uStruct).Append("));\n");
+            _sb.Append("    ").Append(TempCName(ru.Dest)).Append(" = &")
+                .Append(RecursiveUnionSingletonCName(utId, variant.TagOrdinal)).Append(";\n");
+            _sb.Append("  }\n");
+          } else {
+            string flags = ut.IsCycleCapable ? "PINO_FLAG_CYCLE_CANDIDATE" : "0";
+            _sb.Append("  {\n");
+            _sb.Append("    ").Append(uStruct).Append("* _u = (").Append(uStruct)
+                .Append("*)(void*)(").Append(OperandExpr(fn, ru.Token)).Append(");\n");
+            _sb.Append("    if (_u == NULL) {\n");
+            _sb.Append("      _u = (").Append(uStruct)
+                .Append("*)PINO_RC_ALLOC(pino_cur_alloc, sizeof(").Append(uStruct).Append("), ")
+                .Append(utId.Index).Append(", ").Append(flags).Append(", \"")
+                .Append(EscapeCString(IrTypeTable.FormatLeakTypeName(_types, utId))).Append("\");\n");
+            _sb.Append("    }\n");
+            _sb.Append("    _u->tag = ").Append(variant.TagOrdinal).Append(";\n");
+            for (int f = 0; f < ru.Fields.Length; f++) {
+              if (IsVoidOrNever(variant.Fields[f].Type)) {
+                continue;
+              }
+
+              _sb.Append("    _u->u.v").Append(variant.TagOrdinal).Append(".f").Append(f)
+                  .Append(" = ").Append(OperandExpr(fn, ru.Fields[f])).Append(";\n");
+            }
+            _sb.Append("    ").Append(TempCName(ru.Dest)).Append(" = _u;\n");
+            _sb.Append("  }\n");
+          }
+          break;
+        }
+
       case ArenaEnter:
       case ArenaExit:
-        // Step 2/3 instructions; safe no-ops in Step 1.
+        // Step 3 instructions; safe no-ops in Step 1/2.
         break;
 
       default:

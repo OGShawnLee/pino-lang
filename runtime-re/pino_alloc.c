@@ -81,6 +81,128 @@ static void pino_out_of_memory(size_t size) {
   exit(101);
 }
 
+/*
+ * Small-object size-classed free-list allocator (design 056 section 9.2, ticket 068).
+ * Active in non-debug, non-ASan builds so -DPINO_DEBUG_RC keeps direct malloc/free +
+ * 0xDD poisoning + quarantine and ASan keeps full per-object redzones & leak checking.
+ */
+#if defined(__SANITIZE_ADDRESS__)
+#define PINO_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PINO_HAS_ASAN 1
+#endif
+#endif
+
+#if !defined(PINO_DEBUG_RC) && !defined(PINO_HAS_ASAN)
+#define PINO_USE_FREELIST 1
+#endif
+
+#ifdef PINO_USE_FREELIST
+#define PINO_FL_CLASSES 6
+#define PINO_FL_SLAB_BYTES 8192u
+
+typedef struct PinoFlNode {
+  struct PinoFlNode* next;
+} PinoFlNode;
+
+static const size_t pino_fl_class_sizes[PINO_FL_CLASSES] = {16u, 32u, 48u, 64u, 96u, 128u};
+static PinoFlNode* pino_fl_heads[PINO_FL_CLASSES];
+
+static int pino_fl_class_for(size_t size) {
+  if (size <= 64u) {
+    if (size <= 16u) return 0;
+    if (size <= 32u) return 1;
+    if (size <= 48u) return 2;
+    return 3;
+  }
+  if (size <= 96u) return 4;
+  if (size <= 128u) return 5;
+  return -1;
+}
+
+static void* pino_fl_refill(int cls) {
+  size_t slot_size = pino_fl_class_sizes[cls];
+  size_t count = PINO_FL_SLAB_BYTES / slot_size;
+  unsigned char* slab = (unsigned char*)malloc(PINO_FL_SLAB_BYTES);
+  if (slab == NULL) {
+    pino_out_of_memory(PINO_FL_SLAB_BYTES);
+  }
+  /* Carve slots 1..count-1 in contiguous forward order for cache locality; return slot 0. */
+  PinoFlNode* head = (PinoFlNode*)(void*)(slab + slot_size);
+  PinoFlNode* cur = head;
+  for (size_t i = 2; i < count; i++) {
+    PinoFlNode* next = (PinoFlNode*)(void*)(slab + i * slot_size);
+    cur->next = next;
+    cur = next;
+  }
+  cur->next = pino_fl_heads[cls];
+  pino_fl_heads[cls] = head;
+  return (void*)slab;
+}
+
+static void* sys_alloc(void* ctx, size_t size) {
+  (void)ctx;
+  size_t eff = size == 0 ? 1u : size;
+  int cls = pino_fl_class_for(eff);
+  if (cls >= 0) {
+    PinoFlNode* node = pino_fl_heads[cls];
+    if (node != NULL) {
+      pino_fl_heads[cls] = node->next;
+      return (void*)node;
+    }
+    return pino_fl_refill(cls);
+  }
+  void* p = malloc(eff);
+  if (p == NULL) {
+    pino_out_of_memory(size);
+  }
+  return p;
+}
+
+static void sys_dealloc(void* ctx, void* ptr, size_t size) {
+  (void)ctx;
+  if (ptr == NULL) {
+    return;
+  }
+  size_t eff = size == 0 ? 1u : size;
+  int cls = pino_fl_class_for(eff);
+  if (cls >= 0) {
+    PinoFlNode* node = (PinoFlNode*)ptr;
+    node->next = pino_fl_heads[cls];
+    pino_fl_heads[cls] = node;
+    return;
+  }
+  free(ptr);
+}
+
+static void* sys_realloc(void* ctx, void* ptr, size_t old_size, size_t new_size) {
+  if (ptr == NULL) {
+    return sys_alloc(ctx, new_size);
+  }
+  size_t eff_old = old_size == 0 ? 1u : old_size;
+  size_t eff_new = new_size == 0 ? 1u : new_size;
+  int old_cls = pino_fl_class_for(eff_old);
+  int new_cls = pino_fl_class_for(eff_new);
+  if (old_cls >= 0 && old_cls == new_cls) {
+    return ptr;
+  }
+  if (old_cls < 0 && new_cls < 0) {
+    void* p = realloc(ptr, eff_new);
+    if (p == NULL) {
+      pino_out_of_memory(new_size);
+    }
+    return p;
+  }
+  void* q = sys_alloc(ctx, eff_new);
+  size_t copy_n = old_size < new_size ? old_size : new_size;
+  if (copy_n > 0) {
+    memcpy(q, ptr, copy_n);
+  }
+  sys_dealloc(ctx, ptr, old_size);
+  return q;
+}
+#else
 static void* sys_alloc(void* ctx, size_t size) {
   (void)ctx;
   void* p = malloc(size == 0 ? 1 : size);
@@ -105,6 +227,7 @@ static void sys_dealloc(void* ctx, void* ptr, size_t size) {
   (void)size;
   free(ptr);
 }
+#endif
 
 PinoAlloc pino_sys_alloc = {sys_alloc, sys_realloc, sys_dealloc, NULL};
 PinoAlloc* pino_cur_alloc = &pino_sys_alloc;
