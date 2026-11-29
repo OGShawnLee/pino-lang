@@ -775,12 +775,7 @@ def collect_pino_stats(pino_exe: Path, benchmarks: list[str], quick: bool, timeo
     out_dir = BUILD_DIR / "pino-gcc-stats"
     out_dir.mkdir(parents=True, exist_ok=True)
     runtime_re = REPO_ROOT / "runtime-re"
-    runtime_sources = [
-        str(runtime_re / "pino_alloc.c"),
-        str(runtime_re / "pino_str.c"),
-        str(runtime_re / "pino_io.c"),
-        str(runtime_re / "pino_regex.c"),
-    ]
+    runtime_sources = sorted(str(p) for p in runtime_re.glob("*.c"))
     stats_by_bench: dict[str, Any] = {}
     for b in benchmarks:
         src = BENCH_ROOT / b / "main.pino"

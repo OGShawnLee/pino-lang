@@ -101,13 +101,40 @@ static void pino_out_of_memory(size_t size) {
 #ifdef PINO_USE_FREELIST
 #define PINO_FL_CLASSES 6
 #define PINO_FL_SLAB_BYTES 8192u
+#define PINO_FL_HDR_BYTES 64u
+#define PINO_FL_MAX_IDLE_SLABS 2u
+
+enum {
+  PINO_FL_STATE_FULL = 0,
+  PINO_FL_STATE_PARTIAL = 1,
+  PINO_FL_STATE_IDLE = 2
+};
 
 typedef struct PinoFlNode {
   struct PinoFlNode* next;
 } PinoFlNode;
 
+typedef struct PinoFlSlab {
+  void* raw_base;
+  PinoFlNode* free_head;
+  struct PinoFlSlab* prev;
+  struct PinoFlSlab* next;
+  uint32_t used_count;
+  uint32_t capacity;
+  uint32_t cls;
+  uint32_t state;
+} PinoFlSlab;
+
+typedef char pino_assert_fl_slab_fits[(sizeof(PinoFlSlab) <= PINO_FL_HDR_BYTES) ? 1 : -1];
+
 static const size_t pino_fl_class_sizes[PINO_FL_CLASSES] = {16u, 32u, 48u, 64u, 96u, 128u};
-static PinoFlNode* pino_fl_heads[PINO_FL_CLASSES];
+static PinoFlSlab* pino_fl_partial[PINO_FL_CLASSES];
+static PinoFlSlab* pino_fl_idle[PINO_FL_CLASSES];
+static size_t pino_fl_idle_count[PINO_FL_CLASSES];
+static size_t pino_fl_live_slabs = 0;
+
+size_t pino_fl_live_slab_count(void);
+size_t pino_fl_live_slab_count(void) { return pino_fl_live_slabs; }
 
 static int pino_fl_class_for(size_t size) {
   if (size <= 64u) {
@@ -121,24 +148,79 @@ static int pino_fl_class_for(size_t size) {
   return -1;
 }
 
-static void* pino_fl_refill(int cls) {
-  size_t slot_size = pino_fl_class_sizes[cls];
-  size_t count = PINO_FL_SLAB_BYTES / slot_size;
-  unsigned char* slab = (unsigned char*)malloc(PINO_FL_SLAB_BYTES);
-  if (slab == NULL) {
+static void pino_fl_list_push(PinoFlSlab** head, PinoFlSlab* slab) {
+  slab->prev = NULL;
+  slab->next = *head;
+  if (*head != NULL) {
+    (*head)->prev = slab;
+  }
+  *head = slab;
+}
+
+static void pino_fl_list_remove(PinoFlSlab** head, PinoFlSlab* slab) {
+  if (slab->prev != NULL) {
+    slab->prev->next = slab->next;
+  } else {
+    *head = slab->next;
+  }
+  if (slab->next != NULL) {
+    slab->next->prev = slab->prev;
+  }
+  slab->prev = NULL;
+  slab->next = NULL;
+}
+
+/* Portable C99 aligned slab allocation (works identically under GCC, Clang, and TCC 0.9.27). */
+static PinoFlSlab* pino_fl_alloc_slab_mem(void) {
+  void* raw = malloc(PINO_FL_SLAB_BYTES + PINO_FL_SLAB_BYTES - 1u);
+  if (raw == NULL) {
     pino_out_of_memory(PINO_FL_SLAB_BYTES);
   }
+  uintptr_t mask = (uintptr_t)(PINO_FL_SLAB_BYTES - 1u);
+  uintptr_t aligned = ((uintptr_t)raw + mask) & ~mask;
+  PinoFlSlab* slab = (PinoFlSlab*)(void*)aligned;
+  slab->raw_base = raw;
+  return slab;
+}
+
+static void pino_fl_free_slab_mem(PinoFlSlab* slab) { free(slab->raw_base); }
+
+static void* pino_fl_alloc_slow(int cls) {
+  PinoFlSlab* slab = pino_fl_idle[cls];
+  if (slab != NULL) {
+    pino_fl_list_remove(&pino_fl_idle[cls], slab);
+    pino_fl_idle_count[cls]--;
+    PinoFlNode* node = slab->free_head;
+    slab->free_head = node->next;
+    slab->used_count = 1u;
+    slab->state = PINO_FL_STATE_PARTIAL;
+    pino_fl_list_push(&pino_fl_partial[cls], slab);
+    return (void*)node;
+  }
+
+  size_t slot_size = pino_fl_class_sizes[cls];
+  size_t count = (PINO_FL_SLAB_BYTES - PINO_FL_HDR_BYTES) / slot_size;
+  slab = pino_fl_alloc_slab_mem();
+  pino_fl_live_slabs++;
+
+  unsigned char* base = (unsigned char*)(void*)slab + PINO_FL_HDR_BYTES;
   /* Carve slots 1..count-1 in contiguous forward order for cache locality; return slot 0. */
-  PinoFlNode* head = (PinoFlNode*)(void*)(slab + slot_size);
+  PinoFlNode* head = (PinoFlNode*)(void*)(base + slot_size);
   PinoFlNode* cur = head;
   for (size_t i = 2; i < count; i++) {
-    PinoFlNode* next = (PinoFlNode*)(void*)(slab + i * slot_size);
+    PinoFlNode* next = (PinoFlNode*)(void*)(base + i * slot_size);
     cur->next = next;
     cur = next;
   }
-  cur->next = pino_fl_heads[cls];
-  pino_fl_heads[cls] = head;
-  return (void*)slab;
+  cur->next = NULL;
+
+  slab->free_head = head;
+  slab->used_count = 1u;
+  slab->capacity = (uint32_t)count;
+  slab->cls = (uint32_t)cls;
+  slab->state = PINO_FL_STATE_PARTIAL;
+  pino_fl_list_push(&pino_fl_partial[cls], slab);
+  return (void*)base;
 }
 
 static void* sys_alloc(void* ctx, size_t size) {
@@ -146,12 +228,25 @@ static void* sys_alloc(void* ctx, size_t size) {
   size_t eff = size == 0 ? 1u : size;
   int cls = pino_fl_class_for(eff);
   if (cls >= 0) {
-    PinoFlNode* node = pino_fl_heads[cls];
-    if (node != NULL) {
-      pino_fl_heads[cls] = node->next;
+    PinoFlSlab* slab = pino_fl_partial[cls];
+    if (slab != NULL) {
+      PinoFlNode* node = slab->free_head;
+      PinoFlNode* next = node->next;
+      slab->free_head = next;
+      slab->used_count++;
+      if (next == NULL) {
+        PinoFlSlab* after = slab->next;
+        pino_fl_partial[cls] = after;
+        if (after != NULL) {
+          after->prev = NULL;
+        }
+        slab->next = NULL;
+        slab->prev = NULL;
+        slab->state = PINO_FL_STATE_FULL;
+      }
       return (void*)node;
     }
-    return pino_fl_refill(cls);
+    return pino_fl_alloc_slow(cls);
   }
   void* p = malloc(eff);
   if (p == NULL) {
@@ -168,9 +263,27 @@ static void sys_dealloc(void* ctx, void* ptr, size_t size) {
   size_t eff = size == 0 ? 1u : size;
   int cls = pino_fl_class_for(eff);
   if (cls >= 0) {
+    PinoFlSlab* slab = (PinoFlSlab*)(void*)((uintptr_t)ptr & ~(uintptr_t)(PINO_FL_SLAB_BYTES - 1u));
     PinoFlNode* node = (PinoFlNode*)ptr;
-    node->next = pino_fl_heads[cls];
-    pino_fl_heads[cls] = node;
+    node->next = slab->free_head;
+    slab->free_head = node;
+    uint32_t used = --slab->used_count;
+    if (slab->state == PINO_FL_STATE_FULL) {
+      slab->state = PINO_FL_STATE_PARTIAL;
+      pino_fl_list_push(&pino_fl_partial[cls], slab);
+      return;
+    }
+    if (used == 0u) {
+      pino_fl_list_remove(&pino_fl_partial[cls], slab);
+      if (pino_fl_idle_count[cls] < PINO_FL_MAX_IDLE_SLABS) {
+        slab->state = PINO_FL_STATE_IDLE;
+        pino_fl_list_push(&pino_fl_idle[cls], slab);
+        pino_fl_idle_count[cls]++;
+      } else {
+        pino_fl_live_slabs--;
+        pino_fl_free_slab_mem(slab);
+      }
+    }
     return;
   }
   free(ptr);

@@ -373,6 +373,95 @@ static void test_small_freelist(void) {
 #endif
 }
 
+#if defined(__SANITIZE_ADDRESS__)
+#define TEST_PINO_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define TEST_PINO_HAS_ASAN 1
+#endif
+#endif
+
+#if !defined(PINO_DEBUG_RC) && !defined(TEST_PINO_HAS_ASAN)
+extern size_t pino_fl_live_slab_count(void);
+#endif
+
+static void test_freelist_slab_reclaim(void) {
+  enum { SPIKE_N = 10000, CLASS_COUNT = 6, MAX_IDLE_PER_CLASS = 2 };
+  uint64_t allocs_before = pino_stat_alloc_count;
+  uint64_t frees_before = pino_stat_dealloc_count;
+#ifdef PINO_STATS
+  uint64_t live_before = pino_stat_live_bytes;
+#endif
+#if !defined(PINO_DEBUG_RC) && !defined(TEST_PINO_HAS_ASAN)
+  size_t slabs_before = pino_fl_live_slab_count();
+#endif
+
+  uint64_t** ptrs = (uint64_t**)malloc((size_t)SPIKE_N * sizeof(uint64_t*));
+  CHECK(ptrs != NULL);
+
+  /* Allocate 10,000 32-byte objects (~40 slabs at 254 slots/slab). */
+  for (int i = 0; i < SPIKE_N; i++) {
+    ptrs[i] = (uint64_t*)PINO_ALLOC(pino_cur_alloc, 32u, "fl reclaim spike");
+    CHECK(ptrs[i] != NULL);
+    ptrs[i][0] = (uint64_t)i * 0x9E3779B97F4A7C15ull + 13ull;
+    ptrs[i][3] = (uint64_t)(SPIKE_N - i);
+  }
+
+#if !defined(PINO_DEBUG_RC) && !defined(TEST_PINO_HAS_ASAN)
+  size_t peak_slabs = pino_fl_live_slab_count();
+  CHECK(peak_slabs >= slabs_before + 30u);
+#endif
+
+  /* Verify all 10,000 objects are intact (no slab header corruption or aliasing). */
+  int intact = 1;
+  for (int i = 0; i < SPIKE_N; i++) {
+    if (ptrs[i][0] != (uint64_t)i * 0x9E3779B97F4A7C15ull + 13ull || ptrs[i][3] != (uint64_t)(SPIKE_N - i)) {
+      intact = 0;
+    }
+  }
+  CHECK(intact);
+
+  /* Free every other object, re-allocate them to exercise partial-slab reuse, then verify. */
+  for (int i = 1; i < SPIKE_N; i += 2) {
+    pino_dealloc(pino_cur_alloc, ptrs[i], 32u);
+    ptrs[i] = NULL;
+  }
+  for (int i = 1; i < SPIKE_N; i += 2) {
+    ptrs[i] = (uint64_t*)PINO_ALLOC(pino_cur_alloc, 32u, "fl reclaim reuse");
+    CHECK(ptrs[i] != NULL);
+    ptrs[i][0] = (uint64_t)i * 0x9E3779B97F4A7C15ull + 99ull;
+    ptrs[i][3] = (uint64_t)(SPIKE_N + i);
+  }
+  int reused_ok = 1;
+  for (int i = 0; i < SPIKE_N; i++) {
+    uint64_t expected0 = (i % 2 == 0) ? ((uint64_t)i * 0x9E3779B97F4A7C15ull + 13ull)
+                                      : ((uint64_t)i * 0x9E3779B97F4A7C15ull + 99ull);
+    uint64_t expected3 = (i % 2 == 0) ? (uint64_t)(SPIKE_N - i) : (uint64_t)(SPIKE_N + i);
+    if (ptrs[i][0] != expected0 || ptrs[i][3] != expected3) {
+      reused_ok = 0;
+    }
+  }
+  CHECK(reused_ok);
+
+  /* Free all 10,000 objects: excess empty slabs must be reclaimed back to the OS. */
+  for (int i = 0; i < SPIKE_N; i++) {
+    pino_dealloc(pino_cur_alloc, ptrs[i], 32u);
+  }
+  free(ptrs);
+
+#if !defined(PINO_DEBUG_RC) && !defined(TEST_PINO_HAS_ASAN)
+  size_t after_slabs = pino_fl_live_slab_count();
+  CHECK(after_slabs < peak_slabs);
+  CHECK(after_slabs <= (size_t)(CLASS_COUNT * MAX_IDLE_PER_CLASS));
+  CHECK(after_slabs <= slabs_before + (size_t)MAX_IDLE_PER_CLASS);
+#endif
+
+  CHECK(pino_stat_alloc_count - allocs_before == pino_stat_dealloc_count - frees_before);
+#ifdef PINO_STATS
+  CHECK(pino_stat_live_bytes == live_before);
+#endif
+}
+
 static void test_strings(void) {
   /* length in runes */
   CHECK(pino_str_rune_len(LIT("Hello")) == 5);
@@ -976,6 +1065,7 @@ int main(int argc, char** argv) {
   test_layout();
   test_rc_and_allocator();
   test_small_freelist();
+  test_freelist_slab_reclaim();
   test_strings();
   test_string_append_owned();
   test_formatting();
