@@ -22,7 +22,7 @@ const raw = "https://raw.githubusercontent.com/OGShawnLee/pino-lang/main";
       Light enough to feel at home on a modest laptop.
     </p>
     <Fragment slot="links">
-      <a href="/play/">Try it in your browser</a>
+      <a href="/install/">Install Pino 0.4</a>
       <a class="quiet" href="/learn/">Read the guide</a>
     </Fragment>
   </Hero>
@@ -61,9 +61,9 @@ const raw = "https://raw.githubusercontent.com/OGShawnLee/pino-lang/main";
     <Fragment slot="title">Compiled with <code>--release</code>, Pino runs in the same range as Go and Rust.</Fragment>
     <p class="text">
       The same algorithm in six languages, with checked output. <code>pino build --release</code> compiles through GCC
-      or Clang; <code>pino run</code> uses the VM and needs no C compiler. The programs are small on purpose, so the
-      fastest ones finish close to their startup time: the table shows they're in the same league, not which one wins.
-      Building a string with <code>+</code> is still slow in native Pino; the fix is next.
+      or Clang with <code>-O3</code> and link-time optimization (<code>-flto</code>); <code>pino run</code> uses the VM
+      and needs no C compiler. The programs are small on purpose, so the fastest ones finish close to their startup
+      time: the table shows they're in the same league, not which one wins.
     </p>
     <BenchTable
       caption="Benchmark times in milliseconds"
@@ -89,7 +89,7 @@ const raw = "https://raw.githubusercontent.com/OGShawnLee/pino-lang/main";
         works={[
           "Pino 0.4 runs the whole language on a VM and as native C, with every conformance test passing on both.",
           "A complete written spec; every rule has tests.",
-          "Plain-sentence errors, <code>pino test</code>, a REPL and a browser playground.",
+          "Plain-sentence errors, <code>pino test</code> and a REPL.",
         ]}
         notYet={[
           "Young, and a one-person project.",

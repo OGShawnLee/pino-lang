@@ -33,7 +33,7 @@ const tree = "https://github.com/OGShawnLee/pino-lang/tree/main";
           "Data can't change behind your back, which makes code easy to reason about and review.",
           "No <code>null</code>; failures are values the checker makes you handle.",
           "Error messages written for people.",
-          "Planned performance close to C: native code through C compilers, no GC, no pauses, low memory use.",
+          "Native code through C compilers in the same range as Go and Rust, with no GC, no pauses, and low memory use.",
           "A complete written spec with a conformance test for every rule.",
         ]}
         notYet={[
@@ -55,7 +55,7 @@ const tree = "https://github.com/OGShawnLee/pino-lang/tree/main";
       rows={[
         [
           "VM",
-          "The default for <code>pino run</code>, the REPL and the browser playground. Runs the whole language.",
+          "The default for <code>pino run</code> and the REPL (and the upcoming browser playground). Runs the whole language.",
         ],
         [
           "C backend",
@@ -84,10 +84,20 @@ const tree = "https://github.com/OGShawnLee/pino-lang/tree/main";
   <Section label="Next" id="roadmap">
     <Fragment slot="title">Roadmap</Fragment>
     <ol>
-      <li>Faster native string building (next).</li>
-      <li>A faster VM: startup under 0.1 s, closer to Python's speed.</li>
-      <li>The reference-counting optimizations (Perceus-style reuse) and arenas, for 0.5.</li>
-      <li>Concurrency, calling C libraries, and a "Pino for LLMs" page.</li>
+      <li>
+        <strong>0.4.1:</strong> VM lexer fast path and performance observability (RSS, binary sizes,
+        <code>-DPINO_STATS</code>).
+      </li>
+      <li>
+        <strong>0.5:</strong> Perceus reference counting (moves, borrow inference, in-place <code>reset</code>/<code>reuse</code>,
+        drop specialization), reclaimed small-object slab allocator, small-string optimization, bounds-check
+        elimination, and inlining; plus <code>sqrt</code>/math, program arguments and environment variables, and tests
+        that expect a panic.
+      </li>
+      <li>
+        <strong>Later:</strong> Concurrency, calling C libraries, explicit opt-in <code>@@Arena</code>, the browser
+        playground, and a "Pino for LLMs" page.
+      </li>
     </ol>
   </Section>
 

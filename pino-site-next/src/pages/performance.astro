@@ -9,7 +9,7 @@ const repo = "https://github.com/OGShawnLee/pino-lang";
 
 <BaseLayout
   title="Performance"
-  description="Compiled with --release, Pino runs in the same range as Go and Rust, and faster than C#, Bun and Python on every benchmark except string building."
+  description="Compiled with --release, Pino runs in the same range as Go and Rust, and faster than C#, Bun and Python on every benchmark."
 >
   <Hero>
     <Fragment slot="title">Performance</Fragment>
@@ -25,8 +25,8 @@ const repo = "https://github.com/OGShawnLee/pino-lang";
       <li><code>pino run</code> runs on the VM, with no C compiler needed.</li>
       <li><code>pino build</code> compiles native code through TinyCC, which compiles instantly with no optimizer.</li>
       <li>
-        <code>pino build --release</code> compiles native code through GCC or Clang with <code>-O2</code>, which is the
-        speed number.
+        <code>pino build --release</code> compiles native code through GCC or Clang with <code>-O3</code> and link-time
+        optimization (<code>-flto</code>), which is the speed number.
       </li>
     </ul>
   </Section>
@@ -61,22 +61,23 @@ const repo = "https://github.com/OGShawnLee/pino-lang";
     />
     <p class="text">
       Compiled with <code>--release</code>, Pino runs in the same range as Go and Rust, and faster than C#, Bun and
-      Python on every benchmark except string building. The sizes are small on purpose so the suite runs in a few
-      minutes on any machine, which puts Go, Rust and Pino with gcc close to their startup time: the table shows
-      they're in the same league, not which one wins.
+      Python on every benchmark (0.55–1.90× Rust in-process on 8 of 10 compute benchmarks). The sizes are small on
+      purpose so the suite runs in a few minutes on any machine, which puts Go, Rust and Pino with gcc close to their
+      startup time: the table shows they're in the same league, not which one wins. Peak RSS is 4.17–6.69 MB (matching
+      Rust's 4.29–5.71 MB) and native binaries are 139–220 KB.
     </p>
     <p class="text">
-      <strong>Known weak spots:</strong> building a string with <code>s = s + x</code> is slow in native Pino today,
-      because the runtime copies on every append; a fix is next. The VM takes about half a second to start and is
-      slower than Python today.
+      <strong>What remains:</strong> VM startup is now 53 ms with NativeAOT (faster than Bun, Python, and C#), and
+      <code>pino-vm</code> runs at 2.0–3.2× Python on core compute benchmarks (and faster than Python on
+      <code>regex</code>). The two remaining native outliers (<code>nbody</code> and <code>lexer</code>) are
+      reference-count-bound and are the main targets of 0.5's Perceus optimizations.
     </p>
   </Section>
 
   <Section label="Goals, not measurements" id="goals">
     <Fragment slot="title">Goals</Fragment>
     <ul>
-      <li>String building with gcc in the Go/Rust range after the fix.</li>
-      <li>VM startup under 0.1 s, and the VM within 1.5–3× of Python's time.</li>
+      <li>The VM within 1.5–3× of Python's time across the suite.</li>
       <li>In 0.5, native Pino within about 1–2× of Rust on every benchmark.</li>
     </ul>
     <p class="text">

@@ -36,7 +36,7 @@ println(numbers:filter(fn (it int) -> it % 2 == 0)) # [2, 4, 6]
 - **Errors are values.** Functions that can fail return a `Result`; `?` passes the failure up and `or { ... }` handles it in place.
 - **Errors that read like sentences.** The compiler tells you what's wrong and how to fix it, without compiler jargon.
 - **One obvious way.** One loop keyword, one error mechanism, one way to share data between parts of a program. Fewer choices means less to decide.
-- **Light on your computer.** Not everyone has a powerful machine. Pino should run well on a 4 GB laptop: no gigabytes of SDKs to install, quick builds, and small native programs (a hello world is about 124 KB on Windows).
+- **Light on your computer.** Not everyone has a powerful machine. Pino should run well on a 4 GB laptop: no gigabytes of SDKs to install, quick builds, and small native programs (a hello world is about 127–139 KB on Windows).
 - **Forgiving about small things, strict about real ones.** There are no semicolons to forget. Nobody should fail a class over a missing semicolon. The checker saves its strictness for real mistakes, like changing data you said wouldn't change.
 
 ## Made for people and for AI
@@ -107,7 +107,7 @@ println(goblin in enemies)     # false
 - **Loops of objects that never get freed.** Without references, plain data can't form loops at all. Graphs live in pools, which free their contents normally. The only possible loop is a closure that captures a `var`, and a small collector handles just that case.
 - **The cost of counting.** Because Pino has values, the compiler can usually prove that a value has a single owner. Then it skips the counting entirely, or reuses the memory in place. This is the "Perceus" technique from the Koka language.
 
-On top of that come arenas: for a batch of short-lived data, like one request in a server or one frame in a game, everything is allocated in one block and freed at once.
+On top of that sits a reclaimed small-object slab allocator: small allocations come from size-classed free lists and empty slabs are returned to the OS, keeping peak memory low without a garbage collector. Explicit opt-in `@@Arena` blocks are a future roadmap item after concurrency and services.
 
 None of these ideas are new on their own, and I'm glad to borrow them:
 
@@ -117,11 +117,11 @@ None of these ideas are new on their own, and I'm glad to borrow them:
 | Values with copy-on-write | Swift's arrays and strings, Hylo |
 | No GC, values only, in-place updates | Roc, the closest relative |
 | Generation-checked handles | Rust game engines, Vale |
-| Arenas | Zig, Odin, C game code |
+| Small-object slab allocator | C/systems runtimes |
 
 What's new is the combination: Go-like simplicity with no garbage collector, no `null`, no lifetimes, and memory bugs ruled out by design. As far as I know, no mainstream language offers that mix.
 
-**Where this stands:** values, `mut` and `Pool` are fully specified and checked. In 0.4, both the VM and the C backend run the whole language with reference counting and no garbage collector. The optimizations (Perceus-style reuse, fewer count updates) and arenas are the work planned for 0.5.
+**Where this stands:** values, `mut` and `Pool` are fully specified and checked. In 0.4, both the VM and the C backend run the whole language with reference counting and no garbage collector. In 0.5, Perceus reference counting (moves, borrow inference, in-place `reset`/`reuse`, drop specialization) and the reclaimed small-object slab allocator replace naive counting without needing automatic arenas.
 
 ## What Pino is good for
 
@@ -141,7 +141,7 @@ What's new is the combination: Go-like simplicity with no garbage collector, no 
 - Data can't change behind your back, which makes code easy to reason about and review.
 - No `null`; failures are values the checker makes you handle.
 - Error messages written for people.
-- Planned performance close to C: native code through C compilers, no GC, no pauses, low memory use.
+- Native code through C compilers in the same range as Go and Rust, with no GC, no pauses, and low memory use.
 - A complete written spec with a conformance test for every rule.
 
 **Weaknesses**
@@ -154,32 +154,31 @@ What's new is the combination: Go-like simplicity with no garbage collector, no 
 
 ## Performance
 
-Ten benchmarks plus `hello`, using the same algorithm in Pino, Go, Rust, C#, Bun and Python with checked output, measured as the median of 5 runs on an Intel Core i3-N305 running Windows 11 (x64) on 2026-11-24 at Pino commit `5ac8b13` (see [`benchmarks/README.md`](./benchmarks/README.md) for the method and [`benchmarks/results/2026-11-24-windows-x64.md`](./benchmarks/results/2026-11-24-windows-x64.md) for the full results).
+Ten benchmarks plus `hello`, using the same algorithm in Pino, Go, Rust, C#, Bun and Python with checked output, measured as the median of 5 runs on an Intel Core i3-N305 running Windows 11 (x64) on 2026-11-27 at Pino commit `e3f2c31` (see [`benchmarks/README.md`](./benchmarks/README.md) for the method and [`benchmarks/results/2026-11-27-windows-x64.md`](./benchmarks/results/2026-11-27-windows-x64.md) for the full results).
 
 - `pino run` runs on the VM, with no C compiler needed.
 - `pino build` compiles native code through TinyCC, which compiles instantly with no optimizer.
-- `pino build --release` compiles native code through GCC or Clang with `-O2`, which is the speed number.
+- `pino build --release` compiles native code through GCC or Clang with `-O3` and link-time optimization (`-flto`), which is the speed number.
 
 Median execution time in ms (lower is faster):
 
 | Benchmark | Pino VM | Pino (TinyCC) | Pino (gcc) | Go | Rust | C# | Bun | Python |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| hello (startup) | 495 | 10 | 11 | 16 | 17 | 104 | 31 | 50 |
-| fib | 950 | 25 | 15 | 22 | 18 | 105 | 50 | 136 |
-| binary trees | 1,255 | 60 | 49 | 37 | 69 | 128 | 80 | 217 |
-| mandelbrot | 1,666 | 66 | 22 | 27 | 24 | 113 | 70 | 599 |
-| sort | 1,133 | 27 | 17 | 18 | 16 | 111 | 64 | 98 |
-| string building | 766 | 1,002 | 231 | 70 | 26 | 140 | 39 | 52 |
-| lexer | 3,177 | 38 | 21 | 25 | 17 | 144 | 60 | 91 |
+| hello (startup) | 53 | 17 | 22 | 25 | 27 | 190 | 66 | 95 |
+| fib | 437 | 42 | 30 | 39 | 29 | 199 | 102 | 262 |
+| binary trees | 648 | 111 | 68 | 50 | 116 | 197 | 107 | 386 |
+| mandelbrot | 2,755 | 139 | 42 | 54 | 46 | 252 | 109 | 1,024 |
+| sort | 363 | 50 | 25 | 37 | 26 | 202 | 77 | 160 |
+| string building | 71 | 39 | 29 | 112 | 26 | 310 | 75 | 81 |
+| lexer | 296 | 66 | 32 | 37 | 29 | 256 | 78 | 175 |
 
-Compiled with `--release`, Pino runs in the same range as Go and Rust, and faster than C#, Bun and Python on every benchmark except string building. The sizes are small on purpose so the suite runs in a few minutes on any machine, which puts Go, Rust and Pino with gcc close to their startup time: the table shows they're in the same league, not which one wins.
+Compiled with `--release`, Pino runs in the same range as Go and Rust, and faster than C#, Bun and Python on every benchmark (0.55–1.90× Rust in-process on 8 of 10 compute benchmarks). The sizes are small on purpose so the suite runs in a few minutes on any machine, which puts Go, Rust and Pino with gcc close to their startup time: the table shows they're in the same league, not which one wins. Peak RSS is 4.17–6.69 MB (matching Rust's 4.29–5.71 MB) and native binaries are 139–220 KB.
 
-**Known weak spots:** building a string with `s = s + x` is slow in native Pino today, because the runtime copies on every append; a fix is next. The VM takes about half a second to start and is slower than Python today.
+**What remains:** VM startup is now 53 ms with NativeAOT (faster than Bun, Python, and C#), and `pino-vm` runs at 2.0–3.2× Python on core compute benchmarks (and faster than Python on `regex`). The two remaining native outliers (`nbody` and `lexer`) are reference-count-bound and are the main targets of 0.5's Perceus optimizations.
 
 **Goals, not measurements:**
 
-- String building with gcc in the Go/Rust range after the fix.
-- VM startup under 0.1 s, and the VM within 1.5–3× of Python's time.
+- The VM within 1.5–3× of Python's time across the suite.
 - In 0.5, native Pino within about 1–2× of Rust on every benchmark.
 
 Reference counting has a cost, so Pino isn't expected to beat hand-tuned C or Rust in general.
@@ -199,7 +198,7 @@ Pino is a one-person project. 0.4 ships the new compiler as `pino`; the older co
 
 | Part | State |
 | :--- | :--- |
-| VM | The default for `pino run`, the REPL and the browser playground. Runs the whole language. |
+| VM | The default for `pino run` and the REPL (and the upcoming browser playground). Runs the whole language. |
 | C backend | `pino build`, `pino run --c`: C99 with its own reference-counting runtime. TinyCC is bundled on Windows only; Linux and macOS use the system C compiler. `--release` uses GCC or Clang. |
 | Tests | `pino test`, with `test` blocks and asserts that show values. |
 | Conformance | Every rule in the spec has tests; both engines pass all 657 cases with the same output. |
@@ -215,10 +214,9 @@ The details are in [`spec/decisions/`](./spec/decisions/).
 
 ### Roadmap
 
-1. Faster native string building (next).
-2. A faster VM: startup under 0.1 s, closer to Python's speed.
-3. The reference-counting optimizations (Perceus-style reuse) and arenas, for 0.5.
-4. Concurrency, calling C libraries, and a "Pino for LLMs" page.
+1. **0.4.1:** VM lexer fast path and performance observability (RSS, binary sizes, `-DPINO_STATS`).
+2. **0.5:** Perceus reference counting (moves, borrow inference, in-place `reset`/`reuse`, drop specialization), reclaimed small-object slab allocator, small-string optimization, bounds-check elimination, and inlining; plus `sqrt`/math, program arguments and environment variables, and tests that expect a panic.
+3. **Later:** Concurrency, calling C libraries, explicit opt-in `@@Arena`, the browser playground, and a "Pino for LLMs" page.
 
 ## Install
 
