@@ -7,6 +7,7 @@ import { remarkGuideLinks } from "./src/lib/remark-guide-links.mjs";
 
 // https://astro.build/config
 export default defineConfig({
+  site: "https://pino-lang.vercel.app",
   // Keep the spaces between words and inline <code>/<em> in the source.
   compressHTML: false,
   markdown: {
