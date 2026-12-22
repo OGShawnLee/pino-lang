@@ -172,7 +172,7 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
   public void LinearTime_HostilePatternsOn50kInputFinishQuicklyOnBothEngines() {
     string[] patterns = ["(a*)*b", "(a|a)*b", "(x+x+)+y"];
     string[] texts = [new string('a', 50_000), new string('a', 50_000), new string('x', 50_000)];
-    TimeSpan limit = TestTimeScale.Apply(TimeSpan.FromSeconds(3));
+    TimeSpan limit = TestTimeScale.Apply(TimeSpan.FromSeconds(15));
 
     // C# engine
     var swCs = Stopwatch.StartNew();

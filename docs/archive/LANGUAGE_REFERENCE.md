@@ -1,3 +1,7 @@
+> [!WARNING]
+> **Archived (stale):** This reference manual is outdated and kept for historical reference only.
+> Defer to [spec/SPEC.md](../../spec/SPEC.md) and [.routing/CONTEXT.md](../../.routing/CONTEXT.md) for current language semantics and rules.
+
 # Official Pino Lang Reference Manual 🌲
 
 > [!NOTE]

@@ -1,0 +1,81 @@
+[CmdletBinding()]
+param(
+  [string]$MainRepo = ''
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$WorktreeRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $WorktreeRoot
+try {
+  # Auto-detect the main checkout from git worktree list --porcelain (first entry is always the main repo).
+  if ($MainRepo -eq '') {
+    $lines = @(git worktree list --porcelain)
+    if ($LASTEXITCODE -ne 0) {
+      throw 'git worktree list --porcelain failed.'
+    }
+    foreach ($line in $lines) {
+      if ($line -match '^worktree\s+(.+)$') {
+        $MainRepo = $matches[1].Replace('/', '\')
+        break
+      }
+    }
+    if ($MainRepo -eq '') {
+      throw 'Could not auto-detect the main checkout from git worktree list --porcelain.'
+    }
+  }
+
+  $destTccDir = Join-Path $WorktreeRoot 'tooling\tcc'
+  $destTccExe = Join-Path $destTccDir 'tcc.exe'
+  $srcTccDir = Join-Path $MainRepo 'tooling\tcc'
+
+  if (-not (Test-Path $destTccExe)) {
+    if (-not (Test-Path (Join-Path $srcTccDir 'tcc.exe'))) {
+      throw "Source TCC not found at '$srcTccDir\tcc.exe'. Pass -MainRepo <path> or install TinyCC 0.9.27 in the main checkout."
+    }
+    New-Item -ItemType Directory -Force -Path (Join-Path $WorktreeRoot 'tooling') | Out-Null
+    Copy-Item -Path $srcTccDir -Destination $destTccDir -Recurse -Force
+    Write-Host "Copied tooling\tcc from '$srcTccDir' to '$destTccDir'."
+  } else {
+    Write-Host "tooling\tcc\tcc.exe already present at '$destTccExe'."
+  }
+
+  # Verify tcc.exe is runnable.
+  Write-Host '==> Checking tcc.exe'
+  cmd /c "`"$destTccExe`" -v < NUL"
+  if ($LASTEXITCODE -ne 0) {
+    throw "TCC verification failed with exit code $LASTEXITCODE."
+  }
+
+  # Prepend MSYS2 UCRT64 bin if present and missing from PATH.
+  $MsysBin = 'C:\msys64\ucrt64\bin'
+  if (Test-Path $MsysBin) {
+    $pathParts = $env:PATH -split ';'
+    $hasMsys = $false
+    foreach ($p in $pathParts) {
+      if ($p.TrimEnd('\') -ieq $MsysBin.TrimEnd('\')) {
+        $hasMsys = $true
+        break
+      }
+    }
+    if (-not $hasMsys) {
+      $env:PATH = "$MsysBin;$env:PATH"
+    }
+  }
+
+  # Verify gcc is runnable.
+  $gccCmd = Get-Command gcc -ErrorAction SilentlyContinue
+  if ($null -eq $gccCmd) {
+    throw 'gcc not found on PATH (and C:\msys64\ucrt64\bin was not found or missing gcc).'
+  }
+  Write-Host '==> Checking gcc'
+  cmd /c "gcc --version < NUL" | Select-Object -First 1
+  if ($LASTEXITCODE -ne 0) {
+    throw "gcc verification failed with exit code $LASTEXITCODE."
+  }
+
+  Write-Host 'Worktree setup complete: tooling\tcc\tcc.exe and gcc are ready.'
+} finally {
+  Pop-Location
+}

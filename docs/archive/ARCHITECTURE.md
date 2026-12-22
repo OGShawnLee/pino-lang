@@ -1,3 +1,7 @@
+> [!WARNING]
+> **Archived (stale):** This document describes an older compiler design and is kept for historical reference only.
+> Defer to [spec/SPEC.md](../../spec/SPEC.md) and [.routing/CONTEXT.md](../../.routing/CONTEXT.md) for current architecture and rules.
+
 > **Note:** This document describes the 0.3 design and is out of date. See [spec/](spec/) and [docs/guide/](docs/guide/) for current documentation.
 
 # Pino Lang Architecture

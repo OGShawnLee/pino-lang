@@ -1,0 +1,35 @@
+# C99 Runtime (`runtime-re/`) — Agent Map
+
+GC-free C99 reference-counting runtime linked into every program emitted by `CodeGen/C`.
+
+## Files
+- `pino_rt.h`: core types (`PinoAlloc`, `PinoRcHeader`, `PinoString`, `PinoStrBuf`, `PinoHandle`, `PinoClosure`, `PinoIfaceBox`, `PinoFrame`), atomic shims, and `pino_rc_inc`/`pino_rc_dec`.
+- `pino_alloc.c`: default allocator (`pino_sys_alloc`), 6-class slab free list, `-DPINO_DEBUG_RC` poisoning/quarantine/leak tracker, `-DPINO_STATS` telemetry, and `pino_frame_top`/`pino_test_mode`.
+- `pino_str.c`: UTF-8 decoding, `PinoStrBuf` allocation/sealing, `PinoString` helpers, and `PinoVec_string`.
+- `pino_io.c`: file/console I/O helpers returning `PinoFileResult`.
+- `pino_regex.h` / `pino_regex.c` / `pino_casefold.h`: linear-time Thompson NFA regex engine and Unicode casefolding table.
+- `tests/test_runtime.c`: standalone C test suite verifying allocation, RC, debug checks, strings, I/O, and regex.
+
+## Encoding & Portability Rules
+- Every `.c` and `.h` file must be **UTF-8 without BOM** with **LF line endings** in git (TCC 0.9.27 rejects a UTF-8 BOM).
+- Plain **C99** only: must compile cleanly with **TCC 0.9.27** and **`gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror`**.
+- No `<gc.h>`, no `<stdatomic.h>`, and no `__sync_*` builtins under TCC (TCC uses the inline `lock; xaddl` shim in `pino_rt.h`; GCC/Clang use `__atomic_add_fetch`).
+- Preserve C99 layout assertions: `sizeof(PinoRcHeader) == 8`, `sizeof(PinoHandle) == 8`, and on 64-bit `sizeof(PinoClosure) == 16`, `sizeof(PinoString) == 24`.
+
+## Allocator (`pino_alloc.c`)
+- In non-debug, non-ASan builds (`PINO_USE_FREELIST`), small allocations (`<= 128 B`) use a 6-class aligned-slab free list:
+  - Classes: `{16, 32, 48, 64, 96, 128}` bytes (`PINO_FL_CLASSES = 6`).
+  - Slab size: `8192` bytes (`PINO_FL_SLAB_BYTES`) with `64`-byte header (`PINO_FL_HDR_BYTES`), portable C99 over-allocation + alignment.
+  - Retention cap: `PINO_FL_MAX_IDLE_SLABS = 2` idle slabs per class; excess idle slabs are returned via `free()`.
+- `pino_dealloc` / `pino_realloc_at` require `size` to match the original allocation size.
+
+## Debug, Stats & Sanitizer Modes
+- **`-DPINO_DEBUG_RC`**: disables the slab free list; uses direct `malloc`/`free` with a 64-byte `PinoDebugNode` prefix, `0xDD` poisoning + `0xDEADFACE` magic + quarantine ring, and leak reporting (`PINO_FAIL_ON_LEAK=1` fails on leaks).
+- **`-DPINO_STATS`**: prints `PINO_STATS allocs=... reallocs=... frees=... alloc_bytes=... peak_live_bytes=... rc_inc=... rc_dec=...` on exit (`atexit`).
+- **ASan/UBSan (Linux CI)**: automatically disables the slab free list (`PINO_HAS_ASAN`) so ASan keeps per-object redzones and checks.
+
+## Verification
+Run the full C runtime matrix (encoding/LF, GCC 3-mode syntax checks, TCC `-c`, and all 4 `test_runtime.c` modes with `allocs == frees`):
+```powershell
+.\tools\verify.ps1 -CRuntime
+```

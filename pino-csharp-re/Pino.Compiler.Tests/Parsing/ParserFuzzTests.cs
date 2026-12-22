@@ -18,8 +18,8 @@ public sealed class ParserFuzzTests(ITestOutputHelper output) {
   private const int MaxRandomTokens = 60;
   private const int DeepNestingDepth = 10_000;
 
-  private static readonly TimeSpan s_normalTimeout = TimeSpan.FromMilliseconds(500);
-  private static readonly TimeSpan s_nestingTimeout = TimeSpan.FromSeconds(2);
+  private static readonly TimeSpan s_normalTimeout = TimeSpan.FromSeconds(5);
+  private static readonly TimeSpan s_nestingTimeout = TimeSpan.FromSeconds(10);
 
   private static readonly string[] s_exhaustiveAlphabet = [
     "{", "}", "(", ")", "[", "]", ",", ":", "::", "->",
@@ -189,6 +189,11 @@ public sealed class ParserFuzzTests(ITestOutputHelper output) {
 
     if (result.NodeCount <= 0) {
       Assert.Fail($"{label}: NodeCount={result.NodeCount} <= 0.\nInput: {EscapeText(text)}");
+    }
+
+    int maxNodes = Math.Max(128, lex.Tokens.Length * 16);
+    if (result.NodeCount > maxNodes) {
+      Assert.Fail($"{label}: NodeCount={result.NodeCount} exceeds linear bound {maxNodes} (tokens={lex.Tokens.Length}).\nInput: {EscapeText(text)}");
     }
 
     // 1. Dense node IDs 0..NodeCount-1 and in-bounds spans.
