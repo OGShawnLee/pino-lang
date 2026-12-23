@@ -1,5 +1,3 @@
-using System.Collections.Immutable;
-using System.Diagnostics;
 using System.Text.RegularExpressions;
 
 using Pino.Compiler.Checking;
@@ -8,6 +6,7 @@ using Pino.Compiler.Diagnostics;
 using Pino.Compiler.IR;
 using Pino.Compiler.IR.Passes;
 using Pino.Compiler.Parsing;
+using Pino.Compiler.Tests.CodeGen;
 using Pino.Compiler.Tests.Conformance;
 using Pino.Compiler.Tests.Parsing;
 using Pino.Compiler.Text;
@@ -785,7 +784,8 @@ public sealed class PerceusReuseTests : IDisposable {
         OutputExecutablePath: exePath,
         Release: false,
         DebugRc: true,
-        RepoRoot: s_repoRoot));
+        RepoRoot: s_repoRoot,
+        PrecompiledRuntimeObjects: RuntimeObjectCache.GetOrBuildTccObjects(s_repoRoot, debugRc: true)));
     Assert.True(build.Succeeded, $"TCC --debug-rc build failed for {fileName}:\n{build.Stderr}\n{build.Stdout}");
 
     CExecResult exec = CCompilerDriver.RunExecutable(exePath, _work, failOnLeak: true, closeStdin: true);
@@ -808,35 +808,16 @@ public sealed class PerceusReuseTests : IDisposable {
     AssertValid("Pipeline", module);
 
     string cSource = CEmitter.Emit(module, compilation);
-    string cPath = Path.Combine(_work, tag + ".c");
-    File.WriteAllText(cPath, cSource, CEmitter.Utf8NoBom);
     string exePath = Path.Combine(_work, tag + (OperatingSystem.IsWindows() ? ".exe" : string.Empty));
-
-    string? cc = CCompilerDriver.FindBundledTcc(s_repoRoot) ?? CCompilerDriver.FindSystemCompiler();
-    Assert.NotNull(cc);
-
-    var args = new List<string> { "-DPINO_STATS", "-Iruntime-re", cPath, "runtime-re/pino_alloc.c", "runtime-re/pino_str.c", "runtime-re/pino_io.c", "runtime-re/pino_regex.c" };
-    if (!OperatingSystem.IsWindows()) {
-      args.Add("-lm");
-    }
-
-    args.AddRange(["-o", exePath]);
-
-    ProcessStartInfo psi = new(cc!) {
-      WorkingDirectory = s_repoRoot,
-      RedirectStandardOutput = true,
-      RedirectStandardError = true,
-      UseShellExecute = false,
-    };
-    foreach (string arg in args) {
-      psi.ArgumentList.Add(arg);
-    }
-
-    using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start C compiler.");
-    string buildOut = proc.StandardOutput.ReadToEnd();
-    string buildErr = proc.StandardError.ReadToEnd();
-    proc.WaitForExit();
-    Assert.True(proc.ExitCode == 0, $"Stats C build failed for {tag}:\n{buildErr}\n{buildOut}");
+    CBuildResult build = CCompilerDriver.Build(new CBuildOptions(
+        CSource: cSource,
+        OutputExecutablePath: exePath,
+        Release: false,
+        DebugRc: false,
+        RepoRoot: s_repoRoot,
+        Stats: true,
+        PrecompiledRuntimeObjects: RuntimeObjectCache.GetOrBuildTccObjects(s_repoRoot, debugRc: false, stats: true)));
+    Assert.True(build.Succeeded, $"Stats C build failed for {tag}:\n{build.Stderr}\n{build.Stdout}");
 
     CExecResult exec = CCompilerDriver.RunExecutable(exePath, _work, failOnLeak: false, closeStdin: true);
     Assert.Equal(0, exec.ExitCode);

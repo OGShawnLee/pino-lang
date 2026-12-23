@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 
 using Pino.Compiler.CodeGen.C;
+using Pino.Compiler.Tests.CodeGen;
 using Pino.Vm.Regex;
 
 namespace Pino.Compiler.Tests.RegexEngine;
@@ -41,39 +42,42 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
     }
 
     private string BuildHarness() {
-      string exe = Path.Combine(WorkDir, OperatingSystem.IsWindows() ? "re_harness.exe" : "re_harness");
       string root = CCompilerDriver.FindRepositoryRoot();
       string runtimeRe = Path.Combine(root, "runtime-re");
-      string harnessC = Path.Combine(WorkDir, "re_harness.c");
-      File.WriteAllText(harnessC, HarnessSource, CEmitter.Utf8NoBom);
+      byte[] harnessBytes = CEmitter.Utf8NoBom.GetBytes(HarnessSource);
 
       string? cc = CCompilerDriver.FindReleaseCompiler();
-      string[] sources = [
-        harnessC,
-        Path.Combine(runtimeRe, "pino_alloc.c"),
-        Path.Combine(runtimeRe, "pino_str.c"),
-        Path.Combine(runtimeRe, "pino_io.c"),
-        Path.Combine(runtimeRe, "pino_regex.c"),
-      ];
-
       if (cc is not null) {
-        List<string> args = ["-O2", "-std=c99", "-Wpedantic", "-Wall", "-Wextra", "-Werror", "-DPINO_DEBUG_RC", $"-I{runtimeRe}", .. sources, "-lm", "-o", exe];
-        CExecResult build = CCompilerDriver.RunProcess(cc, args, root, closeStdin: true, timeout: TimeSpan.FromMinutes(2));
-        Assert.True(build.ExitCode == 0, $"Harness gcc build failed:\n{build.Stderr}");
-        return exe;
+        string[] flags = ["-O2", "-std=c99", "-Wpedantic", "-Wall", "-Wextra", "-Werror", "-DPINO_DEBUG_RC"];
+        string key = RuntimeObjectCache.ComputeCacheKey(cc, flags, runtimeRe, [("re_harness.c", harnessBytes)]);
+        return RuntimeObjectCache.GetOrBuildCachedExecutable("re_harness", key, outExe => {
+          string harnessC = Path.Combine(WorkDir, "re_harness.c");
+          File.WriteAllBytes(harnessC, harnessBytes);
+          IReadOnlyList<string> rtObjs = RuntimeObjectCache.GetOrBuildGccObjects(root, cc, optFlag: "-O2", debugRc: true);
+          List<string> args = ["-O2", "-std=c99", "-Wpedantic", "-Wall", "-Wextra", "-Werror", "-DPINO_DEBUG_RC", $"-I{runtimeRe}", harnessC, .. rtObjs, "-lm", "-o", outExe];
+          CExecResult build = RuntimeObjectCache.RunWithGccGate(() =>
+              CCompilerDriver.RunProcess(cc, args, root, closeStdin: true, timeout: TimeSpan.FromMinutes(2)));
+          Assert.True(build.ExitCode == 0, $"Harness gcc build failed:\n{build.Stderr}");
+        });
       }
 
       string? tcc = CCompilerDriver.FindBundledTcc(root);
       Assert.NotNull(tcc);
-      List<string> tccArgs = ["-DPINO_DEBUG_RC", $"-I{runtimeRe}", .. sources];
-      if (!OperatingSystem.IsWindows()) {
-        tccArgs.Add("-lm");
-      }
+      string[] tccFlags = ["tcc", "-DPINO_DEBUG_RC"];
+      string tccKey = RuntimeObjectCache.ComputeCacheKey(tcc!, tccFlags, runtimeRe, [("re_harness.c", harnessBytes)]);
+      return RuntimeObjectCache.GetOrBuildCachedExecutable("re_harness", tccKey, outExe => {
+        string harnessC = Path.Combine(WorkDir, "re_harness.c");
+        File.WriteAllBytes(harnessC, harnessBytes);
+        IReadOnlyList<string> rtObjs = RuntimeObjectCache.GetOrBuildTccObjects(root, debugRc: true);
+        List<string> tccArgs = ["-DPINO_DEBUG_RC", $"-I{runtimeRe}", harnessC, .. rtObjs];
+        if (!OperatingSystem.IsWindows()) {
+          tccArgs.Add("-lm");
+        }
 
-      tccArgs.AddRange(["-o", exe]);
-      CExecResult tccBuild = CCompilerDriver.RunProcess(tcc!, tccArgs, root, closeStdin: true, timeout: TimeSpan.FromMinutes(1));
-      Assert.True(tccBuild.ExitCode == 0, $"Harness tcc build failed:\n{tccBuild.Stderr}");
-      return exe;
+        tccArgs.AddRange(["-o", outExe]);
+        CExecResult tccBuild = CCompilerDriver.RunProcess(tcc!, tccArgs, root, closeStdin: true, timeout: TimeSpan.FromMinutes(1));
+        Assert.True(tccBuild.ExitCode == 0, $"Harness tcc build failed:\n{tccBuild.Stderr}");
+      });
     }
   }
 

@@ -15,7 +15,8 @@ public sealed record CBuildOptions(
     string? WorkingDirectory = null,
     string? PathOverride = null,
     OSPlatform? TargetPlatform = null,
-    bool Stats = false);
+    bool Stats = false,
+    IReadOnlyList<string>? PrecompiledRuntimeObjects = null);
 
 public sealed record CBuildResult(
     bool Succeeded,
@@ -225,7 +226,8 @@ public static class CCompilerDriver {
             outExe,
             optimize: true,
             debugRc: options.DebugRc,
-            stats: options.Stats);
+            stats: options.Stats,
+            precompiledRuntimeObjects: options.PrecompiledRuntimeObjects);
 
         CExecResult res = RunProcess(cc, args, repoRoot, timeout: TimeSpan.FromMinutes(2));
         sw.Stop();
@@ -241,7 +243,8 @@ public static class CCompilerDriver {
               outExe,
               options.DebugRc,
               targetPlatform,
-              options.Stats);
+              options.Stats,
+              options.PrecompiledRuntimeObjects);
 
           CExecResult res = RunProcess(bundledTcc, args, repoRoot, timeout: TimeSpan.FromMinutes(1));
           sw.Stop();
@@ -256,7 +259,8 @@ public static class CCompilerDriver {
               outExe,
               optimize: false,
               debugRc: options.DebugRc,
-              stats: options.Stats);
+              stats: options.Stats,
+              precompiledRuntimeObjects: options.PrecompiledRuntimeObjects);
 
           CExecResult res = RunProcess(systemCc, args, repoRoot, timeout: TimeSpan.FromMinutes(2));
           sw.Stop();
@@ -273,7 +277,8 @@ public static class CCompilerDriver {
               outExe,
               options.DebugRc,
               targetPlatform,
-              options.Stats);
+              options.Stats,
+              options.PrecompiledRuntimeObjects);
 
           CExecResult res = RunProcess(pathTcc, args, repoRoot, timeout: TimeSpan.FromMinutes(1));
           sw.Stop();
@@ -308,7 +313,8 @@ public static class CCompilerDriver {
       string outExe,
       bool optimize,
       bool debugRc,
-      bool stats = false) {
+      bool stats = false,
+      IReadOnlyList<string>? precompiledRuntimeObjects = null) {
     List<string> args = [];
     if (optimize) {
       args.Add("-O3");
@@ -326,8 +332,14 @@ public static class CCompilerDriver {
 
     args.Add($"-I{runtimeReDir}");
     args.Add(cFilePath);
-    foreach (string src in s_runtimeReSources) {
-      args.Add(Path.Combine(runtimeReDir, src));
+    if (precompiledRuntimeObjects is { Count: > 0 }) {
+      foreach (string obj in precompiledRuntimeObjects) {
+        args.Add(obj);
+      }
+    } else {
+      foreach (string src in s_runtimeReSources) {
+        args.Add(Path.Combine(runtimeReDir, src));
+      }
     }
 
     args.Add("-lm");
@@ -344,7 +356,8 @@ public static class CCompilerDriver {
       string outExe,
       bool debugRc,
       OSPlatform targetPlatform,
-      bool stats = false) {
+      bool stats = false,
+      IReadOnlyList<string>? precompiledRuntimeObjects = null) {
     List<string> args = [];
     if (isBundled && targetPlatform != OSPlatform.Windows) {
       string? tccDir = Path.GetDirectoryName(tccPath);
@@ -363,8 +376,14 @@ public static class CCompilerDriver {
 
     args.Add($"-I{runtimeReDir}");
     args.Add(cFilePath);
-    foreach (string src in s_runtimeReSources) {
-      args.Add(Path.Combine(runtimeReDir, src));
+    if (precompiledRuntimeObjects is { Count: > 0 }) {
+      foreach (string obj in precompiledRuntimeObjects) {
+        args.Add(obj);
+      }
+    } else {
+      foreach (string src in s_runtimeReSources) {
+        args.Add(Path.Combine(runtimeReDir, src));
+      }
     }
 
     if (targetPlatform != OSPlatform.Windows) {

@@ -122,13 +122,15 @@ public sealed class CCompilerDriverTests : IDisposable {
         """;
 
     string outExe = Path.Combine(_root, OperatingSystem.IsWindows() ? "fallback.exe" : "fallback");
-    CBuildResult build = CCompilerDriver.Build(new CBuildOptions(
+    IReadOnlyList<string> precompiledObjs = RuntimeObjectCache.GetOrBuildGccObjects(realRepo, systemCc, optFlag: "-O0", debugRc: true);
+    CBuildResult build = RuntimeObjectCache.RunWithGccGate(() => CCompilerDriver.Build(new CBuildOptions(
         CSource: MinimalC,
         OutputExecutablePath: outExe,
         Release: false,
         DebugRc: true,
         ExecutableDirectory: noTccInstall,
-        WorkingDirectory: _root));
+        WorkingDirectory: _root,
+        PrecompiledRuntimeObjects: precompiledObjs)));
 
     Assert.True(build.Succeeded, $"System compiler fallback failed ({build.CompilerUsed}):\n{build.Stderr}\n{build.Stdout}");
     Assert.Equal(systemCc, build.CompilerUsed);
@@ -268,7 +270,8 @@ public sealed class CCompilerDriverTests : IDisposable {
         DebugRc: false,
         RepoRoot: realRepo,
         WorkingDirectory: _root,
-        Stats: true));
+        Stats: true,
+        PrecompiledRuntimeObjects: RuntimeObjectCache.GetOrBuildTccObjects(realRepo, debugRc: false, stats: true)));
 
     Assert.True(build.Succeeded, $"Stats build failed ({build.CompilerUsed}):\n{build.Stderr}\n{build.Stdout}");
 
@@ -297,13 +300,13 @@ public sealed class CCompilerDriverTests : IDisposable {
         """;
 
     string outExe = Path.Combine(_root, OperatingSystem.IsWindows() ? "release_ok.exe" : "release_ok");
-    CBuildResult build = CCompilerDriver.Build(new CBuildOptions(
+    CBuildResult build = RuntimeObjectCache.RunWithGccGate(() => CCompilerDriver.Build(new CBuildOptions(
         CSource: MinimalC,
         OutputExecutablePath: outExe,
         Release: true,
         DebugRc: true,
         RepoRoot: realRepo,
-        WorkingDirectory: _root));
+        WorkingDirectory: _root)));
 
     Assert.True(build.Succeeded, $"Release build failed ({build.CompilerUsed}):\n{build.Stderr}\n{build.Stdout}");
     Assert.Equal(releaseCc, build.CompilerUsed);
@@ -311,6 +314,60 @@ public sealed class CCompilerDriverTests : IDisposable {
     CExecResult exec = CCompilerDriver.RunExecutable(outExe, _root, failOnLeak: true, closeStdin: true);
     Assert.Equal(0, exec.ExitCode);
     Assert.Equal("release-ok", exec.Stdout.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+  }
+
+  [Fact]
+  public void BuildSystemCompilerArgs_WithPrecompiledRuntimeObjects_ReplacesRuntimeSources() {
+    string[] objects = ["/cache/pino_alloc.o", "/cache/pino_str.o", "/cache/pino_io.o", "/cache/pino_regex.o"];
+    List<string> args = CCompilerDriver.BuildSystemCompilerArgs(
+        "prog.c",
+        "runtime-re",
+        "prog.exe",
+        optimize: false,
+        debugRc: true,
+        precompiledRuntimeObjects: objects);
+
+    foreach (string obj in objects) {
+      Assert.Contains(obj, args);
+    }
+
+    Assert.DoesNotContain(args, static a => a.EndsWith("pino_alloc.c", StringComparison.Ordinal));
+    Assert.DoesNotContain(args, static a => a.EndsWith("pino_str.c", StringComparison.Ordinal));
+  }
+
+  [Fact]
+  public void RuntimeObjectCache_ComputeCacheKey_InvalidatesOnRuntimeSourceOrFlagChange() {
+    string realRepo = CCompilerDriver.FindRepositoryRoot();
+    string tempCopy = Path.Combine(_root, "cache-key-copy");
+    CopyRealRuntimeFiles(realRepo, tempCopy);
+    string tempRuntimeRe = Path.Combine(tempCopy, "runtime-re");
+
+    string fakeCompiler = Path.Combine(_root, "fake-cc");
+    File.WriteAllText(fakeCompiler, "v1");
+
+    string keyBase = RuntimeObjectCache.ComputeCacheKey(fakeCompiler, ["-O2"], tempRuntimeRe);
+    string keySame = RuntimeObjectCache.ComputeCacheKey(fakeCompiler, ["-O2"], tempRuntimeRe);
+    Assert.Equal(keyBase, keySame);
+
+    // Changing any compiler flag invalidates the key.
+    string keyFlag = RuntimeObjectCache.ComputeCacheKey(fakeCompiler, ["-O2", "-DPINO_DEBUG_RC"], tempRuntimeRe);
+    Assert.NotEqual(keyBase, keyFlag);
+
+    // Changing any byte in runtime-re/*.c invalidates the key.
+    string allocC = Path.Combine(tempRuntimeRe, "pino_alloc.c");
+    byte[] origAlloc = File.ReadAllBytes(allocC);
+    File.WriteAllBytes(allocC, [.. origAlloc, (byte) '\n']);
+    string keyModifiedC = RuntimeObjectCache.ComputeCacheKey(fakeCompiler, ["-O2"], tempRuntimeRe);
+    Assert.NotEqual(keyBase, keyModifiedC);
+    File.WriteAllBytes(allocC, origAlloc);
+    Assert.Equal(keyBase, RuntimeObjectCache.ComputeCacheKey(fakeCompiler, ["-O2"], tempRuntimeRe));
+
+    // Changing any byte in runtime-re/*.h invalidates the key.
+    string rtHeader = Path.Combine(tempRuntimeRe, "pino_rt.h");
+    byte[] origHeader = File.ReadAllBytes(rtHeader);
+    File.WriteAllBytes(rtHeader, [.. origHeader, (byte) ' ']);
+    string keyModifiedH = RuntimeObjectCache.ComputeCacheKey(fakeCompiler, ["-O2"], tempRuntimeRe);
+    Assert.NotEqual(keyBase, keyModifiedH);
   }
 
   [Theory]

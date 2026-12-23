@@ -5,6 +5,7 @@ using Pino.Compiler.Diagnostics;
 using Pino.Compiler.IR;
 using Pino.Compiler.IR.Passes;
 using Pino.Compiler.Parsing;
+using Pino.Compiler.Tests.CodeGen;
 using Pino.Compiler.Tests.Conformance;
 using Pino.Compiler.Tests.Parsing;
 using Pino.Compiler.Text;
@@ -491,7 +492,8 @@ public sealed class PerceusMovesAndBorrowsTests : IDisposable {
         OutputExecutablePath: exePath,
         Release: false,
         DebugRc: true,
-        RepoRoot: s_repoRoot));
+        RepoRoot: s_repoRoot,
+        PrecompiledRuntimeObjects: RuntimeObjectCache.GetOrBuildTccObjects(s_repoRoot, debugRc: true)));
     Assert.True(build.Succeeded, $"TCC build failed for {relativePath}:\n{build.Stderr}\n{build.Stdout}");
 
     CExecResult exec = CCompilerDriver.RunExecutable(exePath, _work, failOnLeak: true, closeStdin: true);
@@ -641,7 +643,8 @@ public sealed class PerceusMovesAndBorrowsTests : IDisposable {
         OutputExecutablePath: exePath,
         Release: false,
         DebugRc: true,
-        RepoRoot: s_repoRoot));
+        RepoRoot: s_repoRoot,
+        PrecompiledRuntimeObjects: RuntimeObjectCache.GetOrBuildTccObjects(s_repoRoot, debugRc: true)));
     Assert.True(build.Succeeded, $"TCC build failed for {fileName}:\n{build.Stderr}\n{build.Stdout}");
 
     CExecResult exec = CCompilerDriver.RunExecutable(exePath, _work, failOnLeak: true, closeStdin: true);

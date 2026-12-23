@@ -54,29 +54,35 @@ public sealed class CRuntimeTests : IDisposable {
   }
 
   [Fact]
-  public void GccBuild_HasNoWarningsInRuntimeReAndPasses() {
+  public void GccNormalMode_HasNoWarningsInRuntimeReAndPasses() => RunGccRuntimeTest(debug: false);
+
+  [Fact]
+  public void GccDebugMode_HasNoWarningsInRuntimeReAndPasses() => RunGccRuntimeTest(debug: true);
+
+  private void RunGccRuntimeTest(bool debug) {
     string? cc = CCompilerDriver.FindReleaseCompiler();
     if (cc is null) {
       return; // gcc/clang is optional; the dev-compiler tests above are the required ones.
     }
 
     string root = FindRepositoryRoot();
-    foreach (bool debug in new[] { false, true }) {
-      string tag = debug ? "gcc-debug" : "gcc-normal";
-      string exe = ExePath(tag);
+    string tag = debug ? "gcc-debug" : "gcc-normal";
+    string exe = ExePath(tag);
 
-      List<string> args = ["-O2", "-std=gnu99", "-Wpedantic", "-Wall", "-Wextra", "-Werror"];
-      if (debug) {
-        args.Add("-DPINO_DEBUG_RC");
-      }
+    // Compiles runtime-re/*.c with -std=c99 -pedantic-errors -Wall -Wextra -Werror on cache miss.
+    IReadOnlyList<string> runtimeObjs = RuntimeObjectCache.GetOrBuildGccObjects(root, cc, optFlag: "-O2", debugRc: debug);
 
-      args.AddRange(["-Iruntime-re", "runtime-re/tests/test_runtime.c", .. s_runtimeSources, "-lm", "-o", exe]);
-      ProcessResult build = Run(cc, args, root, failOnLeak: false);
-      Assert.True(build.ExitCode == 0, Describe("cc build " + tag, build));
-
-      ProcessResult run = Run(exe, [], root, failOnLeak: true);
-      Assert.True(run.ExitCode == 0, Describe("cc run " + tag, run));
+    List<string> args = ["-O2", "-std=gnu99", "-Wpedantic", "-Wall", "-Wextra", "-Werror"];
+    if (debug) {
+      args.Add("-DPINO_DEBUG_RC");
     }
+
+    args.AddRange(["-Iruntime-re", "runtime-re/tests/test_runtime.c", .. runtimeObjs, "-lm", "-o", exe]);
+    ProcessResult build = RuntimeObjectCache.RunWithGccGate(() => Run(cc, args, root, failOnLeak: false));
+    Assert.True(build.ExitCode == 0, Describe("cc build " + tag, build));
+
+    ProcessResult run = Run(exe, [], root, failOnLeak: true);
+    Assert.True(run.ExitCode == 0, Describe("cc run " + tag, run));
   }
 
   [Fact]
@@ -102,6 +108,7 @@ public sealed class CRuntimeTests : IDisposable {
     string exe = ExePath("dev-" + tag);
     string? tcc = CCompilerDriver.FindBundledTcc(root);
     if (tcc is not null) {
+      IReadOnlyList<string> runtimeObjs = RuntimeObjectCache.GetOrBuildTccObjects(root, debugRc: debug);
       List<string> args = [];
       if (!OperatingSystem.IsWindows()) {
         string? tccDir = Path.GetDirectoryName(tcc);
@@ -114,7 +121,7 @@ public sealed class CRuntimeTests : IDisposable {
         args.Add("-DPINO_DEBUG_RC");
       }
 
-      args.AddRange(["-Iruntime-re", "runtime-re/tests/test_runtime.c", .. s_runtimeSources]);
+      args.AddRange(["-Iruntime-re", "runtime-re/tests/test_runtime.c", .. runtimeObjs.Count > 0 ? runtimeObjs : s_runtimeSources]);
       if (!OperatingSystem.IsWindows()) {
         args.Add("-lm");
       }
@@ -128,14 +135,15 @@ public sealed class CRuntimeTests : IDisposable {
 
     string? cc = CCompilerDriver.FindSystemCompiler();
     Assert.True(cc is not null, $"Neither bundled TCC nor a system C compiler (cc/clang/gcc) was found.");
+    IReadOnlyList<string> ccObjs = RuntimeObjectCache.GetOrBuildGccObjects(root, cc!, optFlag: "-O0", debugRc: debug);
     List<string> ccArgs = [];
     if (debug) {
       ccArgs.Add("-DPINO_DEBUG_RC");
     }
 
-    ccArgs.AddRange(["-Iruntime-re", "runtime-re/tests/test_runtime.c", .. s_runtimeSources, "-lm", "-o", exe]);
+    ccArgs.AddRange(["-Iruntime-re", "runtime-re/tests/test_runtime.c", .. ccObjs, "-lm", "-o", exe]);
 
-    ProcessResult ccBuild = Run(cc!, ccArgs, root, failOnLeak: false);
+    ProcessResult ccBuild = RuntimeObjectCache.RunWithGccGate(() => Run(cc!, ccArgs, root, failOnLeak: false));
     Assert.True(ccBuild.ExitCode == 0, Describe("cc build " + tag, ccBuild));
     return exe;
   }
@@ -148,7 +156,9 @@ public sealed class CRuntimeTests : IDisposable {
       WorkingDirectory = workingDirectory,
       RedirectStandardOutput = true,
       RedirectStandardError = true,
+      RedirectStandardInput = true,
       UseShellExecute = false,
+      CreateNoWindow = true,
     };
     foreach (string arg in args) {
       info.ArgumentList.Add(arg);
@@ -159,6 +169,7 @@ public sealed class CRuntimeTests : IDisposable {
     }
 
     using Process process = Process.Start(info) ?? throw new InvalidOperationException($"Could not start '{exe}'.");
+    process.StandardInput.Close();
     Task<string> stdout = process.StandardOutput.ReadToEndAsync();
     Task<string> stderr = process.StandardError.ReadToEndAsync();
     if (!process.WaitForExit(TimeSpan.FromMinutes(2))) {

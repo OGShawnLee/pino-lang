@@ -357,12 +357,12 @@ public sealed class CEmitterTests : IDisposable {
     Assert.Equal(0, tccExec.ExitCode);
 
     string gccExe = Path.Combine(_work, OperatingSystem.IsWindows() ? "smoke_gcc.exe" : "smoke_gcc");
-    CBuildResult gccBuild = CCompilerDriver.Build(new CBuildOptions(
+    CBuildResult gccBuild = RuntimeObjectCache.RunWithGccGate(() => CCompilerDriver.Build(new CBuildOptions(
         CSource: cSource,
         OutputExecutablePath: gccExe,
         Release: true,
         DebugRc: true,
-        RepoRoot: _repoRoot));
+        RepoRoot: _repoRoot)));
     Assert.True(gccBuild.Succeeded, $"GCC release build failed:\n{gccBuild.Stderr}\n{gccBuild.Stdout}");
 
     CExecResult gccExec = CCompilerDriver.RunExecutable(gccExe, _work, failOnLeak: true, closeStdin: true);
@@ -391,7 +391,8 @@ public sealed class CEmitterTests : IDisposable {
         OutputExecutablePath: exePath,
         Release: false,
         DebugRc: debugRc,
-        RepoRoot: _repoRoot));
+        RepoRoot: _repoRoot,
+        PrecompiledRuntimeObjects: RuntimeObjectCache.GetOrBuildTccObjects(_repoRoot, debugRc)));
     Assert.True(build.Succeeded, $"TCC build failed for {fileName}:\n{build.Stderr}\n{build.Stdout}");
 
     CExecResult exec = CCompilerDriver.RunExecutable(exePath, _work, failOnLeak: debugRc, closeStdin: true);
