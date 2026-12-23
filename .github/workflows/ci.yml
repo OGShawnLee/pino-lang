@@ -29,7 +29,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       # tooling/ is gitignored, so a clean checkout has no C toolchain. TinyCC 0.9.27 (win64) is pinned by version and SHA256.
       - name: Restore TinyCC 0.9.27 from cache
@@ -98,7 +98,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       - name: Build the new compiler
         run: dotnet build pino-csharp-re/Pino.sln -warnaserror
@@ -118,7 +118,7 @@ jobs:
             runtime-re/pino_io.c runtime-re/pino_regex.c -lm -o /tmp/test_runtime_san
           ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 /tmp/test_runtime_san
 
-          PINO_CLI="pino-csharp-re/Pino.Cli/bin/Debug/net10.0/pino"
+          PINO_CLI="pino-csharp-re/Pino.Cli/bin/Debug/net11.0/pino"
           mkdir -p /tmp/pino-san benchmarks/data
           touch benchmarks/data/quick
 
@@ -161,7 +161,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       - name: Build the new compiler
         run: dotnet build pino-csharp-re/Pino.sln -warnaserror

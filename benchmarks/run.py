@@ -396,7 +396,7 @@ def _build_pino_cli_jit(proj: Path) -> tuple[Path | None, float, str | None]:
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if p.returncode != 0:
         return None, elapsed_ms, (p.stderr or p.stdout).strip()
-    exe = REPO_ROOT / "pino-csharp-re" / "Pino.Cli" / "bin" / "Release" / "net10.0" / f"pino{exe_suffix()}"
+    exe = REPO_ROOT / "pino-csharp-re" / "Pino.Cli" / "bin" / "Release" / "net11.0" / f"pino{exe_suffix()}"
     if not exe.exists():
         return None, elapsed_ms, f"expected built Pino CLI at {exe}"
     return exe, elapsed_ms, None
@@ -467,7 +467,7 @@ def build_csharp() -> tuple[Path | None, float, str | None]:
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if p.returncode != 0:
         return None, elapsed_ms, (p.stderr or p.stdout).strip()
-    exe = BENCH_ROOT / "csharp" / "bin" / "Release" / "net10.0" / f"Benchmarks{exe_suffix()}"
+    exe = BENCH_ROOT / "csharp" / "bin" / "Release" / "net11.0" / f"Benchmarks{exe_suffix()}"
     if not exe.exists():
         return None, elapsed_ms, f"expected built C# binary at {exe}"
     return exe, elapsed_ms, None

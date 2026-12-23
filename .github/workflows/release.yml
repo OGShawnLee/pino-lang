@@ -45,7 +45,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       # Windows x64: official TinyCC 0.9.27 win64 binary, pinned by SHA256.
       - name: Restore TinyCC 0.9.27 (Windows) from cache
