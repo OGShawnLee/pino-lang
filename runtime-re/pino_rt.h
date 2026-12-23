@@ -191,6 +191,7 @@ int64_t pino_debug_live_count(void);
 int64_t pino_debug_leak_count(int64_t* cycle_leaks_out);
 void pino_debug_leak_report(void);
 void pino_debug_test_leak_report(void);
+void pino_debug_reset_leaks(void);
 #endif
 
 /* Set to true by the generated `pino test --c` harness so panics, asserts, and

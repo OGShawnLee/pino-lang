@@ -1,6 +1,31 @@
 using System.Text;
 
+using Pino.Compiler.Checking;
+using Pino.Compiler.CodeGen.C;
+using Pino.Compiler.Diagnostics;
+using Pino.Compiler.IR;
+using Pino.Compiler.IR.Passes;
+using Pino.Compiler.Parsing;
+using Pino.Compiler.Text;
+
 namespace Pino.Compiler.Tests.Conformance;
+
+public abstract class ConformanceShardBatchFixture(int shardIndex) {
+  private readonly Lazy<ConformanceShardBatchState> _state = new(
+      () => ConformanceRunner.PrepareAndRunShardBatch(ConformanceShardBase.GetShardCaseList(shardIndex)),
+      LazyThreadSafetyMode.ExecutionAndPublication);
+
+  public ConformanceShardBatchState State => _state.Value;
+}
+
+public sealed class ConformanceShard0Fixture() : ConformanceShardBatchFixture(0);
+public sealed class ConformanceShard1Fixture() : ConformanceShardBatchFixture(1);
+public sealed class ConformanceShard2Fixture() : ConformanceShardBatchFixture(2);
+public sealed class ConformanceShard3Fixture() : ConformanceShardBatchFixture(3);
+public sealed class ConformanceShard4Fixture() : ConformanceShardBatchFixture(4);
+public sealed class ConformanceShard5Fixture() : ConformanceShardBatchFixture(5);
+public sealed class ConformanceShard6Fixture() : ConformanceShardBatchFixture(6);
+public sealed class ConformanceShard7Fixture() : ConformanceShardBatchFixture(7);
 
 /// <summary>
 /// Shared runner logic for sharded conformance test classes (<see cref="ConformanceEngine.ReVm"/> and
@@ -8,21 +33,34 @@ namespace Pino.Compiler.Tests.Conformance;
 /// verifies exact <c>.out</c> stdout, <c>.err</c> diagnostics/exit codes, zero RC leaks on both
 /// engines, and identical ReVm-vs-ReC output.
 /// </summary>
-public abstract class ConformanceShardBase {
+public abstract class ConformanceShardBase(ConformanceShardBatchFixture batchFixture) {
   public const int ShardCount = 8;
+
+  private static readonly Lazy<IReadOnlyList<string>[]> s_balancedShards = new(
+      static () => ConformanceRunner.PartitionBalancedShards(ShardCount),
+      LazyThreadSafetyMode.ExecutionAndPublication);
+
+  public static IReadOnlyList<string> GetShardCaseList(int shardIndex) => s_balancedShards.Value[shardIndex];
 
   public static TheoryData<string> ShardCases(int shardIndex) {
     var data = new TheoryData<string>();
-    List<string> all = ConformanceRunner.DiscoverCases();
-    for (int i = shardIndex; i < all.Count; i += ShardCount) {
-      data.Add(all[i]);
+    foreach (string casePath in s_balancedShards.Value[shardIndex]) {
+      data.Add(casePath);
     }
 
     return data;
   }
 
-  protected static void RunCaseCore(string caseRelativePath) {
-    PreparedCase prepared = ConformanceRunner.PrepareCase(caseRelativePath);
+  protected void RunCaseCore(string caseRelativePath) {
+    ConformanceShardBatchState? batchState = ConformanceRunner.IsBatchableOutCase(caseRelativePath)
+        ? batchFixture.State
+        : null;
+
+    PreparedCase prepared = batchState is not null
+        && batchState.PreparedCases.TryGetValue(caseRelativePath, out PreparedCase? cachedPrepared)
+        ? cachedPrepared
+        : ConformanceRunner.PrepareCase(caseRelativePath);
+
     var failures = new List<string>();
     var runs = new Dictionary<ConformanceEngine, EngineRun>();
     var hasKnownFailure = new HashSet<ConformanceEngine>();
@@ -37,7 +75,15 @@ public abstract class ConformanceShardBase {
         continue; // crash-marked: skip running so the test host cannot crash
       }
 
-      EngineRun run = ConformanceRunner.Run(engine, prepared);
+      EngineRun run = engine == ConformanceEngine.ReC && batchState is not null && prepared.CompileTimeOutcome is null
+          ? ResolveBatchedReCWithFallback(
+              caseRelativePath,
+              batchState.BatchResult,
+              expectedOutput: ConformanceRunner.Normalize(File.ReadAllText(ConformanceRunner.ExpectedPath(caseRelativePath, ".out"))),
+              fallbackRunner: () => ConformanceRunner.RunReC(prepared),
+              out _)
+          : ConformanceRunner.Run(engine, prepared);
+
       runs[engine] = run;
       CaseVerdict verdict = ConformanceRunner.Judge(caseRelativePath, run);
 
@@ -87,6 +133,63 @@ public abstract class ConformanceShardBase {
   }
 
   /// <summary>
+  /// Evaluates a case's batched C outcome and automatically falls back to single-case execution on
+  /// batch build/crash failure, per-case leak, non-zero exit, or stdout mismatch. Never silently
+  /// swallows a batch leak or mismatch even if the standalone fallback unexpectedly succeeds.
+  /// </summary>
+  internal static EngineRun ResolveBatchedReCWithFallback(
+      string caseKey,
+      BatchCRunResult batchResult,
+      string expectedOutput,
+      Func<EngineRun> fallbackRunner,
+      out bool fallbackTriggered) {
+    if (batchResult.Outcomes.TryGetValue(caseKey, out BatchCOutcome? outcome)) {
+      if (outcome.IsClean) {
+        string actualNorm = ConformanceRunner.Normalize(outcome.Stdout);
+        if (string.Equals(actualNorm, expectedOutput, StringComparison.Ordinal)) {
+          fallbackTriggered = false;
+          return new EngineRun(true, 0, outcome.Stdout, string.Empty, string.Empty);
+        }
+
+        // Stdout mismatch in batch -> re-run single-case to get exact standalone diagnostic.
+        fallbackTriggered = true;
+        EngineRun singleMismatch = fallbackRunner();
+        if (singleMismatch.Succeeded
+            && string.Equals(ConformanceRunner.Normalize(singleMismatch.Stdout), expectedOutput, StringComparison.Ordinal)) {
+          return new EngineRun(
+              false,
+              0,
+              outcome.Stdout,
+              string.Empty,
+              $"Batched stdout mismatch (standalone fallback matched expected, indicating batch isolation bug).\n--- expected ---\n{expectedOutput}\n--- batched ---\n{actualNorm}",
+              IsBuildFailure: true);
+        }
+
+        return singleMismatch;
+      }
+
+      // Per-case leak or non-zero exit in batch -> re-run single-case for full leak/panic report.
+      fallbackTriggered = true;
+      EngineRun singleLeakOrErr = fallbackRunner();
+      if (singleLeakOrErr.Succeeded) {
+        return new EngineRun(
+            false,
+            outcome.ExitCode,
+            outcome.Stdout,
+            string.Empty,
+            $"Batched ReC run failed (exit={outcome.ExitCode}, live={outcome.LiveCount}, leaks={outcome.LeakCount}, cycles={outcome.CycleLeakCount}) even though standalone fallback succeeded.",
+            IsBuildFailure: true);
+      }
+
+      return singleLeakOrErr;
+    }
+
+    // Batch failed to compile, crashed before this case, or timed out -> run case individually.
+    fallbackTriggered = true;
+    return fallbackRunner();
+  }
+
+  /// <summary>
   /// Normalizes runtime panic/failure stderr for cross-engine comparison: unifies line endings and
   /// file-path separators, and strips the engine-specific backtrace section (open <c>D-081</c>).
   /// </summary>
@@ -106,7 +209,9 @@ public abstract class ConformanceShardBase {
   }
 }
 
-public sealed class ConformanceShard0Tests : ConformanceShardBase {
+[Trait("Category", "Slow")]
+public sealed class ConformanceShard0Tests(ConformanceShard0Fixture fixture)
+    : ConformanceShardBase(fixture), IClassFixture<ConformanceShard0Fixture> {
   public static TheoryData<string> Cases() => ShardCases(0);
 
   [Theory]
@@ -114,7 +219,9 @@ public sealed class ConformanceShard0Tests : ConformanceShardBase {
   public void RunCase(string caseRelativePath) => RunCaseCore(caseRelativePath);
 }
 
-public sealed class ConformanceShard1Tests : ConformanceShardBase {
+[Trait("Category", "Slow")]
+public sealed class ConformanceShard1Tests(ConformanceShard1Fixture fixture)
+    : ConformanceShardBase(fixture), IClassFixture<ConformanceShard1Fixture> {
   public static TheoryData<string> Cases() => ShardCases(1);
 
   [Theory]
@@ -122,7 +229,9 @@ public sealed class ConformanceShard1Tests : ConformanceShardBase {
   public void RunCase(string caseRelativePath) => RunCaseCore(caseRelativePath);
 }
 
-public sealed class ConformanceShard2Tests : ConformanceShardBase {
+[Trait("Category", "Slow")]
+public sealed class ConformanceShard2Tests(ConformanceShard2Fixture fixture)
+    : ConformanceShardBase(fixture), IClassFixture<ConformanceShard2Fixture> {
   public static TheoryData<string> Cases() => ShardCases(2);
 
   [Theory]
@@ -130,7 +239,9 @@ public sealed class ConformanceShard2Tests : ConformanceShardBase {
   public void RunCase(string caseRelativePath) => RunCaseCore(caseRelativePath);
 }
 
-public sealed class ConformanceShard3Tests : ConformanceShardBase {
+[Trait("Category", "Slow")]
+public sealed class ConformanceShard3Tests(ConformanceShard3Fixture fixture)
+    : ConformanceShardBase(fixture), IClassFixture<ConformanceShard3Fixture> {
   public static TheoryData<string> Cases() => ShardCases(3);
 
   [Theory]
@@ -138,7 +249,9 @@ public sealed class ConformanceShard3Tests : ConformanceShardBase {
   public void RunCase(string caseRelativePath) => RunCaseCore(caseRelativePath);
 }
 
-public sealed class ConformanceShard4Tests : ConformanceShardBase {
+[Trait("Category", "Slow")]
+public sealed class ConformanceShard4Tests(ConformanceShard4Fixture fixture)
+    : ConformanceShardBase(fixture), IClassFixture<ConformanceShard4Fixture> {
   public static TheoryData<string> Cases() => ShardCases(4);
 
   [Theory]
@@ -146,7 +259,9 @@ public sealed class ConformanceShard4Tests : ConformanceShardBase {
   public void RunCase(string caseRelativePath) => RunCaseCore(caseRelativePath);
 }
 
-public sealed class ConformanceShard5Tests : ConformanceShardBase {
+[Trait("Category", "Slow")]
+public sealed class ConformanceShard5Tests(ConformanceShard5Fixture fixture)
+    : ConformanceShardBase(fixture), IClassFixture<ConformanceShard5Fixture> {
   public static TheoryData<string> Cases() => ShardCases(5);
 
   [Theory]
@@ -154,7 +269,9 @@ public sealed class ConformanceShard5Tests : ConformanceShardBase {
   public void RunCase(string caseRelativePath) => RunCaseCore(caseRelativePath);
 }
 
-public sealed class ConformanceShard6Tests : ConformanceShardBase {
+[Trait("Category", "Slow")]
+public sealed class ConformanceShard6Tests(ConformanceShard6Fixture fixture)
+    : ConformanceShardBase(fixture), IClassFixture<ConformanceShard6Fixture> {
   public static TheoryData<string> Cases() => ShardCases(6);
 
   [Theory]
@@ -162,7 +279,9 @@ public sealed class ConformanceShard6Tests : ConformanceShardBase {
   public void RunCase(string caseRelativePath) => RunCaseCore(caseRelativePath);
 }
 
-public sealed class ConformanceShard7Tests : ConformanceShardBase {
+[Trait("Category", "Slow")]
+public sealed class ConformanceShard7Tests(ConformanceShard7Fixture fixture)
+    : ConformanceShardBase(fixture), IClassFixture<ConformanceShard7Fixture> {
   public static TheoryData<string> Cases() => ShardCases(7);
 
   [Theory]
@@ -171,7 +290,7 @@ public sealed class ConformanceShard7Tests : ConformanceShardBase {
 }
 
 /// <summary>
-/// Conformance suite invariants and status report generation.
+/// Conformance suite invariants, batched C fallback tests, and status report generation.
 /// </summary>
 public sealed class ConformanceTests {
   [Fact]
@@ -189,13 +308,25 @@ public sealed class ConformanceTests {
     ];
 
     var seen = new List<string>(expected.Count);
+    int minOutPerShard = int.MaxValue;
+    int maxOutPerShard = 0;
     foreach (TheoryData<string> shard in shards) {
+      int shardOut = 0;
       foreach (string row in shard) {
         seen.Add(row);
+        if (ConformanceRunner.IsBatchableOutCase(row)) {
+          shardOut++;
+        }
       }
+
+      minOutPerShard = Math.Min(minOutPerShard, shardOut);
+      maxOutPerShard = Math.Max(maxOutPerShard, shardOut);
     }
 
     Assert.Equal(expected.Count, seen.Count);
+    Assert.True(
+        maxOutPerShard - minOutPerShard <= 1,
+        $"Expected balanced batchable .out distribution across shards, got min={minOutPerShard}, max={maxOutPerShard}.");
     seen.Sort(StringComparer.Ordinal);
     Assert.Equal(expected, seen);
   }
@@ -214,6 +345,129 @@ public sealed class ConformanceTests {
       Assert.True(allNegative.Contains(runtimeCase), $"Stale RuntimeErrCases entry: {runtimeCase}");
       Assert.False(string.IsNullOrWhiteSpace(reason), $"Missing reason for RuntimeErrCases entry: {runtimeCase}");
     }
+  }
+
+  [Fact]
+  public void BatchedRunner_DetectsIntentionalPerCaseLeak_AndTriggersSingleCaseFallback() {
+    string clean0 = EmitPinoForBatch("println(\"case0 ok\")", "pino_case_0_main");
+    const string LeakyCase1 = """
+      #include "pino_rt.h"
+      #include <stdio.h>
+
+      int pino_case_1_main(void);
+      int pino_case_1_main(void) {
+        void* p = PINO_ALLOC(pino_cur_alloc, 48, "intentional batch leak");
+        (void)p;
+        puts("case1 leaky");
+        return 0;
+      }
+      """;
+    const string LeakyStandalone = """
+      #include "pino_rt.h"
+      #include <stdio.h>
+
+      int main(void) {
+        void* p = PINO_ALLOC(pino_cur_alloc, 48, "intentional batch leak");
+        (void)p;
+        puts("case1 leaky");
+        return 0;
+      }
+      """;
+    string clean2 = EmitPinoForBatch("println(\"case2 ok\")", "pino_case_2_main");
+
+    BatchCRunResult batch = BatchedCRunner.ExecuteBatch(
+        [
+          new BatchCInput("case0", clean0, "pino_case_0_main"),
+          new BatchCInput("case1", LeakyCase1, "pino_case_1_main"),
+          new BatchCInput("case2", clean2, "pino_case_2_main"),
+        ],
+        ConformanceRunner.RepoRoot);
+
+    Assert.True(batch.BuiltAndExecuted, batch.FailureDetail);
+    Assert.True(batch.Outcomes["case0"].IsClean);
+    Assert.Equal("case0 ok", ConformanceRunner.Normalize(batch.Outcomes["case0"].Stdout));
+
+    BatchCOutcome leakyOutcome = batch.Outcomes["case1"];
+    Assert.True(leakyOutcome.Completed);
+    Assert.False(leakyOutcome.IsClean);
+    Assert.Equal(1, leakyOutcome.LiveCount);
+    Assert.Equal(1, leakyOutcome.LeakCount);
+
+    // Neighboring case2 must still run cleanly with zero leaks after pino_debug_reset_leaks().
+    Assert.True(batch.Outcomes["case2"].IsClean);
+    Assert.Equal("case2 ok", ConformanceRunner.Normalize(batch.Outcomes["case2"].Stdout));
+
+    // Automatic single-case fallback must fail case1 with the exact standalone leak diagnostic.
+    EngineRun resolvedLeak = ConformanceShardBase.ResolveBatchedReCWithFallback(
+        "case1",
+        batch,
+        expectedOutput: "case1 leaky",
+        fallbackRunner: () => ConformanceRunner.RunSingleCSource(LeakyStandalone),
+        out bool fallbackTriggered);
+
+    Assert.True(fallbackTriggered);
+    Assert.False(resolvedLeak.Succeeded);
+    Assert.Equal(102, resolvedLeak.ExitCode);
+    Assert.Contains("LEAK: intentional batch leak", resolvedLeak.Stderr, StringComparison.Ordinal);
+
+    // Even if a standalone fallback unexpectedly succeeded, a batch leak must never be swallowed.
+    EngineRun neverSwallowed = ConformanceShardBase.ResolveBatchedReCWithFallback(
+        "case1",
+        batch,
+        expectedOutput: "case1 leaky",
+        fallbackRunner: static () => new EngineRun(true, 0, "case1 leaky\n", string.Empty, string.Empty),
+        out bool fallbackTriggered2);
+
+    Assert.True(fallbackTriggered2);
+    Assert.False(neverSwallowed.Succeeded);
+    Assert.Contains("live=1", neverSwallowed.Message, StringComparison.Ordinal);
+  }
+
+  [Fact]
+  public void BatchedRunner_DetectsStdoutMismatch_AndTriggersSingleCaseFallback() {
+    string goodC = EmitPinoForBatch("println(\"alpha\")", "pino_case_0_main");
+    string mismatchBatchC = EmitPinoForBatch("println(\"wrong\")", "pino_case_1_main");
+    string mismatchStandaloneC = EmitPinoForBatch("println(\"wrong\")", "main");
+
+    BatchCRunResult batch = BatchedCRunner.ExecuteBatch(
+        [
+          new BatchCInput("good", goodC, "pino_case_0_main"),
+          new BatchCInput("mismatch", mismatchBatchC, "pino_case_1_main"),
+        ],
+        ConformanceRunner.RepoRoot);
+
+    Assert.True(batch.BuiltAndExecuted, batch.FailureDetail);
+
+    EngineRun goodRun = ConformanceShardBase.ResolveBatchedReCWithFallback(
+        "good",
+        batch,
+        expectedOutput: "alpha",
+        fallbackRunner: static () => throw new InvalidOperationException("Fallback should not run for a matching case."),
+        out bool goodFallback);
+    Assert.False(goodFallback);
+    Assert.True(goodRun.Succeeded);
+    Assert.Equal("alpha", ConformanceRunner.Normalize(goodRun.Stdout));
+
+    EngineRun mismatchRun = ConformanceShardBase.ResolveBatchedReCWithFallback(
+        "mismatch",
+        batch,
+        expectedOutput: "expected-beta",
+        fallbackRunner: () => ConformanceRunner.RunSingleCSource(mismatchStandaloneC),
+        out bool mismatchFallback);
+    Assert.True(mismatchFallback);
+    Assert.True(mismatchRun.Succeeded);
+    Assert.Equal("wrong", ConformanceRunner.Normalize(mismatchRun.Stdout));
+    Assert.NotEqual("expected-beta", ConformanceRunner.Normalize(mismatchRun.Stdout));
+  }
+
+  private static string EmitPinoForBatch(string pinoSource, string entryPointName) {
+    var parsed = Parser.Parse(new SourceText(pinoSource, "batch_negative_test.pino"));
+    Assert.Empty(parsed.Diagnostics.Where(static d => d.Severity == DiagnosticSeverity.Error));
+    Compilation compilation = Compilation.Create(parsed);
+    Assert.Empty(compilation.Diagnostics.Where(static d => d.Severity == DiagnosticSeverity.Error));
+    IrModule ir = IrLowerer.Lower(compilation);
+    RcInsertPass.Run(ir);
+    return CEmitter.Emit(ir, compilation, new CEmitOptions(EntryPointName: entryPointName));
   }
 
   /// <summary>

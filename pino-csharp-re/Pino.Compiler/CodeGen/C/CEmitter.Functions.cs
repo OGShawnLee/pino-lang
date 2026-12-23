@@ -1825,12 +1825,21 @@ public sealed partial class CEmitter {
   }
 
   private void EmitMainEntrypoint() {
-    if (_options.EmitTestRunner) {
+    string entryName = string.IsNullOrWhiteSpace(_options.EntryPointName)
+        ? "main"
+        : _options.EntryPointName;
+    bool isCustomEntry = !string.Equals(entryName, "main", StringComparison.Ordinal);
+
+    if (_options.EmitTestRunner && !isCustomEntry) {
       EmitTestRunnerMainEntrypoint();
       return;
     }
 
-    _sb.Append("int main(void) {\n");
+    if (isCustomEntry) {
+      _sb.Append("int ").Append(entryName).Append("(void);\n");
+    }
+
+    _sb.Append("int ").Append(entryName).Append("(void) {\n");
     if (_module.EntryFuncId is { } entryId) {
       _sb.Append("  ").Append(FuncCName(entryId)).Append("();\n");
     } else {

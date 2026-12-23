@@ -670,6 +670,29 @@ void pino_debug_test_leak_report(void) {
   fflush(stderr);
 }
 
+void pino_debug_reset_leaks(void) {
+  PinoDebugNode* cur = g_live_head;
+  g_live_head = NULL;
+  g_live_count = 0;
+  while (cur != NULL) {
+    PinoDebugNode* next = cur->next;
+    pino_stat_dealloc_count++;
+#ifdef PINO_STATS
+    stats_on_dealloc(cur->size);
+#endif
+    cur->alloc->dealloc(cur->alloc->ctx, cur, PINO_DEBUG_PREFIX + cur->size);
+    cur = next;
+  }
+  for (int i = 0; i < PINO_DEBUG_QUARANTINE; i++) {
+    PinoDebugNode* old = g_quarantine[i];
+    if (old != NULL) {
+      old->alloc->dealloc(old->alloc->ctx, old, PINO_DEBUG_PREFIX + old->size);
+      g_quarantine[i] = NULL;
+    }
+  }
+  g_quarantine_next = 0;
+}
+
 static void report_registered_once(void) {
   if (!g_report_registered) {
     g_report_registered = true;

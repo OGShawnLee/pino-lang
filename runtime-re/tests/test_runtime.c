@@ -1017,6 +1017,26 @@ static void test_debug_mode(void) {
   pino_dealloc(pino_cur_alloc, cell, 16);
   CHECK(pino_debug_live_count() == live_before);
 
+  /* pino_debug_reset_leaks reclaims any leaked blocks and clears the quarantine cleanly */
+  void* leaked_plain = PINO_ALLOC(pino_cur_alloc, 32, "batch leak plain");
+  PinoRcHeader* leaked_cycle =
+      (PinoRcHeader*)PINO_RC_ALLOC(pino_cur_alloc, 16, 4, PINO_FLAG_CYCLE_CANDIDATE, "batch leak cycle");
+  (void)leaked_plain;
+  (void)leaked_cycle;
+  CHECK(pino_debug_live_count() == live_before + 2);
+  cycles = 0;
+  plain = pino_debug_leak_count(&cycles);
+  CHECK(plain == live_before + 1 && cycles == 1);
+  pino_debug_reset_leaks();
+  CHECK(pino_debug_live_count() == 0);
+  cycles = -1;
+  CHECK(pino_debug_leak_count(&cycles) == 0 && cycles == 0);
+
+  void* after_reset = PINO_ALLOC(pino_cur_alloc, 24, "post-reset block");
+  CHECK(pino_debug_live_count() == 1);
+  pino_dealloc(pino_cur_alloc, after_reset, 24);
+  CHECK(pino_debug_live_count() == 0);
+
   /* child processes: leak report, cycle leak, use after free, double free */
   char err[4096];
   int code = run_child("leak", err, sizeof err);

@@ -8,6 +8,8 @@ using Pino.Compiler.Diagnostics;
 using Pino.Compiler.IR;
 using Pino.Compiler.IR.Passes;
 using Pino.Compiler.Parsing;
+using Pino.Compiler.Tests.CodeGen;
+using Pino.Compiler.Tests.Conformance;
 using Pino.Compiler.Tests.Parsing;
 using Pino.Compiler.Text;
 using Pino.Vm;
@@ -21,70 +23,130 @@ namespace Pino.Compiler.Tests.IR;
 /// + <c>PINO_FAIL_ON_LEAK=1</c>) across 220 deterministic seeded random valid Pino programs (<c>056/design.md</c> §8).
 /// Conformance <c>.out</c> parity is checked directly in <see cref="Conformance.ConformanceTests"/>.
 /// </summary>
+[Trait("Category", "Slow")]
 public sealed class DifferentialTests(ITestOutputHelper output) {
   private const int FuzzProgramCount = 220;
+  private const int BatchCount = 6;
 
   private static readonly string s_repoRoot = ParserTestHelpers.FindRepositoryRoot();
 
+  private sealed record PreparedDiffCase(
+      int Seed,
+      string Label,
+      string Source,
+      Compilation Compilation,
+      IrModule Ir,
+      int VmExitCode,
+      string VmStdout);
+
   [Fact]
   public void RandomizedValidPrograms_ReVmAndReCProduceIdenticalStdoutExitCodeAndZeroLeaks() {
-    int[] seeds = Enumerable.Range(1, FuzzProgramCount).ToArray();
-    var failures = new ConcurrentBag<(int Seed, string Detail)>();
-    var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 4) };
+    var seedBatches = new List<int>[BatchCount];
+    for (int b = 0; b < BatchCount; b++) {
+      seedBatches[b] = [];
+    }
 
-    Parallel.ForEach(seeds, options, seed => {
-      string program = RandomProgramGenerator.Generate(seed);
-      string? failure = RunDifferentialCase(
-          label: $"seed={seed}",
-          source: program,
-          filePath: $"fuzz_seed_{seed}.pino",
-          useFileSystemModules: false,
-          expectedStdout: null);
-      if (failure is not null) {
-        failures.Add((seed, $"{failure}\n--- program (seed={seed}) ---\n{program}"));
-      }
-    });
+    for (int seed = 1; seed <= FuzzProgramCount; seed++) {
+      seedBatches[(seed - 1) % BatchCount].Add(seed);
+    }
+
+    var failures = new ConcurrentBag<(int Seed, string Detail)>();
+    var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, BatchCount) };
+
+    Parallel.ForEach(seedBatches, options, batchSeeds => RunSeedBatch(batchSeeds, failures));
 
     (int Seed, string Detail)[] orderedFailures = failures
         .OrderBy(static f => f.Seed)
         .ToArray();
 
-    output.WriteLine($"Differential fuzzer: {FuzzProgramCount - orderedFailures.Length}/{FuzzProgramCount} programs matched (seeds 1..{FuzzProgramCount}, 0 mismatches, 0 leaks).");
+    output.WriteLine($"Differential fuzzer: {FuzzProgramCount - orderedFailures.Length}/{FuzzProgramCount} programs matched (seeds 1..{FuzzProgramCount}, {BatchCount} C batches, 0 mismatches, 0 leaks).");
     Assert.True(
         orderedFailures.Length == 0,
         $"Differential fuzzer failures ({orderedFailures.Length}/{FuzzProgramCount}):\n"
         + string.Join("\n\n====================\n\n", orderedFailures.Take(5).Select(static f => f.Detail)));
   }
 
-  private static string? RunDifferentialCase(
-      string label,
-      string source,
-      string filePath,
-      bool useFileSystemModules,
-      string? expectedStdout) {
-    var src = new SourceText(source, filePath);
+  private static void RunSeedBatch(List<int> batchSeeds, ConcurrentBag<(int Seed, string Detail)> failures) {
+    var preparedCases = new List<PreparedDiffCase>(batchSeeds.Count);
+    var batchInputs = new List<BatchCInput>(batchSeeds.Count);
+
+    foreach (int seed in batchSeeds) {
+      string label = $"seed={seed}";
+      string program = RandomProgramGenerator.Generate(seed);
+      (PreparedDiffCase? prepared, string? vmFailure) = PrepareAndRunVm(seed, label, program);
+      if (vmFailure is not null) {
+        failures.Add((seed, $"{vmFailure}\n--- program ({label}) ---\n{program}"));
+        continue;
+      }
+
+      string entryName = $"pino_diff_{batchInputs.Count}_main";
+      string cSource = CEmitter.Emit(
+          prepared!.Ir,
+          prepared.Compilation,
+          new CEmitOptions(EmitLineDirectives: false, EntryPointName: entryName));
+      preparedCases.Add(prepared);
+      batchInputs.Add(new BatchCInput(label, cSource, entryName));
+    }
+
+    if (batchInputs.Count == 0) {
+      return;
+    }
+
+    BatchCRunResult batchResult = BatchedCRunner.ExecuteBatch(batchInputs, s_repoRoot, timeout: TimeSpan.FromSeconds(60));
+
+    foreach (PreparedDiffCase c in preparedCases) {
+      if (batchResult.Outcomes.TryGetValue(c.Label, out BatchCOutcome? outcome)) {
+        if (outcome.IsClean) {
+          string cOut = Normalize(outcome.Stdout);
+          if (string.Equals(c.VmStdout, cOut, StringComparison.Ordinal)) {
+            continue;
+          }
+
+          // Batched stdout mismatch -> verify via single-case fallback.
+          string? singleFailure = RunSingleReCFallback(c);
+          string detail = singleFailure
+              ?? $"{c.Label}: batched ReC stdout mismatch (standalone fallback matched ReVm, indicating batch isolation bug).\n--- ReVm ---\n{c.VmStdout}\n--- batched ReC ---\n{cOut}";
+          failures.Add((c.Seed, $"{detail}\n--- program ({c.Label}) ---\n{c.Source}"));
+          continue;
+        }
+
+        // Per-case leak or non-zero exit in batch -> run single-case fallback for full report.
+        string? leakFallback = RunSingleReCFallback(c);
+        string leakDetail = leakFallback
+            ?? $"{c.Label}: batched ReC failed (exit={outcome.ExitCode}, live={outcome.LiveCount}, leaks={outcome.LeakCount}, cycles={outcome.CycleLeakCount}) even though standalone fallback succeeded.";
+        failures.Add((c.Seed, $"{leakDetail}\n--- program ({c.Label}) ---\n{c.Source}"));
+        continue;
+      }
+
+      // Batch build failed, crashed, or timed out -> run this case standalone.
+      string? fallbackFailure = RunSingleReCFallback(c);
+      if (fallbackFailure is not null) {
+        failures.Add((c.Seed, $"{fallbackFailure}\n--- program ({c.Label}) ---\n{c.Source}"));
+      }
+    }
+  }
+
+  private static (PreparedDiffCase? Prepared, string? Failure) PrepareAndRunVm(int seed, string label, string source) {
+    var src = new SourceText(source, $"fuzz_seed_{seed}.pino");
     var parsed = Parser.Parse(src);
     Diagnostic[] parseErrors = [.. parsed.Diagnostics.Where(static d => d.Severity == DiagnosticSeverity.Error)];
     if (parseErrors.Length > 0) {
-      return $"{label}: parse error(s):\n" + string.Join("\n", parseErrors.Select(static d => $"{d.Code}: {d.Message}"));
+      return (null, $"{label}: parse error(s):\n" + string.Join("\n", parseErrors.Select(static d => $"{d.Code}: {d.Message}")));
     }
 
-    Compilation compilation = useFileSystemModules
-        ? Compilation.Create(parsed, FileSystemModuleSource.Instance)
-        : Compilation.Create(parsed);
+    Compilation compilation = Compilation.Create(parsed);
     Diagnostic[] checkErrors = [.. compilation.Diagnostics.Where(static d => d.Severity == DiagnosticSeverity.Error)];
     if (checkErrors.Length > 0) {
-      return $"{label}: checker error(s):\n" + string.Join("\n", checkErrors.Select(static d => $"{d.Code}: {d.Message}"));
+      return (null, $"{label}: checker error(s):\n" + string.Join("\n", checkErrors.Select(static d => $"{d.Code}: {d.Message}")));
     }
 
     IrModule ir = IrLowerer.Lower(compilation);
     RcInsertPass.Run(ir);
     IrVerificationResult verify = IrVerifier.Verify(ir, IrVerifyStage.PostRc);
     if (!verify.IsValid) {
-      return $"{label}: PostRc IR verification failed:\n" + string.Join("\n", verify.Errors);
+      return (null, $"{label}: PostRc IR verification failed:\n" + string.Join("\n", verify.Errors));
     }
 
-    // 1. Run on ReVm with shadow-RC verification enabled.
     var vmHost = new BufferedVmHost();
     using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
     PinoVmResult vmResult;
@@ -96,35 +158,42 @@ public sealed class DifferentialTests(ITestOutputHelper output) {
       });
       vmResult = vm.Run();
     } catch (Exception ex) {
-      return $"{label}: ReVm threw {ex.GetType().Name}: {ex.Message}";
+      return (null, $"{label}: ReVm threw {ex.GetType().Name}: {ex.Message}");
     }
 
     if (vmResult.RcError is not null) {
-      return $"{label}: ReVm shadow-RC error: {vmResult.RcError}";
+      return (null, $"{label}: ReVm shadow-RC error: {vmResult.RcError}");
     }
 
     if (vmResult.ExitCode != 0) {
-      return $"{label}: ReVm exited with code {vmResult.ExitCode}.\n--- vm stderr ---\n{vmHost.StdErr}";
+      return (null, $"{label}: ReVm exited with code {vmResult.ExitCode}.\n--- vm stderr ---\n{vmHost.StdErr}");
     }
 
     if (vmResult.LeakReport is { IsClean: false } leaky) {
-      return $"{label}: ReVm shadow-RC leak:\n{leaky.Format()}";
+      return (null, $"{label}: ReVm shadow-RC leak:\n{leaky.Format()}");
     }
 
-    // 2. Emit C99, compile with TCC + -DPINO_DEBUG_RC, and run with PINO_FAIL_ON_LEAK=1.
-    string cSource = CEmitter.Emit(ir, compilation);
+    return (new PreparedDiffCase(seed, label, source, compilation, ir, vmResult.ExitCode, Normalize(vmHost.StdOut)), null);
+  }
+
+  private static string? RunSingleReCFallback(PreparedDiffCase c) {
+    string cSource = CEmitter.Emit(c.Ir, c.Compilation);
     string tempDir = Path.Combine(Path.GetTempPath(), "pino-re-diff-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(tempDir);
     try {
       string exePath = Path.Combine(tempDir, OperatingSystem.IsWindows() ? "diff_case.exe" : "diff_case");
+      IReadOnlyList<string>? precompiled = CCompilerDriver.FindBundledTcc(s_repoRoot) is not null
+          ? RuntimeObjectCache.GetOrBuildTccObjects(s_repoRoot, debugRc: true)
+          : null;
       CBuildResult build = CCompilerDriver.Build(new CBuildOptions(
           CSource: cSource,
           OutputExecutablePath: exePath,
           Release: false,
           DebugRc: true,
-          RepoRoot: s_repoRoot));
+          RepoRoot: s_repoRoot,
+          PrecompiledRuntimeObjects: precompiled));
       if (!build.Succeeded) {
-        return $"{label}: ReC build failed ({build.CompilerUsed}):\n{build.Stderr}\n{build.Stdout}";
+        return $"{c.Label}: ReC build failed ({build.CompilerUsed}):\n{build.Stderr}\n{build.Stdout}";
       }
 
       CExecResult exec = CCompilerDriver.RunExecutable(
@@ -134,25 +203,20 @@ public sealed class DifferentialTests(ITestOutputHelper output) {
           closeStdin: true,
           timeout: TimeSpan.FromSeconds(10));
       if (exec.TimedOut) {
-        return $"{label}: ReC timed out.";
+        return $"{c.Label}: ReC timed out.";
       }
 
-      if (exec.ExitCode != vmResult.ExitCode) {
-        return $"{label}: exit code mismatch (ReVm={vmResult.ExitCode}, ReC={exec.ExitCode}).\n--- ReC stderr ---\n{exec.Stderr}";
+      if (exec.ExitCode != c.VmExitCode) {
+        return $"{c.Label}: exit code mismatch (ReVm={c.VmExitCode}, ReC={exec.ExitCode}).\n--- ReC stderr ---\n{exec.Stderr}";
       }
 
       if (exec.Stderr.Contains("LEAK:", StringComparison.Ordinal)) {
-        return $"{label}: ReC reported RC leak:\n{exec.Stderr}";
+        return $"{c.Label}: ReC reported RC leak:\n{exec.Stderr}";
       }
 
-      string vmOut = Normalize(vmHost.StdOut);
       string cOut = Normalize(exec.Stdout);
-      if (!string.Equals(vmOut, cOut, StringComparison.Ordinal)) {
-        return $"{label}: stdout mismatch between ReVm and ReC.\n--- ReVm ---\n{vmOut}\n--- ReC ---\n{cOut}";
-      }
-
-      if (expectedStdout is not null && !string.Equals(vmOut, expectedStdout, StringComparison.Ordinal)) {
-        return $"{label}: stdout mismatch against .out.\n--- expected ---\n{expectedStdout}\n--- actual ---\n{vmOut}";
+      if (!string.Equals(c.VmStdout, cOut, StringComparison.Ordinal)) {
+        return $"{c.Label}: stdout mismatch between ReVm and ReC.\n--- ReVm ---\n{c.VmStdout}\n--- ReC ---\n{cOut}";
       }
 
       return null;

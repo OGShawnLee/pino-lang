@@ -14,7 +14,8 @@ namespace Pino.Compiler.CodeGen.C;
 public sealed record CEmitOptions(
     bool EmitLineDirectives = true,
     bool EmitFrames = true,
-    bool EmitTestRunner = false);
+    bool EmitTestRunner = false,
+    string EntryPointName = "main");
 
 /// <summary>
 /// Emits TCC-safe, BOM-less, GC-free C99 targeting <c>runtime-re/pino_rt.h</c> from a

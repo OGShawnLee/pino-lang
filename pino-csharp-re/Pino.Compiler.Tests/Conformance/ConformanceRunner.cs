@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -9,6 +10,7 @@ using Pino.Compiler.IR;
 using Pino.Compiler.IR.Passes;
 using Pino.Compiler.Parsing;
 using Pino.Compiler.Syntax;
+using Pino.Compiler.Tests.CodeGen;
 using Pino.Compiler.Text;
 using Pino.Vm;
 
@@ -45,6 +47,239 @@ public sealed record PreparedCase(
     Compilation? Compilation,
     IrModule? Ir,
     EngineRun? CompileTimeOutcome);
+
+public sealed record BatchCInput(string Key, string CSource, string EntryPointName);
+
+public sealed record BatchCOutcome(
+    bool Completed,
+    int ExitCode,
+    string Stdout,
+    long LiveCount,
+    long LeakCount,
+    long CycleLeakCount) {
+  public bool IsClean => Completed && ExitCode == 0 && LiveCount == 0 && LeakCount == 0 && CycleLeakCount == 0;
+}
+
+public sealed record BatchCRunResult(
+    bool BuiltAndExecuted,
+    string FailureDetail,
+    IReadOnlyDictionary<string, BatchCOutcome> Outcomes);
+
+public sealed record ConformanceShardBatchState(
+    IReadOnlyDictionary<string, PreparedCase> PreparedCases,
+    BatchCRunResult BatchResult);
+
+public static class BatchedCRunner {
+  public static BatchCRunResult ExecuteBatch(
+      IReadOnlyList<BatchCInput> items,
+      string repoRoot,
+      TimeSpan? timeout = null) {
+    ArgumentNullException.ThrowIfNull(items);
+    ArgumentException.ThrowIfNullOrWhiteSpace(repoRoot);
+
+    var outcomes = new Dictionary<string, BatchCOutcome>(StringComparer.Ordinal);
+    if (items.Count == 0) {
+      return new BatchCRunResult(true, string.Empty, outcomes);
+    }
+
+    string tempDir = Path.Combine(Path.GetTempPath(), "pino-re-batch", Guid.NewGuid().ToString("N"));
+    try {
+      Directory.CreateDirectory(tempDir);
+      string runtimeReDir = Path.Combine(repoRoot, "runtime-re");
+      string guid = Guid.NewGuid().ToString("N");
+
+      var caseFiles = new List<string>(items.Count);
+      var driver = new StringBuilder(items.Count * 220 + 512);
+      driver.Append("#include \"pino_rt.h\"\n");
+      driver.Append("#include <stdio.h>\n");
+      driver.Append("#include <stdlib.h>\n\n");
+
+      for (int i = 0; i < items.Count; i++) {
+        string caseFile = $"case_{i}.c";
+        caseFiles.Add(caseFile);
+        File.WriteAllText(Path.Combine(tempDir, caseFile), items[i].CSource, CEmitter.Utf8NoBom);
+        driver.Append("int ").Append(items[i].EntryPointName).Append("(void);\n");
+      }
+
+      driver.Append("\nint main(void) {\n");
+      driver.Append("  int rc = 0;\n");
+      driver.Append("  int64_t live = 0;\n");
+      driver.Append("  int64_t leaks = 0;\n");
+      driver.Append("  int64_t cycles = 0;\n");
+
+      for (int i = 0; i < items.Count; i++) {
+        driver.Append("  fputs(\"<<<PINO_BATCH_BEGIN_").Append(guid).Append(':').Append(i).Append(">>>\", stdout);\n");
+        driver.Append("  fflush(stdout);\n");
+        driver.Append("  rc = ").Append(items[i].EntryPointName).Append("();\n");
+        driver.Append("  fflush(stdout);\n");
+        driver.Append("#ifdef PINO_DEBUG_RC\n");
+        driver.Append("  live = pino_debug_live_count();\n");
+        driver.Append("  cycles = 0;\n");
+        driver.Append("  leaks = pino_debug_leak_count(&cycles);\n");
+        driver.Append("  pino_debug_reset_leaks();\n");
+        driver.Append("#endif\n");
+        driver.Append("  printf(\"<<<PINO_BATCH_END_").Append(guid).Append(':').Append(i)
+            .Append(":%d:%lld:%lld:%lld>>>\", rc, (long long)live, (long long)leaks, (long long)cycles);\n");
+        driver.Append("  fflush(stdout);\n");
+      }
+
+      driver.Append("  return 0;\n");
+      driver.Append("}\n");
+
+      File.WriteAllText(Path.Combine(tempDir, "driver.c"), driver.ToString(), CEmitter.Utf8NoBom);
+
+      string exePath = Path.Combine(tempDir, OperatingSystem.IsWindows() ? "pino_batch.exe" : "pino_batch");
+      CExecResult build = CompileBatchBinary(repoRoot, runtimeReDir, tempDir, caseFiles, exePath, out string compilerUsed);
+      if (build.TimedOut || build.ExitCode != 0) {
+        return new BatchCRunResult(
+            false,
+            $"Batch C compilation failed ({compilerUsed}, exit {build.ExitCode}):\n{build.Stderr}{build.Stdout}".TrimEnd(),
+            outcomes);
+      }
+
+      CExecResult exec = CCompilerDriver.RunExecutable(
+          exePath,
+          workingDirectory: tempDir,
+          failOnLeak: true,
+          closeStdin: true,
+          timeout: timeout ?? TimeSpan.FromSeconds(60));
+
+      ParseBatchStdout(exec.Stdout, guid, items, outcomes);
+
+      if (exec.TimedOut) {
+        return new BatchCRunResult(false, "Batch C executable timed out.", outcomes);
+      }
+
+      if (exec.ExitCode != 0) {
+        if (outcomes.Count == items.Count) {
+          // Non-zero exit happened after the last case finished (e.g., atexit error); force fallback.
+          outcomes.Clear();
+        }
+
+        return new BatchCRunResult(
+            false,
+            $"Batch C executable exited with code {exec.ExitCode}.\nstderr:\n{exec.Stderr}".TrimEnd(),
+            outcomes);
+      }
+
+      if (outcomes.Count != items.Count) {
+        return new BatchCRunResult(
+            false,
+            $"Batch C executable produced {outcomes.Count}/{items.Count} case outcomes.",
+            outcomes);
+      }
+
+      return new BatchCRunResult(true, string.Empty, outcomes);
+    } finally {
+      try {
+        Directory.Delete(tempDir, recursive: true);
+      } catch (IOException) {
+      } catch (UnauthorizedAccessException) {
+      }
+    }
+  }
+
+  private static CExecResult CompileBatchBinary(
+      string repoRoot,
+      string runtimeReDir,
+      string tempDir,
+      IReadOnlyList<string> caseFiles,
+      string exePath,
+      out string compilerUsed) {
+    string? bundledTcc = CCompilerDriver.FindBundledTcc(repoRoot);
+    if (bundledTcc is not null) {
+      compilerUsed = bundledTcc;
+      IReadOnlyList<string> objs = RuntimeObjectCache.GetOrBuildTccObjects(repoRoot, debugRc: true);
+      List<string> args = ["-DPINO_DEBUG_RC", $"-I{runtimeReDir}", "driver.c"];
+      args.AddRange(caseFiles);
+      args.AddRange(objs);
+      args.Add("-o");
+      args.Add(exePath);
+      return CCompilerDriver.RunProcess(bundledTcc, args, tempDir, closeStdin: true, timeout: TimeSpan.FromMinutes(2));
+    }
+
+    string? systemCc = CCompilerDriver.FindSystemCompiler();
+    if (systemCc is not null) {
+      compilerUsed = systemCc;
+      IReadOnlyList<string> objs = RuntimeObjectCache.GetOrBuildGccObjects(repoRoot, systemCc, optFlag: string.Empty, debugRc: true);
+      List<string> args = ["-std=c99", "-DPINO_DEBUG_RC", $"-I{runtimeReDir}", "driver.c"];
+      args.AddRange(caseFiles);
+      args.AddRange(objs);
+      args.Add("-lm");
+      args.Add("-o");
+      args.Add(exePath);
+      return RuntimeObjectCache.RunWithGccGate(() =>
+          CCompilerDriver.RunProcess(systemCc, args, tempDir, closeStdin: true, timeout: TimeSpan.FromMinutes(2)));
+    }
+
+    string? pathTcc = CCompilerDriver.FindOnPath("tcc");
+    if (pathTcc is not null) {
+      compilerUsed = pathTcc;
+      IReadOnlyList<string> objs = RuntimeObjectCache.GetOrBuildTccObjects(repoRoot, debugRc: true);
+      List<string> args = ["-DPINO_DEBUG_RC", $"-I{runtimeReDir}", "driver.c"];
+      args.AddRange(caseFiles);
+      args.AddRange(objs);
+      if (!OperatingSystem.IsWindows()) {
+        args.Add("-lm");
+      }
+
+      args.Add("-o");
+      args.Add(exePath);
+      return CCompilerDriver.RunProcess(pathTcc, args, tempDir, closeStdin: true, timeout: TimeSpan.FromMinutes(2));
+    }
+
+    compilerUsed = "none";
+    return new CExecResult(-1, string.Empty, CCompilerDriver.FormatMissingCompilerMessage());
+  }
+
+  private static void ParseBatchStdout(
+      string stdout,
+      string guid,
+      IReadOnlyList<BatchCInput> items,
+      Dictionary<string, BatchCOutcome> outcomes) {
+    int pos = 0;
+    for (int i = 0; i < items.Count; i++) {
+      string beginMarker = $"<<<PINO_BATCH_BEGIN_{guid}:{i}>>>";
+      int beginIdx = stdout.IndexOf(beginMarker, pos, StringComparison.Ordinal);
+      if (beginIdx < 0) {
+        break;
+      }
+
+      int contentStart = beginIdx + beginMarker.Length;
+      string endPrefix = $"<<<PINO_BATCH_END_{guid}:{i}:";
+      int endIdx = stdout.IndexOf(endPrefix, contentStart, StringComparison.Ordinal);
+      if (endIdx < 0) {
+        break;
+      }
+
+      int metaStart = endIdx + endPrefix.Length;
+      int endClose = stdout.IndexOf(">>>", metaStart, StringComparison.Ordinal);
+      if (endClose < 0) {
+        break;
+      }
+
+      string meta = stdout[metaStart..endClose];
+      string[] parts = meta.Split(':');
+      if (parts.Length != 4
+          || !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int rc)
+          || !long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out long live)
+          || !long.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out long leaks)
+          || !long.TryParse(parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out long cycles)) {
+        break;
+      }
+
+      string caseStdout = stdout[contentStart..endIdx];
+      outcomes[items[i].Key] = new BatchCOutcome(
+          Completed: true,
+          ExitCode: rc,
+          Stdout: caseStdout,
+          LiveCount: live,
+          LeakCount: leaks,
+          CycleLeakCount: cycles);
+      pos = endClose + 3;
+    }
+  }
+}
 
 public static class ConformanceRunner {
   public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
@@ -680,18 +915,119 @@ public static class ConformanceRunner {
     return new EngineRun(true, 0, host.StdOut, host.StdErr, string.Empty);
   }
 
-  private static EngineRun RunReC(PreparedCase prepared) {
+  public static bool IsBatchableOutCase(string caseRelativePath) {
+    if (!File.Exists(ExpectedPath(caseRelativePath, ".out"))) {
+      return false;
+    }
+
+    if (string.Equals(FeatureOf(caseRelativePath), "testing", StringComparison.Ordinal)) {
+      string content = File.ReadAllText(CaseFullPath(caseRelativePath));
+      if (IsPinoTestCase(caseRelativePath, content)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  /// <summary>
+  /// Distributes conformance cases across <paramref name="shardCount"/> shards by separating
+  /// batchable <c>.out</c> cases, <c>testing/</c> CLI cases, runtime <c>.err</c> cases, and
+  /// compile-time <c>.err</c> cases before round-robin assignment so all shards carry equal
+  /// executable weight.
+  /// </summary>
+  public static IReadOnlyList<string>[] PartitionBalancedShards(int shardCount) {
+    var shards = new List<string>[shardCount];
+    for (int s = 0; s < shardCount; s++) {
+      shards[s] = [];
+    }
+
+    var batchableOut = new List<string>();
+    var pinoTestCases = new List<string>();
+    var runtimeErr = new List<string>();
+    var compileErr = new List<string>();
+
+    foreach (string casePath in DiscoverCases()) {
+      if (string.Equals(FeatureOf(casePath), "testing", StringComparison.Ordinal)
+          && IsPinoTestCase(casePath, File.ReadAllText(CaseFullPath(casePath)))) {
+        pinoTestCases.Add(casePath);
+      } else if (File.Exists(ExpectedPath(casePath, ".out"))) {
+        batchableOut.Add(casePath);
+      } else if (RuntimeErrCases.ContainsKey(casePath)) {
+        runtimeErr.Add(casePath);
+      } else {
+        compileErr.Add(casePath);
+      }
+    }
+
+    int cursor = 0;
+    DistributeRoundRobin(batchableOut, shards, ref cursor);
+    DistributeRoundRobin(pinoTestCases, shards, ref cursor);
+    DistributeRoundRobin(runtimeErr, shards, ref cursor);
+    DistributeRoundRobin(compileErr, shards, ref cursor);
+    return shards;
+  }
+
+  private static void DistributeRoundRobin(List<string> bucket, List<string>[] shards, ref int cursor) {
+    for (int i = 0; i < bucket.Count; i++) {
+      shards[cursor % shards.Length].Add(bucket[i]);
+      cursor++;
+    }
+  }
+
+  public static ConformanceShardBatchState PrepareAndRunShardBatch(
+      IReadOnlyList<string> shardCases) {
+    var preparedCases = new Dictionary<string, PreparedCase>(StringComparer.Ordinal);
+    var batchInputs = new List<BatchCInput>();
+
+    foreach (string casePath in shardCases) {
+      if (!IsBatchableOutCase(casePath)) {
+        continue;
+      }
+
+      KnownFailure? known = FindKnownFailure(ConformanceEngine.ReC, casePath);
+      if (known is { IsCrash: true }) {
+        continue;
+      }
+
+      PreparedCase prepared = PrepareCase(casePath);
+      preparedCases[casePath] = prepared;
+      if (prepared.CompileTimeOutcome is not null || prepared.Ir is null) {
+        continue;
+      }
+
+      string entryName = $"pino_case_{batchInputs.Count}_main";
+      string cSource = CEmitter.Emit(
+          prepared.Ir,
+          prepared.Compilation,
+          new CEmitOptions(EmitLineDirectives: false, EntryPointName: entryName));
+      batchInputs.Add(new BatchCInput(casePath, cSource, entryName));
+    }
+
+    BatchCRunResult batchResult = BatchedCRunner.ExecuteBatch(batchInputs, RepoRoot, timeout: TimeSpan.FromSeconds(60));
+    return new ConformanceShardBatchState(preparedCases, batchResult);
+  }
+
+  public static EngineRun RunReC(PreparedCase prepared) {
     string cSource = CEmitter.Emit(prepared.Ir!, prepared.Compilation);
+    return RunSingleCSource(cSource);
+  }
+
+  public static EngineRun RunSingleCSource(string cSource) {
     string tempDir = Path.Combine(Path.GetTempPath(), "pino-re-conformance", Guid.NewGuid().ToString("N"));
     try {
       Directory.CreateDirectory(tempDir);
       string exePath = Path.Combine(tempDir, OperatingSystem.IsWindows() ? "pino_re_case.exe" : "pino_re_case");
+      IReadOnlyList<string>? precompiled = CCompilerDriver.FindBundledTcc(RepoRoot) is not null
+          ? RuntimeObjectCache.GetOrBuildTccObjects(RepoRoot, debugRc: true)
+          : null;
       CBuildResult build = CCompilerDriver.Build(new CBuildOptions(
           CSource: cSource,
           OutputExecutablePath: exePath,
           Release: false,
           DebugRc: true,
-          RepoRoot: RepoRoot));
+          RepoRoot: RepoRoot,
+          PrecompiledRuntimeObjects: precompiled));
       if (!build.Succeeded) {
         return new EngineRun(
             false,
