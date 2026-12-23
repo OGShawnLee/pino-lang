@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
   [switch]$CRuntime,
+  [switch]$Format,
+  [switch]$ChangedOnly,
   [switch]$Gate,
   [switch]$Quick,
   [switch]$All,
@@ -10,13 +12,15 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-if (-not ($CRuntime -or $Gate -or $Quick -or $All)) {
-  Write-Host 'Usage: .\tools\verify.ps1 [-CRuntime] [-Gate] [-Quick [-Filter <pattern>]] [-All]'
+if (-not ($CRuntime -or $Format -or $Gate -or $Quick -or $All)) {
+  Write-Host 'Usage: .\tools\verify.ps1 [-CRuntime] [-Format [-ChangedOnly]] [-Gate [-ChangedOnly]] [-Quick [-Filter <pattern>]] [-All]'
   Write-Host ''
   Write-Host 'Switches:'
   Write-Host '  -CRuntime            Check runtime-re/ encoding/LF, GCC 3-mode syntax, TCC -c, and 4x test_runtime.c modes.'
-  Write-Host '  -Gate                Run dotnet format --verify-no-changes, dotnet build -warnaserror, and full dotnet test.'
-  Write-Host '  -Quick [-Filter <p>] Run dotnet format --verify-no-changes, dotnet build -warnaserror, and filtered dotnet test.'
+  Write-Host '  -Format              Run dotnet format whitespace --verify-no-changes on pino-csharp-re/Pino.sln.'
+  Write-Host '  -ChangedOnly         Scope -Format (or -Gate format step) to changed/untracked *.cs files under pino-csharp-re/.'
+  Write-Host '  -Gate                Run dotnet format whitespace, dotnet build -warnaserror -m:1 -nr:false, build-server shutdown, and full dotnet vstest.'
+  Write-Host '  -Quick [-Filter <p>] Skip format, build test project with -p:RunAnalyzers=false, and run filtered dotnet vstest (defaults to Category!=Slow).'
   Write-Host '  -All                 Run -CRuntime followed by -Gate.'
   exit 0
 }
@@ -203,29 +207,149 @@ try {
     }
   }
 
-  function Invoke-DotNetGate {
-    param([string]$TestFilter = '')
-    Write-Host '--- .NET Verification ---'
-    Invoke-CmdClosedStdin -CommandLine 'dotnet format pino-csharp-re/Pino.sln --verify-no-changes' -Description 'dotnet format --verify-no-changes'
-    Invoke-CmdClosedStdin -CommandLine 'dotnet build pino-csharp-re/Pino.sln -warnaserror' -Description 'dotnet build -warnaserror'
-    if ($TestFilter -ne '') {
-      Invoke-CmdClosedStdin -CommandLine "dotnet test pino-csharp-re/Pino.sln --no-build --filter `"$TestFilter`"" -Description "dotnet test --no-build --filter $TestFilter"
+  function Invoke-WithDotNetEnv {
+    param(
+      [Parameter(Mandatory = $true)][scriptblock]$ScriptBlock
+    )
+    $prevGcServer = $env:DOTNET_gcServer
+    $prevNoReuse = $env:MSBUILDDISABLENODEREUSE
+    try {
+      $env:DOTNET_gcServer = '0'
+      $env:MSBUILDDISABLENODEREUSE = '1'
+      & $ScriptBlock
+    } finally {
+      if ($null -eq $prevGcServer) {
+        Remove-Item Env:DOTNET_gcServer -ErrorAction SilentlyContinue
+      } else {
+        $env:DOTNET_gcServer = $prevGcServer
+      }
+      if ($null -eq $prevNoReuse) {
+        Remove-Item Env:MSBUILDDISABLENODEREUSE -ErrorAction SilentlyContinue
+      } else {
+        $env:MSBUILDDISABLENODEREUSE = $prevNoReuse
+      }
+    }
+  }
+
+  function Get-NoRestoreArg {
+    $assetsPath = Join-Path $RepoRoot 'pino-csharp-re\Pino.Compiler.Tests\obj\project.assets.json'
+    if (Test-Path $assetsPath) {
+      return ' --no-restore'
+    }
+    return ''
+  }
+
+  function Get-ChangedCSharpFiles {
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $result = New-Object 'System.Collections.Generic.List[string]'
+
+    $statusLines = @(git status --porcelain -- pino-csharp-re)
+    if ($LASTEXITCODE -ne 0) {
+      throw 'git status --porcelain failed.'
+    }
+    foreach ($line in $statusLines) {
+      if ($line.Length -lt 4) {
+        continue
+      }
+      $entry = $line.Substring(3).Trim()
+      if ($entry -match ' -> (.+)$') {
+        $entry = $matches[1].Trim()
+      }
+      $entry = $entry.Trim('"').Replace('\', '/')
+      if ($entry.EndsWith('.cs', [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path $entry)) {
+        if ($seen.Add($entry)) {
+          $result.Add($entry)
+        }
+      }
+    }
+
+    $diffLines = @(git diff --name-only -- pino-csharp-re)
+    if ($LASTEXITCODE -ne 0) {
+      throw 'git diff --name-only failed.'
+    }
+    foreach ($line in $diffLines) {
+      $entry = $line.Trim().Trim('"').Replace('\', '/')
+      if ($entry -eq '') {
+        continue
+      }
+      if ($entry.EndsWith('.cs', [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path $entry)) {
+        if ($seen.Add($entry)) {
+          $result.Add($entry)
+        }
+      }
+    }
+
+    $sorted = @($result | Sort-Object)
+    return ,$sorted
+  }
+
+  function Invoke-DotNetFormat {
+    param([switch]$OnlyChanged)
+    $noRestore = Get-NoRestoreArg
+    if ($OnlyChanged) {
+      $changedFiles = Get-ChangedCSharpFiles
+      if ($changedFiles.Count -eq 0) {
+        Write-Host '==> dotnet format whitespace (skipped: 0 changed .cs files under pino-csharp-re/)'
+        return
+      }
+      $includeArgs = ($changedFiles | ForEach-Object { "`"$_`"" }) -join ' '
+      Invoke-WithDotNetEnv {
+        Invoke-CmdClosedStdin -CommandLine "dotnet format whitespace pino-csharp-re/Pino.sln$noRestore --verify-no-changes --include $includeArgs" -Description "dotnet format whitespace --verify-no-changes (--include $($changedFiles.Count) files)"
+      }
     } else {
-      Invoke-CmdClosedStdin -CommandLine 'dotnet test pino-csharp-re/Pino.sln --no-build' -Description 'dotnet test --no-build (full suite)'
+      Invoke-WithDotNetEnv {
+        Invoke-CmdClosedStdin -CommandLine "dotnet format whitespace pino-csharp-re/Pino.sln$noRestore --verify-no-changes" -Description 'dotnet format whitespace --verify-no-changes'
+      }
+    }
+  }
+
+  function Invoke-DotNetGate {
+    param([switch]$OnlyChanged)
+    Write-Host '--- .NET Verification ---'
+    Invoke-DotNetFormat -OnlyChanged:$OnlyChanged
+    Invoke-WithDotNetEnv {
+      $noRestore = Get-NoRestoreArg
+      Invoke-CmdClosedStdin -CommandLine "dotnet build pino-csharp-re/Pino.sln -warnaserror -m:1 -nr:false$noRestore" -Description 'dotnet build -warnaserror -m:1 -nr:false'
+      Invoke-CmdClosedStdin -CommandLine 'dotnet build-server shutdown' -Description 'dotnet build-server shutdown'
+      $testDll = 'pino-csharp-re\Pino.Compiler.Tests\bin\Debug\net11.0\Pino.Compiler.Tests.dll'
+      Invoke-CmdClosedStdin -CommandLine "dotnet vstest `"$testDll`"" -Description 'dotnet vstest (full suite)'
+    }
+  }
+
+  function Invoke-DotNetQuick {
+    param([string]$TestFilter = '')
+    Write-Host '--- .NET Quick Verification ---'
+    Invoke-WithDotNetEnv {
+      $noRestore = Get-NoRestoreArg
+      Invoke-CmdClosedStdin -CommandLine "dotnet build pino-csharp-re/Pino.Compiler.Tests/Pino.Compiler.Tests.csproj -m:1 -nr:false -p:RunAnalyzers=false$noRestore" -Description 'dotnet build Pino.Compiler.Tests -m:1 -nr:false -p:RunAnalyzers=false'
+      if ($TestFilter -ne '') {
+        if ($TestFilter -match '[=~&|!]') {
+          $effectiveFilter = $TestFilter
+        } else {
+          $effectiveFilter = "FullyQualifiedName~$TestFilter"
+        }
+      } else {
+        $effectiveFilter = 'Category!=Slow'
+      }
+      $testDll = 'pino-csharp-re\Pino.Compiler.Tests\bin\Debug\net11.0\Pino.Compiler.Tests.dll'
+      Invoke-CmdClosedStdin -CommandLine "dotnet vstest `"$testDll`" --TestCaseFilter:`"$effectiveFilter`"" -Description "dotnet vstest --TestCaseFilter:`"$effectiveFilter`""
     }
   }
 
   if ($All) {
     Invoke-CRuntimeVerify
-    Invoke-DotNetGate
+    Invoke-DotNetGate -OnlyChanged:$ChangedOnly
   } else {
     if ($CRuntime) {
       Invoke-CRuntimeVerify
     }
+    if ($Format -and -not $Gate) {
+      Invoke-DotNetFormat -OnlyChanged:$ChangedOnly
+    }
     if ($Gate) {
-      Invoke-DotNetGate
+      Invoke-DotNetGate -OnlyChanged:$ChangedOnly
     } elseif ($Quick) {
-      Invoke-DotNetGate -TestFilter $Filter
+      Invoke-DotNetQuick -TestFilter $Filter
     }
   }
 

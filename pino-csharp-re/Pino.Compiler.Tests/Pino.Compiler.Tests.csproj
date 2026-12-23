@@ -17,6 +17,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Pino.Compiler\Pino.Compiler.csproj" />
     <ProjectReference Include="..\Pino.Cli\Pino.Cli.csproj" />
     <ProjectReference Include="..\Pino.Vm\Pino.Vm.csproj" />
