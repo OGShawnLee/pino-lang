@@ -11,6 +11,7 @@ using Pino.Vm;
 
 namespace Pino.Compiler.Tests.CodeGen;
 
+[Trait("Category", "Slow")]
 public sealed class StringAppendInPlaceTests : IClassFixture<StringAppendInPlaceTests.GccAppend200kFixture>, IDisposable {
   private const string CombinedGccAppend200kSource = """
     fn local_build_assign(n int) int {

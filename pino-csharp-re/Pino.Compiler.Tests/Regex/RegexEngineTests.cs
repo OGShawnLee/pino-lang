@@ -12,6 +12,7 @@ namespace Pino.Compiler.Tests.RegexEngine;
 /// Unit tests, differential fuzzer (C# vs C vs .NET ECMAScript oracle), and linear-time guarantees
 /// for Pino's regex engine (ticket 086, D-190).
 /// </summary>
+[Trait("Category", "Slow")]
 public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFixture> {
   private readonly HarnessFixture _fixture;
   private readonly string _work;

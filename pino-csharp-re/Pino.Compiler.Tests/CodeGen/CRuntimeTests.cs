@@ -11,6 +11,7 @@ namespace Pino.Compiler.Tests.CodeGen;
 /// modes) and, when a system C compiler (<c>gcc</c>/<c>clang</c>/<c>cc</c>) is on PATH, with
 /// <c>-O2 -Wall -Wextra -Werror</c>.
 /// </summary>
+[Trait("Category", "Slow")]
 public sealed class CRuntimeTests : IDisposable {
   private static readonly string[] s_runtimeSources = [
     "runtime-re/pino_alloc.c",

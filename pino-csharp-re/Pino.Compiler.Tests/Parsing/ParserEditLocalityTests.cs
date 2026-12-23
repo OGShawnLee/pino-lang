@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 
 using Pino.Compiler.Lexing;
@@ -10,6 +11,7 @@ using Xunit.Abstractions;
 namespace Pino.Compiler.Tests.Parsing;
 
 /// <summary>Verifies design A3 edit locality across zero-diagnostic corpus files and Parser.pino.</summary>
+[Trait("Category", "Slow")]
 public sealed class ParserEditLocalityTests(ITestOutputHelper output) {
   private const int EditSeed = 20261120;
   private const int EditsPerKindDefault = 2;
@@ -26,15 +28,17 @@ public sealed class ParserEditLocalityTests(ITestOutputHelper output) {
 
   [Fact]
   public void SingleEdit_PreservesAllColumn1DeclarationsFromKOnward() {
-    var random = new Random(EditSeed);
+    string[] corpusFiles = [.. ParserTestHelpers.GetCorpusFiles()];
 
     int filesTested = 0;
     int editsApplied = 0;
     int editsSkippedNoK = 0;
     int editsVerified = 0;
     int parserPinoEdits = 0;
+    var failures = new ConcurrentQueue<(int FileIndex, int EditOrder, string Message)>();
 
-    foreach (string relativePath in ParserTestHelpers.GetCorpusFiles()) {
+    Parallel.For(0, corpusFiles.Length, fileIndex => {
+      string relativePath = corpusFiles[fileIndex];
       string fullPath = Path.Combine(s_repositoryRoot, relativePath);
       string originalText = File.ReadAllText(fullPath);
       ParseResult original = Parser.Parse(new SourceText(originalText, relativePath));
@@ -45,17 +49,22 @@ public sealed class ParserEditLocalityTests(ITestOutputHelper output) {
           StringComparison.OrdinalIgnoreCase);
 
       if (!isSelfHostParser && !original.Diagnostics.IsEmpty) {
-        continue;
+        return;
       }
 
-      filesTested++;
-      int perKind = isSelfHostParser ? EditsPerKindParserPino : EditsPerKindDefault;
+      var random = new Random(unchecked(EditSeed * 31 + fileIndex));
+      int localEditsApplied = 0;
+      int localEditsSkippedNoK = 0;
+      int localEditsVerified = 0;
+      int localParserPinoEdits = 0;
+      int editOrder = 0;
 
       List<Token> deletableTokens = CollectDeletableTokens(original.Lex.Tokens);
       List<int> lineInsertOffsets = CollectLineStartInsertOffsets(original.Lex);
 
       foreach (EditKind kind in Enum.GetValues<EditKind>()) {
-        for (int n = 0; n < perKind; n++) {
+        for (int n = 0; n < (isSelfHostParser ? EditsPerKindParserPino : EditsPerKindDefault); n++) {
+          int currentOrder = editOrder++;
           if (!TryCreateEdit(
                   kind,
                   originalText,
@@ -69,30 +78,39 @@ public sealed class ParserEditLocalityTests(ITestOutputHelper output) {
             continue;
           }
 
-          editsApplied++;
+          localEditsApplied++;
           if (isSelfHostParser) {
-            parserPinoEdits++;
+            localParserPinoEdits++;
           }
 
           int kIndex = FindKIndex(original, editStart, editEnd);
           if (kIndex < 0) {
-            editsSkippedNoK++;
+            localEditsSkippedNoK++;
             continue;
           }
 
           ParseResult edited = Parser.Parse(new SourceText(editedText, relativePath));
-          ParserTestHelpers.AssertFileInvariants(edited, expectNoDiagnostics: false);
+          try {
+            ParserTestHelpers.AssertFileInvariants(edited, expectNoDiagnostics: false);
+          } catch (Exception ex) {
+            failures.Enqueue((fileIndex, currentOrder, $"Edit locality invariant failed in '{relativePath}' ({editDescription}): {ex.Message}"));
+            continue;
+          }
 
           ImmutableArray<SyntaxNode> origItems = original.Root.Items;
           ImmutableArray<SyntaxNode> editItems = edited.Root.Items;
           int tailCount = origItems.Length - kIndex;
 
           if (editItems.Length < tailCount) {
-            Assert.Fail(
+            failures.Enqueue((
+                fileIndex,
+                currentOrder,
                 $"Edit locality failed in '{relativePath}' ({editDescription}, K={origItems[kIndex].GetType().Name}@offset {origItems[kIndex].Span.Start}): "
-                + $"edited parse has {editItems.Length} items, fewer than required tail count {tailCount}.");
+                + $"edited parse has {editItems.Length} items, fewer than required tail count {tailCount}."));
+            continue;
           }
 
+          bool tailOk = true;
           for (int offsetFromEnd = 1; offsetFromEnd <= tailCount; offsetFromEnd++) {
             SyntaxNode origItem = origItems[^offsetFromEnd];
             SyntaxNode editItem = editItems[^offsetFromEnd];
@@ -104,15 +122,32 @@ public sealed class ParserEditLocalityTests(ITestOutputHelper output) {
                     out string? diff)) {
               (int origLine, int origCol) = original.Lex.Source.GetLineColumn(origItem.Span.Start);
               (int editLine, int editCol) = original.Lex.Source.GetLineColumn(editStart);
-              Assert.Fail(
+              failures.Enqueue((
+                  fileIndex,
+                  currentOrder,
                   $"Edit locality failed in '{relativePath}' at {editLine}:{editCol} ({editDescription}), "
-                  + $"K item #{origItems.Length - offsetFromEnd} ({origItem.GetType().Name} at {origLine}:{origCol}): {diff}");
+                  + $"K item #{origItems.Length - offsetFromEnd} ({origItem.GetType().Name} at {origLine}:{origCol}): {diff}"));
+              tailOk = false;
+              break;
             }
           }
 
-          editsVerified++;
+          if (tailOk) {
+            localEditsVerified++;
+          }
         }
       }
+
+      Interlocked.Increment(ref filesTested);
+      Interlocked.Add(ref editsApplied, localEditsApplied);
+      Interlocked.Add(ref editsSkippedNoK, localEditsSkippedNoK);
+      Interlocked.Add(ref editsVerified, localEditsVerified);
+      Interlocked.Add(ref parserPinoEdits, localParserPinoEdits);
+    });
+
+    if (!failures.IsEmpty) {
+      var ordered = failures.OrderBy(static f => f.FileIndex).ThenBy(static f => f.EditOrder).ToArray();
+      Assert.Fail(ordered[0].Message);
     }
 
     Assert.True(filesTested > 400, $"Expected >400 eligible files, tested {filesTested}.");

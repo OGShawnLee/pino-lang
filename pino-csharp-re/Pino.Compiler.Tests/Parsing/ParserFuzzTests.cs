@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 
@@ -12,6 +13,7 @@ using Xunit.Abstractions;
 namespace Pino.Compiler.Tests.Parsing;
 
 /// <summary>Exhaustive, seeded-random, and deep-nesting fuzz tests for <see cref="Parser.Parse(SourceText)"/>.</summary>
+[Trait("Category", "Slow")]
 public sealed class ParserFuzzTests(ITestOutputHelper output) {
   private const int FuzzSeed = 20261120;
   private const int RandomInputCount = 25_000;
@@ -46,26 +48,25 @@ public sealed class ParserFuzzTests(ITestOutputHelper output) {
     EnsureWarmedUp();
     TimeSpan timeout = TestTimeScale.Apply(s_normalTimeout);
 
+    int len = s_exhaustiveAlphabet.Length;
+    int total = 1 + len + (len * len) + (len * len * len);
+    var inputs = new (string Text, string Label)[total];
     int count = 0;
-    TimeSpan maxElapsed = TimeSpan.Zero;
 
     // Length 0
-    CheckFuzzInput(string.Empty, "exhaustive[len=0, index=0]", timeout, ref maxElapsed);
+    inputs[count] = (string.Empty, "exhaustive[len=0, index=0]");
     count++;
-
-    int len = s_exhaustiveAlphabet.Length;
 
     // Length 1
     for (int i = 0; i < len; i++) {
-      CheckFuzzInput(s_exhaustiveAlphabet[i], $"exhaustive[len=1, index={count}]", timeout, ref maxElapsed);
+      inputs[count] = (s_exhaustiveAlphabet[i], $"exhaustive[len=1, index={count}]");
       count++;
     }
 
     // Length 2
     for (int i = 0; i < len; i++) {
       for (int j = 0; j < len; j++) {
-        string text = $"{s_exhaustiveAlphabet[i]} {s_exhaustiveAlphabet[j]}";
-        CheckFuzzInput(text, $"exhaustive[len=2, index={count}]", timeout, ref maxElapsed);
+        inputs[count] = ($"{s_exhaustiveAlphabet[i]} {s_exhaustiveAlphabet[j]}", $"exhaustive[len=2, index={count}]");
         count++;
       }
     }
@@ -74,14 +75,33 @@ public sealed class ParserFuzzTests(ITestOutputHelper output) {
     for (int i = 0; i < len; i++) {
       for (int j = 0; j < len; j++) {
         for (int k = 0; k < len; k++) {
-          string text = $"{s_exhaustiveAlphabet[i]} {s_exhaustiveAlphabet[j]} {s_exhaustiveAlphabet[k]}";
-          CheckFuzzInput(text, $"exhaustive[len=3, index={count}]", timeout, ref maxElapsed);
+          inputs[count] = ($"{s_exhaustiveAlphabet[i]} {s_exhaustiveAlphabet[j]} {s_exhaustiveAlphabet[k]}", $"exhaustive[len=3, index={count}]");
           count++;
         }
       }
     }
 
     Assert.Equal(16_276, count);
+
+    long maxElapsedTicks = 0;
+    var failures = new ConcurrentQueue<(int Index, string Message)>();
+    Parallel.For(0, inputs.Length, index => {
+      TimeSpan elapsed = TimeSpan.Zero;
+      try {
+        CheckFuzzInput(inputs[index].Text, inputs[index].Label, timeout, ref elapsed);
+      } catch (Exception ex) {
+        failures.Enqueue((index, ex.Message));
+      }
+
+      UpdateMaxTicks(ref maxElapsedTicks, elapsed.Ticks);
+    });
+
+    if (!failures.IsEmpty) {
+      var ordered = failures.OrderBy(static f => f.Index).ToArray();
+      Assert.Fail(ordered[0].Message);
+    }
+
+    var maxElapsed = TimeSpan.FromTicks(Interlocked.Read(ref maxElapsedTicks));
     output.WriteLine($"Exhaustive 0-3 tokens: {count} inputs passed, max={maxElapsed.TotalMilliseconds:F2} ms (limit={timeout.TotalMilliseconds:F0} ms).");
   }
 
@@ -92,7 +112,7 @@ public sealed class ParserFuzzTests(ITestOutputHelper output) {
 
     var random = new Random(FuzzSeed);
     var sb = new StringBuilder(512);
-    TimeSpan maxElapsed = TimeSpan.Zero;
+    string[] inputs = new string[RandomInputCount];
 
     for (int i = 0; i < RandomInputCount; i++) {
       sb.Clear();
@@ -105,11 +125,41 @@ public sealed class ParserFuzzTests(ITestOutputHelper output) {
         sb.Append(s_randomFragments[random.Next(s_randomFragments.Length)]);
       }
 
-      string text = sb.ToString();
-      CheckFuzzInput(text, $"random[seed={FuzzSeed}, i={i}]", timeout, ref maxElapsed);
+      inputs[i] = sb.ToString();
     }
 
+    long maxElapsedTicks = 0;
+    var failures = new ConcurrentQueue<(int Index, string Message)>();
+    Parallel.For(0, inputs.Length, i => {
+      TimeSpan elapsed = TimeSpan.Zero;
+      try {
+        CheckFuzzInput(inputs[i], $"random[seed={FuzzSeed}, i={i}]", timeout, ref elapsed);
+      } catch (Exception ex) {
+        failures.Enqueue((i, ex.Message));
+      }
+
+      UpdateMaxTicks(ref maxElapsedTicks, elapsed.Ticks);
+    });
+
+    if (!failures.IsEmpty) {
+      var ordered = failures.OrderBy(static f => f.Index).ToArray();
+      Assert.Fail(ordered[0].Message);
+    }
+
+    var maxElapsed = TimeSpan.FromTicks(Interlocked.Read(ref maxElapsedTicks));
     output.WriteLine($"Seeded random ({FuzzSeed}): {RandomInputCount} inputs passed, max={maxElapsed.TotalMilliseconds:F2} ms (limit={timeout.TotalMilliseconds:F0} ms).");
+  }
+
+  private static void UpdateMaxTicks(ref long target, long candidate) {
+    long current = Volatile.Read(ref target);
+    while (candidate > current) {
+      long prev = Interlocked.CompareExchange(ref target, candidate, current);
+      if (prev == current) {
+        break;
+      }
+
+      current = prev;
+    }
   }
 
   [Theory]

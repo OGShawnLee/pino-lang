@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 
@@ -17,6 +18,7 @@ namespace Pino.Compiler.Tests.Checking;
 /// Full-corpus and seeded fuzz testing for the checker: verifies every corpus file and 5,500+
 /// generated/mutated inputs respect AD-002, A4/type-safety, span-bounds, sorting, and 5s hang guards.
 /// </summary>
+[Trait("Category", "Slow")]
 public sealed class CheckerFuzzTests(ITestOutputHelper output) {
   private static readonly string s_repositoryRoot = ParserTestHelpers.FindRepositoryRoot();
   private static readonly TimeSpan s_perInputTimeout = TimeSpan.FromSeconds(5);
@@ -207,32 +209,49 @@ public sealed class CheckerFuzzTests(ITestOutputHelper output) {
   public void SeededFuzzer_FiveThousandFiveHundredInputs_HoldAllInvariants() {
     const int Count = 5500;
     var rng = new Random(0x50494E4F); // "PINO"
-    var totalSw = Stopwatch.StartNew();
-    TimeSpan worstTime = TimeSpan.Zero;
-    int worstIndex = -1;
-
+    string[] inputs = new string[Count];
     for (int i = 0; i < Count; i++) {
-      string code = i switch {
+      inputs[i] = i switch {
         < 100 => GenerateDeepProgram(i),
         _ => MutateSeed(rng, i),
       };
-
-      var source = new SourceText(code, $"fuzz_{i}.pino");
-      var sw = Stopwatch.StartNew();
-      ParseResult parsed = Parser.Parse(source);
-      Compilation compilation = Compilation.Create(parsed);
-      sw.Stop();
-
-      if (sw.Elapsed > worstTime) {
-        worstTime = sw.Elapsed;
-        worstIndex = i;
-      }
-
-      Assert.True(sw.Elapsed < s_perInputTimeout, $"fuzz_{i}.pino took {sw.Elapsed.TotalSeconds:F2}s.");
-      AssertSemanticInvariants($"fuzz_{i}.pino", compilation);
     }
 
+    var totalSw = Stopwatch.StartNew();
+    object worstLock = new();
+    TimeSpan worstTime = TimeSpan.Zero;
+    int worstIndex = -1;
+    var failures = new ConcurrentQueue<(int Index, string Message)>();
+
+    Parallel.For(0, Count, i => {
+      try {
+        var source = new SourceText(inputs[i], $"fuzz_{i}.pino");
+        var sw = Stopwatch.StartNew();
+        ParseResult parsed = Parser.Parse(source);
+        Compilation compilation = Compilation.Create(parsed);
+        sw.Stop();
+
+        lock (worstLock) {
+          if (sw.Elapsed > worstTime) {
+            worstTime = sw.Elapsed;
+            worstIndex = i;
+          }
+        }
+
+        Assert.True(sw.Elapsed < s_perInputTimeout, $"fuzz_{i}.pino took {sw.Elapsed.TotalSeconds:F2}s.");
+        AssertSemanticInvariants($"fuzz_{i}.pino", compilation);
+      } catch (Exception ex) {
+        failures.Enqueue((i, $"fuzz_{i}.pino: {ex.Message}"));
+      }
+    });
+
     totalSw.Stop();
+
+    if (!failures.IsEmpty) {
+      var ordered = failures.OrderBy(static f => f.Index).ToArray();
+      Assert.Fail(ordered[0].Message);
+    }
+
     output.WriteLine($"Fuzzed {Count} checker inputs in {totalSw.Elapsed.TotalSeconds:F2}s (worst: fuzz_{worstIndex}.pino in {worstTime.TotalMilliseconds:F1}ms).");
   }
 
