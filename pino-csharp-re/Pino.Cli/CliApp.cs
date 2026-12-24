@@ -113,6 +113,7 @@ public static partial class CliApp {
     ]),
     new CliCommandSpec("pino tree <file>", "Print the syntax tree of one file, then its errors.", []),
     new CliCommandSpec("pino explain <code>", "Explain an error or hint code, for example 'pino explain PN1018'.", []),
+    new CliCommandSpec("pino mcp", "Start a Model Context Protocol (MCP) server over stdio for AI agents.", []),
     new CliCommandSpec("pino version", "Print the Pino version (aliases: v, --version).", []),
     new CliCommandSpec("pino update", "Check for and install the latest Pino release.", []),
     new CliCommandSpec("pino help", "Show this help (aliases: h, --help, -h).", []),
@@ -229,7 +230,7 @@ public static partial class CliApp {
 
     if (command is null) {
       throw new CliUsageException(
-          "missing command (expected 'init', 'run', 'build', 'compile', 'ir', 'watch', 'check', 'repl', 'play', 'test', 'tree', 'explain', 'version', 'update', or 'help')");
+          "missing command (expected 'init', 'run', 'build', 'compile', 'ir', 'watch', 'check', 'repl', 'play', 'test', 'tree', 'explain', 'mcp', 'version', 'update', or 'help')");
     }
 
     var options = new DiagnosticRenderOptions {
@@ -238,7 +239,7 @@ public static partial class CliApp {
       Notes = environment.Notes,
     };
 
-    if (command is "tree" or "explain") {
+    if (command is "tree" or "explain" or "mcp") {
       foreach (string arg in commandArgs) {
         if (arg.StartsWith('-')) {
           throw new CliUsageException($"unknown option '{arg}'");
@@ -257,6 +258,8 @@ public static partial class CliApp {
         "check" => RunCheck(commandArgs, options, stdin, stdout, environment),
         "tree" => RunTree(commandArgs, options, stdout, environment),
         "explain" => RunExplain(commandArgs, stdout, stderr),
+        "mcp" when commandArgs.Count > 0 => throw new CliUsageException($"unexpected argument '{commandArgs[0]}' for 'mcp'"),
+        "mcp" => RunMcp(stdin, stdout, stderr, environment),
         "run" => RunProgram(commandArgs, options, stdin, stdout, stderr, environment),
         "build" => RunBuild(commandArgs, options, stdout, stderr, environment),
         "compile" or "c" => RunCompile(commandArgs, options, stdout, stderr, environment),
@@ -502,7 +505,9 @@ public static partial class CliApp {
       CliEnvironment environment,
       CancellationToken cancellationToken,
       Compilation? inline = null,
-      bool stats = false) {
+      bool stats = false,
+      bool closeStdin = false,
+      TimeSpan? timeout = null) {
     if (!TryCompilePinoFileToC(filePath, requestedDisplayPath, diagOptions, stderr, out string? cSource, inline)) {
       return 1;
     }
@@ -550,8 +555,8 @@ public static partial class CliApp {
           exePath,
           workingDirectory: environment.EffectiveWorkingDirectory,
           failOnLeak: failOnLeak,
-          closeStdin: false,
-          timeout: TimeSpan.FromMinutes(5));
+          closeStdin: closeStdin,
+          timeout: timeout ?? TimeSpan.FromMinutes(5));
 
       if (!string.IsNullOrEmpty(exec.Stdout)) {
         stdout.Write(exec.Stdout);
@@ -741,6 +746,11 @@ public static partial class CliApp {
   }
 
   private static void WriteJson(TextWriter stdout, Action<Utf8JsonWriter> write) {
+    stdout.Write(JsonObject(write));
+    stdout.Write('\n');
+  }
+
+  private static string JsonObject(Action<Utf8JsonWriter> write) {
     var buffer = new System.Buffers.ArrayBufferWriter<byte>();
     using (var writer = new Utf8JsonWriter(buffer)) {
       writer.WriteStartObject();
@@ -748,8 +758,7 @@ public static partial class CliApp {
       writer.WriteEndObject();
     }
 
-    stdout.Write(Encoding.UTF8.GetString(buffer.WrittenSpan));
-    stdout.Write('\n');
+    return Encoding.UTF8.GetString(buffer.WrittenSpan);
   }
 
   private static int RunCheck(List<string> paths, DiagnosticRenderOptions options, TextReader stdin,
@@ -841,29 +850,7 @@ public static partial class CliApp {
         writer.WriteBoolean("ok", errors == 0);
         writer.WriteNumber("errorCount", errors);
         writer.WriteNumber("warningCount", warnings);
-        writer.WriteStartArray("diagnostics");
-        foreach (var (source, diagnostic) in diagnostics) {
-          int offset = Math.Clamp(diagnostic.Span.Start, 0, source.Length);
-          var start = source.GetLineColumn(offset);
-          var end = source.GetLineColumn(Math.Clamp(diagnostic.Span.End, offset, source.Length));
-          writer.WriteStartObject();
-          writer.WriteString("code", diagnostic.Code);
-          writer.WriteString("severity", diagnostic.Severity switch {
-            DiagnosticSeverity.Error => "error",
-            DiagnosticSeverity.Warning => "warning",
-            _ => "hint",
-          });
-          writer.WriteString("file", source.FilePath);
-          writer.WriteNumber("line", start.Line);
-          writer.WriteNumber("col", start.Column);
-          writer.WriteNumber("endLine", end.Line);
-          writer.WriteNumber("endCol", end.Column);
-          writer.WriteString("message", diagnostic.Message);
-          writer.WriteString("hint", diagnostic.Help);
-          writer.WriteEndObject();
-        }
-
-        writer.WriteEndArray();
+        WriteDiagnostics(writer, diagnostics);
       });
     } else {
       stdout.Write(string.Create(CultureInfo.InvariantCulture,
@@ -871,6 +858,32 @@ public static partial class CliApp {
     }
 
     return errors > 0 ? 1 : 0;
+  }
+
+  private static void WriteDiagnostics(Utf8JsonWriter writer, IEnumerable<(SourceText Source, Diagnostic Diagnostic)> diagnostics) {
+    writer.WriteStartArray("diagnostics");
+    foreach (var (source, diagnostic) in diagnostics) {
+      int offset = Math.Clamp(diagnostic.Span.Start, 0, source.Length);
+      var start = source.GetLineColumn(offset);
+      var end = source.GetLineColumn(Math.Clamp(diagnostic.Span.End, offset, source.Length));
+      writer.WriteStartObject();
+      writer.WriteString("code", diagnostic.Code);
+      writer.WriteString("severity", diagnostic.Severity switch {
+        DiagnosticSeverity.Error => "error",
+        DiagnosticSeverity.Warning => "warning",
+        _ => "hint",
+      });
+      writer.WriteString("file", source.FilePath);
+      writer.WriteNumber("line", start.Line);
+      writer.WriteNumber("col", start.Column);
+      writer.WriteNumber("endLine", end.Line);
+      writer.WriteNumber("endCol", end.Column);
+      writer.WriteString("message", diagnostic.Message);
+      writer.WriteString("hint", diagnostic.Help);
+      writer.WriteEndObject();
+    }
+
+    writer.WriteEndArray();
   }
 
   private static int RunTree(List<string> paths, DiagnosticRenderOptions options, TextWriter stdout, CliEnvironment environment) {
@@ -914,7 +927,8 @@ public static partial class CliApp {
       TextWriter stdout,
       TextWriter stderr,
       CancellationToken cancellationToken,
-      Compilation? inline = null) {
+      Compilation? inline = null,
+      int maxSteps = 0) {
     Compilation compilation = inline ?? CompileFile(path, requestedDisplayPath);
     SourceText source = compilation.RootModel.Tree.Source;
 
@@ -954,6 +968,7 @@ public static partial class CliApp {
         host,
         new PinoVmOptions {
           VerifyRc = verifyRc,
+          MaxSteps = maxSteps,
           RootSource = source,
           CancellationToken = cancellationToken,
         });

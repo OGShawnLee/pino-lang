@@ -297,6 +297,17 @@ public sealed class CliAppTests : IDisposable {
   [Fact]
   public void MissingCommandIsAUsageError() {
     AssertUsageError(["--color", "never"]);
+    Assert.Contains("'mcp'", Run(["--color", "never"]).Stderr, StringComparison.Ordinal);
+  }
+
+  [Fact]
+  public void McpTakesNoArgumentsAndStopsAtEndOfInput() {
+    AssertUsageError(["mcp", "--bogus"]);
+    AssertUsageError(["mcp", "file.pino"]);
+    var result = Run(["mcp"]);
+    Assert.Equal(0, result.ExitCode);
+    Assert.Empty(result.Stdout);
+    Assert.Empty(result.Stderr);
   }
 
   [Fact]
@@ -501,6 +512,8 @@ public sealed class CliAppTests : IDisposable {
 
     Assert.Contains("check", result.Stdout, StringComparison.Ordinal);
     Assert.Contains("tree", result.Stdout, StringComparison.Ordinal);
+    Assert.Contains("pino mcp", result.Stdout, StringComparison.Ordinal);
+    Assert.Contains("Start a Model Context Protocol (MCP) server over stdio for AI agents.", result.Stdout, StringComparison.Ordinal);
     Assert.Contains("--color", result.Stdout, StringComparison.Ordinal);
     Assert.Contains("--voice", result.Stdout, StringComparison.Ordinal);
   }
