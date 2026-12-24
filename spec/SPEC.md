@@ -1,6 +1,6 @@
 # Pino Language Specification
 
-`spec/` is the **normative** definition of the Pino language. [`LANGUAGE_REFERENCE.md`](../LANGUAGE_REFERENCE.md) is the human-readable guide, and [`conformance/`](../conformance/) is the executable proof: every rule below is exercised by `.pino` cases that run against the tree-walk evaluator, the bytecode VM and the C backend. Read this index first, then the feature file you need.
+`spec/` is the **normative** definition of the Pino language. [`LANGUAGE_REFERENCE.md`](../docs/archive/LANGUAGE_REFERENCE.md) is the human-readable guide, and [`conformance/`](../conformance/) is the executable proof: every rule below is exercised by `.pino` cases that run against the tree-walk evaluator, the bytecode VM and the C backend. Read this index first, then the feature file you need.
 
 ## Source-of-truth rule
 
