@@ -527,7 +527,8 @@ public sealed record VecElemAddr(
     IrTempId Dest,
     IrOperand VecPtr,
     IrOperand Index,
-    SourceSpan Span = default) : IrInstruction(Span) {
+    SourceSpan Span = default,
+    bool Unchecked = false) : IrInstruction(Span) {
   public override IrTempId? DefinedTemp => Dest;
   public override void CollectReadOperands(List<IrOperand> operands) {
     operands.Add(VecPtr);
@@ -551,7 +552,8 @@ public sealed record VecSwap(
     IrOperand VecPtr,
     IrOperand IndexA,
     IrOperand IndexB,
-    SourceSpan Span = default) : IrInstruction(Span) {
+    SourceSpan Span = default,
+    bool Unchecked = false) : IrInstruction(Span) {
   public override void CollectReadOperands(List<IrOperand> operands) {
     operands.Add(VecPtr);
     operands.Add(IndexA);

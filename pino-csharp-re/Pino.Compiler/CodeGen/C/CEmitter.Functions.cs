@@ -202,6 +202,15 @@ public sealed partial class CEmitter {
   }
 
   private void EmitFunctionPrototypes() {
+    _sb.Append("/* C99 restrict qualifier for exclusive @mut and read-only @borrowed const T* params (D-184) */\n");
+    _sb.Append("#ifndef PINO_RESTRICT\n");
+    _sb.Append("#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)\n");
+    _sb.Append("#define PINO_RESTRICT __restrict__\n");
+    _sb.Append("#else\n");
+    _sb.Append("#define PINO_RESTRICT\n");
+    _sb.Append("#endif\n");
+    _sb.Append("#endif\n\n");
+
     _sb.Append("/* Function prototypes */\n");
     foreach (IrFunction fn in _module.Functions) {
       EmitFunctionSignature(fn);
@@ -209,6 +218,19 @@ public sealed partial class CEmitter {
     }
 
     _sb.Append('\n');
+  }
+
+  private string CFunctionParamType(IrParam param) {
+    IrType t = _types.GetType(param.Type);
+    if (param.Ownership == IrParamOwnership.Mut && t.Kind == IrTypeKind.Ptr) {
+      return $"{CType(param.Type)} PINO_RESTRICT";
+    }
+
+    if (param.Ownership == IrParamOwnership.Borrowed && t.PassByConstPtr) {
+      return $"const {CType(param.Type)}* PINO_RESTRICT";
+    }
+
+    return CParamType(param.Type, param.Ownership);
   }
 
   private void EmitFunctionSignature(IrFunction fn) {
@@ -223,7 +245,7 @@ public sealed partial class CEmitter {
         }
 
         IrParam param = fn.Parameters[p];
-        _sb.Append(CParamType(param.Type, param.Ownership)).Append(' ').Append(ParamCName(fn, p));
+        _sb.Append(CFunctionParamType(param)).Append(' ').Append(ParamCName(fn, p));
       }
     }
 
@@ -876,9 +898,15 @@ public sealed partial class CEmitter {
 
       case VecElemAddr vea: {
           var ptrT = (IrPtrType) _types.GetType(GetOperandType(fn, vea.VecPtr));
-          _sb.Append("  ").Append(TempCName(vea.Dest)).Append(" = ").Append(VecElemAddrFnName(ptrT.TargetType)).Append('(')
-              .Append(OperandExpr(fn, vea.VecPtr)).Append(", ").Append(OperandExpr(fn, vea.Index))
-              .Append(", ").Append(FormatPinoLoc(source, vea.Span)).Append(");\n");
+          if (vea.Unchecked) {
+            _sb.Append("  ").Append(TempCName(vea.Dest)).Append(" = &((*(")
+                .Append(OperandExpr(fn, vea.VecPtr)).Append("))->data[")
+                .Append(OperandExpr(fn, vea.Index)).Append("]);\n");
+          } else {
+            _sb.Append("  ").Append(TempCName(vea.Dest)).Append(" = ").Append(VecElemAddrFnName(ptrT.TargetType)).Append('(')
+                .Append(OperandExpr(fn, vea.VecPtr)).Append(", ").Append(OperandExpr(fn, vea.Index))
+                .Append(", ").Append(FormatPinoLoc(source, vea.Span)).Append(");\n");
+          }
           break;
         }
 
@@ -902,11 +930,18 @@ public sealed partial class CEmitter {
 
       case VecSwap vswap: {
           var ptrT = (IrPtrType) _types.GetType(GetOperandType(fn, vswap.VecPtr));
-          _sb.Append("  ").Append(VecSwapFnName(ptrT.TargetType)).Append('(')
-              .Append(OperandExpr(fn, vswap.VecPtr)).Append(", ")
-              .Append(OperandExpr(fn, vswap.IndexA)).Append(", ")
-              .Append(OperandExpr(fn, vswap.IndexB)).Append(", ")
-              .Append(FormatPinoLoc(source, vswap.Span)).Append(");\n");
+          if (vswap.Unchecked) {
+            _sb.Append("  ").Append(VecSwapUncheckedFnName(ptrT.TargetType)).Append('(')
+                .Append(OperandExpr(fn, vswap.VecPtr)).Append(", ")
+                .Append(OperandExpr(fn, vswap.IndexA)).Append(", ")
+                .Append(OperandExpr(fn, vswap.IndexB)).Append(");\n");
+          } else {
+            _sb.Append("  ").Append(VecSwapFnName(ptrT.TargetType)).Append('(')
+                .Append(OperandExpr(fn, vswap.VecPtr)).Append(", ")
+                .Append(OperandExpr(fn, vswap.IndexA)).Append(", ")
+                .Append(OperandExpr(fn, vswap.IndexB)).Append(", ")
+                .Append(FormatPinoLoc(source, vswap.Span)).Append(");\n");
+          }
           break;
         }
 

@@ -14,6 +14,7 @@ public sealed partial class CEmitter {
   private static string VecGetFnName(IrTypeId id) => $"pino_vec_t{id.Index}_get";
   private static string VecElemAddrFnName(IrTypeId id) => $"pino_vec_t{id.Index}_elem_addr";
   private static string VecSwapFnName(IrTypeId id) => $"pino_vec_t{id.Index}_swap";
+  private static string VecSwapUncheckedFnName(IrTypeId id) => $"pino_vec_t{id.Index}_swap_unchecked";
   private static string VecContainsFnName(IrTypeId id) => $"pino_vec_t{id.Index}_contains";
 
   private static string MapEnsureUniqueFnName(IrTypeId id) => $"pino_map_t{id.Index}_ensure_unique";
@@ -61,6 +62,7 @@ public sealed partial class CEmitter {
             _sb.Append("static ").Append(elemT).Append(' ').Append(VecGetFnName(vt.Id)).Append('(').Append(vecPtr).Append(" v, int64_t idx, PinoLoc loc);\n");
             _sb.Append("static ").Append(elemT).Append("* ").Append(VecElemAddrFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t idx, PinoLoc loc);\n");
             _sb.Append("static void ").Append(VecSwapFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t a, int64_t b, PinoLoc loc);\n");
+            _sb.Append("static inline void ").Append(VecSwapUncheckedFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t a, int64_t b);\n");
             _sb.Append("static bool ").Append(VecContainsFnName(vt.Id)).Append('(').Append(vecPtr).Append(" v, ").Append(elemT).Append(" val);\n");
             break;
           }
@@ -241,6 +243,16 @@ public sealed partial class CEmitter {
     _sb.Append("  ").Append(vecPtr).Append(" v = *vp;\n");
     _sb.Append("  if (a < 0 || a >= v->len) pino_panic_vec_index(a, v->len, loc);\n");
     _sb.Append("  if (b < 0 || b >= v->len) pino_panic_vec_index(b, v->len, loc);\n");
+    _sb.Append("  if (a == b) return;\n");
+    _sb.Append("  ").Append(elemT).Append(" tmp = v->data[a];\n");
+    _sb.Append("  v->data[a] = v->data[b];\n");
+    _sb.Append("  v->data[b] = tmp;\n");
+    _sb.Append("}\n\n");
+
+    // swap_unchecked(vp, a, b) - omits bounds checks while preserving CoW ensure_unique(vp)
+    _sb.Append("static inline void ").Append(VecSwapUncheckedFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t a, int64_t b) {\n");
+    _sb.Append("  ").Append(VecEnsureUniqueFnName(vt.Id)).Append("(vp);\n");
+    _sb.Append("  ").Append(vecPtr).Append(" v = *vp;\n");
     _sb.Append("  if (a == b) return;\n");
     _sb.Append("  ").Append(elemT).Append(" tmp = v->data[a];\n");
     _sb.Append("  v->data[a] = v->data[b];\n");

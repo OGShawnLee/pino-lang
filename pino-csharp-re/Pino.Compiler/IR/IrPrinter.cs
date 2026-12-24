@@ -468,6 +468,9 @@ public static class IrPrinter {
       case VecElemAddr v:
         AppendDest(sb, fn, v.Dest);
         sb.Append("vec.elem_addr ").Append(FormatOperand(fn, v.VecPtr)).Append(", ").Append(FormatOperand(fn, v.Index));
+        if (v.Unchecked) {
+          sb.Append(" [unchecked]");
+        }
         break;
 
       case VecPush v:
@@ -482,6 +485,9 @@ public static class IrPrinter {
       case VecSwap v:
         sb.Append("vec.swap ").Append(FormatOperand(fn, v.VecPtr));
         sb.Append(", ").Append(FormatOperand(fn, v.IndexA)).Append(", ").Append(FormatOperand(fn, v.IndexB));
+        if (v.Unchecked) {
+          sb.Append(" [unchecked]");
+        }
         break;
 
       case VecContains v:
