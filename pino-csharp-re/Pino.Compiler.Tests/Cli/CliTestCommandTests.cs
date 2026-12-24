@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 using Pino.Cli;
@@ -22,6 +23,32 @@ public sealed class CliTestCommandTests : IDisposable {
     } catch (IOException) {
     } catch (UnauthorizedAccessException) {
     }
+  }
+
+  [Theory]
+  [InlineData("--vm", true)]
+  [InlineData("--vm", false)]
+  [InlineData("--c", true)]
+  [InlineData("--c", false)]
+  public void JsonIncludesIndividualResults(string engine, bool pass) {
+    WriteFile("sample_test.pino", "\ntest \"sample\" { println(42) assert(" + (pass ? "true" : "false") + ") }");
+    var result = Run(["test", "--json", engine]);
+    Assert.Equal(pass ? 0 : 1, result.ExitCode);
+    using var doc = JsonDocument.Parse(result.Stdout);
+    var root = doc.RootElement;
+    Assert.Equal(pass, root.GetProperty("ok").GetBoolean());
+    Assert.Equal(engine[2..], root.GetProperty("engine").GetString());
+    Assert.Equal(pass ? 1 : 0, root.GetProperty("passed").GetInt32());
+    Assert.Equal(pass ? 0 : 1, root.GetProperty("failed").GetInt32());
+    Assert.Equal(0, root.GetProperty("leaked").GetInt32());
+    var test = Assert.Single(root.GetProperty("tests").EnumerateArray());
+    Assert.Equal("sample", test.GetProperty("name").GetString());
+    Assert.Equal("sample_test.pino", test.GetProperty("file").GetString());
+    Assert.Equal(2, test.GetProperty("line").GetInt32());
+    Assert.Equal(pass ? "pass" : "fail", test.GetProperty("status").GetString());
+    Assert.True(test.GetProperty("durationMs").GetDouble() >= 0);
+    Assert.Equal(pass, test.GetProperty("message").GetString() is null);
+    Assert.Equal(0, test.GetProperty("leakedObjects").GetInt32());
   }
 
   [Theory]

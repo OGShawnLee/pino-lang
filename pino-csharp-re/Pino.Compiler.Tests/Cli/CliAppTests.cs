@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 using Pino.Cli;
@@ -454,9 +455,50 @@ public sealed class CliAppTests : IDisposable {
     AssertUsage(Run([]));
   }
 
+  [Theory]
+  [InlineData(true)]
+  [InlineData(false)]
+  public void CheckJsonReportsSourceLocations(bool useStdin) {
+    const string bad = "fn main {\n  val a int = true\n}";
+    string file = useStdin ? "<stdin>" : WriteFile("bad.pino", bad);
+    var result = Run(["check", "--json", useStdin ? "--stdin" : file], input: bad);
+    Assert.Equal(1, result.ExitCode);
+    Assert.Empty(result.Stderr);
+    using var doc = JsonDocument.Parse(result.Stdout);
+    var root = doc.RootElement;
+    Assert.False(root.GetProperty("ok").GetBoolean());
+    Assert.True(root.GetProperty("errorCount").GetInt32() > 0);
+    Assert.Equal(0, root.GetProperty("warningCount").GetInt32());
+    var error = root.GetProperty("diagnostics")[0];
+    Assert.Equal(Display(file), error.GetProperty("file").GetString());
+    Assert.Equal("error", error.GetProperty("severity").GetString());
+    Assert.StartsWith("PN", error.GetProperty("code").GetString(), StringComparison.Ordinal);
+    Assert.Equal(2, error.GetProperty("line").GetInt32());
+    Assert.Equal(2, error.GetProperty("endLine").GetInt32());
+    Assert.True(error.GetProperty("endCol").GetInt32() > error.GetProperty("col").GetInt32());
+    Assert.NotEmpty(error.GetProperty("message").GetString()!);
+    Assert.True(error.TryGetProperty("hint", out _));
+  }
+
+  [Fact]
+  public void CheckCleanFileAndStdin() {
+    const string source = "fn main { println(42) }";
+    var result = Run(["check", "--json", WriteFile("ok.pino", source)]);
+    Assert.Equal(0, result.ExitCode);
+    using var doc = JsonDocument.Parse(result.Stdout);
+    Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+    Assert.Equal(0, doc.RootElement.GetProperty("diagnostics").GetArrayLength());
+    Assert.Contains("checked 1 file", Run(["check", "--stdin"], input: source).Stdout, StringComparison.Ordinal);
+    AssertUsageError(["check", "--stdin", "ok.pino"]);
+  }
+
   private static void AssertUsage(RunResult result) {
     Assert.Equal(0, result.ExitCode);
     Assert.Equal("", result.Stderr);
+    foreach (string flag in new[] { "pino ir", "--pass", "--fn", "--json", "--stdin", "-e <code>", "--stats" }) {
+      Assert.Contains(flag, result.Stdout, StringComparison.Ordinal);
+    }
+
     Assert.Contains("check", result.Stdout, StringComparison.Ordinal);
     Assert.Contains("tree", result.Stdout, StringComparison.Ordinal);
     Assert.Contains("--color", result.Stdout, StringComparison.Ordinal);
@@ -491,7 +533,8 @@ public sealed class CliAppTests : IDisposable {
       bool isOutputRedirected = false,
       bool supportsAnsi = false,
       IReadOnlyDictionary<string, string>? environmentVariables = null,
-      IReadOnlyDictionary<string, string>? notes = null) {
+      IReadOnlyDictionary<string, string>? notes = null,
+      string input = "") {
     var stdout = new StringWriter();
     var stderr = new StringWriter();
     var environment = new CliEnvironment(
@@ -501,7 +544,7 @@ public sealed class CliAppTests : IDisposable {
         notes ?? new Dictionary<string, string>(),
         WorkingDirectory: _root);
 
-    int exitCode = CliApp.Run(args, stdout, stderr, environment);
+    int exitCode = CliApp.Run(args, new StringReader(input), stdout, stderr, environment);
     return new RunResult(exitCode, stdout.ToString(), stderr.ToString());
   }
 

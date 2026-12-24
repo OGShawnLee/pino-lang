@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 
 using Pino.Compiler.Checking;
 using Pino.Compiler.CodeGen.C;
@@ -20,6 +21,12 @@ public static partial class CliApp {
   private const string Prefix = "pino: ";
 
   // Single source of truth for option flags shared by the argument parsers and the generated Usage text.
+  private const string OptJson = "--json";
+  private const string OptStdin = "--stdin";
+  private const string OptInline = "-e";
+  private const string OptStats = "--stats";
+  private const string OptPass = "--pass";
+  private const string OptFunction = "--fn";
   private const string OptColor = "--color";
   private const string OptVoice = "--voice";
   private const string OptHelp = "--help";
@@ -60,6 +67,8 @@ public static partial class CliApp {
     new CliCommandSpec("pino", "Run main.pino in the current directory, or show this help.", []),
     new CliCommandSpec("pino init [name]", "Create a new Pino project (main.pino, modules/, test/, .gitignore).", []),
     new CliCommandSpec("pino run [opts] [file]", "Run a .pino file (defaults to main.pino).", [
+      new CliOptionSpec(OptInline, "<code>", "Run Pino source supplied on the command line instead of a file."),
+      new CliOptionSpec(OptStats, null, "With --c, print memory operation counts to standard error."),
       new CliOptionSpec(OptVm, null, "Run with Pino's built-in runner (the default)."),
       new CliOptionSpec(OptC, null, "Compile to a native program, then run it."),
       new CliOptionSpec(OptLevel, "low|medium|high", "With --c, choose a quick build (low, the default), a balance (medium), or the fastest program (high)."),
@@ -73,13 +82,20 @@ public static partial class CliApp {
       new CliOptionSpec(OptEmitC, "<path>", "Write the generated C code to <path>."),
     ]),
     new CliCommandSpec("pino compile [file] [out]", "Write the generated C code for a file (alias: c).", []),
+    new CliCommandSpec("pino ir [opts] [file]", "Print the intermediate code for a Pino program.", [
+      new CliOptionSpec(OptPass, "pre-rc|inline|rc|moves|reuse|borrows|fusion|drop-spec|uniqueness|bce|all", "Stop after this step (default: all)."),
+      new CliOptionSpec(OptFunction, "<name>", "Print only functions with this name."),
+      new CliOptionSpec(OptStdin, null, "Read source from standard input instead of a file."),
+    ]),
     new CliCommandSpec("pino watch [opts] [file]", "Run a .pino file and rerun on save (defaults to main.pino).", [
       new CliOptionSpec(OptVm, null, "Run with Pino's built-in runner (the default)."),
       new CliOptionSpec(OptC, null, "Compile to a native program, then run it."),
       new CliOptionSpec(OptLevel, "low|medium|high", "With --c, choose a quick build (low, the default), a balance (medium), or the fastest program (high)."),
       new CliOptionSpec(OptCheckMemory, null, "Check for memory that is never freed while the program runs (slower)."),
     ]),
-    new CliCommandSpec("pino check <path>...", "Check .pino files or folders for errors.", [
+    new CliCommandSpec("pino check [opts] [path]...", "Check .pino files or folders for errors.", [
+      new CliOptionSpec(OptStdin, null, "Read source from standard input instead of a file."),
+      new CliOptionSpec(OptJson, null, "Write diagnostics as a single JSON object."),
       new CliOptionSpec(OptColor, "auto|always|never", "Color error and warning output."),
       new CliOptionSpec(OptVoice, "pino|plain", "Show or hide Pino's friendly notes under errors."),
     ]),
@@ -91,6 +107,7 @@ public static partial class CliApp {
     new CliCommandSpec("pino test [opts] [path]", "Run test blocks in a file or folder (defaults to the current folder).", [
       new CliOptionSpec(OptVm, null, "Run with Pino's built-in runner (the default)."),
       new CliOptionSpec(OptC, null, "Compile to a native program, then run it."),
+      new CliOptionSpec(OptJson, null, "Write test results as a single JSON object."),
       new CliOptionSpec(OptStrict, null, "Treat memory leaks as test failures."),
       new CliOptionSpec(OptFilter, "<text>", "Run only tests whose name contains <text> (case-insensitive)."),
     ]),
@@ -212,7 +229,7 @@ public static partial class CliApp {
 
     if (command is null) {
       throw new CliUsageException(
-          "missing command (expected 'init', 'run', 'build', 'compile', 'watch', 'check', 'repl', 'play', 'test', 'tree', 'explain', 'version', 'update', or 'help')");
+          "missing command (expected 'init', 'run', 'build', 'compile', 'ir', 'watch', 'check', 'repl', 'play', 'test', 'tree', 'explain', 'version', 'update', or 'help')");
     }
 
     var options = new DiagnosticRenderOptions {
@@ -221,7 +238,7 @@ public static partial class CliApp {
       Notes = environment.Notes,
     };
 
-    if (command is "check" or "tree" or "explain") {
+    if (command is "tree" or "explain") {
       foreach (string arg in commandArgs) {
         if (arg.StartsWith('-')) {
           throw new CliUsageException($"unknown option '{arg}'");
@@ -236,7 +253,8 @@ public static partial class CliApp {
         "help" or "h" => PrintUsage(stdout),
         "version" or "v" => RunVersion(commandArgs, stdout),
         "init" => RunInit(commandArgs, stdout, stderr, environment),
-        "check" => RunCheck(commandArgs, options, stdout, environment),
+        "ir" => RunIr(commandArgs, options, stdin, stdout, stderr, environment),
+        "check" => RunCheck(commandArgs, options, stdin, stdout, environment),
         "tree" => RunTree(commandArgs, options, stdout, environment),
         "explain" => RunExplain(commandArgs, stdout, stderr),
         "run" => RunProgram(commandArgs, options, stdin, stdout, stderr, environment),
@@ -322,13 +340,14 @@ public static partial class CliApp {
       TextWriter stdout,
       TextWriter stderr,
       CliEnvironment environment) {
-    var (requestedFile, useC, verifyRc, debugRc, level) = ParseRunOptions(args, "run");
-    string file = ValidateSingleFilePath(requestedFile, "run", environment);
+    var (requestedFile, useC, verifyRc, debugRc, level, code, stats) = ParseRunOptions(args, "run");
+    string file = code is null ? ValidateSingleFilePath(requestedFile, "run", environment) : "<inline>";
+    Compilation? inline = code is null ? null : CompileSource(new SourceText(code, file), environment);
 
     // A flag that does not apply to the chosen engine is ignored: --verify-rc is VM-only, --debug-rc is C-only.
     return useC
-        ? RunWithCEngine(file, requestedFile, level, debugRc, diagOptions, stdout, stderr, environment, CancellationToken.None)
-        : RunOnVm(file, requestedFile, verifyRc, diagOptions, stdin, stdout, stderr, CancellationToken.None);
+        ? RunWithCEngine(file, requestedFile, level, debugRc, diagOptions, stdout, stderr, environment, CancellationToken.None, inline, stats)
+        : RunOnVm(file, requestedFile, verifyRc, diagOptions, stdin, stdout, stderr, CancellationToken.None, inline);
   }
 
   private static COptLevel ReadLevel(List<string> args, ref int index) =>
@@ -339,9 +358,11 @@ public static partial class CliApp {
         var value => throw new CliUsageException($"invalid value '{value}' for '--opt' (expected low, medium, or high)"),
       };
 
-  private static (string File, bool UseC, bool VerifyRc, bool DebugRc, COptLevel? Level) ParseRunOptions(
+  private static (string File, bool UseC, bool VerifyRc, bool DebugRc, COptLevel? Level, string? Code, bool Stats) ParseRunOptions(
       List<string> args, string command) {
     COptLevel? level = null;
+    string? code = null;
+    bool stats = false;
     bool useVm = false;
     bool useC = false;
     bool verifyRc = false;
@@ -351,6 +372,16 @@ public static partial class CliApp {
     for (int i = 0; i < args.Count; i++) {
       string arg = args[i];
       switch (arg) {
+        case OptInline when command == "run":
+          if (code is not null) {
+            throw new CliUsageException("provide only one '-e' program");
+          }
+
+          code = ReadAnyOptionValue(args, ref i);
+          break;
+        case OptStats when command == "run":
+          stats = true;
+          break;
         case OptVm:
           useVm = true;
           break;
@@ -379,6 +410,14 @@ public static partial class CliApp {
       }
     }
 
+    if (code is not null && files.Count > 0) {
+      throw new CliUsageException("cannot combine '-e' with a file");
+    }
+
+    if (stats && (!useC || useVm)) {
+      throw new CliUsageException(useVm ? "cannot combine '--stats' with '--vm'" : "'--stats' requires '--c'");
+    }
+
     if (useVm && useC) {
       throw new CliUsageException("cannot combine '--vm' and '--c'");
     }
@@ -392,7 +431,7 @@ public static partial class CliApp {
     }
 
     string requestedFile = files.Count == 1 ? files[0] : "main.pino";
-    return (requestedFile, useC, verifyRc, debugRc, level);
+    return (requestedFile, useC, verifyRc, debugRc, level, code, stats);
   }
 
   private static int RunBuild(
@@ -461,8 +500,10 @@ public static partial class CliApp {
       TextWriter stdout,
       TextWriter stderr,
       CliEnvironment environment,
-      CancellationToken cancellationToken) {
-    if (!TryCompilePinoFileToC(filePath, requestedDisplayPath, diagOptions, stderr, out string? cSource)) {
+      CancellationToken cancellationToken,
+      Compilation? inline = null,
+      bool stats = false) {
+    if (!TryCompilePinoFileToC(filePath, requestedDisplayPath, diagOptions, stderr, out string? cSource, inline)) {
       return 1;
     }
 
@@ -477,6 +518,7 @@ public static partial class CliApp {
           OutputExecutablePath: exePath,
           OptLevel: level,
           DebugRc: debugRc,
+          Stats: stats,
           ExecutableDirectory: environment.EffectiveExecutableDirectory,
           WorkingDirectory: environment.EffectiveWorkingDirectory,
           PathOverride: environment.GetEnvironmentVariable("PATH"),
@@ -517,6 +559,12 @@ public static partial class CliApp {
 
       if (!string.IsNullOrEmpty(exec.Stderr)) {
         stderr.Write(exec.Stderr);
+      }
+
+      // The runtime registers its exit report on the first allocation. A successful
+      // allocation-free program has no heap objects to retain or release.
+      if (stats && exec.ExitCode == 0 && !exec.Stderr.Contains("PINO_STATS allocs=", StringComparison.Ordinal)) {
+        stderr.Write("PINO_STATS allocs=0 reallocs=0 frees=0 alloc_bytes=0 peak_live_bytes=0 rc_inc=0 rc_dec=0\n");
       }
 
       return exec.ExitCode;
@@ -628,12 +676,29 @@ public static partial class CliApp {
       string requestedDisplayPath,
       DiagnosticRenderOptions diagOptions,
       TextWriter diagWriter,
-      out string? cSource) {
-    string displayPath = ToDisplayPath(requestedDisplayPath);
-    var source = new SourceText(ReadFile(filePath, displayPath), ToDisplayPath(Path.GetFullPath(filePath)));
-    ParseResult parsed = Parser.Parse(source);
-    Compilation compilation = Compilation.Create(parsed, FileSystemModuleSource.Instance);
+      out string? cSource,
+      Compilation? inline = null) {
+    Compilation compilation = inline ?? CompileFile(filePath, requestedDisplayPath);
+    if (ReportErrors(compilation, diagOptions, diagWriter)) {
+      cSource = null;
+      return false;
+    }
 
+    IrModule ir = IrLowerer.Lower(compilation);
+    IrPassPipeline.Run(ir, new IrPassOptions(OptimizeRc: !s_noRcOpt.Value));
+    cSource = CEmitter.Emit(ir, compilation);
+    return true;
+  }
+
+  private static Compilation CompileFile(string path, string requestedDisplayPath) {
+    var source = new SourceText(ReadFile(path, ToDisplayPath(requestedDisplayPath)), ToDisplayPath(Path.GetFullPath(path)));
+    return Compilation.Create(Parser.Parse(source), FileSystemModuleSource.Instance);
+  }
+
+  private static Compilation CompileSource(SourceText source, CliEnvironment environment) =>
+      Compilation.Create(Parser.Parse(source), new WorkingDirectoryModuleSource(environment.EffectiveWorkingDirectory));
+
+  private static bool ReportErrors(Compilation compilation, DiagnosticRenderOptions diagOptions, TextWriter diagWriter) {
     bool hasErrors = false;
     bool wroteDiag = false;
     foreach (SemanticModel model in compilation.SemanticModels) {
@@ -656,15 +721,7 @@ public static partial class CliApp {
       wroteDiag = true;
     }
 
-    if (hasErrors) {
-      cSource = null;
-      return false;
-    }
-
-    IrModule ir = IrLowerer.Lower(compilation);
-    IrPassPipeline.Run(ir, new IrPassOptions(OptimizeRc: !s_noRcOpt.Value));
-    cSource = CEmitter.Emit(ir, compilation);
-    return true;
+    return hasErrors;
   }
 
   private static string ResolvePath(string path, CliEnvironment environment) =>
@@ -683,15 +740,40 @@ public static partial class CliApp {
     return resolved;
   }
 
-  private static int RunCheck(List<string> paths, DiagnosticRenderOptions options, TextWriter stdout, CliEnvironment environment) {
-    if (paths.Count == 0) {
+  private static void WriteJson(TextWriter stdout, Action<Utf8JsonWriter> write) {
+    var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+    using (var writer = new Utf8JsonWriter(buffer)) {
+      writer.WriteStartObject();
+      write(writer);
+      writer.WriteEndObject();
+    }
+
+    stdout.Write(Encoding.UTF8.GetString(buffer.WrittenSpan));
+    stdout.Write('\n');
+  }
+
+  private static int RunCheck(List<string> paths, DiagnosticRenderOptions options, TextReader stdin,
+      TextWriter stdout, CliEnvironment environment) {
+    bool json = paths.RemoveAll(arg => arg == OptJson) > 0;
+    bool fromStdin = paths.RemoveAll(arg => arg == OptStdin) > 0;
+    if (paths.Find(arg => arg.StartsWith('-')) is string unknown) {
+      throw new CliUsageException($"unknown option '{unknown}'");
+    }
+
+    if (fromStdin && paths.Count > 0) {
+      throw new CliUsageException("cannot combine '--stdin' with paths");
+    }
+
+    if (!fromStdin && paths.Count == 0) {
       throw new CliUsageException("missing path (usage: pino check <path>...)");
     }
 
-    List<InputFile> files = CollectFiles(paths, environment);
-
-    // Read everything before printing so an unreadable file never leaves partial output behind.
+    List<InputFile> files = fromStdin ? [] : CollectFiles(paths, environment);
     var sources = new List<SourceText>(files.Count);
+    if (fromStdin) {
+      sources.Add(new SourceText(stdin.ReadToEnd(), "<stdin>"));
+    }
+
     foreach (InputFile file in files) {
       sources.Add(new SourceText(ReadFile(file.FullPath, file.DisplayPath), file.DisplayPath));
     }
@@ -704,24 +786,35 @@ public static partial class CliApp {
     var reportedExternalFullPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     int errors = 0;
     int warnings = 0;
+    var diagnostics = new List<(SourceText Source, Diagnostic Diagnostic)>();
     bool wroteFile = false;
 
-    foreach (SourceText source in sources) {
-      ParseResult result = Parser.Parse(source);
-      Compilation compilation = Compilation.Create(result, new WorkingDirectoryModuleSource(environment.EffectiveWorkingDirectory));
-      SemanticModel rootModel = compilation.RootModel;
-      (int fileErrors, int fileWarnings) = Count(rootModel.Diagnostics);
-      errors += fileErrors;
-      warnings += fileWarnings;
+    void Report(SemanticModel model) {
+      if (model.Diagnostics.IsEmpty) {
+        return;
+      }
 
-      if (!rootModel.Diagnostics.IsEmpty) {
+      var counts = Count(model.Diagnostics);
+      errors += counts.Errors;
+      warnings += counts.Warnings;
+      if (json) {
+        foreach (Diagnostic diagnostic in model.Diagnostics) {
+          diagnostics.Add((model.Tree.Source, diagnostic));
+        }
+      } else {
         if (wroteFile) {
           stdout.Write('\n');
         }
 
-        stdout.Write(DiagnosticRenderer.RenderAll(rootModel.Diagnostics, source, options));
+        stdout.Write(DiagnosticRenderer.RenderAll(model.Diagnostics, model.Tree.Source, options));
         wroteFile = true;
       }
+    }
+
+    foreach (SourceText source in sources) {
+      Compilation compilation = CompileSource(source, environment);
+      SemanticModel rootModel = compilation.RootModel;
+      Report(rootModel);
 
       foreach (SemanticModel depModel in compilation.SemanticModels
           .OrderBy(static m => m.Tree.Source.FilePath ?? string.Empty, StringComparer.Ordinal)) {
@@ -739,22 +832,44 @@ public static partial class CliApp {
           continue;
         }
 
-        (int depErrors, int depWarnings) = Count(depModel.Diagnostics);
-        errors += depErrors;
-        warnings += depWarnings;
-
-        if (wroteFile) {
-          stdout.Write('\n');
-        }
-
-        stdout.Write(DiagnosticRenderer.RenderAll(depModel.Diagnostics, depModel.Tree.Source, options));
-        wroteFile = true;
+        Report(depModel);
       }
     }
 
-    stdout.Write(string.Create(
-        CultureInfo.InvariantCulture,
-        $"checked {files.Count} file(s): {errors} error(s), {warnings} warning(s)\n"));
+    if (json) {
+      WriteJson(stdout, writer => {
+        writer.WriteBoolean("ok", errors == 0);
+        writer.WriteNumber("errorCount", errors);
+        writer.WriteNumber("warningCount", warnings);
+        writer.WriteStartArray("diagnostics");
+        foreach (var (source, diagnostic) in diagnostics) {
+          int offset = Math.Clamp(diagnostic.Span.Start, 0, source.Length);
+          var start = source.GetLineColumn(offset);
+          var end = source.GetLineColumn(Math.Clamp(diagnostic.Span.End, offset, source.Length));
+          writer.WriteStartObject();
+          writer.WriteString("code", diagnostic.Code);
+          writer.WriteString("severity", diagnostic.Severity switch {
+            DiagnosticSeverity.Error => "error",
+            DiagnosticSeverity.Warning => "warning",
+            _ => "hint",
+          });
+          writer.WriteString("file", source.FilePath);
+          writer.WriteNumber("line", start.Line);
+          writer.WriteNumber("col", start.Column);
+          writer.WriteNumber("endLine", end.Line);
+          writer.WriteNumber("endCol", end.Column);
+          writer.WriteString("message", diagnostic.Message);
+          writer.WriteString("hint", diagnostic.Help);
+          writer.WriteEndObject();
+        }
+
+        writer.WriteEndArray();
+      });
+    } else {
+      stdout.Write(string.Create(CultureInfo.InvariantCulture,
+          $"checked {sources.Count} file(s): {errors} error(s), {warnings} warning(s)\n"));
+    }
+
     return errors > 0 ? 1 : 0;
   }
 
@@ -798,11 +913,10 @@ public static partial class CliApp {
       TextReader stdin,
       TextWriter stdout,
       TextWriter stderr,
-      CancellationToken cancellationToken) {
-    string displayPath = ToDisplayPath(requestedDisplayPath);
-    var source = new SourceText(ReadFile(path, displayPath), ToDisplayPath(Path.GetFullPath(path)));
-    ParseResult parsed = Parser.Parse(source);
-    Compilation compilation = Compilation.Create(parsed, FileSystemModuleSource.Instance);
+      CancellationToken cancellationToken,
+      Compilation? inline = null) {
+    Compilation compilation = inline ?? CompileFile(path, requestedDisplayPath);
+    SourceText source = compilation.RootModel.Tree.Source;
 
     // Hints and warnings are printed but never stop the run; only errors do.
     int errors = 0;
@@ -1005,7 +1119,7 @@ public static partial class CliApp {
 
     public Random Random { get; } = new();
 
-    public double ClockMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    public double ClockMs() => IVmHost.UtcNowMs();
 
     public void Sleep(int milliseconds) => Thread.Sleep(milliseconds);
 

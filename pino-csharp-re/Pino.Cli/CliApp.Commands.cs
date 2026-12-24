@@ -7,7 +7,11 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
+using Pino.Compiler.Checking;
 using Pino.Compiler.CodeGen.C;
+using Pino.Compiler.IR;
+using Pino.Compiler.IR.Passes;
+using Pino.Compiler.Text;
 using Pino.Compiler.Diagnostics;
 
 namespace Pino.Cli;
@@ -140,6 +144,84 @@ public static partial class CliApp {
     return 0;
   }
 
+  private static int RunIr(List<string> args, DiagnosticRenderOptions options, TextReader stdin,
+      TextWriter stdout, TextWriter stderr, CliEnvironment environment) {
+    IrPassStop stop = IrPassStop.All;
+    string? name = null;
+    string? path = null;
+    bool fromStdin = false;
+    for (int i = 0; i < args.Count; i++) {
+      switch (args[i]) {
+        case OptPass:
+          stop = ReadAnyOptionValue(args, ref i) switch {
+            "pre-rc" => IrPassStop.PreRc,
+            "inline" => IrPassStop.Inline,
+            "rc" => IrPassStop.Rc,
+            "moves" => IrPassStop.Moves,
+            "reuse" => IrPassStop.Reuse,
+            "borrows" => IrPassStop.Borrows,
+            "fusion" => IrPassStop.Fusion,
+            "drop-spec" => IrPassStop.DropSpec,
+            "uniqueness" => IrPassStop.Uniqueness,
+            "bce" => IrPassStop.Bce,
+            "all" => IrPassStop.All,
+            var value => throw new CliUsageException($"unknown pass '{value}'"),
+          };
+          break;
+        case OptFunction:
+          name = ReadAnyOptionValue(args, ref i);
+          break;
+        case OptStdin:
+          fromStdin = true;
+          break;
+        default:
+          if (args[i].StartsWith('-')) {
+            throw new CliUsageException($"unknown option '{args[i]}'");
+          }
+
+          if (path is not null) {
+            throw new CliUsageException("'ir' takes exactly one file");
+          }
+
+          path = args[i];
+          break;
+      }
+    }
+
+    if (fromStdin == (path is not null)) {
+      throw new CliUsageException("provide either one file or '--stdin' for 'ir'");
+    }
+
+    Compilation compilation = path is null
+        ? CompileSource(new SourceText(stdin.ReadToEnd(), "<stdin>"), environment)
+        : CompileFile(ValidateSingleFilePath(path, "ir", environment), path);
+    if (ReportErrors(compilation, options, stderr)) {
+      return 1;
+    }
+
+    IrModule module = IrLowerer.Lower(compilation);
+    IrPassPipeline.RunUpTo(module, stop, new IrPassOptions(OptimizeRc: !s_noRcOpt.Value));
+    if (name is null) {
+      stdout.Write(IrPrinter.Print(module));
+      return 0;
+    }
+
+    bool found = false;
+    foreach (IrFunction fn in module.Functions) {
+      if (fn.Name == name || fn.Name.EndsWith("::" + name, StringComparison.Ordinal)) {
+        stdout.Write(IrPrinter.PrintFunction(module, fn));
+        found = true;
+      }
+    }
+
+    if (!found) {
+      WriteError(stderr, $"no function named '{name}' was found.");
+      return 1;
+    }
+
+    return 0;
+  }
+
   // ---------------------------------------------------------------------------
   // `compile [file] [out.c]` (alias `c`)
   // ---------------------------------------------------------------------------
@@ -196,7 +278,7 @@ public static partial class CliApp {
       TextWriter stdout,
       TextWriter stderr,
       CliEnvironment environment) {
-    var (requestedFile, useC, verifyRc, debugRc, level) = ParseRunOptions(args, "watch");
+    var (requestedFile, useC, verifyRc, debugRc, level, _, _) = ParseRunOptions(args, "watch");
     string resolvedFile = ValidateSingleFilePath(requestedFile, "watch", environment);
     string watchDir = Path.GetDirectoryName(resolvedFile) ?? environment.EffectiveWorkingDirectory;
     IWatchDriver driver = environment.WatchDriver ?? DefaultWatchDriver.Instance;

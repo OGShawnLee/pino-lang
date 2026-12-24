@@ -51,6 +51,9 @@ public static partial class CliApp {
   // `test [opts] [path]` (ticket 080, D-188, TEST-1..14)
   // ---------------------------------------------------------------------------
 
+  private sealed record TestResult(string Name, string File, int Line, bool Failed,
+      double DurationMs, string? Message, int LeakedObjects);
+
   private static int RunTest(
       List<string> args,
       DiagnosticRenderOptions diagOptions,
@@ -60,12 +63,16 @@ public static partial class CliApp {
     bool useVm = false;
     bool useC = false;
     bool strict = false;
+    List<TestResult>? results = null;
     string? filter = null;
     var paths = new List<string>();
 
     for (int i = 0; i < args.Count; i++) {
       string arg = args[i];
       switch (arg) {
+        case OptJson:
+          results = [];
+          break;
         case OptVm:
           useVm = true;
           break;
@@ -97,6 +104,12 @@ public static partial class CliApp {
     }
 
     List<DiscoveredTestFile> files = DiscoverTestFiles(paths.Count == 1 ? paths[0] : null, environment);
+    TextWriter output = stdout;
+    if (results is not null) {
+      stdout = TextWriter.Null;
+      diagOptions = diagOptions with { Color = false };
+    }
+
     var stopwatch = Stopwatch.StartNew();
 
     int totalPassed = 0;
@@ -125,15 +138,28 @@ public static partial class CliApp {
           continue;
         }
 
-        compileErrors += Count(model.Diagnostics).Errors;
-        if (Count(model.Diagnostics).Errors > 0) {
+        int errors = Count(model.Diagnostics).Errors;
+        compileErrors += errors;
+        if (errors > 0) {
           diagBlocks.Add(DiagnosticRenderer.RenderAll(model.Diagnostics, model.Tree.Source, diagOptions));
         }
       }
 
       if (compileErrors > 0) {
-        int parsedTestCount = CountParsedTests(parsed, filter);
-        int failedCount = Math.Max(1, parsedTestCount);
+        int failedCount = 0;
+        foreach (var decl in parsed.Root.Items.OfType<TestDeclarationSyntax>()) {
+          string name = ExtractParsedTestName(parsed, decl);
+          if (filter is null || name.Contains(filter, StringComparison.OrdinalIgnoreCase)) {
+            failedCount++;
+            results?.Add(new(name, file.DisplayPath, source.GetLineColumn(decl.Span.Start).Line,
+                true, 0, string.Join("\n", diagBlocks), 0));
+          }
+        }
+
+        if (failedCount == 0) {
+          failedCount = 1;
+          results?.Add(new(file.DisplayPath, file.DisplayPath, 1, true, 0, string.Join("\n", diagBlocks), 0));
+        }
 
         if (wroteSection) {
           stdout.Write('\n');
@@ -170,7 +196,7 @@ public static partial class CliApp {
         continue;
       }
 
-      RcInsertPass.Run(ir);
+      IrPassPipeline.Run(ir, new IrPassOptions(OptimizeRc: !s_noRcOpt.Value));
       IrVerificationResult verification = IrVerifier.VerifyAfterRc(ir);
       if (!verification.IsValid) {
         if (wroteSection) {
@@ -180,6 +206,7 @@ public static partial class CliApp {
         stdout.Write(file.DisplayPath + "\n");
         stdout.Write("  internal error: IR verification failed: " + OneLine(string.Join("; ", verification.Errors.Take(3))) + "\n");
         wroteSection = true;
+        RecordFailedTests(results, selectedTests, source, file, string.Join("; ", verification.Errors));
         totalFailed += selectedTests.Count;
         continue;
       }
@@ -190,6 +217,7 @@ public static partial class CliApp {
             compilation,
             file,
             selectedTests,
+            results,
             strict,
             diagOptions.Color,
             stdout,
@@ -199,7 +227,11 @@ public static partial class CliApp {
             ref totalPassed,
             ref totalFailed,
             ref totalWithLeaks)) {
-          return 1;
+          if (results is null) {
+            return 1;
+          }
+
+          break;
         }
       } else {
         if (wroteSection) {
@@ -214,6 +246,7 @@ public static partial class CliApp {
             source,
             file,
             selectedTests,
+            results,
             strict,
             diagOptions.Color,
             stdout,
@@ -225,7 +258,30 @@ public static partial class CliApp {
     }
 
     stopwatch.Stop();
-    _ = stderr;
+    if (results is not null) {
+      WriteJson(output, writer => {
+        writer.WriteBoolean("ok", totalFailed == 0);
+        writer.WriteString("engine", useC ? "c" : "vm");
+        writer.WriteNumber("passed", totalPassed);
+        writer.WriteNumber("failed", totalFailed);
+        writer.WriteNumber("leaked", totalWithLeaks);
+        writer.WriteStartArray("tests");
+        foreach (TestResult result in results) {
+          writer.WriteStartObject();
+          writer.WriteString("name", result.Name);
+          writer.WriteString("file", result.File);
+          writer.WriteNumber("line", result.Line);
+          writer.WriteString("status", result.Failed ? "fail" : "pass");
+          writer.WriteNumber("durationMs", result.DurationMs);
+          writer.WriteString("message", result.Message);
+          writer.WriteNumber("leakedObjects", result.LeakedObjects);
+          writer.WriteEndObject();
+        }
+
+        writer.WriteEndArray();
+      });
+      return totalFailed > 0 ? 1 : 0;
+    }
 
     if (totalPassed == 0 && totalFailed == 0) {
       stdout.Write("No tests found.\n");
@@ -251,11 +307,19 @@ public static partial class CliApp {
     return totalFailed > 0 ? 1 : 0;
   }
 
+  private static void RecordFailedTests(List<TestResult>? results, List<(int Index, IrTestEntry Entry)> tests,
+      SourceText source, DiscoveredTestFile file, string message) {
+    foreach (var (_, entry) in tests) {
+      results?.Add(new(entry.Name, file.DisplayPath, source.GetLineColumn(entry.Span.Start).Line, true, 0, message, 0));
+    }
+  }
+
   private static void RunTestsWithVmEngine(
       IrModule ir,
       SourceText source,
       DiscoveredTestFile file,
       List<(int Index, IrTestEntry Entry)> selectedTests,
+      List<TestResult>? results,
       bool strict,
       bool useColor,
       TextWriter stdout,
@@ -264,6 +328,7 @@ public static partial class CliApp {
       ref int totalFailed,
       ref int totalWithLeaks) {
     foreach ((_, IrTestEntry entry) in selectedTests) {
+      long started = Stopwatch.GetTimestamp();
       var host = new BufferedVmHost();
       var vm = new PinoVm(
           ir,
@@ -318,9 +383,12 @@ public static partial class CliApp {
       }
 
       WriteTestOutcome(
-          entry.Name,
+          entry,
+          source,
+          Stopwatch.GetElapsedTime(started).TotalMilliseconds,
           outcome,
           file,
+          results,
           strict,
           useColor,
           stdout,
@@ -336,6 +404,7 @@ public static partial class CliApp {
       Compilation compilation,
       DiscoveredTestFile file,
       List<(int Index, IrTestEntry Entry)> selectedTests,
+      List<TestResult>? results,
       bool strict,
       bool useColor,
       TextWriter stdout,
@@ -361,6 +430,8 @@ public static partial class CliApp {
           PathOverride: environment.GetEnvironmentVariable("PATH"),
           TargetPlatform: environment.OsPlatform));
       if (!build.Succeeded) {
+        RecordFailedTests(results, selectedTests, compilation.RootModel.Tree.Source, file, build.Stderr + build.Stdout);
+        totalFailed += selectedTests.Count;
         if (build.IsUserFacingError) {
           stderr.Write(build.Stderr.TrimEnd() + "\n");
           return false;
@@ -373,7 +444,6 @@ public static partial class CliApp {
         stdout.Write(file.DisplayPath + "\n");
         wroteSection = true;
         stdout.Write($"  C compilation failed ({build.CompilerUsed}):\n{build.Stderr}{build.Stdout}".TrimEnd() + "\n");
-        totalFailed += selectedTests.Count;
         return true;
       }
 
@@ -385,6 +455,7 @@ public static partial class CliApp {
       wroteSection = true;
 
       foreach ((int index, IrTestEntry entry) in selectedTests) {
+        long started = Stopwatch.GetTimestamp();
         CExecResult exec = CCompilerDriver.RunProcess(
             exePath,
             ["index", index.ToString(CultureInfo.InvariantCulture)],
@@ -395,9 +466,12 @@ public static partial class CliApp {
 
         SingleTestOutcome outcome = ParseCTestResult(exec);
         WriteTestOutcome(
-            entry.Name,
+            entry,
+            compilation.RootModel.Tree.Source,
+            Stopwatch.GetElapsedTime(started).TotalMilliseconds,
             outcome,
             file,
+            results,
             strict,
             useColor,
             stdout,
@@ -506,9 +580,12 @@ public static partial class CliApp {
   }
 
   private static void WriteTestOutcome(
-      string testName,
+      IrTestEntry entry,
+      SourceText source,
+      double durationMs,
       SingleTestOutcome outcome,
       DiscoveredTestFile file,
+      List<TestResult>? results,
       bool strict,
       bool useColor,
       TextWriter stdout,
@@ -516,6 +593,11 @@ public static partial class CliApp {
       ref int totalPassed,
       ref int totalFailed,
       ref int totalWithLeaks) {
+    string testName = entry.Name;
+    int leaks = outcome.LeakedTypes.Count;
+    bool failed = outcome.Panicked || (strict && leaks > 0);
+    results?.Add(new(testName, file.DisplayPath, source.GetLineColumn(entry.Span.Start).Line,
+        failed, durationMs, outcome.FailureMessage ?? (failed ? "Memory leaked during this test." : null), leaks));
     string passTag = useColor ? $"{AnsiGreenBold}[PASS]{AnsiReset}" : "[PASS]";
     string failTag = useColor ? $"{AnsiRedBold}[FAIL]{AnsiReset}" : "[FAIL]";
     string warnLabel = useColor ? $"{AnsiYellowBold}warning:{AnsiReset}" : "warning:";
@@ -723,27 +805,6 @@ public static partial class CliApp {
     }
 
     return false;
-  }
-
-  private static int CountParsedTests(ParseResult parsed, string? filter) {
-    int count = 0;
-    foreach (SyntaxNode item in parsed.Root.Items) {
-      if (item is not TestDeclarationSyntax testDecl) {
-        continue;
-      }
-
-      if (filter is null) {
-        count++;
-        continue;
-      }
-
-      string name = ExtractParsedTestName(parsed, testDecl);
-      if (name.Contains(filter, StringComparison.OrdinalIgnoreCase)) {
-        count++;
-      }
-    }
-
-    return count;
   }
 
   private static string ExtractParsedTestName(ParseResult parsed, TestDeclarationSyntax decl) {

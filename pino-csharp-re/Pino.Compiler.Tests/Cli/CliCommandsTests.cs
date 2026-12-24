@@ -30,6 +30,73 @@ public sealed class CliCommandsTests : IDisposable {
   }
 
   [Theory]
+  [InlineData("pre-rc")]
+  [InlineData("inline")]
+  [InlineData("rc")]
+  [InlineData("moves")]
+  [InlineData("reuse")]
+  [InlineData("borrows")]
+  [InlineData("fusion")]
+  [InlineData("drop-spec")]
+  [InlineData("uniqueness")]
+  [InlineData("bce")]
+  [InlineData("all")]
+  public void IrPrintsRequestedPass(string pass) {
+    var result = Run(["ir", "--pass", pass, "--stdin"], stdinText: "fn main { println(42) }");
+    Assert.True(result.ExitCode == 0, result.Stderr);
+    Assert.Contains("fn main(", result.Stdout, StringComparison.Ordinal);
+    Assert.Equal(pass is not ("pre-rc" or "inline"), result.Stdout.Contains("rc_dec", StringComparison.Ordinal));
+  }
+
+  [Fact]
+  public void IrFiltersFunctionsAndReportsErrors() {
+    WriteFile("main.pino", "fn helper { println(42) }\nfn main { helper() }");
+    var result = Run(["ir", "main.pino", "--fn", "helper", "--pass", "pre-rc"]);
+    Assert.Equal(0, result.ExitCode);
+    Assert.Contains("fn helper(", result.Stdout, StringComparison.Ordinal);
+    Assert.DoesNotContain("fn main(", result.Stdout, StringComparison.Ordinal);
+    var missing = Run(["ir", "--fn", "elper", "main.pino"]);
+    Assert.Equal(1, missing.ExitCode);
+    Assert.Contains("elper", missing.Stderr, StringComparison.Ordinal);
+    var bad = Run(["ir", "--stdin"], stdinText: "fn main { val a int = true }");
+    Assert.Equal(1, bad.ExitCode);
+    Assert.Empty(bad.Stdout);
+    Assert.Contains("<stdin>", bad.Stderr, StringComparison.Ordinal);
+    Assert.Equal(2, Run(["ir", "--stdin", "main.pino"]).ExitCode);
+    Assert.Equal(2, Run(["ir", "--pass", "unknown", "main.pino"]).ExitCode);
+  }
+
+  [Theory]
+  [InlineData("")]
+  [InlineData("--vm")]
+  [InlineData("--c --stats --opt low --check-memory")]
+  public void RunInlineProgram(string options) {
+    var result = Run(["run", .. options.Split(' ', StringSplitOptions.RemoveEmptyEntries), "-e", "fn main { println(42) }"]);
+    Assert.True(result.ExitCode == 0, result.Stderr);
+    Assert.Equal("42\n", result.Stdout.ReplaceLineEndings("\n"));
+    if (options.Contains("--stats", StringComparison.Ordinal)) {
+      Assert.Contains("PINO_STATS allocs=", result.Stderr, StringComparison.Ordinal);
+    }
+
+    Assert.False(File.Exists(Path.Combine(_root, "main.pino")));
+  }
+
+  [Fact]
+  public void StatsReportNativeAllocations() {
+    WriteFile("main.pino", "fn main { val x = [1 2 3] println(x) }");
+    var result = Run(["run", "--c", "--stats", "main.pino"]);
+    Assert.True(result.ExitCode == 0, result.Stderr);
+    Assert.Matches(@"PINO_STATS allocs=[1-9]\d* .* rc_inc=\d+ rc_dec=\d+", result.Stderr);
+  }
+
+  [Fact]
+  public void InlineAndStatsRejectInvalidOptions() {
+    Assert.Equal(2, Run(["run", "-e", "fn main {}", "main.pino"]).ExitCode);
+    Assert.Equal(2, Run(["run", "--stats"]).ExitCode);
+    Assert.Equal(2, Run(["run", "--vm", "--stats"]).ExitCode);
+  }
+
+  [Theory]
   [InlineData("low")]
   [InlineData("medium")]
   [InlineData("high")]
@@ -95,7 +162,7 @@ public sealed class CliCommandsTests : IDisposable {
     Assert.Equal(0, result.ExitCode);
     Assert.Equal(string.Empty, result.Stderr);
     foreach (string cmd in new[] {
-      "init", "run", "build", "compile", "watch", "check", "repl",
+      "init", "run", "build", "compile", "ir", "watch", "check", "repl",
       "play", "play update", "test", "tree", "explain", "version", "update", "help",
     }) {
       Assert.Contains(cmd, result.Stdout, StringComparison.Ordinal);

@@ -14,6 +14,8 @@ public sealed record IrPassOptions(
     bool EnableBce = true,
     bool EnableInlining = true);
 
+public enum IrPassStop { PreRc, Inline, Rc, Moves, Reuse, Borrows, Fusion, DropSpec, Uniqueness, Bce, All }
+
 /// <summary>
 /// Ordered IR pass pipeline executing Pre-RC inlining (<see cref="InlinePass"/>), Step 1 RC
 /// insertion (<see cref="RcInsertPass"/>), Step 2 Perceus optimization passes (2a moves, 2e
@@ -22,45 +24,50 @@ public sealed record IrPassOptions(
 /// (<see cref="BoundsCheckElimPass"/>).
 /// </summary>
 public static class IrPassPipeline {
-  public static IrModule Run(IrModule module, IrPassOptions? options = null) {
+  public static IrModule Run(IrModule module, IrPassOptions? options = null) =>
+      RunUpTo(module, IrPassStop.All, options);
+
+  public static IrModule RunUpTo(IrModule module, IrPassStop stopAfter, IrPassOptions? options = null) {
     ArgumentNullException.ThrowIfNull(module);
     IrPassOptions opts = options ?? new IrPassOptions();
 
-    if (module.Stage == IrPassStage.PreRc) {
+    if (stopAfter >= IrPassStop.Inline && module.Stage == IrPassStage.PreRc) {
       if (opts.OptimizeRc && opts.EnableInlining) {
         InlinePass.Run(module);
       }
 
-      RcInsertPass.Run(module);
+      if (stopAfter >= IrPassStop.Rc) {
+        RcInsertPass.Run(module);
+      }
     }
 
     if (opts.OptimizeRc) {
-      if (opts.EnableMoves) {
+      if (stopAfter >= IrPassStop.Moves && opts.EnableMoves) {
         RcMovePass.Run(module);
       }
 
-      if (opts.EnableResetReuse) {
+      if (stopAfter >= IrPassStop.Reuse && opts.EnableResetReuse) {
         ResetReusePass.Run(module);
       }
 
-      if (opts.EnableBorrowInference) {
+      if (stopAfter >= IrPassStop.Borrows && opts.EnableBorrowInference) {
         BorrowInferencePass.Run(module);
       }
 
-      if (opts.EnableFusion) {
+      if (stopAfter >= IrPassStop.Fusion && opts.EnableFusion) {
         RcFusionPass.Run(module);
       }
 
-      if (opts.EnableDropSpec) {
+      if (stopAfter >= IrPassStop.DropSpec && opts.EnableDropSpec) {
         DropSpecPass.Run(module);
       }
 
-      if (opts.EnableUniqueness) {
+      if (stopAfter >= IrPassStop.Uniqueness && opts.EnableUniqueness) {
         UniquenessPass.Run(module);
       }
     }
 
-    if (opts.EnableBce) {
+    if (stopAfter >= IrPassStop.Bce && opts.EnableBce) {
       BoundsCheckElimPass.Run(module);
     }
 
