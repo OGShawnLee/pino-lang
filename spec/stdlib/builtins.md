@@ -8,6 +8,17 @@ Global built-ins are available in every Pino source file without an import. Ther
 
 | Member | Signature | Returns |
 | :--- | :--- | :--- |
+| `sqrt` | `sqrt(x float)` | `float` |
+| `floor` | `floor(x float)` | `float` |
+| `ceil` | `ceil(x float)` | `float` |
+| `round` | `round(x float)` | `float` |
+| `sin` | `sin(x float)` | `float` |
+| `cos` | `cos(x float)` | `float` |
+| `log` | `log(x float)` | `float` |
+| `pow` | `pow(x float, y float)` | `float` |
+| `abs` | `abs(x)` | same numeric type as `x` |
+| `min` | `min(a, b)` | common numeric type |
+| `max` | `max(a, b)` | common numeric type |
 | `panic` | `panic(message string)` | `any` |
 | `println` | `println(args...)` | `void` |
 | `readline` | `readline(prompt string?)` | `Result[string, string]` |
@@ -40,6 +51,10 @@ Semantics of `panic` are in [`features/errors.md`](../features/errors.md). Seman
 - BUILTIN-13: `write_file(path, content)` writes `content` to the file at `path` and returns `Result[string, IOError]`, yielding `Result::Success(path)` on success. [src: LANGUAGE_REFERENCE.md §9 "Global Built-in Functions"; spec/decisions/D-189-runtime-texts.md] [no-case: writes to the file system]
 - BUILTIN-14: `file_exists(path)` returns `true` when a file or directory exists at `path` and `false` otherwise. [src: LANGUAGE_REFERENCE.md §9 "Global Built-in Functions"] [no-case: depends on file-system state outside the case]
 - BUILTIN-17: On failure, `read_file(path)` and `write_file(path, content)` return `Result::Failure(err)` where `err` is `IOError::NotFound(path)`, `IOError::PermissionDenied(path)` (or a host-supplied message when file access is disabled by the host), `IOError::AlreadyExists(path)`, or `IOError::Gremlin(message)` carrying the host's OS error message. [src: spec/decisions/D-189-runtime-texts.md]
+- BUILTIN-18: `sqrt` computes the square root, `floor` and `ceil` round down and up, `pow(x, y)` raises x to y, `sin` and `cos` take radians and `log` is the natural logarithm. Each accepts float operands with int widening and returns float. These pure operations use platform floating-point math without panicking. [src: spec/decisions/D-191-math-builtins.md]
+- BUILTIN-19: `round(x)` accepts float with int widening and returns the nearest integral float, rounding halfway cases away from zero. [src: spec/decisions/D-191-math-builtins.md]
+- BUILTIN-20: `abs(x)` preserves the numeric type and returns the magnitude. The minimum signed int wraps to itself. [src: spec/decisions/D-191-math-builtins.md]
+- BUILTIN-21: `min(a, b)` and `max(a, b)` return the lesser and greater numeric value respectively. Two ints produce int. Otherwise int operands widen to float and the result is float. [src: spec/decisions/D-191-math-builtins.md]
 
 ## Errors
 None documented.

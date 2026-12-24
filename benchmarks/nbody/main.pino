@@ -8,14 +8,6 @@ struct Body {
   mass float
 }
 
-fn my_sqrt(x float) float {
-  var g = x * 0.5 + 1.0
-  for 16 {
-    g = 0.5 * (g + x / g)
-  }
-  return g
-}
-
 fn round_int(v float) int {
   if v >= 0.0 {
     return int(v + 0.5)
@@ -33,7 +25,7 @@ fn advance(mut bodies []Body, dt float) {
       val dy = bodies[i]:y - bodies[j]:y
       val dz = bodies[i]:z - bodies[j]:z
       val dsq = dx * dx + dy * dy + dz * dz
-      val dist = my_sqrt(dsq)
+      val dist = sqrt(dsq)
       val mag = dt / (dsq * dist)
 
       val mi = bodies[i]:mass
@@ -74,7 +66,7 @@ fn energy(bodies []Body) float {
       val dx = bi:x - bj:x
       val dy = bi:y - bj:y
       val dz = bi:z - bj:z
-      val dist = my_sqrt(dx * dx + dy * dy + dz * dz)
+      val dist = sqrt(dx * dx + dy * dy + dz * dz)
       e -= (bi:mass * bj:mass) / dist
       j += 1
     }

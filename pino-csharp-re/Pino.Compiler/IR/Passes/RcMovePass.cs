@@ -548,7 +548,7 @@ public static class RcMovePass {
 
       for (int useIdx = instrs.Count - 1; useIdx >= 0; useIdx--) {
         IrInstruction instr = instrs[useIdx];
-        if (instr is RcInc or RcDec) {
+        if (instr is RcInc or RcDec || instr is CallRuntime rt && rt.Op.IsPureMath()) {
           continue;
         }
 

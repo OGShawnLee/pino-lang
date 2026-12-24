@@ -923,7 +923,7 @@ public static class InlinePass {
     return origins;
   }
 
-  private static bool CanRuntimeOpPanic(IrRuntimeOp op) => op is
+  private static bool CanRuntimeOpPanic(IrRuntimeOp op) => !op.IsPureMath() && op is
       IrRuntimeOp.RegexCompile
       or IrRuntimeOp.StrSubstring
       or IrRuntimeOp.RandInt

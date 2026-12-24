@@ -1500,6 +1500,36 @@ public static class IrVerifier {
         VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.String, errors);
         break;
 
+      case IrRuntimeOp.Sqrt:
+      case IrRuntimeOp.Floor:
+      case IrRuntimeOp.Ceil:
+      case IrRuntimeOp.Round:
+      case IrRuntimeOp.Sin:
+      case IrRuntimeOp.Cos:
+      case IrRuntimeOp.Log:
+      case IrRuntimeOp.AbsFloat:
+        ExpectRuntimeArgs(fn, types, bb, idx, call, label, [types.Float], errors);
+        VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.Float, errors);
+        break;
+
+      case IrRuntimeOp.Pow:
+      case IrRuntimeOp.MinFloat:
+      case IrRuntimeOp.MaxFloat:
+        ExpectRuntimeArgs(fn, types, bb, idx, call, label, [types.Float, types.Float], errors);
+        VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.Float, errors);
+        break;
+
+      case IrRuntimeOp.AbsInt:
+        ExpectRuntimeArgs(fn, types, bb, idx, call, label, [types.Int], errors);
+        VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.Int, errors);
+        break;
+
+      case IrRuntimeOp.MinInt:
+      case IrRuntimeOp.MaxInt:
+        ExpectRuntimeArgs(fn, types, bb, idx, call, label, [types.Int, types.Int], errors);
+        VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.Int, errors);
+        break;
+
       case IrRuntimeOp.RandFloat:
       case IrRuntimeOp.Time:
         ExpectRuntimeArgs(fn, types, bb, idx, call, label, [], errors);

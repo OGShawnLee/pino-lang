@@ -780,6 +780,7 @@ internal static class IrPassHelpers {
       IrModule module,
       IrInstruction instr,
       bool[] strictlyReadOnly) => instr switch {
+        CallRuntime rt when rt.Op.IsPureMath() => false,
         EnsureUnique => true,
         StorePtr => true,
         CellSet => true,

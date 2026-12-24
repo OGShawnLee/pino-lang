@@ -727,6 +727,37 @@ public sealed class BoundsCheckElimTests : IDisposable {
   }
 
   [Fact]
+  public void MathPreservesUniqueAndBoundsFactsAcrossSqrt() {
+    const string Source = """
+      fn advance(mut bodies []float, dsq float) {
+        for i in bodies:len {
+          bodies:swap(i, i)
+          val distance = sqrt(dsq)
+          bodies[i] = distance
+        }
+      }
+      fn main() {
+        var bodies = [1.0, 2.0]
+        advance(mut bodies, 9.0)
+        println(bodies[1])
+      }
+      """;
+    IrModule module = CompileWithOptions(Source, new IrPassOptions(EnableInlining: false));
+    IrFunction fn = Assert.Single(module.Functions, static f => f.Name == "advance");
+    Assert.Single(AllInstructions<CallRuntime>(fn), static call => call.Op == IrRuntimeOp.Sqrt);
+    // The swap establishes uniqueness before sqrt. The following write reuses it.
+    Assert.Single(AllInstructions<EnsureUnique>(fn));
+    Assert.True(Assert.Single(AllInstructions<VecSwap>(fn)).Unchecked);
+    Assert.True(Assert.Single(AllInstructions<VecElemAddr>(fn)).Unchecked);
+    string source = CEmitter.Emit(module);
+    Assert.Contains(" = sqrt(", source, StringComparison.Ordinal);
+    VerifyTccBuildAndRun(source, "sqrt_tcc", "3.0");
+    if (CCompilerDriver.FindReleaseCompiler() is { } gcc) {
+      VerifyGccStrictBuildAndRun(source, "sqrt_gcc", "3.0", gcc);
+    }
+  }
+
+  [Fact]
   public void MinimalProgramOmitsUnusedHelpersAndEntryLabel() {
     string source = CEmitter.Emit(CompileAndRunPipeline("fn main() { println(42) }"));
     foreach (string unused in new[] { "bb_0:", "pino_fb_", "pino_eprintln(", "pino_str_decode_at(", "pino_str_next_pos(" }) {

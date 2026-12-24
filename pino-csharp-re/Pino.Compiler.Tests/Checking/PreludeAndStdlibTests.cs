@@ -1,4 +1,5 @@
 using Pino.Compiler.Checking;
+using Pino.Compiler.Diagnostics;
 using Pino.Compiler.Syntax;
 
 namespace Pino.Compiler.Tests.Checking;
@@ -46,12 +47,24 @@ public sealed class PreludeAndStdlibTests {
     Assert.Same(prelude.IOErrorUnion, ioSym);
   }
 
+  [Theory]
+  [InlineData("abs(true)", DiagnosticCodes.TypeMismatch)]
+  [InlineData("min(1, false)", DiagnosticCodes.TypeMismatch)]
+  [InlineData("sqrt(\"x\")", DiagnosticCodes.TypeMismatch)]
+  [InlineData("max(1)", DiagnosticCodes.WrongArgumentCount)]
+  [InlineData("pow(2)", DiagnosticCodes.WrongArgumentCount)]
+  public void MathCallsRejectInvalidArguments(string expression, string code) {
+    Compilation compilation = CheckerTestSupport.Compile($"println({expression})");
+    Assert.Equal(code, Assert.Single(CheckerTestSupport.CheckerErrors(compilation)).Code);
+  }
+
   [Fact]
   public void StdlibCatalog_RegistersAllGlobalsWithExpectedSignatures() {
     var types = new TypeInterner();
     PreludeSymbols prelude = PreludeSymbols.Instance;
 
     string[] expectedGlobals = [
+      "sqrt", "floor", "ceil", "round", "pow", "sin", "cos", "log", "abs", "min", "max",
       "println", "readline", "int", "float", "rune", "str", "type",
       "rand", "time", "sleep", "clear", "panic", "regex",
       "read_file", "write_file", "file_exists",

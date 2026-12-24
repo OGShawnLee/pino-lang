@@ -303,6 +303,42 @@ public static class StdlibCatalog {
     Globals = BuildTable(
         all,
         [
+          Global("sqrt", [
+              Sig(IntrinsicId.Sqrt, [Fixed("x", s_float)], s_float),
+          ], "Returns the square root.", ["BUILTIN-18", "D-191"]),
+          Global("floor", [
+              Sig(IntrinsicId.Floor, [Fixed("x", s_float)], s_float),
+          ], "Rounds down.", ["BUILTIN-18", "D-191"]),
+          Global("ceil", [
+              Sig(IntrinsicId.Ceil, [Fixed("x", s_float)], s_float),
+          ], "Rounds up.", ["BUILTIN-18", "D-191"]),
+          Global("round", [
+              Sig(IntrinsicId.Round, [Fixed("x", s_float)], s_float),
+          ], "Rounds to nearest, with ties away from zero.", ["BUILTIN-19", "D-191"]),
+          Global("pow", [
+              Sig(IntrinsicId.Pow, [Fixed("x", s_float), Fixed("y", s_float)], s_float),
+          ], "Raises x to the power y.", ["BUILTIN-18", "D-191"]),
+          Global("sin", [
+              Sig(IntrinsicId.Sin, [Fixed("x", s_float)], s_float),
+          ], "Returns the sine in radians.", ["BUILTIN-18", "D-191"]),
+          Global("cos", [
+              Sig(IntrinsicId.Cos, [Fixed("x", s_float)], s_float),
+          ], "Returns the cosine in radians.", ["BUILTIN-18", "D-191"]),
+          Global("log", [
+              Sig(IntrinsicId.Log, [Fixed("x", s_float)], s_float),
+          ], "Returns the natural logarithm.", ["BUILTIN-18", "D-191"]),
+          Global("abs", [
+              Sig(IntrinsicId.AbsInt, [Fixed("x", s_int)], s_int),
+              Sig(IntrinsicId.AbsFloat, [Fixed("x", s_float)], s_float),
+          ], "Returns the absolute value.", ["BUILTIN-20", "D-191"]),
+          Global("min", [
+              Sig(IntrinsicId.MinInt, [Fixed("a", s_int), Fixed("b", s_int)], s_int),
+              Sig(IntrinsicId.MinFloat, [Fixed("a", s_float), Fixed("b", s_float)], s_float),
+          ], "Returns the lesser value.", ["BUILTIN-21", "D-191"]),
+          Global("max", [
+              Sig(IntrinsicId.MaxInt, [Fixed("a", s_int), Fixed("b", s_int)], s_int),
+              Sig(IntrinsicId.MaxFloat, [Fixed("a", s_float), Fixed("b", s_float)], s_float),
+          ], "Returns the greater value.", ["BUILTIN-21", "D-191"]),
           Global(
               "println",
               [Sig(IntrinsicId.Println, [VariadicAny("args")], s_void)],

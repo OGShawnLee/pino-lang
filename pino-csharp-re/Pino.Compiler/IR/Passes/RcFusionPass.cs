@@ -1411,6 +1411,10 @@ public static class RcFusionPass {
         return false;
       }
 
+      if (cur is CallRuntime rt && rt.Op.IsPureMath()) {
+        continue;
+      }
+
       if (IrPassHelpers.MayMutateMemoryOrObserveRc(module, cur, strictlyReadOnly)) {
         return false;
       }

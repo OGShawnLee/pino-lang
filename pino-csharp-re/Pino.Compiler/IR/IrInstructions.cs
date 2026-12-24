@@ -80,6 +80,31 @@ public enum IrRuntimeOp : byte {
   RegexFind,
   RegexFindAll,
   RegexReplace,
+
+  // Pure numeric builtins (D-191).
+  Sqrt,
+  Floor,
+  Ceil,
+  Round,
+  Pow,
+  Sin,
+  Cos,
+  Log,
+  AbsInt,
+  AbsFloat,
+  MinInt,
+  MinFloat,
+  MaxInt,
+  MaxFloat,
+}
+
+internal static class RuntimeOpEffects {
+  // These operations use only scalar values, never panic and cannot observe RC.
+  internal static bool IsPureMath(this IrRuntimeOp op) => op is
+      IrRuntimeOp.Sqrt or IrRuntimeOp.Floor or IrRuntimeOp.Ceil or IrRuntimeOp.Round
+      or IrRuntimeOp.Pow or IrRuntimeOp.Sin or IrRuntimeOp.Cos or IrRuntimeOp.Log
+      or IrRuntimeOp.AbsInt or IrRuntimeOp.AbsFloat or IrRuntimeOp.MinInt or IrRuntimeOp.MinFloat
+      or IrRuntimeOp.MaxInt or IrRuntimeOp.MaxFloat;
 }
 
 public readonly record struct IrBlockId(int Index) {

@@ -8,7 +8,7 @@ namespace Pino.Compiler.IR;
 
 public sealed partial class IrLowerer {
   /// <summary>
-  /// Lowers all 81 <see cref="IntrinsicId"/>s (<c>056-re-ir-design</c> §5.9), routing the 19
+  /// Lowers all <see cref="IntrinsicId"/>s (<c>056-re-ir-design</c> §5.9), routing the 19
   /// higher-order callback intrinsics directly into inline IR loops.
   /// </summary>
   private IrOperand? LowerIntrinsicCall(
@@ -169,6 +169,35 @@ public sealed partial class IrLowerer {
           fb.Emit(new CallRuntime(d, IrRuntimeOp.RandInt, [evaluatedArgs[0]], AllocRegion.Stack, span));
           return d;
         }
+
+      case IntrinsicId.Sqrt:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.Sqrt, [.. evaluatedArgs], AllocRegion.Stack, span);
+      case IntrinsicId.Floor:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.Floor, [.. evaluatedArgs], AllocRegion.Stack, span);
+      case IntrinsicId.Ceil:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.Ceil, [.. evaluatedArgs], AllocRegion.Stack, span);
+      case IntrinsicId.Round:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.Round, [.. evaluatedArgs], AllocRegion.Stack, span);
+      case IntrinsicId.Pow:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.Pow, [.. evaluatedArgs], AllocRegion.Stack, span);
+      case IntrinsicId.Sin:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.Sin, [.. evaluatedArgs], AllocRegion.Stack, span);
+      case IntrinsicId.Cos:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.Cos, [.. evaluatedArgs], AllocRegion.Stack, span);
+      case IntrinsicId.Log:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.Log, [.. evaluatedArgs], AllocRegion.Stack, span);
+      case IntrinsicId.AbsInt:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.AbsInt, [.. evaluatedArgs], AllocRegion.Stack, span);
+      case IntrinsicId.AbsFloat:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.AbsFloat, [.. evaluatedArgs], AllocRegion.Stack, span);
+      case IntrinsicId.MinInt:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.MinInt, [.. evaluatedArgs], AllocRegion.Stack, span);
+      case IntrinsicId.MinFloat:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.MinFloat, [.. evaluatedArgs], AllocRegion.Stack, span);
+      case IntrinsicId.MaxInt:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.MaxInt, [.. evaluatedArgs], AllocRegion.Stack, span);
+      case IntrinsicId.MaxFloat:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.MaxFloat, [.. evaluatedArgs], AllocRegion.Stack, span);
 
       case IntrinsicId.Time: {
           IrTempId d = fb.AddTemp(_types.Float);

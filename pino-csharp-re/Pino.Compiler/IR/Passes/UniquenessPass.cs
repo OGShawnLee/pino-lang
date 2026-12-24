@@ -281,6 +281,9 @@ public static class UniquenessPass {
             break;
           }
 
+        case CallRuntime rt when rt.Op.IsPureMath():
+          break;
+
         case CallDirect cd: {
             bool isReadOnly = (uint) cd.Callee.Index < (uint) strictlyReadOnly.Length && strictlyReadOnly[cd.Callee.Index];
             foreach (IrOperand arg in cd.Arguments) {

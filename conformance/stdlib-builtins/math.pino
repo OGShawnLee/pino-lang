@@ -1,0 +1,7 @@
+# covers: BUILTIN-18, BUILTIN-19, BUILTIN-20, BUILTIN-21
+println(sqrt(9), sqrt(2.25), pow(2, 10), pow(4.0, 0.5))
+println(sin(0), cos(0.0), log(1))
+println(floor(-2.1), ceil(-2.1), round(2.5), round(-2.5), round(3))
+println(abs(-7), abs(-2.5), abs(-9223372036854775807 - 1))
+println(min(-3, 2), max(-3, 2), min(1, 2.5), max(2.5, 3))
+println(min(4, 4), max(4.5, 4.5), min(-2.5, -1.5), max(-1, -1))

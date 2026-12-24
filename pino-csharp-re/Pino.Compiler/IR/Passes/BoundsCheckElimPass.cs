@@ -592,7 +592,7 @@ public static class BoundsCheckElimPass {
               }
               break;
 
-            case CallRuntime crt:
+            case CallRuntime crt when !crt.Op.IsPureMath():
               foreach (IrOperand arg in crt.Arguments) {
                 MarkAnyAliasedMutParam(arg, aliases, mayResize[f]);
               }
@@ -1111,7 +1111,7 @@ public static class BoundsCheckElimPass {
           HandleOpaqueCall(fn, types, ci.Arguments, ci.Receiver, state, aliases, isDerivedSubobjectPtr, fieldPtrOrigin);
           break;
 
-        case CallRuntime crt:
+        case CallRuntime crt when !crt.Op.IsPureMath():
           foreach (IrOperand arg in crt.Arguments) {
             if (types.GetType(IrPassHelpers.GetOperandTypeId(fn, arg)).Kind == IrTypeKind.Ptr) {
               InvalidateOpaquePointerArg(fn, types, arg, state, aliases, isDerivedSubobjectPtr, fieldPtrOrigin);

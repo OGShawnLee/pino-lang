@@ -1125,6 +1125,28 @@ internal sealed partial class BodyChecker {
       return convResult;
     }
 
+    // Synthesize once before selecting the common numeric type (D-172, D-191).
+    if (descriptor.Receiver == StdlibReceiverKind.Global && descriptor.Name is "abs" or "min" or "max"
+        && call.Arguments.Length == descriptor.Signatures[0].Parameters.Length) {
+      TypeSymbol[] actual = [.. call.Arguments.Select(arg => Synthesize(arg.Expression))];
+      bool widen = actual.Any(t => ReferenceEquals(t, _types.Float));
+      IntrinsicSignature sig = descriptor.Signatures[widen ? 1 : 0];
+      for (int i = 0; i < actual.Length; i++) {
+        var expr = call.Arguments[i].Expression;
+        if (IsSilent(actual[i])) {
+          continue;
+        }
+        if (actual[i] is not PrimitiveType { IsNumeric: true }) {
+          Report(DiagnosticCodes.TypeMismatch, expr.Span,
+              $"Argument {i + 1} for {calleeKind} '{descriptor.Name}' expected a number, but got '{actual[i].DisplayName}'.");
+        } else if (widen) {
+          TryConvert(expr, actual[i], _types.Float);
+        }
+      }
+      _state.CallResolutions[call.Id] = new CallResolution(CallKind.Intrinsic, TargetSymbol: targetSymbol, Intrinsic: sig.Id);
+      return widen ? _types.Float : _types.Int;
+    }
+
     // 4. Vector 1- vs 2-arg callback methods (`each`, `map`, `filter`, `find`, `find_index`, `any`, `all`, `count`)
     if (descriptor.Receiver == StdlibReceiverKind.Vector && descriptor.Signatures.Length == 2) {
       TypeSymbol vecCbResult = CheckVectorCallbackIntrinsic(call, descriptor, receiverArgs, expectedReturnType);

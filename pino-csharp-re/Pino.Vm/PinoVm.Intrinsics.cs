@@ -82,6 +82,45 @@ public sealed partial class PinoVm {
           return PinoValue.FromInt(limit <= 0 ? 0 : _host.Random.NextInt64(limit));
         }
 
+      case IrRuntimeOp.Sqrt:
+        return PinoValue.FromFloat(Math.Sqrt(Arg(0).AsFloat));
+      case IrRuntimeOp.Floor:
+        return PinoValue.FromFloat(Math.Floor(Arg(0).AsFloat));
+      case IrRuntimeOp.Ceil:
+        return PinoValue.FromFloat(Math.Ceiling(Arg(0).AsFloat));
+      case IrRuntimeOp.Round:
+        return PinoValue.FromFloat(Math.Round(Arg(0).AsFloat, MidpointRounding.AwayFromZero));
+      case IrRuntimeOp.Pow:
+        return PinoValue.FromFloat(Math.Pow(Arg(0).AsFloat, Arg(1).AsFloat));
+      case IrRuntimeOp.Sin:
+        return PinoValue.FromFloat(Math.Sin(Arg(0).AsFloat));
+      case IrRuntimeOp.Cos:
+        return PinoValue.FromFloat(Math.Cos(Arg(0).AsFloat));
+      case IrRuntimeOp.Log:
+        return PinoValue.FromFloat(Math.Log(Arg(0).AsFloat));
+      case IrRuntimeOp.AbsInt: {
+          long x = Arg(0).Raw;
+          return PinoValue.FromInt(x < 0 ? unchecked(-x) : x);
+        }
+      case IrRuntimeOp.AbsFloat:
+        return PinoValue.FromFloat(Math.Abs(Arg(0).AsFloat));
+      case IrRuntimeOp.MinInt:
+        return PinoValue.FromInt(Math.Min(Arg(0).Raw, Arg(1).Raw));
+      case IrRuntimeOp.MinFloat: {
+          double x = Arg(0).AsFloat;
+          double y = Arg(1).AsFloat;
+          // Match the C comparison for signed-zero ties and unordered operands.
+          return PinoValue.FromFloat(x == y || double.IsNaN(x) ? y : Math.Min(x, y));
+        }
+      case IrRuntimeOp.MaxInt:
+        return PinoValue.FromInt(Math.Max(Arg(0).Raw, Arg(1).Raw));
+      case IrRuntimeOp.MaxFloat: {
+          double x = Arg(0).AsFloat;
+          double y = Arg(1).AsFloat;
+          // Match the C comparison for signed-zero ties and unordered operands.
+          return PinoValue.FromFloat(x == y || double.IsNaN(x) ? y : Math.Max(x, y));
+        }
+
       case IrRuntimeOp.Time:
         return PinoValue.FromFloat(_host.ClockMs());
 

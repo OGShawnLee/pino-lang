@@ -99,4 +99,20 @@ public enum IntrinsicId : byte {
   RegexFind,
   RegexFindAll,
   RegexReplace,
+
+  // Pure numeric builtins (D-191).
+  Sqrt,
+  Floor,
+  Ceil,
+  Round,
+  Pow,
+  Sin,
+  Cos,
+  Log,
+  AbsInt,
+  AbsFloat,
+  MinInt,
+  MinFloat,
+  MaxInt,
+  MaxFloat,
 }

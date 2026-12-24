@@ -1638,6 +1638,29 @@ public sealed partial class CEmitter {
             .Append(OperandExpr(fn, crt.Arguments[0])).Append(");\n");
         break;
 
+      case var op when op.IsPureMath(): {
+          // PIR operands are already evaluated in source order.
+          string x = OperandExpr(fn, crt.Arguments[0]);
+          string y = crt.Arguments.Length == 2 ? OperandExpr(fn, crt.Arguments[1]) : string.Empty;
+          string expr = op switch {
+            IrRuntimeOp.AbsInt => $"(int64_t)({x} < 0 ? -(uint64_t){x} : (uint64_t){x})",
+            IrRuntimeOp.AbsFloat => $"fabs({x})",
+            IrRuntimeOp.MinInt or IrRuntimeOp.MinFloat => $"({x} < {y} ? {x} : {y})",
+            IrRuntimeOp.MaxInt or IrRuntimeOp.MaxFloat => $"({x} > {y} ? {x} : {y})",
+            IrRuntimeOp.Sqrt => $"sqrt({x})",
+            IrRuntimeOp.Floor => $"floor({x})",
+            IrRuntimeOp.Ceil => $"ceil({x})",
+            IrRuntimeOp.Round => $"round({x})",
+            IrRuntimeOp.Pow => $"pow({x}, {y})",
+            IrRuntimeOp.Sin => $"sin({x})",
+            IrRuntimeOp.Cos => $"cos({x})",
+            IrRuntimeOp.Log => $"log({x})",
+            _ => throw new InvalidOperationException(),
+          };
+          _sb.Append("  ").Append(TempCName(crt.Dest!.Value)).Append(" = ").Append(expr).Append(";\n");
+          break;
+        }
+
       case IrRuntimeOp.Time:
         _sb.Append("  ").Append(TempCName(crt.Dest!.Value)).Append(" = pino_time();\n");
         break;
