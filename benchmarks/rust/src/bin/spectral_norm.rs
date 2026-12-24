@@ -2,14 +2,6 @@ use std::env;
 use std::path::Path;
 use std::time::Instant;
 
-fn my_sqrt(x: f64) -> f64 {
-    let mut g = x * 0.5 + 1.0;
-    for _ in 0..16 {
-        g = 0.5 * (g + x / g);
-    }
-    g
-}
-
 fn round_int(v: f64) -> i64 {
     if v >= 0.0 {
         (v + 0.5) as i64
@@ -70,7 +62,7 @@ fn main() {
         vv += v[i] * v[i];
     }
 
-    let ans = my_sqrt(vbv / vv);
+    let ans = (vbv / vv).sqrt();
     let out_val = round_int(ans * 1000000000.0);
     let bench_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!("{}", out_val);

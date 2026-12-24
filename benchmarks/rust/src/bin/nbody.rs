@@ -12,14 +12,6 @@ struct Body {
     mass: f64,
 }
 
-fn my_sqrt(x: f64) -> f64 {
-    let mut g = x * 0.5 + 1.0;
-    for _ in 0..16 {
-        g = 0.5 * (g + x / g);
-    }
-    g
-}
-
 fn round_int(v: f64) -> i64 {
     if v >= 0.0 {
         (v + 0.5) as i64
@@ -36,7 +28,7 @@ fn advance(bodies: &mut [Body], dt: f64) {
             let dy = bodies[i].y - bodies[j].y;
             let dz = bodies[i].z - bodies[j].z;
             let dsq = dx * dx + dy * dy + dz * dz;
-            let dist = my_sqrt(dsq);
+            let dist = dsq.sqrt();
             let mag = dt / (dsq * dist);
 
             let mi = bodies[i].mass;
@@ -69,7 +61,7 @@ fn energy(bodies: &[Body]) -> f64 {
             let dx = bi.x - bj.x;
             let dy = bi.y - bj.y;
             let dz = bi.z - bj.z;
-            let dist = my_sqrt(dx * dx + dy * dy + dz * dz);
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
             e -= (bi.mass * bj.mass) / dist;
         }
     }

@@ -11,14 +11,6 @@ public static class NBody {
     public double Mass;
   }
 
-  private static double MySqrt(double x) {
-    double g = x * 0.5 + 1.0;
-    for (int i = 0; i < 16; i++) {
-      g = 0.5 * (g + x / g);
-    }
-    return g;
-  }
-
   private static long RoundInt(double v) {
     return v >= 0.0 ? (long)(v + 0.5) : (long)(v - 0.5);
   }
@@ -31,7 +23,7 @@ public static class NBody {
         double dy = bodies[i].Y - bodies[j].Y;
         double dz = bodies[i].Z - bodies[j].Z;
         double dsq = dx * dx + dy * dy + dz * dz;
-        double dist = MySqrt(dsq);
+        double dist = Math.Sqrt(dsq);
         double mag = dt / (dsq * dist);
 
         double mi = bodies[i].Mass;
@@ -64,7 +56,7 @@ public static class NBody {
         double dx = bi.X - bj.X;
         double dy = bi.Y - bj.Y;
         double dz = bi.Z - bj.Z;
-        double dist = MySqrt(dx * dx + dy * dy + dz * dz);
+        double dist = Math.Sqrt(dx * dx + dy * dy + dz * dz);
         e -= (bi.Mass * bj.Mass) / dist;
       }
     }

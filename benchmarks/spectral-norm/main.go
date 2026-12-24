@@ -2,17 +2,10 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"time"
 )
-
-func mySqrt(x float64) float64 {
-	g := x*0.5 + 1.0
-	for i := 0; i < 16; i++ {
-		g = 0.5 * (g + x/g)
-	}
-	return g
-}
 
 func roundInt(v float64) int64 {
 	if v >= 0.0 {
@@ -85,7 +78,7 @@ func main() {
 		vv += v[i] * v[i]
 	}
 
-	ans := mySqrt(vbv / vv)
+	ans := math.Sqrt(vbv / vv)
 	outVal := roundInt(ans * 1000000000.0)
 	benchMs := float64(time.Since(t0).Nanoseconds()) / 1e6
 	fmt.Println(outVal)

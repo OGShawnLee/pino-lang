@@ -10,14 +10,6 @@ interface Body {
   mass: number;
 }
 
-function mySqrt(x: number): number {
-  let g = x * 0.5 + 1.0;
-  for (let i = 0; i < 16; i++) {
-    g = 0.5 * (g + x / g);
-  }
-  return g;
-}
-
 function roundInt(v: number): number {
   return v >= 0.0 ? Math.trunc(v + 0.5) : Math.trunc(v - 0.5);
 }
@@ -30,7 +22,7 @@ function advance(bodies: Body[], dt: number): void {
       const dy = bodies[i].y - bodies[j].y;
       const dz = bodies[i].z - bodies[j].z;
       const dsq = dx * dx + dy * dy + dz * dz;
-      const dist = mySqrt(dsq);
+      const dist = Math.sqrt(dsq);
       const mag = dt / (dsq * dist);
 
       const mi = bodies[i].mass;
@@ -63,7 +55,7 @@ function energy(bodies: Body[]): number {
       const dx = bi.x - bj.x;
       const dy = bi.y - bj.y;
       const dz = bi.z - bj.z;
-      const dist = mySqrt(dx * dx + dy * dy + dz * dz);
+      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
       e -= (bi.mass * bj.mass) / dist;
     }
   }

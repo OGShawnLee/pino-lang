@@ -1,13 +1,5 @@
 import { existsSync } from "fs";
 
-function mySqrt(x: number): number {
-  let g = x * 0.5 + 1.0;
-  for (let i = 0; i < 16; i++) {
-    g = 0.5 * (g + x / g);
-  }
-  return g;
-}
-
 function roundInt(v: number): number {
   return v >= 0.0 ? Math.trunc(v + 0.5) : Math.trunc(v - 0.5);
 }
@@ -62,7 +54,7 @@ for (let i = 0; i < n; i++) {
   vv += v[i] * v[i];
 }
 
-const ans = mySqrt(vbv / vv);
+const ans = Math.sqrt(vbv / vv);
 const outVal = roundInt(ans * 1000000000.0);
 const benchMs = performance.now() - t0;
 console.log(outVal);

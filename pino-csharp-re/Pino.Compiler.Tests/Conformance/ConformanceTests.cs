@@ -481,27 +481,77 @@ public sealed class ConformanceTests {
     }
 
     ConformanceEngine[] engines = Enum.GetValues<ConformanceEngine>();
+    IReadOnlyList<string>[] shards = ConformanceRunner.PartitionBalancedShards(ConformanceShardBase.ShardCount);
+    var shardPassed = new Dictionary<string, int[]>[shards.Length];
+    var shardTotals = new Dictionary<string, int>[shards.Length];
+
+    Parallel.For(
+        0,
+        shards.Length,
+        new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 6) },
+        shardIndex => {
+          IReadOnlyList<string> shardCases = shards[shardIndex];
+          ConformanceShardBatchState batchState = ConformanceRunner.PrepareAndRunShardBatch(shardCases);
+          var localPassed = new Dictionary<string, int[]>(StringComparer.Ordinal);
+          var localTotals = new Dictionary<string, int>(StringComparer.Ordinal);
+
+          foreach (string casePath in shardCases) {
+            string feature = ConformanceRunner.FeatureOf(casePath);
+            if (!localPassed.TryGetValue(feature, out int[]? counts)) {
+              counts = new int[engines.Length];
+              localPassed[feature] = counts;
+              localTotals[feature] = 0;
+            }
+
+            localTotals[feature]++;
+            bool isBatchable = ConformanceRunner.IsBatchableOutCase(casePath);
+            PreparedCase prepared = isBatchable
+                && batchState.PreparedCases.TryGetValue(casePath, out PreparedCase? cachedPrepared)
+                ? cachedPrepared
+                : ConformanceRunner.PrepareCase(casePath);
+
+            for (int i = 0; i < engines.Length; i++) {
+              KnownFailure? known = ConformanceRunner.FindKnownFailure(engines[i], casePath);
+              if (known is { IsCrash: true }) {
+                continue;
+              }
+
+              EngineRun run = engines[i] == ConformanceEngine.ReC
+                  && isBatchable
+                  && prepared.CompileTimeOutcome is null
+                  ? ConformanceShardBase.ResolveBatchedReCWithFallback(
+                      casePath,
+                      batchState.BatchResult,
+                      expectedOutput: ConformanceRunner.Normalize(File.ReadAllText(ConformanceRunner.ExpectedPath(casePath, ".out"))),
+                      fallbackRunner: () => ConformanceRunner.RunReC(prepared),
+                      out _)
+                  : ConformanceRunner.Run(engines[i], prepared);
+
+              if (ConformanceRunner.Judge(casePath, run).Passed) {
+                counts[i]++;
+              }
+            }
+          }
+
+          shardPassed[shardIndex] = localPassed;
+          shardTotals[shardIndex] = localTotals;
+        });
+
     var passed = new SortedDictionary<string, int[]>(StringComparer.Ordinal);
     var totals = new SortedDictionary<string, int>(StringComparer.Ordinal);
-
-    foreach (string casePath in ConformanceRunner.DiscoverCases()) {
-      string feature = ConformanceRunner.FeatureOf(casePath);
-      if (!passed.ContainsKey(feature)) {
-        passed[feature] = new int[engines.Length];
-        totals[feature] = 0;
+    for (int s = 0; s < shards.Length; s++) {
+      foreach ((string feature, int total) in shardTotals[s]) {
+        totals[feature] = totals.GetValueOrDefault(feature) + total;
       }
 
-      totals[feature]++;
-      PreparedCase prepared = ConformanceRunner.PrepareCase(casePath);
-      for (int i = 0; i < engines.Length; i++) {
-        KnownFailure? known = ConformanceRunner.FindKnownFailure(engines[i], casePath);
-        if (known is { IsCrash: true }) {
-          continue;
+      foreach ((string feature, int[] counts) in shardPassed[s]) {
+        if (!passed.TryGetValue(feature, out int[]? agg)) {
+          agg = new int[engines.Length];
+          passed[feature] = agg;
         }
 
-        EngineRun run = ConformanceRunner.Run(engines[i], prepared);
-        if (ConformanceRunner.Judge(casePath, run).Passed) {
-          passed[feature][i]++;
+        for (int i = 0; i < engines.Length; i++) {
+          agg[i] += counts[i];
         }
       }
     }

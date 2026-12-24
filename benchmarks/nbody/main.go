@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"time"
 )
@@ -10,14 +11,6 @@ type Body struct {
 	x, y, z    float64
 	vx, vy, vz float64
 	mass       float64
-}
-
-func mySqrt(x float64) float64 {
-	g := x*0.5 + 1.0
-	for i := 0; i < 16; i++ {
-		g = 0.5 * (g + x/g)
-	}
-	return g
 }
 
 func roundInt(v float64) int64 {
@@ -35,7 +28,7 @@ func advance(bodies []Body, dt float64) {
 			dy := bodies[i].y - bodies[j].y
 			dz := bodies[i].z - bodies[j].z
 			dsq := dx*dx + dy*dy + dz*dz
-			dist := mySqrt(dsq)
+			dist := math.Sqrt(dsq)
 			mag := dt / (dsq * dist)
 
 			mi := bodies[i].mass
@@ -68,7 +61,7 @@ func energy(bodies []Body) float64 {
 			dx := bi.x - bj.x
 			dy := bi.y - bj.y
 			dz := bi.z - bj.z
-			dist := mySqrt(dx*dx + dy*dy + dz*dz)
+			dist := math.Sqrt(dx*dx + dy*dy + dz*dz)
 			e -= (bi.mass * bj.mass) / dist
 		}
 	}

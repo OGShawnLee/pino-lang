@@ -405,7 +405,17 @@ def _build_pino_cli_jit(proj: Path) -> tuple[Path | None, float, str | None]:
     return exe, elapsed_ms, None
 
 
-def build_pino_cli(no_aot: bool = False) -> tuple[Path | None, float, str | None]:
+def build_pino_cli(no_aot: bool = False, no_rebuild: bool = False) -> tuple[Path | None, float, str | None]:
+    if no_rebuild:
+        exe = (
+            REPO_ROOT / "pino-csharp-re" / "Pino.Cli" / "bin" / "Release" / "net11.0" / f"pino{exe_suffix()}"
+            if no_aot
+            else BUILD_DIR / "pino-aot" / f"pino{exe_suffix()}"
+        )
+        if exe.exists():
+            return exe, 0.0, None
+        return None, 0.0, f"pre-built Pino.Cli not found at {exe}; run without --no-rebuild first"
+
     proj = REPO_ROOT / "pino-csharp-re" / "Pino.Cli" / "Pino.Cli.csproj"
     if no_aot:
         return _build_pino_cli_jit(proj)
@@ -1066,6 +1076,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=60.0, help="Timeout per run in seconds (default: 60).")
     parser.add_argument("--save", action="store_true", help="Force writing JSON/Markdown results even with --quick or filters.")
     parser.add_argument("--no-aot", action="store_true", help="Build Pino.Cli as regular Release JIT instead of NativeAOT.")
+    parser.add_argument("--no-rebuild", action="store_true", help="Reuse an existing pre-built Pino.Cli binary without running dotnet publish/build.")
     parser.add_argument("--stats", action="store_true", help="Also compile pino-gcc benchmarks with -DPINO_STATS and report RC/allocation counters.")
     args = parser.parse_args()
     if args.runs is None:
@@ -1109,8 +1120,11 @@ def main() -> int:
 
     if any(l in langs for l in ("pino-vm", *PINO_NATIVE)):
         mode_label = "Release" if args.no_aot else "NativeAOT"
-        print(f"Building Pino.Cli ({mode_label})...")
-        pino_exe, ms, err = build_pino_cli(no_aot=args.no_aot)
+        if args.no_rebuild:
+            print(f"Reusing existing Pino.Cli ({mode_label})...")
+        else:
+            print(f"Building Pino.Cli ({mode_label})...")
+        pino_exe, ms, err = build_pino_cli(no_aot=args.no_aot, no_rebuild=args.no_rebuild)
         builds["pino-cli"] = {"project_ms": round(ms, 2), "error": err}
         if err:
             print(f"  ERROR building Pino.Cli: {err}", file=sys.stderr)

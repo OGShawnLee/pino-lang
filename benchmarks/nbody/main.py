@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 import time
@@ -12,12 +13,6 @@ class Body:
         self.vy = vy
         self.vz = vz
         self.mass = mass
-
-def my_sqrt(x: float) -> float:
-    g = x * 0.5 + 1.0
-    for _ in range(16):
-        g = 0.5 * (g + x / g)
-    return g
 
 def round_int(v: float) -> int:
     if v >= 0.0:
@@ -34,7 +29,7 @@ def advance(bodies, dt: float) -> None:
             dy = bi.y - bj.y
             dz = bi.z - bj.z
             dsq = dx * dx + dy * dy + dz * dz
-            dist = my_sqrt(dsq)
+            dist = math.sqrt(dsq)
             mag = dt / (dsq * dist)
 
             mi = bi.mass
@@ -65,7 +60,7 @@ def energy(bodies) -> float:
             dx = bi.x - bj.x
             dy = bi.y - bj.y
             dz = bi.z - bj.z
-            dist = my_sqrt(dx * dx + dy * dy + dz * dz)
+            dist = math.sqrt(dx * dx + dy * dy + dz * dz)
             e -= (bi.mass * bj.mass) / dist
     return e
 

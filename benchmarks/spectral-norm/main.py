@@ -1,12 +1,7 @@
+import math
 import os
 import sys
 import time
-
-def my_sqrt(x: float) -> float:
-    g = x * 0.5 + 1.0
-    for _ in range(16):
-        g = 0.5 * (g + x / g)
-    return g
 
 def round_int(v: float) -> int:
     if v >= 0.0:
@@ -54,7 +49,7 @@ def main() -> None:
         vbv += u[i] * v[i]
         vv += v[i] * v[i]
 
-    ans = my_sqrt(vbv / vv)
+    ans = math.sqrt(vbv / vv)
     out_val = round_int(ans * 1000000000.0)
     bench_ms = (time.perf_counter() - t0) * 1000.0
     print(out_val)

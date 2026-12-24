@@ -5,14 +5,6 @@ using System.Globalization;
 namespace PinoBenchmarks;
 
 public static class SpectralNorm {
-  private static double MySqrt(double x) {
-    double g = x * 0.5 + 1.0;
-    for (int i = 0; i < 16; i++) {
-      g = 0.5 * (g + x / g);
-    }
-    return g;
-  }
-
   private static long RoundInt(double v) {
     return v >= 0.0 ? (long)(v + 0.5) : (long)(v - 0.5);
   }
@@ -69,7 +61,7 @@ public static class SpectralNorm {
       vv += v[i] * v[i];
     }
 
-    double ans = MySqrt(vbv / vv);
+    double ans = Math.Sqrt(vbv / vv);
     long outVal = RoundInt(ans * 1000000000.0);
     sw.Stop();
     Console.WriteLine(outVal);

@@ -1,6 +1,6 @@
 # Pino Benchmarks
 
-Cross-language benchmark suite comparing **Pino** (`pino-vm`, `pino-c` with TinyCC, and `pino-gcc` with `gcc`/`clang -O3 -flto`) against **Go**, **Rust**, **C# (.NET)**, **TypeScript (Bun)**, and **Python**.
+Cross-language benchmark suite comparing **Pino** (`pino-vm`, `pino-c` with TinyCC, `pino-medium` with `gcc`/`clang -O2`, and `pino-gcc` with `gcc`/`clang -O3 -flto`) against **Go**, **Rust**, **C# (.NET)**, **TypeScript (Bun)**, and **Python**.
 
 Every benchmark uses the same algorithm, the same deterministic input data, and produces bit-for-bit identical output across all six languages.
 
@@ -41,7 +41,7 @@ Text inputs are generated once per run mode into `benchmarks/data/` (gitignored)
 
 1. **One algorithm per benchmark**, translated plainly and idiomatically in each language. No language gets a specialized or hand-unrolled variant.
    - `sort` implements the same in-place quicksort (median-of-three pivot + Hoare partition) in every language — never a standard library sort.
-   - `nbody` and `spectral-norm` use the same Newton-Raphson `sqrt` helper (16 iterations) in every language because Pino does not yet expose a built-in `sqrt`.
+   - `nbody` and `spectral-norm` use each language's standard `sqrt` (`sqrt()` in Pino, `f64::sqrt` in Rust, `math.Sqrt` in Go, `Math.Sqrt` in C#, `Math.sqrt` in TypeScript, `math.sqrt` in Python).
    - `string-build` literally appends with `+` / `+=` in every language to measure string-concatenation performance as written.
 2. **Single-threaded**, no SIMD intrinsics, no `unsafe` blocks, no manual memory pools or allocator overrides.
 3. **Standard library only**, with one documented exception:
@@ -66,13 +66,14 @@ python benchmarks/run.py --only fib,nbody --lang pino-c,pino-gcc,go,rust --runs 
 python benchmarks/run.py --quick --only fib --lang go,pino-vm --runs 2
 python benchmarks/run.py --quick --stats --lang pino-gcc,rust,go,python
 python benchmarks/run.py --timeout 60
+python benchmarks/run.py --no-rebuild --only fib --lang pino-gcc
 ```
 
 ### Languages and Build Commands
 
 Build and compile time is measured separately from execution time:
 
-- **`pino-vm`**: `pino run <file>` (Pino IR VM, after publishing `Pino.Cli` with NativeAOT by default, or `dotnet build -c Release` with `--no-aot`)
+- **`pino-vm`**: `pino run <file>` (Pino IR VM, after publishing `Pino.Cli` with NativeAOT by default, or `dotnet build -c Release` with `--no-aot`; pass `--no-rebuild` to reuse an existing pre-built `Pino.Cli` binary)
 - **`pino-c`**: `pino build -o <out> <file>` (native C99 via bundled TinyCC on Windows)
 - **`pino-gcc`**: `pino build --release -o <out> <file>` (native C99 via `gcc`/`clang -O3 -flto`)
 - **`go`**: `go build -o <out> <file>`
