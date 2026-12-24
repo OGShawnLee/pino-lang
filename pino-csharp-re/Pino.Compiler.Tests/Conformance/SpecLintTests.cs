@@ -1,3 +1,6 @@
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace Pino.Compiler.Tests.Conformance;
@@ -7,7 +10,7 @@ public sealed class SpecLintTests {
   private static readonly Regex s_coversLine = new(@"^#\s*covers:\s*(.*)$", RegexOptions.Compiled);
   private static readonly string[] s_featureHeadings = ["## Syntax", "## Rules", "## Errors", "## Examples", "## Open questions"];
 
-  private sealed record Rule(string Id, string File, string Line);
+  private sealed record Rule(string Id, string File, int Line, string Section, string Summary);
 
   private static string SpecDir => Path.Combine(ConformanceRunner.RepoRoot, "spec");
 
@@ -30,21 +33,23 @@ public sealed class SpecLintTests {
   /// <summary>Rule lines are only read inside the "## Rules" and "## Errors" sections.</summary>
   private static List<Rule> ReadRules(string file) {
     var rules = new List<Rule>();
-    bool inRuleSection = false;
-    foreach (string line in File.ReadAllLines(file)) {
+    string? section = null;
+    int lineNumber = 0;
+    foreach (string line in File.ReadLines(file)) {
+      lineNumber++;
       if (line.StartsWith("## ", StringComparison.Ordinal)) {
         string heading = line.Trim();
-        inRuleSection = heading == "## Rules" || heading == "## Errors";
+        section = heading is "## Rules" or "## Errors" ? heading[3..] : null;
         continue;
       }
 
-      if (!inRuleSection) {
+      if (section is null) {
         continue;
       }
 
       Match m = s_ruleLine.Match(line);
       if (m.Success) {
-        rules.Add(new Rule(m.Groups[1].Value, Rel(file), line));
+        rules.Add(new Rule(m.Groups[1].Value, Rel(file), lineNumber, section, line[m.Length..].Trim()));
       }
     }
 
@@ -52,6 +57,32 @@ public sealed class SpecLintTests {
   }
 
   private static List<Rule> AllRules() => [.. SpecRuleFiles().SelectMany(ReadRules)];
+
+  [Fact]
+  public void SpecRulesJsonIsUpToDate() {
+    Rule[] rules = [.. AllRules().OrderBy(r => r.File, StringComparer.Ordinal)
+        .ThenBy(r => r.Line).ThenBy(r => r.Id, StringComparer.Ordinal)];
+    var options = new JsonSerializerOptions {
+      PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+      Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+      WriteIndented = true,
+      NewLine = "\n",
+    };
+    string index = JsonSerializer.Serialize(new { ruleCount = rules.Length, rules }, options);
+    string path = Path.Combine(SpecDir, "rules.json");
+    if (Environment.GetEnvironmentVariable("PINO_UPDATE_SPEC_INDEX") == "1") {
+      File.WriteAllText(path, index);
+      return;
+    }
+
+    const string Hint = "Rerun this test with PINO_UPDATE_SPEC_INDEX=1.";
+    Assert.True(File.Exists(path), $"spec/rules.json is missing. {Hint}");
+    byte[] bytes = File.ReadAllBytes(path);
+    Assert.False(bytes.AsSpan().StartsWith(Encoding.UTF8.Preamble), $"spec/rules.json has a UTF-8 BOM. {Hint}");
+    // Git may check out the LF index with CRLF when core.autocrlf is enabled.
+    string actual = Encoding.UTF8.GetString(bytes).Replace("\r\n", "\n");
+    Assert.True(actual == index, $"spec/rules.json is outdated. {Hint}");
+  }
 
   /// <summary>Case path -> IDs named by its "# covers:" first line (null when the header is missing).</summary>
   private static Dictionary<string, List<string>?> ReadCovers() {
@@ -132,7 +163,7 @@ public sealed class SpecLintTests {
     HashSet<string> covered = [.. ReadCovers().Values.Where(static v => v is not null).SelectMany(static v => v!)];
     var problems = new List<string>();
     foreach (Rule rule in AllRules()) {
-      if (rule.Line.Contains("[no-case:", StringComparison.Ordinal)) {
+      if (rule.Summary.Contains("[no-case:", StringComparison.Ordinal)) {
         continue;
       }
 

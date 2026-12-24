@@ -1,0 +1,21 @@
+fn record(@mut %entries: ptr<[]string>, @borrowed %xs: []int, @owned %msg: string) -> int [pure] {
+  bb0:
+    ensure_unique %entries
+    %t1 = move %msg
+    vec.push %entries, %t1
+    %t0 = vec.len %xs
+    ret %t0
+}
+
+fn __pino_shutdown() -> void [writes_module_state] {
+  bb0:
+    ret.void
+}
+
+fn __pino_entry() -> void [reads_module_state, writes_module_state] {
+  bb0:
+    call __pino_shutdown()
+    ret.void
+}
+
+entry_points: mode=script entry=__pino_entry shutdown=__pino_shutdown

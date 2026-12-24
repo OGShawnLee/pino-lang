@@ -1,0 +1,60 @@
+fn twice(@owned %n: int) -> int [pure] {
+  bb0:
+    %t0 = const.i64 2
+    %t1 = mul.i64 %n, %t0
+    ret %t1
+}
+
+fn total_length(@borrowed %xs: []string) -> int [pure] {
+  slots: $total: int [mut], $snap: []string, $i: int [mut], $len: int
+  bb0:
+    %t0 = const.i64 0
+    store $total, %t0
+    %t2 = vec.len %xs
+    store $len, %t2
+    %t3 = const.i64 0
+    store $i, %t3
+    br bb1
+  bb1:
+    %t4 = load $i
+    %t5 = load $len
+    %t6 = cmp.lt.i64 %t4, %t5
+    br_if %t6, bb2, bb4
+  bb2:
+    %t8 = load $i
+    %s = vec.get.unchecked %xs, %t8
+    %t10 = load $total
+    %t11 = str.len %s
+    br bb6
+  bb3:
+    %t14 = load $i
+    %t16 = const.i64 1
+    %t15 = add.i64 %t14, %t16
+    store $i, %t15
+    br bb1
+  bb4:
+    %t17 = load $total
+    ret %t17
+  bb5:
+    %t13 = add.i64 %t10, %t12
+    store $total, %t13
+    br bb3
+  bb6:
+    %t18 = const.i64 2
+    %t19 = mul.i64 %t11, %t18
+    %t12 = copy %t19
+    br bb5
+}
+
+fn __pino_shutdown() -> void [writes_module_state] {
+  bb0:
+    ret.void
+}
+
+fn __pino_entry() -> void [reads_module_state, writes_module_state] {
+  bb0:
+    call __pino_shutdown()
+    ret.void
+}
+
+entry_points: mode=script entry=__pino_entry shutdown=__pino_shutdown

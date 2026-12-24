@@ -1,0 +1,39 @@
+fn map_double(@owned %xs: List) -> List [pure] {
+  slots: $res: List [mut]
+  bb0:
+    %tag = union.tag %xs
+    switch %tag, [0 -> bb1, 1 -> bb2]
+  bb1:
+    rc_dec %xs
+    %t1 = union.new List::Nil() [region=heap]
+    store $res, %t1
+    br bb3
+  bb2:
+    %h = union.field %xs, 1, 0
+    %t = union.field %xs, 1, 1
+    rc_inc %t
+    %reuse_tok = reset %xs
+    %t4 = const.i64 2
+    %t5 = mul.i64 %h, %t4
+    %t6 = call map_double(@owned %t)
+    %t7 = reuse %reuse_tok, List::Cons(%t5, %t6) [region=heap]
+    store $res, %t7
+    br bb3
+  bb3:
+    %t10 = load $res
+    %t8 = move %t10
+    ret %t8
+}
+
+fn __pino_shutdown() -> void [writes_module_state] {
+  bb0:
+    ret.void
+}
+
+fn __pino_entry() -> void [reads_module_state, writes_module_state] {
+  bb0:
+    call __pino_shutdown()
+    ret.void
+}
+
+entry_points: mode=script entry=__pino_entry shutdown=__pino_shutdown

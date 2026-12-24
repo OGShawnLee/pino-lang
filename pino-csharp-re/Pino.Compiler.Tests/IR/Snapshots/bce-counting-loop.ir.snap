@@ -1,0 +1,41 @@
+fn sum(@borrowed %v: []int) -> int [pure] {
+  slots: $total: int [mut], $i: int [mut]
+  bb0:
+    %t0 = const.i64 0
+    store $total, %t0
+    %t1 = const.i64 0
+    store $i, %t1
+    br bb1
+  bb1:
+    %t2 = load $i
+    %t3 = vec.len %v
+    %t4 = cmp.lt.i64 %t2, %t3
+    br_if %t4, bb2, bb3
+  bb2:
+    %t5 = load $total
+    %t6 = load $i
+    %t7 = vec.get.unchecked %v, %t6
+    %t8 = add.i64 %t5, %t7
+    store $total, %t8
+    %t9 = load $i
+    %t10 = const.i64 1
+    %t11 = add.i64 %t9, %t10
+    store $i, %t11
+    br bb1
+  bb3:
+    %t12 = load $total
+    ret %t12
+}
+
+fn __pino_shutdown() -> void [writes_module_state] {
+  bb0:
+    ret.void
+}
+
+fn __pino_entry() -> void [reads_module_state, writes_module_state] {
+  bb0:
+    call __pino_shutdown()
+    ret.void
+}
+
+entry_points: mode=script entry=__pino_entry shutdown=__pino_shutdown
