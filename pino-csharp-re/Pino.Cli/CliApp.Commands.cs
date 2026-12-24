@@ -9,10 +9,10 @@ using System.Text.Json;
 
 using Pino.Compiler.Checking;
 using Pino.Compiler.CodeGen.C;
+using Pino.Compiler.Diagnostics;
 using Pino.Compiler.IR;
 using Pino.Compiler.IR.Passes;
 using Pino.Compiler.Text;
-using Pino.Compiler.Diagnostics;
 
 namespace Pino.Cli;
 

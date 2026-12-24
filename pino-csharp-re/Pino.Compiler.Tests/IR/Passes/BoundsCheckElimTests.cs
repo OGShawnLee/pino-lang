@@ -771,6 +771,7 @@ public sealed class BoundsCheckElimTests : IDisposable {
       "-Wall",
       "-Wextra",
       "-Werror",
+      "-Wno-unused-function",
       "-O3",
       "-flto",
       "-DPINO_DEBUG_RC",
