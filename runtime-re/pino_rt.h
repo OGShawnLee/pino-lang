@@ -20,6 +20,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -235,14 +236,75 @@ typedef struct PinoStrBuf {
   char data[];  /* UTF-8 bytes, always followed by a NUL byte after the used part */
 } PinoStrBuf;
 
-typedef struct PinoString {
-  PinoStrBuf* owner; /* NULL for static literals and other non-refcounted memory */
-  const char* ptr;   /* never NULL, may point into owner->data */
+/* 24-byte (64-bit) tagged-union PinoString with 22-byte Small String Optimization (SSO):
+ *
+ * Heap / static literal mode (active when (u.inl.tag & PINO_STR_TAG_INLINE) == 0):
+ *   u.heap = { owner, ptr, byte_len }
+ *   byte_len is non-negative (< 2^56), so its MSB byte is always 0x00 (bit 7 == 0).
+ *   Zero-initialization `{0}` sets all bytes to 0 -> non-inline, owner == NULL,
+ *   ptr == NULL, byte_len == 0; pino_str_data(&s) returns "" (never NULL).
+ *
+ * Inline SSO mode (active when (u.inl.tag & PINO_STR_TAG_INLINE) != 0):
+ *   u.inl.buf[0..len) holds UTF-8 bytes, u.inl.buf[len] == '\0' (len <= PINO_STR_INLINE_MAX).
+ *   u.inl.tag encodes:
+ *     bit 7 (0x80): PINO_STR_TAG_INLINE (1)
+ *     bit 6 (0x40): PINO_STR_TAG_ASCII  (1 if all bytes < 0x80)
+ *     bits 0..5   : byte length (0..22 on 64-bit, 0..14 on 32-bit)
+ *   Zero heap allocations, zero RC operations, NUL-terminated inline, O(1) is_ascii.
+ */
+#if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFu
+#define PINO_STR_INLINE_CAP 23u
+#else
+#define PINO_STR_INLINE_CAP 15u
+#endif
+#define PINO_STR_INLINE_MAX (PINO_STR_INLINE_CAP - 1u)
+
+#define PINO_STR_TAG_INLINE 0x80u
+#define PINO_STR_TAG_ASCII 0x40u
+#define PINO_STR_TAG_LEN_MASK 0x3Fu
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+typedef struct PinoStringHeap {
   int64_t byte_len;
+  PinoStrBuf* owner; /* NULL for static literals and {0} empty strings */
+  const char* ptr;   /* NULL only when zero-initialized with {0}; pino_str_data() returns "" */
+} PinoStringHeap;
+
+typedef struct PinoStringInline {
+  uint8_t tag;
+  char buf[PINO_STR_INLINE_CAP];
+} PinoStringInline;
+#else
+typedef struct PinoStringHeap {
+  PinoStrBuf* owner; /* NULL for static literals and {0} empty strings */
+  const char* ptr;   /* NULL only when zero-initialized with {0}; pino_str_data() returns "" */
+  int64_t byte_len;
+} PinoStringHeap;
+
+typedef struct PinoStringInline {
+  char buf[PINO_STR_INLINE_CAP];
+  uint8_t tag;
+} PinoStringInline;
+#endif
+
+typedef struct PinoString {
+  union {
+    PinoStringHeap heap;
+    PinoStringInline inl;
+  } u;
 } PinoString;
 
-#define PINO_STR_LIT(s) ((PinoString){NULL, (s), (int64_t)(sizeof(s) - 1)})
-#define PINO_STR_EMPTY ((PinoString){NULL, "", 0})
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define PINO_STR_STATIC_INIT(p, n) \
+  { { { (int64_t)(n), NULL, (p) } } }
+#else
+#define PINO_STR_STATIC_INIT(p, n) \
+  { { { NULL, (p), (int64_t)(n) } } }
+#endif
+
+#define PINO_STR_STATIC(p, n) ((PinoString)PINO_STR_STATIC_INIT((p), (n)))
+#define PINO_STR_LIT(s) PINO_STR_STATIC((s), (int64_t)(sizeof(s) - 1))
+#define PINO_STR_EMPTY PINO_STR_STATIC("", 0)
 
 typedef struct PinoHandle {
   uint32_t index;
@@ -268,10 +330,81 @@ typedef struct PinoIfaceBox {
 /* Layout checks (C99 compatible, no _Static_assert). */
 typedef char pino_assert_rc_header_is_8[(sizeof(PinoRcHeader) == 8) ? 1 : -1];
 typedef char pino_assert_handle_is_8[(sizeof(PinoHandle) == 8) ? 1 : -1];
+typedef char pino_assert_str_inline_matches_heap[(sizeof(PinoStringInline) == sizeof(PinoStringHeap)) ? 1 : -1];
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+typedef char pino_assert_str_tag_at_byte_len_msb[
+    (offsetof(PinoStringInline, tag) == offsetof(PinoStringHeap, byte_len)) ? 1 : -1];
+#else
+typedef char pino_assert_str_tag_at_byte_len_msb[
+    (offsetof(PinoStringInline, tag) == offsetof(PinoStringHeap, byte_len) + sizeof(int64_t) - 1) ? 1 : -1];
+#endif
 #if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFu
 typedef char pino_assert_closure_is_16[(sizeof(PinoClosure) == 16) ? 1 : -1];
 typedef char pino_assert_string_is_24[(sizeof(PinoString) == 24) ? 1 : -1];
 #endif
+
+/* Inline SSO accessors and constructors. Note: pino_str_data() returns a pointer
+ * into `*s` for inline strings, so callers must pass `&local_var`, never an rvalue. */
+static inline bool pino_str_is_inline(const PinoString* s) {
+  return (s->u.inl.tag & PINO_STR_TAG_INLINE) != 0;
+}
+
+static inline int64_t pino_str_len(const PinoString* s) {
+  if (pino_str_is_inline(s)) {
+    return (int64_t)(s->u.inl.tag & PINO_STR_TAG_LEN_MASK);
+  }
+  return s->u.heap.byte_len;
+}
+
+static inline int64_t pino_str_len_val(PinoString s) { return pino_str_len(&s); }
+
+static inline const char* pino_str_data(const PinoString* s) {
+  if (pino_str_is_inline(s)) {
+    return s->u.inl.buf;
+  }
+  return s->u.heap.ptr != NULL ? s->u.heap.ptr : "";
+}
+
+static inline bool pino_str_is_ascii(const PinoString* s) {
+  if (pino_str_is_inline(s)) {
+    return (s->u.inl.tag & PINO_STR_TAG_ASCII) != 0;
+  }
+  if (s->u.heap.byte_len == 0) {
+    return true;
+  }
+  return s->u.heap.owner != NULL && (s->u.heap.owner->hdr.flags & PINO_FLAG_ASCII) != 0;
+}
+
+static inline PinoString pino_str_make_heap(PinoStrBuf* owner, const char* ptr, int64_t byte_len) {
+  PinoString s;
+  s.u.heap.owner = owner;
+  s.u.heap.ptr = ptr;
+  s.u.heap.byte_len = byte_len;
+  return s;
+}
+
+static inline PinoString pino_str_make_inline_ascii(const char* bytes, size_t len) {
+  PinoString s = PINO_STR_STATIC_INIT(NULL, 0);
+  if (len > 0) {
+    memcpy(s.u.inl.buf, bytes, len);
+  }
+  s.u.inl.buf[len] = '\0';
+  s.u.inl.tag = (uint8_t)(PINO_STR_TAG_INLINE | PINO_STR_TAG_ASCII | (uint8_t)len);
+  return s;
+}
+
+static inline PinoString pino_str_make_inline(const char* bytes, size_t len) {
+  PinoString s = PINO_STR_STATIC_INIT(NULL, 0);
+  unsigned char or_all = 0;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)bytes[i];
+    s.u.inl.buf[i] = (char)c;
+    or_all |= c;
+  }
+  s.u.inl.buf[len] = '\0';
+  s.u.inl.tag = (uint8_t)(PINO_STR_TAG_INLINE | (or_all < 0x80u ? PINO_STR_TAG_ASCII : 0u) | (uint8_t)len);
+  return s;
+}
 
 /* Releases one reference to a closure environment. */
 static inline void pino_env_release(PinoAlloc* a, PinoEnvHdr* env) {
@@ -389,10 +522,37 @@ PinoStrBuf* pino_strbuf_alloc(int64_t cap);
 /* Finishes a buffer: writes the NUL after `len` bytes, caches the ASCII flag,
  * and returns the owned string covering data[0..len). */
 PinoString pino_strbuf_seal(PinoStrBuf* buf, int64_t len);
+/* Slow-path deallocator called by pino_str_release when a heap buffer's rc hits 0. */
+void pino_str_free_buf(PinoStrBuf* buf);
 
-PinoString pino_str_retain(PinoString s);  /* +1 on owner, returns s */
-void pino_str_release(PinoString s);       /* -1 on owner, frees the buffer at 0 */
-PinoString pino_str_from_bytes(const char* bytes, int64_t len); /* owned copy */
+static inline PinoString pino_str_retain(PinoString s) {
+  if (!pino_str_is_inline(&s) && s.u.heap.owner != NULL) {
+    pino_rc_inc(&s.u.heap.owner->hdr);
+  }
+  return s;
+}
+
+static inline void pino_str_release(PinoString s) {
+  if (!pino_str_is_inline(&s) && s.u.heap.owner != NULL && pino_rc_dec(&s.u.heap.owner->hdr)) {
+    pino_str_free_buf(s.u.heap.owner);
+  }
+}
+
+static inline PinoString pino_str_slice_from(const PinoString* src, int64_t byte_off, int64_t byte_len) {
+  if (byte_len <= 0) {
+    return PINO_STR_EMPTY;
+  }
+  const char* data = pino_str_data(src);
+  if ((uint64_t)byte_len <= PINO_STR_INLINE_MAX) {
+    if (pino_str_is_ascii(src)) {
+      return pino_str_make_inline_ascii(data + byte_off, (size_t)byte_len);
+    }
+    return pino_str_make_inline(data + byte_off, (size_t)byte_len);
+  }
+  return pino_str_retain(pino_str_make_heap(src->u.heap.owner, data + byte_off, byte_len));
+}
+
+PinoString pino_str_from_bytes(const char* bytes, int64_t len); /* owned (inline if <= 22B) */
 
 int64_t pino_str_rune_len(PinoString s);                              /* STRLIB-1 */
 int32_t pino_str_get_rune(PinoString s, int64_t index, PinoLoc loc);  /* STRLIB-19, RUNE-8 */

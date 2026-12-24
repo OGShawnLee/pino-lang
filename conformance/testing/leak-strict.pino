@@ -4,8 +4,8 @@
 
 test "strict leak fails" {
   println("captured on strict leak")
-  val items = map[string, int] { "a" -> 1 }
-  val label = "key-" + "a"
+  val items = map[string, int] { "key-exceeding-sso-limit-a" -> 1 }
+  val label = "key-exceeding-sso-limit-" + "a"
   var f = fn () -> 0
   f = fn () -> if false then f() else items[label]
 }

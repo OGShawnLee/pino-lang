@@ -33,8 +33,9 @@
 static PINO_NORETURN void pino_emit_test_failure(const char* kind, PinoString msg, PinoLoc loc, int exit_code) {
   fflush(stdout);
   fprintf(stderr, "\x1fPINO_TEST_FAIL\t%s\t%s\t%d\n", kind, loc.file != NULL ? loc.file : "<unknown>", (int)loc.line);
-  if (msg.byte_len > 0) {
-    fwrite(msg.ptr, 1, (size_t)msg.byte_len, stderr);
+  int64_t len = pino_str_len(&msg);
+  if (len > 0) {
+    fwrite(pino_str_data(&msg), 1, (size_t)len, stderr);
   }
   fprintf(stderr, "\n\x1fPINO_TEST_FAIL_END\n");
   fflush(stderr);
@@ -46,7 +47,7 @@ void pino_panic_at(PinoString msg, PinoLoc loc) {
     pino_emit_test_failure("panic", msg, loc, 101);
   }
   fflush(stdout);
-  fprintf(stderr, "thread 'main' panicked at '%.*s'\n", (int)msg.byte_len, msg.ptr);
+  fprintf(stderr, "thread 'main' panicked at '%.*s'\n", (int)pino_str_len(&msg), pino_str_data(&msg));
   fprintf(stderr, "  at %s:%d:%d\n", loc.file != NULL ? loc.file : "<unknown>", (int)loc.line, (int)loc.col);
   int n = 0;
   for (const PinoFrame* f = pino_frame_top; f != NULL; f = f->prev) {
@@ -64,7 +65,7 @@ void pino_assert_fail_at(PinoString msg, PinoLoc loc) {
 }
 
 void pino_panic_cstr_at(const char* msg, PinoLoc loc) {
-  PinoString s = {NULL, msg, (int64_t)strlen(msg)};
+  PinoString s = PINO_STR_STATIC(msg, (int64_t)strlen(msg));
   pino_panic_at(s, loc);
 }
 
@@ -89,7 +90,7 @@ void pino_panic_vec_index(int64_t index, int64_t len, PinoLoc loc) {
 }
 
 void pino_panic_map_key(PinoString key_text, PinoLoc loc) {
-  panic_printf(loc, "Key %.*s was not found in map.", (int)key_text.byte_len, key_text.ptr);
+  panic_printf(loc, "Key %.*s was not found in map.", (int)pino_str_len(&key_text), pino_str_data(&key_text));
 }
 
 void pino_panic_aliased_mut(const char* collection, const char* target, PinoLoc loc) {
@@ -122,12 +123,12 @@ void pino_println_n(const PinoString* parts, int64_t n) {
     if (i > 0) {
       fputc(' ', stdout);
     }
-    if (parts[i].byte_len > 0) {
+    int64_t len = pino_str_len(&parts[i]);
+    if (len > 0) {
+      const char* p = pino_str_data(&parts[i]);
 #ifdef _WIN32
       /* Windows text-mode stdout turns '\n' into "\r\n", so skip any '\r' directly
        * preceding '\n' to prevent "\r\n" inside multiline strings becoming "\r\r\n". */
-      const char* p = parts[i].ptr;
-      int64_t len = parts[i].byte_len;
       int64_t start = 0;
       for (int64_t k = 0; k < len; k++) {
         if (p[k] == '\r' && k + 1 < len && p[k + 1] == '\n') {
@@ -141,7 +142,7 @@ void pino_println_n(const PinoString* parts, int64_t n) {
         fwrite(p + start, 1, (size_t)(len - start), stdout);
       }
 #else
-      fwrite(parts[i].ptr, 1, (size_t)parts[i].byte_len, stdout);
+      fwrite(p, 1, (size_t)len, stdout);
 #endif
     }
   }
@@ -149,8 +150,9 @@ void pino_println_n(const PinoString* parts, int64_t n) {
 }
 
 bool pino_readline(PinoString prompt, PinoString* out) {
-  if (prompt.byte_len > 0) {
-    fwrite(prompt.ptr, 1, (size_t)prompt.byte_len, stdout);
+  int64_t plen = pino_str_len(&prompt);
+  if (plen > 0) {
+    fwrite(pino_str_data(&prompt), 1, (size_t)plen, stdout);
     fflush(stdout);
   }
   size_t cap = 128;
@@ -237,7 +239,7 @@ static size_t strbuf_size(int64_t cap) { return sizeof(PinoStrBuf) + (size_t)cap
 
 PinoFileResult pino_read_file(PinoString path) {
   PinoString cpath = pino_str_to_cstring(path);
-  FILE* f = fopen(cpath.ptr, "rb");
+  FILE* f = fopen(pino_str_data(&cpath), "rb");
   if (f == NULL) {
     int err = errno;
     pino_str_release(cpath);
@@ -269,13 +271,21 @@ PinoFileResult pino_read_file(PinoString path) {
   PinoFileResult r;
   r.ok = true;
   r.err_tag = 0;
-  r.value = pino_strbuf_seal(b, len);
+  if (len == 0) {
+    pino_str_release(pino_strbuf_seal(b, 0));
+    r.value = PINO_STR_EMPTY;
+  } else if ((uint64_t)len <= PINO_STR_INLINE_MAX) {
+    r.value = pino_str_make_inline(b->data, (size_t)len);
+    pino_str_release(pino_strbuf_seal(b, 0));
+  } else {
+    r.value = pino_strbuf_seal(b, len);
+  }
   return r;
 }
 
 PinoFileResult pino_write_file(PinoString path, PinoString content) {
   PinoString cpath = pino_str_to_cstring(path);
-  FILE* f = fopen(cpath.ptr, "wb");
+  FILE* f = fopen(pino_str_data(&cpath), "wb");
   if (f == NULL) {
     int err = errno;
     pino_str_release(cpath);
@@ -283,7 +293,8 @@ PinoFileResult pino_write_file(PinoString path, PinoString content) {
   }
   pino_str_release(cpath);
   bool failed = false;
-  if (content.byte_len > 0 && fwrite(content.ptr, 1, (size_t)content.byte_len, f) != (size_t)content.byte_len) {
+  int64_t clen = pino_str_len(&content);
+  if (clen > 0 && fwrite(pino_str_data(&content), 1, (size_t)clen, f) != (size_t)clen) {
     failed = true;
   }
   if (fclose(f) != 0) {
@@ -301,12 +312,13 @@ PinoFileResult pino_write_file(PinoString path, PinoString content) {
 
 bool pino_file_exists(PinoString path) {
   PinoString cpath = pino_str_to_cstring(path);
+  const char* cp = pino_str_data(&cpath);
   bool exists;
 #ifdef _WIN32
-  exists = GetFileAttributesA(cpath.ptr) != INVALID_FILE_ATTRIBUTES;
+  exists = GetFileAttributesA(cp) != INVALID_FILE_ATTRIBUTES;
 #else
   struct stat st;
-  exists = stat(cpath.ptr, &st) == 0;
+  exists = stat(cp, &st) == 0;
 #endif
   pino_str_release(cpath);
   return exists;

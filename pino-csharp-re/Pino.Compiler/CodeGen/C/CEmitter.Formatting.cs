@@ -65,9 +65,9 @@ public sealed partial class CEmitter {
 
       case IrPrimitiveType { Kind: IrTypeKind.Regex }:
         _sb.Append("  PinoFmtBuf fb;\n");
-        _sb.Append("  pino_fb_init(&fb, v != NULL ? v->pattern.byte_len + 12 : 12);\n");
+        _sb.Append("  pino_fb_init(&fb, v != NULL ? pino_str_len(&v->pattern) + 12 : 12);\n");
         _sb.Append("  pino_fb_append_cstr(&fb, \"regex(\\\"\");\n");
-        _sb.Append("  if (v != NULL) pino_fb_append_bytes(&fb, v->pattern.ptr, v->pattern.byte_len);\n");
+        _sb.Append("  if (v != NULL) pino_fb_append_bytes(&fb, pino_str_data(&v->pattern), pino_str_len(&v->pattern));\n");
         _sb.Append("  pino_fb_append_cstr(&fb, \"\\\")\");\n");
         _sb.Append("  return pino_fb_finish(&fb);\n");
         break;
@@ -244,10 +244,19 @@ public sealed partial class CEmitter {
     string cType = CType(t.Id);
     _sb.Append("static PinoString ").Append(ReprFnName(t.Id)).Append('(').Append(cType).Append(" v) {\n");
     if (t.Kind == IrTypeKind.String) {
+      _sb.Append("  int64_t vlen = pino_str_len(&v);\n");
+      _sb.Append("  const char* vdata = pino_str_data(&v);\n");
+      _sb.Append("  if ((uint64_t)vlen + 2u <= PINO_STR_INLINE_MAX) {\n");
+      _sb.Append("    char tmp[PINO_STR_INLINE_CAP];\n");
+      _sb.Append("    tmp[0] = '\"';\n");
+      _sb.Append("    if (vlen > 0) memcpy(tmp + 1, vdata, (size_t)vlen);\n");
+      _sb.Append("    tmp[vlen + 1] = '\"';\n");
+      _sb.Append("    return pino_str_make_inline(tmp, (size_t)(vlen + 2));\n");
+      _sb.Append("  }\n");
       _sb.Append("  PinoFmtBuf fb;\n");
-      _sb.Append("  pino_fb_init(&fb, v.byte_len + 2);\n");
+      _sb.Append("  pino_fb_init(&fb, vlen + 2);\n");
       _sb.Append("  pino_fb_append_cstr(&fb, \"\\\"\");\n");
-      _sb.Append("  pino_fb_append_bytes(&fb, v.ptr, v.byte_len);\n");
+      _sb.Append("  pino_fb_append_bytes(&fb, vdata, vlen);\n");
       _sb.Append("  pino_fb_append_cstr(&fb, \"\\\"\");\n");
       _sb.Append("  return pino_fb_finish(&fb);\n");
     } else {

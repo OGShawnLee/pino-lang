@@ -254,7 +254,7 @@ public sealed class CCompilerDriverTests : IDisposable {
     const string StatsC = """
         #include "pino_rt.h"
         int main(void) {
-          PinoString a = pino_str_from_bytes("hello", 5);
+          PinoString a = pino_str_from_bytes("hello world from pino stats test", 32);
           PinoString b = pino_str_retain(a);
           pino_str_release(b);
           pino_str_release(a);

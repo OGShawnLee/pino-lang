@@ -1226,7 +1226,7 @@ public sealed partial class CEmitter {
         break;
 
       case StrByteLen sbl:
-        _sb.Append("  ").Append(TempCName(sbl.Dest)).Append(" = (").Append(OperandExpr(fn, sbl.Str)).Append(").byte_len;\n");
+        _sb.Append("  ").Append(TempCName(sbl.Dest)).Append(" = pino_str_len_val(").Append(OperandExpr(fn, sbl.Str)).Append(");\n");
         break;
 
       case StrDecodeRune sdr:
@@ -1614,7 +1614,7 @@ public sealed partial class CEmitter {
           string ifaceExpr = OperandExpr(fn, crt.Arguments[0]);
           _sb.Append("  {\n");
           _sb.Append("    const char* _tn = (").Append(ifaceExpr).Append(").vtable->type_name;\n");
-          _sb.Append("    ").Append(TempCName(crt.Dest!.Value)).Append(" = (PinoString){NULL, _tn, (int64_t)strlen(_tn)};\n");
+          _sb.Append("    ").Append(TempCName(crt.Dest!.Value)).Append(" = PINO_STR_STATIC(_tn, (int64_t)strlen(_tn));\n");
           _sb.Append("  }\n");
           break;
         }

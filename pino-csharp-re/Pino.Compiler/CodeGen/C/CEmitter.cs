@@ -162,7 +162,7 @@ public sealed partial class CEmitter {
     _sb.Append("}\n\n");
 
     _sb.Append("static void pino_fb_append_str_owned(PinoFmtBuf* fb, PinoString s) {\n");
-    _sb.Append("  pino_fb_append_bytes(fb, s.ptr, s.byte_len);\n");
+    _sb.Append("  pino_fb_append_bytes(fb, pino_str_data(&s), pino_str_len(&s));\n");
     _sb.Append("  pino_str_release(s);\n");
     _sb.Append("}\n\n");
 
@@ -171,14 +171,20 @@ public sealed partial class CEmitter {
     _sb.Append("    pino_str_release(pino_strbuf_seal(fb->buf, 0));\n");
     _sb.Append("    return PINO_STR_EMPTY;\n");
     _sb.Append("  }\n");
+    _sb.Append("  if ((uint64_t)fb->len <= PINO_STR_INLINE_MAX) {\n");
+    _sb.Append("    PinoString inl = pino_str_make_inline(fb->buf->data, (size_t)fb->len);\n");
+    _sb.Append("    pino_str_release(pino_strbuf_seal(fb->buf, 0));\n");
+    _sb.Append("    return inl;\n");
+    _sb.Append("  }\n");
     _sb.Append("  return pino_strbuf_seal(fb->buf, fb->len);\n");
     _sb.Append("}\n\n");
 
     // Runtime stderr line printing helper for Eprintln.
     _sb.Append("static void pino_eprintln(PinoString s) {\n");
     _sb.Append("  fflush(stdout);\n");
-    _sb.Append("  if (s.byte_len > 0) {\n");
-    _sb.Append("    fwrite(s.ptr, 1, (size_t)s.byte_len, stderr);\n");
+    _sb.Append("  int64_t len = pino_str_len(&s);\n");
+    _sb.Append("  if (len > 0) {\n");
+    _sb.Append("    fwrite(pino_str_data(&s), 1, (size_t)len, stderr);\n");
     _sb.Append("  }\n");
     _sb.Append("  fputc('\\n', stderr);\n");
     _sb.Append("  fflush(stderr);\n");
@@ -186,15 +192,19 @@ public sealed partial class CEmitter {
 
     // UTF-8 rune iteration helpers for StrDecodeRune / StrNextBytePos.
     _sb.Append("static int32_t pino_str_decode_at(PinoString s, int64_t byte_pos) {\n");
-    _sb.Append("  if (byte_pos < 0 || byte_pos >= s.byte_len) return 0;\n");
+    _sb.Append("  int64_t len = pino_str_len(&s);\n");
+    _sb.Append("  if (byte_pos < 0 || byte_pos >= len) return 0;\n");
+    _sb.Append("  const char* data = pino_str_data(&s);\n");
     _sb.Append("  int used = 0;\n");
-    _sb.Append("  return pino_utf8_decode(s.ptr + byte_pos, s.ptr + s.byte_len, &used);\n");
+    _sb.Append("  return pino_utf8_decode(data + byte_pos, data + len, &used);\n");
     _sb.Append("}\n\n");
 
     _sb.Append("static int64_t pino_str_next_pos(PinoString s, int64_t byte_pos) {\n");
-    _sb.Append("  if (byte_pos < 0 || byte_pos >= s.byte_len) return s.byte_len;\n");
+    _sb.Append("  int64_t len = pino_str_len(&s);\n");
+    _sb.Append("  if (byte_pos < 0 || byte_pos >= len) return len;\n");
+    _sb.Append("  const char* data = pino_str_data(&s);\n");
     _sb.Append("  int used = 0;\n");
-    _sb.Append("  (void)pino_utf8_decode(s.ptr + byte_pos, s.ptr + s.byte_len, &used);\n");
+    _sb.Append("  (void)pino_utf8_decode(data + byte_pos, data + len, &used);\n");
     _sb.Append("  return byte_pos + (used > 0 ? used : 1);\n");
     _sb.Append("}\n\n");
   }
@@ -525,6 +535,6 @@ public sealed partial class CEmitter {
 
   private static string FormatPinoStringPoolExpr(IrModule module, int poolId) {
     int byteLen = s_utf8NoBom.GetByteCount(module.StringPool[poolId]);
-    return string.Create(CultureInfo.InvariantCulture, $"((PinoString){{NULL, pstr_{poolId}, {byteLen}LL}})");
+    return string.Create(CultureInfo.InvariantCulture, $"PINO_STR_STATIC(pstr_{poolId}, {byteLen}LL)");
   }
 }

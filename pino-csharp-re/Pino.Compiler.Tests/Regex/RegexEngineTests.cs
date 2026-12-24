@@ -220,7 +220,8 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
       Assert.Equal(-1, br.ReadInt32()); // match_prefix == none
       Assert.Equal(-1, br.ReadInt32()); // find start == none
       Assert.Equal(-1, br.ReadInt32()); // find end == none
-      Assert.Equal(0, br.ReadInt32()); // find_all count == 0
+      Assert.Equal(0, br.ReadInt32()); // find_all span count == 0
+      Assert.Equal(0, br.ReadInt32()); // find_all slice count == 0
       int repLen = br.ReadInt32();
       br.ReadBytes(repLen);
     }
@@ -291,6 +292,13 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
         cAll[j] = (br.ReadInt32(), br.ReadInt32());
       }
 
+      int cAllSliceCount = br.ReadInt32();
+      var cAllSlices = new byte[cAllSliceCount][];
+      for (int j = 0; j < cAllSliceCount; j++) {
+        int mlen = br.ReadInt32();
+        cAllSlices[j] = br.ReadBytes(mlen);
+      }
+
       int cRepLen = br.ReadInt32();
       byte[] cRepBytes = br.ReadBytes(cRepLen);
 
@@ -311,9 +319,12 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
       Assert.True(csHasMatch == cHasMatch, $"{ctx}: has_match C#={csHasMatch} vs C={cHasMatch}");
       Assert.True(csPrefixEnd == cPrefixEnd, $"{ctx}: match_prefix C#={csPrefixEnd} vs C={cPrefixEnd}");
       Assert.True(csStart == cFindStart && csEnd == cFindEnd, $"{ctx}: find C#=({csStart},{csEnd}) vs C=({cFindStart},{cFindEnd})");
-      Assert.True(csAll.Count == cAll.Length, $"{ctx}: find_all count C#={csAll.Count} vs C={cAll.Length}");
+      Assert.True(csAll.Count == cAll.Length, $"{ctx}: find_all span count C#={csAll.Count} vs C={cAll.Length}");
+      Assert.True(csAll.Count == cAllSlices.Length, $"{ctx}: find_all slice count C#={csAll.Count} vs C={cAllSlices.Length}");
       for (int j = 0; j < csAll.Count; j++) {
         Assert.True(csAll[j] == cAll[j], $"{ctx}: find_all[{j}] C#={csAll[j]} vs C={cAll[j]}");
+        ReadOnlySpan<byte> expectedSlice = txtBytes.AsSpan(csAll[j].Start, csAll[j].End - csAll[j].Start);
+        Assert.True(expectedSlice.SequenceEqual(cAllSlices[j]), $"{ctx}: find_all[{j}] bytes mismatch C# vs C");
       }
 
       Assert.True(csRepBytes.AsSpan().SequenceEqual(cRepBytes), $"{ctx}: replace mismatch C# vs C");
@@ -593,28 +604,79 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
             write_i32(fout, -1);
           }
 
-          /* High-level find_all and replace via PinoRegex wrapper */
+          /* Low-level find_all spans via pino_re_find_from */
+          int32_t span_cap = 16;
+          int32_t span_count = 0;
+          int32_t* spans = (int32_t*)malloc((size_t)span_cap * 2 * sizeof(int32_t));
+          {
+            size_t pos = 0;
+            bool has_prev_end = false;
+            size_t prev_end = 0;
+            while (pos <= (size_t)txt_len) {
+              size_t ms = 0, me = 0;
+              if (!pino_re_find_from(prog, txt, (size_t)txt_len, pos, &ms, &me)) {
+                break;
+              }
+              if (ms == me && has_prev_end && ms == prev_end) {
+                if (pos >= (size_t)txt_len) {
+                  break;
+                }
+                pos = pino_re_next_rune_pos(txt, (size_t)txt_len, pos);
+                continue;
+              }
+              if (span_count == span_cap) {
+                span_cap *= 2;
+                spans = (int32_t*)realloc(spans, (size_t)span_cap * 2 * sizeof(int32_t));
+              }
+              spans[span_count * 2] = (int32_t)ms;
+              spans[span_count * 2 + 1] = (int32_t)me;
+              span_count++;
+              has_prev_end = true;
+              prev_end = me;
+              if (me > ms) {
+                pos = me;
+              } else {
+                if (me >= (size_t)txt_len) {
+                  break;
+                }
+                pos = pino_re_next_rune_pos(txt, (size_t)txt_len, me);
+              }
+              if (pino_re_is_anchored_start(prog)) {
+                break;
+              }
+            }
+          }
+          write_i32(fout, span_count);
+          for (int32_t j = 0; j < span_count; j++) {
+            write_i32(fout, spans[j * 2]);
+            write_i32(fout, spans[j * 2 + 1]);
+          }
+          free(spans);
+
+          /* High-level find_all and replace via PinoRegex wrapper (SSO-safe accessors) */
           PinoRegex* rx = (PinoRegex*)PINO_RC_ALLOC(pino_cur_alloc, sizeof(PinoRegex), 0, 0, "regex");
           rx->pattern = PINO_STR_EMPTY;
           rx->prog = prog;
 
-          PinoString txt_s = {NULL, txt, (int64_t)txt_len};
-          PinoString rep_s = {NULL, rep, (int64_t)rep_len};
+          PinoString txt_s = PINO_STR_STATIC(txt, (int64_t)txt_len);
+          PinoString rep_s = PINO_STR_STATIC(rep, (int64_t)rep_len);
 
           PinoVec_string* all = pino_regex_find_all(rx, txt_s);
           write_i32(fout, (int32_t)all->len);
           for (int64_t j = 0; j < all->len; j++) {
-            int32_t st = (int32_t)(all->data[j].ptr - txt);
-            int32_t en = st + (int32_t)all->data[j].byte_len;
-            write_i32(fout, st);
-            write_i32(fout, en);
+            int64_t mlen = pino_str_len(&all->data[j]);
+            write_i32(fout, (int32_t)mlen);
+            if (mlen > 0) {
+              fwrite(pino_str_data(&all->data[j]), 1, (size_t)mlen, fout);
+            }
           }
           pino_vec_string_release(all);
 
           PinoString replaced = pino_regex_replace(rx, txt_s, rep_s);
-          write_i32(fout, (int32_t)replaced.byte_len);
-          if (replaced.byte_len > 0) {
-            fwrite(replaced.ptr, 1, (size_t)replaced.byte_len, fout);
+          int64_t rep_out_len = pino_str_len(&replaced);
+          write_i32(fout, (int32_t)rep_out_len);
+          if (rep_out_len > 0) {
+            fwrite(pino_str_data(&replaced), 1, (size_t)rep_out_len, fout);
           }
           pino_str_release(replaced);
 
