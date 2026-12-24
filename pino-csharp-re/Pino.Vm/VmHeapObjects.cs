@@ -276,6 +276,15 @@ public sealed class PinoVmVec : PinoVmHeapObject {
     Capacity = Math.Max(capacity, 0);
   }
 
+  // A byte copy has a known final length, so allocate once even for slices over 1024 bytes.
+  internal PinoVmVec(ReadOnlySpan<byte> bytes) {
+    _items = new PinoValue[bytes.Length];
+    Count = Capacity = bytes.Length;
+    for (int i = 0; i < bytes.Length; i++) {
+      _items[i] = PinoValue.FromByte(bytes[i]);
+    }
+  }
+
   public PinoValue[] Items => _items;
 
   public int Count { get; private set; }

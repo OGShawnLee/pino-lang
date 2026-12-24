@@ -482,6 +482,27 @@ public sealed partial class PinoVm {
           return true;
         }
 
+      case OpKind.StrByteAt: {
+          var i = (StrByteAt) op.Instr!;
+          PinoVmString s = StrFrom(func, regs, i.Str);
+          long index = Val(func, regs, i.ByteIndex).Raw;
+          if (!i.Unchecked && (ulong) index >= (ulong) s.ByteLength) {
+            throw new PinoVmPanic(string.Create(CultureInfo.InvariantCulture,
+                $"Byte index {index} is out of range for a string of byte length {s.ByteLength}."));
+          }
+
+          regs[Dest(func, i.Dest)] = PinoValue.FromByte(s.Bytes[s.Offset + (int) index]);
+          return true;
+        }
+
+      case OpKind.StrBytes: {
+          var i = (StrBytes) op.Instr!;
+          PinoVmString s = StrFrom(func, regs, i.Str);
+          var vec = new PinoVmVec(s.Span);
+          regs[Dest(func, i.Dest)] = PinoValue.FromObject(Alloc(vec, DestType(func, i.Dest), i.Region));
+          return true;
+        }
+
       case OpKind.StrByteLen: {
           var i = (StrByteLen) op.Instr!;
           regs[Dest(func, i.Dest)] = PinoValue.FromInt(StrFrom(func, regs, i.Str).ByteLength);

@@ -8,6 +8,7 @@ public enum PrimitiveKind : byte {
   Bool,
   Int,
   Float,
+  Byte,
   Rune,
   String,
   Regex,
@@ -36,6 +37,8 @@ public sealed class PrimitiveType : TypeSymbol {
 
   public static PrimitiveType Float { get; } = new(PrimitiveKind.Float);
 
+  public static PrimitiveType Byte { get; } = new(PrimitiveKind.Byte);
+
   public static PrimitiveType Rune { get; } = new(PrimitiveKind.Rune);
 
   public static PrimitiveType String { get; } = new(PrimitiveKind.String);
@@ -56,6 +59,7 @@ public sealed class PrimitiveType : TypeSymbol {
     PrimitiveKind.Bool => "bool",
     PrimitiveKind.Int => "int",
     PrimitiveKind.Float => "float",
+    PrimitiveKind.Byte => "byte",
     PrimitiveKind.Rune => "rune",
     PrimitiveKind.String => "string",
     PrimitiveKind.Regex => "regex",
@@ -66,6 +70,7 @@ public sealed class PrimitiveType : TypeSymbol {
     PrimitiveKind.Bool => Bool,
     PrimitiveKind.Int => Int,
     PrimitiveKind.Float => Float,
+    PrimitiveKind.Byte => Byte,
     PrimitiveKind.Rune => Rune,
     PrimitiveKind.String => String,
     PrimitiveKind.Regex => Regex,

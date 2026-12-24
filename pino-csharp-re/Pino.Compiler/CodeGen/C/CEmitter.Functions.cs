@@ -1,3 +1,5 @@
+using System.Globalization;
+
 using Pino.Compiler.IR;
 using Pino.Compiler.Text;
 
@@ -308,7 +310,22 @@ public sealed partial class CEmitter {
     }
   }
 
+  private readonly Dictionary<IrTempId, string> _byteLiterals = [];
+
   private void EmitFunctionBody(IrFunction fn) {
+    // Substitute literal bytes even in unoptimized TCC builds. Keep the two endpoints
+    // typed as variables to avoid -Wtype-limits on comparisons such as b <= 255.
+    _byteLiterals.Clear();
+    if (fn.Temps.Any(t => t.Type == _types.Byte)) {
+      foreach (IrBasicBlock block in fn.Blocks) {
+        foreach (IrInstruction instruction in block.Instructions) {
+          if (instruction is ConstByte { Value: > 0 and < 255 } literal) {
+            _byteLiterals[literal.Dest] = literal.Value.ToString(CultureInfo.InvariantCulture);
+          }
+        }
+      }
+    }
+
     SourceText? source = ResolveFunctionSource(fn);
     bool pushFrame = _options.EmitFrames
         && !fn.Name.StartsWith("__", StringComparison.Ordinal);
@@ -343,7 +360,7 @@ public sealed partial class CEmitter {
     for (int t = 0; t < fn.Temps.Count; t++) {
       IrTemp tmp = fn.Temps[t];
       IrType tt = _types.GetType(tmp.Type);
-      if (tt.Kind is IrTypeKind.Void or IrTypeKind.Never) {
+      if (tt.Kind is IrTypeKind.Void or IrTypeKind.Never || _byteLiterals.ContainsKey(tmp.Id)) {
         continue;
       }
 
@@ -385,7 +402,7 @@ public sealed partial class CEmitter {
 
   private string OperandExpr(IrFunction fn, IrOperand op) {
     if (op.IsTemp) {
-      return TempCName(op.TempId);
+      return _byteLiterals.TryGetValue(op.TempId, out string? literal) ? literal : TempCName(op.TempId);
     }
 
     IrParam param = fn.Parameters[op.Index];
@@ -428,6 +445,13 @@ public sealed partial class CEmitter {
 
       case ConstBool cb:
         _sb.Append("  ").Append(TempCName(cb.Dest)).Append(" = ").Append(cb.Value ? "1u" : "0u").Append(";\n");
+        break;
+
+      case ConstByte b when _byteLiterals.ContainsKey(b.Dest):
+        break;
+
+      case ConstByte b:
+        _sb.Append("  ").Append(TempCName(b.Dest)).Append(" = (uint8_t)").Append(b.Value).Append(";\n");
         break;
 
       case ConstRune cr:
@@ -514,6 +538,8 @@ public sealed partial class CEmitter {
           } else if (tId == _types.Rune) {
             _sb.Append("  ").Append(TempCName(add.Dest)).Append(" = (int32_t)((uint32_t)").Append(l)
                 .Append(" + (uint32_t)").Append(r).Append(");\n");
+          } else if (tId == _types.Byte) {
+            _sb.Append("  ").Append(TempCName(add.Dest)).Append(" = (uint8_t)(").Append(l).Append(" + ").Append(r).Append(");\n");
           } else {
             _sb.Append("  ").Append(TempCName(add.Dest)).Append(" = ").Append(l).Append(" + ").Append(r).Append(";\n");
           }
@@ -530,6 +556,8 @@ public sealed partial class CEmitter {
           } else if (tId == _types.Rune) {
             _sb.Append("  ").Append(TempCName(sub.Dest)).Append(" = (int32_t)((uint32_t)").Append(l)
                 .Append(" - (uint32_t)").Append(r).Append(");\n");
+          } else if (tId == _types.Byte) {
+            _sb.Append("  ").Append(TempCName(sub.Dest)).Append(" = (uint8_t)(").Append(l).Append(" - ").Append(r).Append(");\n");
           } else {
             _sb.Append("  ").Append(TempCName(sub.Dest)).Append(" = ").Append(l).Append(" - ").Append(r).Append(";\n");
           }
@@ -543,6 +571,8 @@ public sealed partial class CEmitter {
           if (tId == _types.Int) {
             _sb.Append("  ").Append(TempCName(mul.Dest)).Append(" = (int64_t)((uint64_t)").Append(l)
                 .Append(" * (uint64_t)").Append(r).Append(");\n");
+          } else if (tId == _types.Byte) {
+            _sb.Append("  ").Append(TempCName(mul.Dest)).Append(" = (uint8_t)(").Append(l).Append(" * ").Append(r).Append(");\n");
           } else {
             _sb.Append("  ").Append(TempCName(mul.Dest)).Append(" = ").Append(l).Append(" * ").Append(r).Append(";\n");
           }
@@ -628,6 +658,14 @@ public sealed partial class CEmitter {
 
       case CastI64ToRune c:
         _sb.Append("  ").Append(TempCName(c.Dest)).Append(" = (int32_t)(").Append(OperandExpr(fn, c.Source)).Append(");\n");
+        break;
+
+      case CastToByte c:
+        _sb.Append("  ").Append(TempCName(c.Dest)).Append(" = (uint8_t)").Append(OperandExpr(fn, c.Source)).Append(";\n");
+        break;
+
+      case WidenByte c:
+        _sb.Append("  ").Append(TempCName(c.Dest)).Append(" = ").Append(OperandExpr(fn, c.Source)).Append(";\n");
         break;
 
       case CastRuneToI64 c:
@@ -1231,6 +1269,32 @@ public sealed partial class CEmitter {
             .Append(OperandExpr(fn, sgr.Str)).Append(", ").Append(OperandExpr(fn, sgr.Index))
             .Append(", ").Append(FormatPinoLoc(source, sgr.Span)).Append(");\n");
         break;
+
+      case StrByteAt read: {
+          string str = OperandExpr(fn, read.Str);
+          string index = OperandExpr(fn, read.ByteIndex);
+          if (!read.Unchecked) {
+            _sb.Append("  if ((uint64_t)").Append(index).Append(" >= (uint64_t)pino_str_len(&").Append(str).Append(")) {\n")
+                .Append("    char msg[128];\n")
+                .Append("    snprintf(msg, sizeof msg, \"Byte index %lld is out of range for a string of byte length %lld.\", (long long)")
+                .Append(index).Append(", (long long)pino_str_len(&").Append(str).Append("));\n")
+                .Append("    pino_panic_cstr_at(msg, ").Append(FormatPinoLoc(source, read.Span)).Append(");\n  }\n");
+          }
+          _sb.Append("  ").Append(TempCName(read.Dest)).Append(" = ((uint8_t)pino_str_data(&").Append(str)
+              .Append(")[").Append(index).Append("]);\n");
+          break;
+        }
+
+      case StrBytes bytes: {
+          string str = OperandExpr(fn, bytes.Str);
+          string dest = TempCName(bytes.Dest);
+          IrTypeId vId = fn.Temps[bytes.Dest.Index].Type;
+          _sb.Append("  {\n    int64_t n = pino_str_len(&").Append(str).Append(");\n")
+              .Append("    ").Append(dest).Append(" = ").Append(VecNewFnName(vId)).Append("(n);\n")
+              .Append("    if (n) memcpy(").Append(dest).Append("->data, pino_str_data(&").Append(str).Append("), (size_t)n);\n")
+              .Append("    ").Append(dest).Append("->len = n;\n  }\n");
+          break;
+        }
 
       case StrByteLen sbl:
         _sb.Append("  ").Append(TempCName(sbl.Dest)).Append(" = pino_str_len_val(").Append(OperandExpr(fn, sbl.Str)).Append(");\n");

@@ -4,7 +4,7 @@ namespace Pino.Vm;
 
 /// <summary>
 /// The unboxed 16-byte VM value (<c>IQ-7</c>, design §6.2). <c>int</c>, <c>float</c> (as IEEE bits),
-/// <c>bool</c>, <c>rune</c>, <c>enum</c> and <c>Handle[T]</c> live entirely in <see cref="Raw"/> with
+/// <c>bool</c>, <c>byte</c>, <c>rune</c>, <c>enum</c> and <c>Handle[T]</c> live entirely in <see cref="Raw"/> with
 /// <see cref="Obj"/> equal to <see langword="null"/>, so numeric, enum and handle loops never allocate.
 /// Aggregates keep their payload in <see cref="Obj"/>: a <see cref="PinoVmHeapObject"/> for collections, strings,
 /// cells, environments, interface boxes and recursive unions, or a <c>PinoValue[]</c> for inline structs, tuples
@@ -29,6 +29,8 @@ public readonly struct PinoValue {
   public static PinoValue FromFloat(double value) => new(BitConverter.DoubleToInt64Bits(value));
 
   public static PinoValue FromBool(bool value) => new(value ? 1 : 0);
+
+  public static PinoValue FromByte(byte value) => new(value);
 
   public static PinoValue FromRune(int codePoint) => new(codePoint);
 

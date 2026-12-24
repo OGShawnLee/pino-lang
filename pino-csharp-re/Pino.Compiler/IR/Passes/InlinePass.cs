@@ -814,6 +814,7 @@ public static class InlinePass {
             case MapElemAddr:
             case PoolGetOrPanic:
             case PoolElemAddr:
+            case StrByteAt { Unchecked: false }:
             case StrGetRune:
             case CallIface:
               alwaysPanic = true;
@@ -978,6 +979,7 @@ public static class InlinePass {
       ConstInt c => c with { Dest = T(c.Dest) },
       ConstFloat c => c with { Dest = T(c.Dest) },
       ConstBool c => c with { Dest = T(c.Dest) },
+      ConstByte c => c with { Dest = T(c.Dest) },
       ConstRune c => c with { Dest = T(c.Dest) },
       ConstString c => c with { Dest = T(c.Dest) },
       ConstEnum c => c with { Dest = T(c.Dest) },
@@ -1004,6 +1006,8 @@ public static class InlinePass {
       CastI64ToF64 c => c with { Dest = T(c.Dest), Source = O(c.Source) },
       CastF64ToI64 c => c with { Dest = T(c.Dest), Source = O(c.Source) },
       CastI64ToRune c => c with { Dest = T(c.Dest), Source = O(c.Source) },
+      CastToByte c => c with { Dest = T(c.Dest), Source = O(c.Source) },
+      WidenByte c => c with { Dest = T(c.Dest), Source = O(c.Source) },
       CastRuneToI64 c => c with { Dest = T(c.Dest), Source = O(c.Source) },
       StructEq s => s with { Dest = T(s.Dest), Left = O(s.Left), Right = O(s.Right) },
       StructNew s => s with { Dest = T(s.Dest), Fields = Os(s.Fields) },
@@ -1072,6 +1076,8 @@ public static class InlinePass {
       PoolSlotValue p => p with { Dest = T(p.Dest), Pool = O(p.Pool), SlotIndex = O(p.SlotIndex) },
       StrLen s => s with { Dest = T(s.Dest), Str = O(s.Str) },
       StrGetRune s => s with { Dest = T(s.Dest), Str = O(s.Str), Index = O(s.Index) },
+      StrByteAt s => s with { Dest = T(s.Dest), Str = O(s.Str), ByteIndex = O(s.ByteIndex) },
+      StrBytes s => s with { Dest = T(s.Dest), Str = O(s.Str) },
       StrByteLen s => s with { Dest = T(s.Dest), Str = O(s.Str) },
       StrDecodeRune s => s with { Dest = T(s.Dest), Str = O(s.Str), BytePos = O(s.BytePos) },
       StrNextBytePos s => s with { Dest = T(s.Dest), Str = O(s.Str), BytePos = O(s.BytePos) },

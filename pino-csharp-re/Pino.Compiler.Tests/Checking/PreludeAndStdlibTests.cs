@@ -65,7 +65,7 @@ public sealed class PreludeAndStdlibTests {
 
     string[] expectedGlobals = [
       "sqrt", "floor", "ceil", "round", "pow", "sin", "cos", "log", "abs", "min", "max",
-      "println", "readline", "int", "float", "rune", "str", "type",
+      "println", "readline", "int", "float", "rune", "byte", "str", "type",
       "rand", "time", "sleep", "clear", "panic", "regex",
       "read_file", "write_file", "file_exists",
     ];
@@ -143,7 +143,7 @@ public sealed class PreludeAndStdlibTests {
 
     // string members
     string[] expectedString = [
-      "len", "length", "lower", "upper", "trim", "trim_start", "trim_end",
+      "len", "length", "byte_len", "byte_at", "bytes", "lower", "upper", "trim", "trim_start", "trim_end",
       "to_owned", "clone", "to_cstring", "cstr", "contains", "starts_with",
       "ends_with", "index_of", "last_index_of", "split", "replace", "substring",
     ];

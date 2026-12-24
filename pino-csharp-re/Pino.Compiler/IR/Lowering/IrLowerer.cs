@@ -470,6 +470,12 @@ public sealed partial class IrLowerer {
       return tmp;
     }
 
+    public IrTempId EmitConstByte(byte value, SourceSpan span) {
+      IrTempId tmp = AddTemp(Owner._types.Byte);
+      Emit(new ConstByte(tmp, value, span));
+      return tmp;
+    }
+
     public IrTempId EmitConstRune(int codePoint, SourceSpan span = default, string? name = null) {
       IrTempId tmp = AddTemp(Owner._types.Rune, name);
       Emit(new ConstRune(tmp, codePoint, span));

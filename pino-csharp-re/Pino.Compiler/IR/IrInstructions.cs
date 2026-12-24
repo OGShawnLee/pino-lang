@@ -192,6 +192,11 @@ public sealed record ConstBool(IrTempId Dest, bool Value, SourceSpan Span = defa
   public override void CollectReadOperands(List<IrOperand> operands) { }
 }
 
+public sealed record ConstByte(IrTempId Dest, byte Value, SourceSpan Span = default) : IrInstruction(Span) {
+  public override IrTempId? DefinedTemp => Dest;
+  public override void CollectReadOperands(List<IrOperand> operands) { }
+}
+
 public sealed record ConstRune(IrTempId Dest, int Value, SourceSpan Span = default) : IrInstruction(Span) {
   public override IrTempId? DefinedTemp => Dest;
   public override void CollectReadOperands(List<IrOperand> operands) { }
@@ -351,6 +356,16 @@ public sealed record CastF64ToI64(IrTempId Dest, IrOperand Source, SourceSpan Sp
 }
 
 public sealed record CastI64ToRune(IrTempId Dest, IrOperand Source, SourceSpan Span = default) : IrInstruction(Span) {
+  public override IrTempId? DefinedTemp => Dest;
+  public override void CollectReadOperands(List<IrOperand> operands) => operands.Add(Source);
+}
+
+public sealed record CastToByte(IrTempId Dest, IrOperand Source, SourceSpan Span = default) : IrInstruction(Span) {
+  public override IrTempId? DefinedTemp => Dest;
+  public override void CollectReadOperands(List<IrOperand> operands) => operands.Add(Source);
+}
+
+public sealed record WidenByte(IrTempId Dest, IrOperand Source, SourceSpan Span = default) : IrInstruction(Span) {
   public override IrTempId? DefinedTemp => Dest;
   public override void CollectReadOperands(List<IrOperand> operands) => operands.Add(Source);
 }
@@ -895,6 +910,20 @@ public sealed record StrGetRune(IrTempId Dest, IrOperand Str, IrOperand Index, S
 }
 
 public sealed record StrByteLen(IrTempId Dest, IrOperand Str, SourceSpan Span = default) : IrInstruction(Span) {
+  public override IrTempId? DefinedTemp => Dest;
+  public override void CollectReadOperands(List<IrOperand> operands) => operands.Add(Str);
+}
+
+public sealed record StrByteAt(IrTempId Dest, IrOperand Str, IrOperand ByteIndex, bool Unchecked = false, SourceSpan Span = default) : IrInstruction(Span) {
+  public override IrTempId? DefinedTemp => Dest;
+  public override void CollectReadOperands(List<IrOperand> operands) {
+    operands.Add(Str);
+    operands.Add(ByteIndex);
+  }
+}
+
+public sealed record StrBytes(IrTempId Dest, IrOperand Str, AllocRegion Region, SourceSpan Span = default) : IrInstruction(Span) {
+  public override AllocRegion? AllocationRegion => Region;
   public override IrTempId? DefinedTemp => Dest;
   public override void CollectReadOperands(List<IrOperand> operands) => operands.Add(Str);
 }

@@ -9,6 +9,10 @@ public enum IntrinsicId : byte {
   Println,
   ReadlineNoPrompt,
   ReadlineWithPrompt,
+  ByteFromInt,
+  ByteFromRune,
+  IntFromByte,
+  RuneFromByte,
   IntFromNumber,
   IntFromString,
   FloatFromNumber,
@@ -28,7 +32,10 @@ public enum IntrinsicId : byte {
   WriteFile,
   FileExists,
 
-  // string properties & methods (STRLIB-1..19)
+  // string properties & methods (STRLIB-1..17, STRLIB-20..22)
+  StrByteLen,
+  StrByteAt,
+  StrBytes,
   StrLen,
   StrLower,
   StrUpper,

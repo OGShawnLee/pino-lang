@@ -1,5 +1,5 @@
 {
-  "ruleCount": 595,
+  "ruleCount": 602,
   "rules": [
     {
       "id": "IF-1",
@@ -2673,7 +2673,7 @@
       "file": "spec/features/types.md",
       "line": 10,
       "section": "Rules",
-      "summary": "The primitive types are `bool`, `int`, `float`, `rune` and `string`, and `type(v)` returns the name of the type of `v` as a string: `\"bool\"`, `\"int\"`, `\"float\"`, `\"rune\"` or `\"string\"`. [src: LANGUAGE_REFERENCE.md §3 \"Primitive Types\"; LANGUAGE_REFERENCE.md §9 \"`type(val)`\"; StdlibTests.TestTypeFunction; ArithmeticTests.TestRuneConversionsAndUtilities]"
+      "summary": "The primitive types are `bool`, `byte`, `int`, `float`, `rune` and `string`, and `type(v)` returns the name of the type of `v` as a string: `\"bool\"`, `\"byte\"`, `\"int\"`, `\"float\"`, `\"rune\"` or `\"string\"`. [src: LANGUAGE_REFERENCE.md §3 \"Primitive Types\"; LANGUAGE_REFERENCE.md §9 \"`type(val)`\"; StdlibTests.TestTypeFunction; ArithmeticTests.TestRuneConversionsAndUtilities]"
     },
     {
       "id": "TYPE-2",
@@ -2823,44 +2823,58 @@
       "summary": "`float(s)` on a `string` that cannot be parsed as a 64-bit float returns `Result::Failure(\"Cannot convert '<text>' to a float.\")`, where `<text>` is `s` as passed. [src: spec/decisions/D-189-runtime-texts.md; spec/decisions/D-015-int-float-return-result.md]"
     },
     {
+      "id": "TYPE-23",
+      "file": "spec/features/types.md",
+      "line": 34,
+      "section": "Rules",
+      "summary": "`byte` is a pointer-free unsigned integer from 0 through 255 with zero value 0, size one byte and alignment one byte, and native `[]byte` vectors store contiguous bytes with all vector operations and iteration supported. [src: spec/decisions/D-192-byte-type.md]"
+    },
+    {
+      "id": "TYPE-24",
+      "file": "spec/features/types.md",
+      "line": 35,
+      "section": "Rules",
+      "summary": "Two bytes compare by unsigned value with `==`, `!=`, `<`, `<=`, `>` and `>=`, produce a byte with `+`, `-` and `*` (wrapping modulo 256) or `//` and `%`, and require explicit conversions for mixed operands or `/`. [src: spec/decisions/D-192-byte-type.md]"
+    },
+    {
       "id": "TYPE-E1",
       "file": "spec/features/types.md",
-      "line": 36,
+      "line": 38,
       "section": "Errors",
       "summary": "A division or modulo (`/`, `//` or `%`) whose divisor is a compile-time constant zero is rejected by the checker before execution with a message containing \"Division by Zero\"; a divisor is a compile-time constant when it is a literal (`0` or `0.0`), constant arithmetic or a unary operation on constants, or an immutable `val` initialized with a constant expression, so `val z = 0` followed by `1 / z` is rejected, while a `var`, a parameter and a call result are never constants. [src: spec/decisions/D-166-constant-diagnostics.md]"
     },
     {
       "id": "TYPE-E2",
       "file": "spec/features/types.md",
-      "line": 37,
+      "line": 39,
       "section": "Errors",
       "summary": "`void` written as the type of a parameter, a variable, a field or a collection element is rejected by the checker with a message containing \"void\". [src: spec/decisions/D-162-void-as-a-writable-type.md]"
     },
     {
       "id": "TYPE-E3",
       "file": "spec/features/types.md",
-      "line": 38,
+      "line": 40,
       "section": "Errors",
       "summary": "A `float` is never implicitly narrowed to `int`: a `float` initializer for an annotated `int` variable (`val n int = 1.5`), a `float` argument for an `int` parameter and a `float` returned from a function declared to return `int` are rejected by the checker with a message containing \"float\". [src: spec/decisions/D-172-int-to-float-widening-positions.md]"
     },
     {
       "id": "TYPE-E4",
       "file": "spec/features/types.md",
-      "line": 39,
+      "line": 41,
       "section": "Errors",
-      "summary": "Division or modulo by zero at run time (`/`, `//` or `%`, on `int` or `float` operands) panics: it ends the program with exit code 101 and a message containing \"divide by zero\". [src: spec/decisions/D-170-runtime-division-by-zero.md; ERR-3; ERR-5]"
+      "summary": "Division or modulo by zero at run time (`/`, `//` or `%`, on `int`, `float` or `byte` operands) panics: it ends the program with exit code 101 and a message containing \"divide by zero\". [src: spec/decisions/D-170-runtime-division-by-zero.md; ERR-3; ERR-5]"
     },
     {
       "id": "TYPE-E5",
       "file": "spec/features/types.md",
-      "line": 40,
+      "line": 42,
       "section": "Errors",
       "summary": "Declaring a user `struct`, `enum`, `union` or `interface` named `Option` or `Result` is rejected by the checker with `PN3002` (`'Option' is a built-in type and can't be declared again.`, help `choose another name`), and using either name as a `@@Generic` type parameter name is rejected per `GEN-E4`; they are reserved exactly like `Pool` and `Handle` (`POOL-E5`). [src: spec/decisions/D-185-pool-and-handle.md]"
     },
     {
       "id": "TYPE-E6",
       "file": "spec/features/types.md",
-      "line": 41,
+      "line": 43,
       "section": "Errors",
       "summary": "`INT64_MIN // -1` and `INT64_MIN % -1` (where `INT64_MIN` is `-9223372036854775808`, computed at run time) panic: they end the program with exit code 101 and a message containing \"Integer division overflowed\" (`Integer division overflowed: the smallest 64-bit integer cannot be divided by -1.`). Other integer overflow stays unspecified until sized integer types are decided (`OQ-6`). [src: spec/decisions/D-186-print-forms-and-ir-prereqs.md; ERR-3; ERR-5]"
     },
@@ -3441,114 +3455,121 @@
     {
       "id": "BUILTIN-1",
       "file": "spec/stdlib/builtins.md",
-      "line": 42,
+      "line": 43,
       "section": "Rules",
       "summary": "Every built-in function is globally available in any Pino source file without an import. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"]"
     },
     {
       "id": "BUILTIN-2",
       "file": "spec/stdlib/builtins.md",
-      "line": 43,
+      "line": 44,
       "section": "Rules",
       "summary": "`println(args...)` prints its arguments separated by single spaces and followed by a newline. `println()` with no arguments prints only a newline. `println` returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-013-null-primitive-versus-option.md]"
     },
     {
       "id": "BUILTIN-5",
       "file": "spec/stdlib/builtins.md",
-      "line": 44,
+      "line": 45,
       "section": "Rules",
       "summary": "`rand()` with no argument returns a `float` in the range `[0.0, 1.0)`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestRandFunction]"
     },
     {
       "id": "BUILTIN-6",
       "file": "spec/stdlib/builtins.md",
-      "line": 45,
+      "line": 46,
       "section": "Rules",
       "summary": "`rand(limit)` with an integer `limit` returns an `int` in the range `[0, limit)`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestRandFunction]"
     },
     {
       "id": "BUILTIN-7",
       "file": "spec/stdlib/builtins.md",
-      "line": 46,
+      "line": 47,
       "section": "Rules",
       "summary": "`time()` returns a `float`: the number of milliseconds since the Unix epoch, 1970-01-01 00:00:00 UTC, on every platform (including Windows; it is wall-clock time, not a monotonic boot timer). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestTimeFunction; spec/decisions/D-186-print-forms-and-ir-prereqs.md]"
     },
     {
       "id": "BUILTIN-9",
       "file": "spec/stdlib/builtins.md",
-      "line": 47,
+      "line": 48,
       "section": "Rules",
       "summary": "`readline(prompt)` optionally prints `prompt`, then blocks reading one line from standard input and returns `Result[string, string]`, yielding `Result::Failure(\"There is no more input to read.\")` at end of input or on read errors. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-030-readline-end-of-input.md; spec/decisions/D-189-runtime-texts.md] [no-case: reads standard input, which the conformance runner leaves empty]"
     },
     {
       "id": "BUILTIN-10",
       "file": "spec/stdlib/builtins.md",
-      "line": 48,
+      "line": 49,
       "section": "Rules",
       "summary": "`sleep(ms)` pauses the current thread for `ms` milliseconds and returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestSleepFunction; spec/decisions/D-013-null-primitive-versus-option.md] [no-case: the observable effect is elapsed wall-clock time, which is not deterministic]"
     },
     {
       "id": "BUILTIN-11",
       "file": "spec/stdlib/builtins.md",
-      "line": 49,
+      "line": 50,
       "section": "Rules",
       "summary": "`clear()` clears the terminal and returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-013-null-primitive-versus-option.md] [no-case: the effect is on the terminal, not on captured standard output]"
     },
     {
       "id": "BUILTIN-12",
       "file": "spec/stdlib/builtins.md",
-      "line": 50,
+      "line": 51,
       "section": "Rules",
       "summary": "`read_file(path)` returns the whole text content of the file at `path` as a `Result[string, IOError]`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"] [no-case: depends on file-system state outside the case]"
     },
     {
       "id": "BUILTIN-13",
       "file": "spec/stdlib/builtins.md",
-      "line": 51,
+      "line": 52,
       "section": "Rules",
       "summary": "`write_file(path, content)` writes `content` to the file at `path` and returns `Result[string, IOError]`, yielding `Result::Success(path)` on success. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-189-runtime-texts.md] [no-case: writes to the file system]"
     },
     {
       "id": "BUILTIN-14",
       "file": "spec/stdlib/builtins.md",
-      "line": 52,
+      "line": 53,
       "section": "Rules",
       "summary": "`file_exists(path)` returns `true` when a file or directory exists at `path` and `false` otherwise. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"] [no-case: depends on file-system state outside the case]"
     },
     {
       "id": "BUILTIN-17",
       "file": "spec/stdlib/builtins.md",
-      "line": 53,
+      "line": 54,
       "section": "Rules",
       "summary": "On failure, `read_file(path)` and `write_file(path, content)` return `Result::Failure(err)` where `err` is `IOError::NotFound(path)`, `IOError::PermissionDenied(path)` (or a host-supplied message when file access is disabled by the host), `IOError::AlreadyExists(path)`, or `IOError::Gremlin(message)` carrying the host's OS error message. [src: spec/decisions/D-189-runtime-texts.md]"
     },
     {
       "id": "BUILTIN-18",
       "file": "spec/stdlib/builtins.md",
-      "line": 54,
+      "line": 55,
       "section": "Rules",
       "summary": "`sqrt` computes the square root, `floor` and `ceil` round down and up, `pow(x, y)` raises x to y, `sin` and `cos` take radians and `log` is the natural logarithm. Each accepts float operands with int widening and returns float. These pure operations use platform floating-point math without panicking. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-19",
       "file": "spec/stdlib/builtins.md",
-      "line": 55,
+      "line": 56,
       "section": "Rules",
       "summary": "`round(x)` accepts float with int widening and returns the nearest integral float, rounding halfway cases away from zero. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-20",
       "file": "spec/stdlib/builtins.md",
-      "line": 56,
+      "line": 57,
       "section": "Rules",
       "summary": "`abs(x)` preserves the numeric type and returns the magnitude. The minimum signed int wraps to itself. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-21",
       "file": "spec/stdlib/builtins.md",
-      "line": 57,
+      "line": 58,
       "section": "Rules",
       "summary": "`min(a, b)` and `max(a, b)` return the lesser and greater numeric value respectively. Two ints produce int. Otherwise int operands widen to float and the result is float. [src: spec/decisions/D-191-math-builtins.md]"
+    },
+    {
+      "id": "BUILTIN-22",
+      "file": "spec/stdlib/builtins.md",
+      "line": 59,
+      "section": "Rules",
+      "summary": "`byte(x)` keeps the low eight bits of an `int` or `rune`, and for a byte `b`, `int(b)` and `rune(b)` preserve its unsigned value, `str(b)` formats it in decimal and `type(b)` is `\"byte\"`. [src: spec/decisions/D-192-byte-type.md]"
     },
     {
       "id": "MAPLIB-1",
@@ -3917,135 +3938,163 @@
     {
       "id": "STRLIB-1",
       "file": "spec/stdlib/string.md",
-      "line": 30,
+      "line": 33,
       "section": "Rules",
       "summary": "`s:len` and `s:length` return the number of runes (Unicode code points) in `s`, so `\"Hello\":len` is `5` and `\"\uD83C\uDF32\":len` is `1`. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringLength]"
     },
     {
       "id": "STRLIB-2",
       "file": "spec/stdlib/string.md",
-      "line": 31,
+      "line": 34,
       "section": "Rules",
       "summary": "`s:lower()` returns a new string with all alphabetic characters converted to lowercase. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringLower]"
     },
     {
       "id": "STRLIB-3",
       "file": "spec/stdlib/string.md",
-      "line": 32,
+      "line": 35,
       "section": "Rules",
       "summary": "`s:upper()` returns a new string with all alphabetic characters converted to uppercase. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringUpper]"
     },
     {
       "id": "STRLIB-4",
       "file": "spec/stdlib/string.md",
-      "line": 33,
+      "line": 36,
       "section": "Rules",
       "summary": "`s:trim()` returns a new string with all leading and trailing whitespace removed. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringTrim]"
     },
     {
       "id": "STRLIB-5",
       "file": "spec/stdlib/string.md",
-      "line": 34,
+      "line": 37,
       "section": "Rules",
       "summary": "`s:contains(sub)` returns `true` when `sub` occurs in `s` and `false` otherwise. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringContains]"
     },
     {
       "id": "STRLIB-6",
       "file": "spec/stdlib/string.md",
-      "line": 35,
+      "line": 38,
       "section": "Rules",
       "summary": "`s:split(sep)` returns a vector of the substrings of `s` that are separated by `sep`, in order. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringSplit]"
     },
     {
       "id": "STRLIB-7",
       "file": "spec/stdlib/string.md",
-      "line": 36,
+      "line": 39,
       "section": "Rules",
       "summary": "`s:replace(old, new)` returns a new string in which every occurrence of `old` is replaced by `new`. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringReplace]"
     },
     {
       "id": "STRLIB-8",
       "file": "spec/stdlib/string.md",
-      "line": 37,
+      "line": 40,
       "section": "Rules",
       "summary": "`s:substring(start, len)` returns the part of `s` that starts at index `start` and is `len` long, so `\"hello world\":substring(6, 5)` is `\"world\"`. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringSubstring]"
     },
     {
       "id": "STRLIB-9",
       "file": "spec/stdlib/string.md",
-      "line": 38,
+      "line": 41,
       "section": "Rules",
       "summary": "`s:to_owned()` and `s:clone()` return an independent copy of the string with the same content, so the copy is equal to the original under `==`. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringToOwnedAndClone]"
     },
     {
       "id": "STRLIB-10",
       "file": "spec/stdlib/string.md",
-      "line": 39,
+      "line": 42,
       "section": "Rules",
       "summary": "`s:to_cstring()` and `s:cstr()` return the string content for C interop, and both yield the same value. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringToCString]"
     },
     {
       "id": "STRLIB-11",
       "file": "spec/stdlib/string.md",
-      "line": 40,
+      "line": 43,
       "section": "Rules",
       "summary": "`s:starts_with(prefix)` returns `true` when `s` begins with `prefix` and `false` otherwise. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringStartsWith]"
     },
     {
       "id": "STRLIB-12",
       "file": "spec/stdlib/string.md",
-      "line": 41,
+      "line": 44,
       "section": "Rules",
       "summary": "`s:ends_with(suffix)` returns `true` when `s` ends with `suffix` and `false` otherwise. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringEndsWith]"
     },
     {
       "id": "STRLIB-13",
       "file": "spec/stdlib/string.md",
-      "line": 42,
+      "line": 45,
       "section": "Rules",
       "summary": "`s:index_of(sub)` returns the zero-based index of the first occurrence of `sub` in `s`, or `-1` when `sub` does not occur. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringIndexOf]"
     },
     {
       "id": "STRLIB-14",
       "file": "spec/stdlib/string.md",
-      "line": 43,
+      "line": 46,
       "section": "Rules",
       "summary": "`s:last_index_of(sub)` returns the zero-based index of the last occurrence of `sub` in `s`, or `-1` when `sub` does not occur. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringLastIndexOf]"
     },
     {
       "id": "STRLIB-15",
       "file": "spec/stdlib/string.md",
-      "line": 44,
+      "line": 47,
       "section": "Rules",
       "summary": "`s:trim_start()` returns a new string with all leading whitespace removed and trailing whitespace kept. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringTrimStart]"
     },
     {
       "id": "STRLIB-16",
       "file": "spec/stdlib/string.md",
-      "line": 45,
+      "line": 48,
       "section": "Rules",
       "summary": "`s:trim_end()` returns a new string with all trailing whitespace removed and leading whitespace kept. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; StdlibTests.TestStringTrimEnd]"
     },
     {
       "id": "STRLIB-17",
       "file": "spec/stdlib/string.md",
-      "line": 46,
+      "line": 49,
       "section": "Rules",
       "summary": "`sub in s` is `true` when the string `sub` occurs in the string `s` and `false` otherwise. [src: StdlibTests.TestInOperatorString]"
     },
     {
-      "id": "STRLIB-E1",
+      "id": "STRLIB-20",
+      "file": "spec/stdlib/string.md",
+      "line": 50,
+      "section": "Rules",
+      "summary": "`s:byte_len` returns the UTF-8 byte length in O(1) time, so `\"é\":byte_len` is 2. [src: spec/decisions/D-192-byte-type.md]"
+    },
+    {
+      "id": "STRLIB-21",
       "file": "spec/stdlib/string.md",
       "line": 51,
+      "section": "Rules",
+      "summary": "`s:byte_at(i)` returns the byte at zero-based UTF-8 offset `i` in O(1) time, including continuation bytes, so `\"é\":byte_at(1)` is 169. [src: spec/decisions/D-192-byte-type.md]"
+    },
+    {
+      "id": "STRLIB-22",
+      "file": "spec/stdlib/string.md",
+      "line": 52,
+      "section": "Rules",
+      "summary": "`s:bytes()` returns an independent `[]byte` copy of the UTF-8 encoding, in order. [src: spec/decisions/D-192-byte-type.md]"
+    },
+    {
+      "id": "STRLIB-E1",
+      "file": "spec/stdlib/string.md",
+      "line": 57,
       "section": "Errors",
       "summary": "`s:substring(start, len)` panics at run time (ERR-3, exit code 101 per ERR-5) when `start < 0`, `len < 0`, or `start + len > s:len` with `Substring starting at <start> with length <len> is out of range for a string of length <s:len>.`. [src: spec/decisions/D-028-substring-out-of-range.md; spec/decisions/D-189-runtime-texts.md]"
     },
     {
       "id": "STRLIB-E2",
       "file": "spec/stdlib/string.md",
-      "line": 52,
+      "line": 58,
       "section": "Errors",
       "summary": "Indexing a string `s[i]` with `i < 0` or `i >= s:len` panics at run time (ERR-3, exit code 101 per ERR-5) with `Index <i> is out of range for a string of length <s:len>.`. [src: spec/decisions/D-023-string-indexing.md; spec/decisions/D-189-runtime-texts.md]"
+    },
+    {
+      "id": "STRLIB-E3",
+      "file": "spec/stdlib/string.md",
+      "line": 59,
+      "section": "Errors",
+      "summary": "`s:byte_at(i)` panics with exit code 101 when `i < 0` or `i >= s:byte_len` and reports `Byte index <i> is out of range for a string of byte length <len>.` where `<len>` is `s:byte_len`. [src: spec/decisions/D-192-byte-type.md]"
     },
     {
       "id": "VECLIB-1",

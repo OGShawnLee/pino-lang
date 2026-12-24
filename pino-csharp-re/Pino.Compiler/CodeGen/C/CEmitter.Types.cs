@@ -796,7 +796,7 @@ public sealed partial class CEmitter {
         .Append(cType).Append(" b) {\n");
 
     switch (t) {
-      case IrPrimitiveType { Kind: IrTypeKind.Bool or IrTypeKind.Int or IrTypeKind.Float or IrTypeKind.Rune }:
+      case IrPrimitiveType { Kind: IrTypeKind.Bool or IrTypeKind.Byte or IrTypeKind.Int or IrTypeKind.Float or IrTypeKind.Rune }:
       case IrEnumType:
         _sb.Append("  return a == b;\n");
         break;
@@ -935,7 +935,7 @@ public sealed partial class CEmitter {
         _sb.Append("  return pino_hash_mix64((uint64_t)(v != 0));\n");
         break;
 
-      case IrPrimitiveType { Kind: IrTypeKind.Int }:
+      case IrPrimitiveType { Kind: IrTypeKind.Int or IrTypeKind.Byte }:
         _sb.Append("  return pino_hash_mix64((uint64_t)v);\n");
         break;
 

@@ -22,7 +22,8 @@ Global built-ins are available in every Pino source file without an import. Ther
 | `panic` | `panic(message string)` | `any` |
 | `println` | `println(args...)` | `void` |
 | `readline` | `readline(prompt string?)` | `Result[string, string]` |
-| `int` | `int(val)` | `int` for numeric arguments, `Result[int, string]` for `string` arguments |
+| `byte` | `byte(x int)`, `byte(x rune)` | `byte` |
+| `int` | `int(val)` | `int` for numeric or `byte` arguments, `Result[int, string]` for `string` arguments |
 | `float` | `float(val)` | `float` for numeric arguments, `Result[float, string]` for `string` arguments |
 | `rand` | `rand(limit int?)` | `float` without `limit`, `int` with `limit` |
 | `time` | `time()` | `float` |
@@ -36,7 +37,7 @@ Global built-ins are available in every Pino source file without an import. Ther
 | `write_file` | `write_file(path string, content string)` | `Result[string, IOError]` |
 | `file_exists` | `file_exists(path string)` | `bool` |
 
-Semantics of `panic` are in [`features/errors.md`](../features/errors.md). Semantics of the conversions and inspectors `int`, `float`, `rune`, `str` and `type` are in [`features/types.md`](../features/types.md); this file lists only their signatures.
+Semantics of `panic` are in [`features/errors.md`](../features/errors.md). Semantics of the conversions and inspectors `int`, `float`, `rune`, `str` and `type` are in [`features/types.md`](../features/types.md). See BUILTIN-22 for byte conversions.
 
 ## Rules
 - BUILTIN-1: Every built-in function is globally available in any Pino source file without an import. [src: LANGUAGE_REFERENCE.md §9 "Global Built-in Functions"]
@@ -55,6 +56,7 @@ Semantics of `panic` are in [`features/errors.md`](../features/errors.md). Seman
 - BUILTIN-19: `round(x)` accepts float with int widening and returns the nearest integral float, rounding halfway cases away from zero. [src: spec/decisions/D-191-math-builtins.md]
 - BUILTIN-20: `abs(x)` preserves the numeric type and returns the magnitude. The minimum signed int wraps to itself. [src: spec/decisions/D-191-math-builtins.md]
 - BUILTIN-21: `min(a, b)` and `max(a, b)` return the lesser and greater numeric value respectively. Two ints produce int. Otherwise int operands widen to float and the result is float. [src: spec/decisions/D-191-math-builtins.md]
+- BUILTIN-22: `byte(x)` keeps the low eight bits of an `int` or `rune`, and for a byte `b`, `int(b)` and `rune(b)` preserve its unsigned value, `str(b)` formats it in decimal and `type(b)` is `"byte"`. [src: spec/decisions/D-192-byte-type.md]
 
 ## Errors
 None documented.

@@ -186,6 +186,8 @@ internal sealed partial class CheckerSession {
         return Types.Int;
       case "float":
         return Types.Float;
+      case "byte":
+        return Types.Byte;
       case "rune":
         return Types.Rune;
       case "string":

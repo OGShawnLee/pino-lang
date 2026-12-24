@@ -1,0 +1,7 @@
+# covers: STRLIB-20, STRLIB-21, STRLIB-22
+val s = "Aé🌲"
+println(s:len, s:byte_len, s:byte_at(0), s:byte_at(2), s:byte_at(6))
+var bs = s:bytes()
+println(bs)
+bs[0] = byte(0)
+println(bs[0], s:byte_at(0), "":byte_len, "":bytes())

@@ -20,6 +20,13 @@ public sealed partial class IrLowerer {
     }
 
     SourceSpan span = call.Span;
+    if (intrinsic is IntrinsicId.ByteFromInt or IntrinsicId.ByteFromRune
+        && call.Arguments[0].Expression is LiteralExpressionSyntax literal) {
+      string raw = NameOf(fb.Model, literal.Token);
+      long value = intrinsic == IntrinsicId.ByteFromInt ? ParseIntLiteral(raw) : DecodeRuneLiteral(raw);
+      return fb.EmitConstByte(unchecked((byte) value), span);
+    }
+
     bool isMutatingReceiver = IsMutatingReceiverIntrinsic(intrinsic);
 
     // Non-mutating intrinsics evaluate receiver left-to-right before arguments;
@@ -94,6 +101,20 @@ public sealed partial class IrLowerer {
 
       case IntrinsicId.ReadlineWithPrompt:
         return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.Readline, [evaluatedArgs[0]], AllocRegion.Heap, span);
+
+      case IntrinsicId.ByteFromInt:
+      case IntrinsicId.ByteFromRune: {
+          IrTempId d = fb.AddTemp(_types.Byte);
+          fb.Emit(new CastToByte(d, evaluatedArgs[0], span));
+          return d;
+        }
+
+      case IntrinsicId.IntFromByte:
+      case IntrinsicId.RuneFromByte: {
+          IrTempId d = fb.AddTemp(intrinsic == IntrinsicId.IntFromByte ? _types.Int : _types.Rune);
+          fb.Emit(new WidenByte(d, evaluatedArgs[0], span));
+          return d;
+        }
 
       case IntrinsicId.IntFromNumber: {
           IrOperand arg = evaluatedArgs[0];
@@ -244,6 +265,18 @@ public sealed partial class IrLowerer {
       // -----------------------------------------------------------------------
       // String methods (#22..#37)
       // -----------------------------------------------------------------------
+
+      case IntrinsicId.StrByteAt: {
+          IrTempId d = fb.AddTemp(_types.Byte);
+          fb.Emit(new StrByteAt(d, receiver!.Value, evaluatedArgs[0], Span: span));
+          return d;
+        }
+
+      case IntrinsicId.StrBytes: {
+          IrTempId d = fb.AddTemp(_types.GetVector(_types.Byte));
+          fb.Emit(new StrBytes(d, receiver!.Value, AllocRegion.Heap, span));
+          return d;
+        }
 
       case IntrinsicId.StrLen: {
           IrTempId d = fb.AddTemp(_types.Int);

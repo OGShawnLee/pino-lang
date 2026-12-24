@@ -9,6 +9,9 @@ Members are accessed with the `:` operator on a `string` value, for example `"PI
 | Member | Signature | Returns |
 | :--- | :--- | :--- |
 | `len` / `length` (property) | `s:len`, `s:length` | `int` |
+| `byte_len` (property) | `s:byte_len` | `int` |
+| `byte_at` | `s:byte_at(i int)` | `byte` |
+| `bytes` | `s:bytes()` | `[]byte` |
 | `lower` | `s:lower()` | `string` |
 | `upper` | `s:upper()` | `string` |
 | `trim` | `s:trim()` | `string` |
@@ -44,12 +47,16 @@ Members are accessed with the `:` operator on a `string` value, for example `"PI
 - STRLIB-15: `s:trim_start()` returns a new string with all leading whitespace removed and trailing whitespace kept. [src: LANGUAGE_REFERENCE.md §10 "String Methods"; StdlibTests.TestStringTrimStart]
 - STRLIB-16: `s:trim_end()` returns a new string with all trailing whitespace removed and leading whitespace kept. [src: LANGUAGE_REFERENCE.md §10 "String Methods"; StdlibTests.TestStringTrimEnd]
 - STRLIB-17: `sub in s` is `true` when the string `sub` occurs in the string `s` and `false` otherwise. [src: StdlibTests.TestInOperatorString]
+- STRLIB-20: `s:byte_len` returns the UTF-8 byte length in O(1) time, so `"é":byte_len` is 2. [src: spec/decisions/D-192-byte-type.md]
+- STRLIB-21: `s:byte_at(i)` returns the byte at zero-based UTF-8 offset `i` in O(1) time, including continuation bytes, so `"é":byte_at(1)` is 169. [src: spec/decisions/D-192-byte-type.md]
+- STRLIB-22: `s:bytes()` returns an independent `[]byte` copy of the UTF-8 encoding, in order. [src: spec/decisions/D-192-byte-type.md]
 
 Implementation note (native runtime): `substring` locates offsets in O(1) time for ASCII strings and walks UTF-8 runes for non-ASCII strings. Results of at most 22 bytes are stored inline (small-string optimization). Longer results share the source buffer through reference counting.
 
 ## Errors
 - STRLIB-E1: `s:substring(start, len)` panics at run time (ERR-3, exit code 101 per ERR-5) when `start < 0`, `len < 0`, or `start + len > s:len` with `Substring starting at <start> with length <len> is out of range for a string of length <s:len>.`. [src: spec/decisions/D-028-substring-out-of-range.md; spec/decisions/D-189-runtime-texts.md]
 - STRLIB-E2: Indexing a string `s[i]` with `i < 0` or `i >= s:len` panics at run time (ERR-3, exit code 101 per ERR-5) with `Index <i> is out of range for a string of length <s:len>.`. [src: spec/decisions/D-023-string-indexing.md; spec/decisions/D-189-runtime-texts.md]
+- STRLIB-E3: `s:byte_at(i)` panics with exit code 101 when `i < 0` or `i >= s:byte_len` and reports `Byte index <i> is out of range for a string of byte length <len>.` where `<len>` is `s:byte_len`. [src: spec/decisions/D-192-byte-type.md]
 
 ## Examples
 Conformance cases: `conformance/stdlib-string/`.

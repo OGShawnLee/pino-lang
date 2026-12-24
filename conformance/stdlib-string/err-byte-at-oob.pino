@@ -1,0 +1,2 @@
+# covers: STRLIB-E3
+println("é":byte_at(2))

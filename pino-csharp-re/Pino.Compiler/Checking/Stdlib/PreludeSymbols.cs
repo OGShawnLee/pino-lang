@@ -232,6 +232,7 @@ public sealed class PreludeSymbols {
         "bool" => PrimitiveType.Bool,
         "int" => PrimitiveType.Int,
         "float" => PrimitiveType.Float,
+        "byte" => PrimitiveType.Byte,
         "rune" => PrimitiveType.Rune,
         "string" => PrimitiveType.String,
         "regex" => PrimitiveType.Regex,

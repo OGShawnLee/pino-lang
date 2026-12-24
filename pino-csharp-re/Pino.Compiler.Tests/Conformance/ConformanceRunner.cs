@@ -314,6 +314,7 @@ public static class ConformanceRunner {
         ["stdlib-regex/err-repeat-above-1000.pino"] = "Runtime regex compilation failure on repetition count > 1000 (RGX-E8).",
         ["stdlib-regex/err-unexpected-paren.pino"] = "Runtime regex compilation failure on unexpected ) (RGX-E4).",
         ["stdlib-regex/err-unknown-flag.pino"] = "Runtime regex compilation failure on unknown flag (RGX-E12).",
+        ["stdlib-string/err-byte-at-oob.pino"] = "Runtime UTF-8 byte bounds violation (STRLIB-E3).",
         ["stdlib-string/err-index-out-of-range.pino"] = "Runtime string rune-index bounds violation (STRLIB-E2).",
         ["stdlib-string/err-substring-out-of-range.pino"] = "Runtime substring bounds violation on non-constant indices.",
         ["stdlib-vector/err-swap-out-of-range.pino"] = "Runtime vector swap bounds check on out-of-range index.",

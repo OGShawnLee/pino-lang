@@ -1,0 +1,14 @@
+# covers: TYPE-23, TYPE-24, BUILTIN-22
+val a byte = byte('a')
+val hi = byte(-1)
+println(type(a), str(a), int(hi), rune(a), byte(258), byte('Ā'))
+println(hi + byte(2), byte(0) - byte(1), hi * hi, hi // byte(10), hi % byte(10))
+println(a < hi, hi >= a, a != hi, a == byte(97), hi > a, a <= a)
+var bs = []byte
+bs:push(a)
+bs:push(hi)
+var sum = 0
+for b in bs {
+  sum += int(b)
+}
+println(type(bs), bs, sum)

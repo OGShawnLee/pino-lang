@@ -192,6 +192,10 @@ public static class UniquenessPass {
           state.Temps[vn.Dest.Index] = UniqueLattice.Unique;
           break;
 
+        case StrBytes bytes:
+          state.Temps[bytes.Dest.Index] = UniqueLattice.Unique;
+          break;
+
         case VecWithCap vwc:
           state.Temps[vwc.Dest.Index] = UniqueLattice.Unique;
           break;

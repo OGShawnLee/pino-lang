@@ -274,6 +274,7 @@ public static class StdlibCatalog {
   private static readonly StdlibTypeSpec s_bool = new StdlibTypeSpec.Primitive(PrimitiveKind.Bool);
   private static readonly StdlibTypeSpec s_int = new StdlibTypeSpec.Primitive(PrimitiveKind.Int);
   private static readonly StdlibTypeSpec s_float = new StdlibTypeSpec.Primitive(PrimitiveKind.Float);
+  private static readonly StdlibTypeSpec s_byte = new StdlibTypeSpec.Primitive(PrimitiveKind.Byte);
   private static readonly StdlibTypeSpec s_rune = new StdlibTypeSpec.Primitive(PrimitiveKind.Rune);
   private static readonly StdlibTypeSpec s_string = new StdlibTypeSpec.Primitive(PrimitiveKind.String);
   private static readonly StdlibTypeSpec s_regex = new StdlibTypeSpec.Primitive(PrimitiveKind.Regex);
@@ -353,13 +354,22 @@ public static class StdlibCatalog {
               "Optionally prints a prompt and reads one line from standard input.",
               ["BUILTIN-9", "D-030"]),
           Global(
+              "byte",
+              [
+                Sig(IntrinsicId.ByteFromInt, [Fixed("value", s_int)], s_byte),
+                Sig(IntrinsicId.ByteFromRune, [Fixed("value", s_rune)], s_byte),
+              ],
+              "Keeps the low eight bits of an int or rune.",
+              ["BUILTIN-22"]),
+          Global(
               "int",
               [
                 Sig(IntrinsicId.IntFromNumber, [Numeric("value")], s_int),
                 Sig(IntrinsicId.IntFromString, [Fixed("value", s_string)], new StdlibTypeSpec.Result(s_int, s_string)),
+                Sig(IntrinsicId.IntFromByte, [Fixed("value", s_byte)], s_int),
               ],
-              "Converts a number to int or parses a string as Result[int, string].",
-              ["BUILTIN-16", "TYPE-11", "D-015", "D-038"]),
+              "Converts a number or byte to int or parses a string as Result[int, string].",
+              ["BUILTIN-16", "BUILTIN-22", "TYPE-11", "D-015", "D-038"]),
           Global(
               "float",
               [
@@ -373,9 +383,10 @@ public static class StdlibCatalog {
               [
                 Sig(IntrinsicId.RuneFromInt, [Fixed("value", s_int)], s_rune),
                 Sig(IntrinsicId.RuneFromString, [Fixed("value", s_string)], s_rune),
+                Sig(IntrinsicId.RuneFromByte, [Fixed("value", s_byte)], s_rune),
               ],
-              "Converts a code point or single-code-point string to rune.",
-              ["RUNE-5", "RUNE-6"]),
+              "Converts an int, byte or single-code-point string to rune.",
+              ["RUNE-5", "RUNE-6", "BUILTIN-22"]),
           Global(
               "str",
               [Sig(IntrinsicId.Str, [Any("value")], s_string)],
@@ -439,6 +450,9 @@ public static class StdlibCatalog {
     StringMembers = BuildTable(
         all,
         [
+          Prop(StdlibReceiverKind.String, "byte_len", IntrinsicId.StrByteLen, s_int, "Number of UTF-8 bytes.", ["STRLIB-20"]),
+          Method(StdlibReceiverKind.String, "byte_at", [Sig(IntrinsicId.StrByteAt, [Fixed("i", s_int)], s_byte)], "Reads a UTF-8 byte at a zero-based offset.", ["STRLIB-21", "STRLIB-E3"]),
+          Method(StdlibReceiverKind.String, "bytes", [Sig(IntrinsicId.StrBytes, [], new StdlibTypeSpec.Vector(s_byte))], "Copies the UTF-8 bytes.", ["STRLIB-22"]),
           Prop(StdlibReceiverKind.String, "len", IntrinsicId.StrLen, s_int, "Number of Unicode code points (runes).", ["STRLIB-1"]),
           Prop(StdlibReceiverKind.String, "length", IntrinsicId.StrLen, s_int, "Alias of string:len.", ["STRLIB-1"]),
           Method(StdlibReceiverKind.String, "lower", [Sig(IntrinsicId.StrLower, [], s_string)], "Returns a lowercase copy.", ["STRLIB-2"]),

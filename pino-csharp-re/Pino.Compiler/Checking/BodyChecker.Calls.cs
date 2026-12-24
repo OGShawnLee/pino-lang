@@ -1067,9 +1067,9 @@ internal sealed partial class BodyChecker {
       return descriptor.Signatures[0].ReturnType.Resolve(_types, _prelude, receiverArgs, []);
     }
 
-    // 3. Type-disambiguated numeric/string conversion globals: int(v), float(v), rune(v)
+    // 3. Type-disambiguated numeric/string conversion globals: int(v), float(v), rune(v), byte(v)
     if (descriptor.Receiver == StdlibReceiverKind.Global
-        && descriptor.Name is "int" or "float" or "rune") {
+        && descriptor.Name is "int" or "float" or "rune" or "byte") {
       if (call.Arguments.Length != 1) {
         SynthesizeCallArguments(call);
         if (!IsMissing(call.CloseParenToken)) {
@@ -1093,22 +1093,23 @@ internal sealed partial class BodyChecker {
       }
 
       IntrinsicSignature? matched = null;
-      if (descriptor.Name is "int" or "float") {
-        if (argType is PrimitiveType { IsNumeric: true }) {
-          matched = descriptor.Signatures[0];
-        } else if (ReferenceEquals(argType, _types.String)) {
-          matched = descriptor.Signatures[1];
-        }
-      } else {
-        if (ReferenceEquals(argType, _types.Int)) {
-          matched = descriptor.Signatures[0];
-        } else if (ReferenceEquals(argType, _types.String)) {
-          matched = descriptor.Signatures[1];
+      foreach (IntrinsicSignature candidate in descriptor.Signatures) {
+        var parameter = candidate.Parameters[0];
+        if (parameter.Kind == IntrinsicParamKind.Numeric
+            ? argType is PrimitiveType { IsNumeric: true }
+            : ReferenceEquals(parameter.TypeSpec.Resolve(_types, _prelude, receiverArgs, []), argType)) {
+          matched = candidate;
+          break;
         }
       }
 
       if (matched is null) {
-        string expectedDesc = descriptor.Name == "rune" ? "'int' or 'string'" : "numeric or 'string'";
+        string expectedDesc = descriptor.Name switch {
+          "byte" => "'int' or 'rune'",
+          "rune" => "'int', 'byte' or 'string'",
+          "int" => "numeric, 'byte' or 'string'",
+          _ => "numeric or 'string'",
+        };
         Report(
             DiagnosticCodes.TypeMismatch,
             arg0.Expression.Span,

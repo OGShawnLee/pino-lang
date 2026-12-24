@@ -351,6 +351,10 @@ public static class IrVerifier {
         ExpectTempType(fn, types, bb, idx, c.Dest, types.Bool, "const.bool", errors);
         break;
 
+      case ConstByte c:
+        ExpectTempType(fn, types, bb, idx, c.Dest, types.Byte, "const.byte", errors);
+        break;
+
       case ConstRune c:
         ExpectTempType(fn, types, bb, idx, c.Dest, types.Rune, "const.rune", errors);
         break;
@@ -500,10 +504,10 @@ public static class IrVerifier {
           if (cLeft.Id != cRight.Id) {
             errors.Add(new IrVerificationError("IR-TYPE-03", fnName, bb, idx, $"cmp operand types mismatch: '{cLeft.Name}' vs '{cRight.Name}'."));
           } else if (c.Op is IrCmpOp.Eq or IrCmpOp.Ne) {
-            if (cLeft.Kind is not (IrTypeKind.Bool or IrTypeKind.Int or IrTypeKind.Float or IrTypeKind.Rune or IrTypeKind.Enum or IrTypeKind.Handle)) {
+            if (cLeft.Kind is not (IrTypeKind.Bool or IrTypeKind.Int or IrTypeKind.Float or IrTypeKind.Byte or IrTypeKind.Rune or IrTypeKind.Enum or IrTypeKind.Handle)) {
               errors.Add(new IrVerificationError("IR-TYPE-03", fnName, bb, idx, $"cmp.{c.Op} does not support type '{cLeft.Name}'."));
             }
-          } else if (cLeft.Kind is not (IrTypeKind.Int or IrTypeKind.Float or IrTypeKind.Rune)) {
+          } else if (cLeft.Kind is not (IrTypeKind.Int or IrTypeKind.Float or IrTypeKind.Byte or IrTypeKind.Rune)) {
             errors.Add(new IrVerificationError("IR-TYPE-03", fnName, bb, idx, $"cmp.{c.Op} requires ordered scalar, got '{cLeft.Name}'."));
           }
         }
@@ -523,6 +527,20 @@ public static class IrVerifier {
       case CastI64ToRune c:
         ExpectOperandType(fn, types, bb, idx, c.Source, types.Int, "cast.i64_to_rune", errors);
         ExpectTempType(fn, types, bb, idx, c.Dest, types.Rune, "cast.i64_to_rune", errors);
+        break;
+
+      case CastToByte c:
+        if (TryGetOperandIrType(fn, types, c.Source, out IrType? sourceType) && sourceType.Kind is not (IrTypeKind.Int or IrTypeKind.Rune)) {
+          errors.Add(new IrVerificationError("IR-TYPE-03", fnName, bb, idx, "cast.to_u8 requires int or rune."));
+        }
+        ExpectTempType(fn, types, bb, idx, c.Dest, types.Byte, "cast.to_u8", errors);
+        break;
+
+      case WidenByte c:
+        ExpectOperandType(fn, types, bb, idx, c.Source, types.Byte, "widen byte", errors);
+        if (TryGetTempIrType(fn, types, c.Dest, out IrType? widened) && widened.Kind is not (IrTypeKind.Int or IrTypeKind.Rune)) {
+          errors.Add(new IrVerificationError("IR-TYPE-03", fnName, bb, idx, "byte can only widen to int or rune."));
+        }
         break;
 
       case CastRuneToI64 c:
@@ -1111,6 +1129,17 @@ public static class IrVerifier {
       case StrByteLen s:
         ExpectOperandType(fn, types, bb, idx, s.Str, types.String, "str.byte_len", errors);
         ExpectTempType(fn, types, bb, idx, s.Dest, types.Int, "str.byte_len", errors);
+        break;
+
+      case StrByteAt s:
+        ExpectOperandType(fn, types, bb, idx, s.Str, types.String, "str.byte_at str", errors);
+        ExpectOperandType(fn, types, bb, idx, s.ByteIndex, types.Int, "str.byte_at index", errors);
+        ExpectTempType(fn, types, bb, idx, s.Dest, types.Byte, "str.byte_at", errors);
+        break;
+
+      case StrBytes s:
+        ExpectOperandType(fn, types, bb, idx, s.Str, types.String, "str.bytes str", errors);
+        ExpectVectorOf(fn, types, bb, idx, s.Dest, types.Byte, "str.bytes", errors);
         break;
 
       case StrDecodeRune s:
@@ -1866,7 +1895,7 @@ public static class IrVerifier {
       return;
     }
 
-    bool valid = lt.Kind is IrTypeKind.Int or IrTypeKind.Float || (allowRune && lt.Kind == IrTypeKind.Rune);
+    bool valid = lt.Kind is IrTypeKind.Int or IrTypeKind.Byte or IrTypeKind.Float || (allowRune && lt.Kind == IrTypeKind.Rune);
     if (!valid) {
       errors.Add(new IrVerificationError("IR-TYPE-03", fn.Name, bb, idx, $"{opName} does not support type '{lt.Name}'."));
       return;

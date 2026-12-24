@@ -96,6 +96,7 @@ public sealed partial class IrLowerer {
     IrPrimitiveType { Kind: IrTypeKind.Bool } => _compilation.Types.Bool,
     IrPrimitiveType { Kind: IrTypeKind.Int } => _compilation.Types.Int,
     IrPrimitiveType { Kind: IrTypeKind.Float } => _compilation.Types.Float,
+    IrPrimitiveType { Kind: IrTypeKind.Byte } => _compilation.Types.Byte,
     IrPrimitiveType { Kind: IrTypeKind.Rune } => _compilation.Types.Rune,
     IrPrimitiveType { Kind: IrTypeKind.String } => _compilation.Types.String,
     IrPrimitiveType { Kind: IrTypeKind.Regex } => _compilation.Types.Regex,
@@ -610,7 +611,7 @@ public sealed partial class IrLowerer {
           // TYPE-14, TYPE-15, TYPE-E4, TYPE-E6, D-164, D-186.
           bool isFloat = leftType == _types.Float;
           EmitDivZeroGuard(fb, right, isFloat, span);
-          if (!isFloat) {
+          if (leftType == _types.Int) {
             EmitIntMinDivOverflowGuard(fb, left, right, span);
           }
 
@@ -623,7 +624,7 @@ public sealed partial class IrLowerer {
           // TYPE-14, TYPE-18, TYPE-E4, TYPE-E6, D-164, D-171, D-186.
           bool isFloat = leftType == _types.Float;
           EmitDivZeroGuard(fb, right, isFloat, span);
-          if (!isFloat) {
+          if (leftType == _types.Int) {
             EmitIntMinDivOverflowGuard(fb, left, right, span);
           }
 
@@ -638,7 +639,8 @@ public sealed partial class IrLowerer {
   }
 
   private void EmitDivZeroGuard(FunctionBuilder fb, IrOperand divisor, bool isFloat, SourceSpan span) {
-    IrOperand zero = isFloat ? fb.EmitConstFloat(0.0, span) : fb.EmitConstInt(0, span);
+    IrOperand zero = isFloat ? fb.EmitConstFloat(0.0, span)
+        : fb.GetOperandType(divisor) == _types.Byte ? fb.EmitConstByte(0, span) : fb.EmitConstInt(0, span);
     IrTempId isZero = fb.AddTemp(_types.Bool);
     fb.Emit(new Cmp(isZero, IrCmpOp.Eq, divisor, zero, span));
 
@@ -740,6 +742,7 @@ public sealed partial class IrLowerer {
       case IrTypeKind.Bool:
       case IrTypeKind.Int:
       case IrTypeKind.Float:
+      case IrTypeKind.Byte:
       case IrTypeKind.Rune:
       case IrTypeKind.Enum:
       case IrTypeKind.Handle: {
@@ -1353,6 +1356,12 @@ public sealed partial class IrLowerer {
       case IrTypeKind.Vector when memberName is "cap" or "capacity": {
           IrTempId d = fb.AddTemp(_types.Int);
           fb.Emit(new VecCap(d, target, member.Span));
+          return d;
+        }
+
+      case IrTypeKind.String when memberName == "byte_len": {
+          IrTempId d = fb.AddTemp(_types.Int);
+          fb.Emit(new StrByteLen(d, target, member.Span));
           return d;
         }
 

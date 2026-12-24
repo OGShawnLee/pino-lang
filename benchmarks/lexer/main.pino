@@ -1,9 +1,12 @@
+enum MarkerKind { LPAREN, RPAREN, LBRACKET, RBRACKET, LBRACE, RBRACE, COLON, COMMA }
+
 union Atom {
-  Keyword(string)
-  Identifier(string)
+  # The byte offset and Particle:len identify the lexeme in the source.
+  Keyword(int)
+  Identifier(int)
   LiteralInt(int)
   LiteralBool(bool)
-  Marker(string)
+  Marker(MarkerKind)
   EOF
 }
 
@@ -14,12 +17,12 @@ struct Particle {
   atom Atom
 }
 
-fn is_ident_char(c rune) bool {
-  return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+fn is_ident_char(c byte) bool {
+  return (c >= byte('a') and c <= byte('z')) or (c >= byte('A') and c <= byte('Z')) or c == byte('_')
 }
 
-fn is_num_char(c rune) bool {
-  return c >= '0' and c <= '9'
+fn is_num_char(c byte) bool {
+  return c >= byte('0') and c <= byte('9')
 }
 
 fn push_identifier(
@@ -33,14 +36,10 @@ fn push_identifier(
 ) {
   val begin = i - length
   val sub = program:substring(begin, length)
-  var atom = Atom::Identifier(sub)
-  if sub:len <= 10 and (sub in keywords) {
-    atom = Atom::Keyword(sub)
-  } else if sub == "true" {
-    atom = Atom::LiteralBool(true)
-  } else if sub == "false" {
-    atom = Atom::LiteralBool(false)
-  }
+  val atom = if length <= 10 and sub in keywords then Atom::Keyword(begin)
+    else if sub == "true" then Atom::LiteralBool(true)
+    else if sub == "false" then Atom::LiteralBool(false)
+    else Atom::Identifier(begin)
   atom_list:push(Particle {
     line: line_num,
     column: column - length,
@@ -74,24 +73,27 @@ fn lex_program(program string) []Particle {
     "yield", "for", "in", "break", "continue", "struct", "enum", "union",
     "interface", "pub", "is", "static", "module", "from", "import"
   }
-  val marker_map = map[rune, string] {
-    '(' -> "LPAREN"
-    ')' -> "RPAREN"
-    '[' -> "LBRACKET"
-    ']' -> "RBRACKET"
-    '{' -> "LBRACE"
-    '}' -> "RBRACE"
-    ':' -> "COLON"
-    ',' -> "COMMA"
+  val marker_map = map[byte, MarkerKind] {
+    byte('(') -> MarkerKind::LPAREN
+    byte(')') -> MarkerKind::RPAREN
+    byte('[') -> MarkerKind::LBRACKET
+    byte(']') -> MarkerKind::RBRACKET
+    byte('{') -> MarkerKind::LBRACE
+    byte('}') -> MarkerKind::RBRACE
+    byte(':') -> MarkerKind::COLON
+    byte(',') -> MarkerKind::COMMA
   }
 
-  var atom_list = []Particle
+  val total_len = program:byte_len
+  var atom_list = []Particle { cap: total_len // 4 }
   var line_num = 1
   var column = 1
   var identifier_len = 0
   var numerical_len = 0
 
-  for i, c in program {
+  # The benchmark corpus is ASCII, so substring offsets also count bytes.
+  for i in total_len {
+    val c = program:byte_at(i)
     if is_ident_char(c) {
       identifier_len += 1
       column += 1
@@ -110,13 +112,13 @@ fn lex_program(program string) []Particle {
       numerical_len = 0
     }
 
-    if c == '\n' {
+    if c == byte('\n') {
       line_num += 1
       column = 1
       continue
     }
 
-    if c == ' ' or c == '\t' {
+    if c == byte(' ') or c == byte('\t') {
       column += 1
       continue
     }
@@ -135,7 +137,6 @@ fn lex_program(program string) []Particle {
     column += 1
   }
 
-  val total_len = program:len
   if identifier_len > 0 {
     push_identifier(mut atom_list, program, keywords, total_len, identifier_len, line_num, column)
   } else if numerical_len > 0 {

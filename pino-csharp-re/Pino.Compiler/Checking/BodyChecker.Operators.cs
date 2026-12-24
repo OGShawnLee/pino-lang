@@ -240,7 +240,7 @@ internal sealed partial class BodyChecker {
 
     // RUNE-4 / STR-10: runes compare with runes, strings with strings (lexicographically).
     if (ReferenceEquals(left, right)
-        && (ReferenceEquals(left, _types.Rune) || ReferenceEquals(left, _types.String))) {
+        && (ReferenceEquals(left, _types.Byte) || ReferenceEquals(left, _types.Rune) || ReferenceEquals(left, _types.String))) {
       return _types.Bool;
     }
 
@@ -333,6 +333,11 @@ internal sealed partial class BodyChecker {
       TokenKind.PercentAssign => TokenKind.Percent,
       _ => op,
     };
+
+    if (ReferenceEquals(left, _types.Byte) && ReferenceEquals(right, _types.Byte)
+        && baseOp is TokenKind.Plus or TokenKind.Minus or TokenKind.Star or TokenKind.SlashSlash or TokenKind.Percent) {
+      return new ArithmeticResult(_types.Byte, false, false, ArithmeticFailure.None);
+    }
 
     switch (baseOp) {
       case TokenKind.Plus:

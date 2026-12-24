@@ -240,7 +240,7 @@ public sealed class TypeReachabilityGraph {
   }
 
   private static bool IsScalarPrimitive(PrimitiveKind kind) =>
-      kind is PrimitiveKind.Bool or PrimitiveKind.Int or PrimitiveKind.Float or PrimitiveKind.Rune;
+      kind is PrimitiveKind.Bool or PrimitiveKind.Int or PrimitiveKind.Float or PrimitiveKind.Byte or PrimitiveKind.Rune;
 
   private static TypeSymbol Substitute(
       TypeSymbol type,

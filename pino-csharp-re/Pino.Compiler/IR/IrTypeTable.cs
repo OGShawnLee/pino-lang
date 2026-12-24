@@ -56,6 +56,7 @@ public sealed class IrTypeTable {
     Rune = AddPrimitive(IrTypeKind.Rune, "rune", isPointerFree: true, sizeBytes: 4, alignBytes: 4);
     String = AddPrimitive(IrTypeKind.String, "string", isPointerFree: false, sizeBytes: 24, alignBytes: 8);
     Regex = AddPrimitive(IrTypeKind.Regex, "regex", isPointerFree: false, sizeBytes: 8, alignBytes: 8);
+    Byte = AddPrimitive(IrTypeKind.Byte, "byte", isPointerFree: true, sizeBytes: 1, alignBytes: 1);
   }
 
   public IrTypeId Void { get; }
@@ -67,6 +68,8 @@ public sealed class IrTypeTable {
   public IrTypeId Int { get; }
 
   public IrTypeId Float { get; }
+
+  public IrTypeId Byte { get; }
 
   public IrTypeId Rune { get; }
 
@@ -419,6 +422,7 @@ public sealed class IrTypeTable {
           PrimitiveKind.Bool => Bool,
           PrimitiveKind.Int => Int,
           PrimitiveKind.Float => Float,
+          PrimitiveKind.Byte => Byte,
           PrimitiveKind.Rune => Rune,
           PrimitiveKind.String => String,
           PrimitiveKind.Regex => Regex,
@@ -845,7 +849,7 @@ public sealed class IrTypeTable {
       int node = sccs[s][0];
       IrType irType = _types[node];
       bool pf = irType.Kind switch {
-        IrTypeKind.Void or IrTypeKind.Never or IrTypeKind.Bool or IrTypeKind.Int or IrTypeKind.Float or IrTypeKind.Rune or IrTypeKind.Enum or IrTypeKind.Handle => true,
+        IrTypeKind.Void or IrTypeKind.Never or IrTypeKind.Bool or IrTypeKind.Int or IrTypeKind.Float or IrTypeKind.Byte or IrTypeKind.Rune or IrTypeKind.Enum or IrTypeKind.Handle => true,
         IrTypeKind.Struct or IrTypeKind.Union or IrTypeKind.Tuple => AreAllTargetsPointerFree(edges[node], sccId, sccPointerFree),
         _ => false,
       };

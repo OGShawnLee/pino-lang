@@ -675,6 +675,18 @@ public sealed partial class IrLowerer {
           return fb.EmitConstString(GetStaticTypeName(elemSymType), span);
         }
 
+      case "byte":
+        id = elemSymType == _compilation.Types.Rune ? IntrinsicId.ByteFromRune : IntrinsicId.ByteFromInt;
+        break;
+
+      case "int" when elemSymType == _compilation.Types.Byte:
+        id = IntrinsicId.IntFromByte;
+        break;
+
+      case "rune" when elemSymType == _compilation.Types.Byte:
+        id = IntrinsicId.RuneFromByte;
+        break;
+
       case "int":
         id = elemSymType is PrimitiveType { Kind: PrimitiveKind.String }
             ? IntrinsicId.IntFromString
@@ -747,6 +759,7 @@ public sealed partial class IrLowerer {
     "float" => argType is PrimitiveType { Kind: PrimitiveKind.String }
         ? _compilation.Types.GetUnion(_compilation.Prelude.ResultUnion, [_compilation.Types.Float, _compilation.Types.String])
         : _compilation.Types.Float,
+    "byte" => _compilation.Types.Byte,
     "rune" => _compilation.Types.Rune,
     "file_exists" => _compilation.Types.Bool,
     "regex" => _compilation.Types.Regex,

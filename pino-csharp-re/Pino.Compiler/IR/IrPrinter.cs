@@ -192,6 +192,11 @@ public static class IrPrinter {
         sb.Append("const.bool ").Append(c.Value ? "true" : "false");
         break;
 
+      case ConstByte c:
+        AppendDest(sb, fn, c.Dest);
+        sb.Append("const.byte ").Append(c.Value.ToString(CultureInfo.InvariantCulture));
+        break;
+
       case ConstRune c:
         AppendDest(sb, fn, c.Dest);
         sb.Append("const.rune ").Append(c.Value.ToString(CultureInfo.InvariantCulture));
@@ -333,6 +338,16 @@ public static class IrPrinter {
       case CastI64ToRune c:
         AppendDest(sb, fn, c.Dest);
         sb.Append("cast.i64_to_rune ").Append(FormatOperand(fn, c.Source));
+        break;
+
+      case CastToByte c:
+        AppendDest(sb, fn, c.Dest);
+        sb.Append("cast.to_u8 ").Append(FormatOperand(fn, c.Source));
+        break;
+
+      case WidenByte c:
+        AppendDest(sb, fn, c.Dest);
+        sb.Append("cast.u8_to_").Append(FormatNumericSuffix(module.Types, GetTempType(fn, c.Dest))).Append(' ').Append(FormatOperand(fn, c.Source));
         break;
 
       case CastRuneToI64 c:
@@ -698,6 +713,16 @@ public static class IrPrinter {
         sb.Append("str.byte_len ").Append(FormatOperand(fn, s.Str));
         break;
 
+      case StrByteAt s:
+        AppendDest(sb, fn, s.Dest);
+        sb.Append(s.Unchecked ? "str.byte_at.unchecked " : "str.byte_at ").Append(FormatOperand(fn, s.Str)).Append(", ").Append(FormatOperand(fn, s.ByteIndex));
+        break;
+
+      case StrBytes s:
+        AppendDest(sb, fn, s.Dest);
+        sb.Append("str.bytes ").Append(FormatOperand(fn, s.Str)).Append(" [region=").Append(s.Region).Append(']');
+        break;
+
       case StrDecodeRune s:
         AppendDest(sb, fn, s.Dest);
         sb.Append("str.decode_rune ").Append(FormatOperand(fn, s.Str)).Append(", ").Append(FormatOperand(fn, s.BytePos));
@@ -991,6 +1016,7 @@ public static class IrPrinter {
             IrTypeKind.Int => "i64",
             IrTypeKind.Float => "f64",
             IrTypeKind.Bool => "bool",
+            IrTypeKind.Byte => "u8",
             IrTypeKind.Rune => "i32",
             IrTypeKind.Enum => "i32",
             IrTypeKind.Handle => "handle",

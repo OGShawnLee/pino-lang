@@ -21,6 +21,7 @@ public enum IrTypeKind : byte {
   Bool,
   Int,
   Float,
+  Byte,
   Rune,
   Enum,
   Handle,

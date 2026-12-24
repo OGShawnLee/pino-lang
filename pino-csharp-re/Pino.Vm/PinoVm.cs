@@ -79,10 +79,10 @@ public sealed class PinoVmStepLimitException(long steps)
 public sealed class PinoVmInternalException(string message) : Exception(message);
 
 internal enum OpKind : byte {
-  ConstInt, ConstFloat, ConstBool, ConstRune, ConstString, ConstEnum, Copy, Move,
+  ConstInt, ConstFloat, ConstBool, ConstByte, ConstRune, ConstString, ConstEnum, Copy, Move,
   LoadSlot, StoreSlot, AddrLocal, AddrGlobal, FieldGet, FieldAddr, LoadPtr, StorePtr, PtrEq,
   Add, Sub, Mul, DivF64, FloorDiv, FloorMod, Neg, Not, Cmp,
-  CastI64ToF64, CastF64ToI64, CastI64ToRune, CastRuneToI64, StructEq,
+  CastI64ToF64, CastF64ToI64, CastI64ToRune, CastRuneToI64, CastToByte, WidenByte, StructEq,
   StructNew, TupleNew, TupleField, UnionNew, UnionTag, UnionField,
   IfaceBox, IfaceFieldGet, IfaceFieldAddr,
   CellNew, CellGet, CellSet, CellAddr, EnvNew, EnvFieldGet, ClosureMake,
@@ -92,7 +92,7 @@ internal enum OpKind : byte {
   SetNew, SetLen, SetAdd, SetRemove, SetContains, SetSlotLen, SetSlotIsLive, SetSlotElem,
   PoolNew, PoolLen, PoolAdd, PoolRemove, PoolGet, PoolGetOrPanic, PoolElemAddr, PoolHandles, PoolClear,
   PoolContains, PoolSlotLen, PoolSlotIsLive, PoolSlotHandle, PoolSlotValue,
-  StrLen, StrGetRune, StrByteLen, StrDecodeRune, StrNextBytePos, StrEq, StrCmp,
+  StrLen, StrGetRune, StrByteLen, StrByteAt, StrBytes, StrDecodeRune, StrNextBytePos, StrEq, StrCmp,
   StrConcat, StrAppendSlot, StrAppendPtr, StrConcatN, StrConcatRune, RuneConcatStr,
   CallDirect, CallClosure, CallIface, CallRuntime,
   RcInc, RcDec, EnsureUnique, Reset, Reuse, ArenaEnter, ArenaExit,
@@ -519,6 +519,7 @@ public sealed partial class PinoVm {
         ConstInt => OpKind.ConstInt,
         ConstFloat => OpKind.ConstFloat,
         ConstBool => OpKind.ConstBool,
+        ConstByte => OpKind.ConstByte,
         ConstRune => OpKind.ConstRune,
         ConstString => OpKind.ConstString,
         ConstEnum => OpKind.ConstEnum,
@@ -545,6 +546,8 @@ public sealed partial class PinoVm {
         CastI64ToF64 => OpKind.CastI64ToF64,
         CastF64ToI64 => OpKind.CastF64ToI64,
         CastI64ToRune => OpKind.CastI64ToRune,
+        CastToByte => OpKind.CastToByte,
+        WidenByte => OpKind.WidenByte,
         CastRuneToI64 => OpKind.CastRuneToI64,
         StructEq => OpKind.StructEq,
         StructNew => OpKind.StructNew,
@@ -610,6 +613,8 @@ public sealed partial class PinoVm {
         PoolSlotValue => OpKind.PoolSlotValue,
         StrLen => OpKind.StrLen,
         StrGetRune => OpKind.StrGetRune,
+        StrByteAt => OpKind.StrByteAt,
+        StrBytes => OpKind.StrBytes,
         StrByteLen => OpKind.StrByteLen,
         StrDecodeRune => OpKind.StrDecodeRune,
         StrNextBytePos => OpKind.StrNextBytePos,
@@ -689,6 +694,12 @@ public sealed partial class PinoVm {
         case OpKind.ConstBool: {
             var i = (ConstBool) op.Instr!;
             regs[Dest(func, i.Dest)] = PinoValue.FromBool(i.Value);
+            break;
+          }
+
+        case OpKind.ConstByte: {
+            var i = (ConstByte) op.Instr!;
+            regs[Dest(func, i.Dest)] = PinoValue.FromByte(i.Value);
             break;
           }
 
@@ -898,6 +909,18 @@ public sealed partial class PinoVm {
         case OpKind.CastI64ToRune: {
             var i = (CastI64ToRune) op.Instr!;
             regs[Dest(func, i.Dest)] = PinoValue.FromRune((int) Val(func, regs, i.Source).Raw);
+            break;
+          }
+
+        case OpKind.CastToByte: {
+            var i = (CastToByte) op.Instr!;
+            regs[Dest(func, i.Dest)] = PinoValue.FromByte(unchecked((byte) Val(func, regs, i.Source).Raw));
+            break;
+          }
+
+        case OpKind.WidenByte: {
+            var i = (WidenByte) op.Instr!;
+            regs[Dest(func, i.Dest)] = Val(func, regs, i.Source);
             break;
           }
 
@@ -1397,7 +1420,11 @@ public sealed partial class PinoVm {
     long x = l.Raw;
     long y = r.Raw;
     long result = unchecked(op switch { '+' => x + y, '-' => x - y, _ => x * y });
-    return kind == IrTypeKind.Rune ? PinoValue.FromRune((int) result) : PinoValue.FromInt(result);
+    return kind switch {
+      IrTypeKind.Byte => PinoValue.FromByte(unchecked((byte) result)),
+      IrTypeKind.Rune => PinoValue.FromRune((int) result),
+      _ => PinoValue.FromInt(result),
+    };
   }
 
   private static long IntFloorDiv(long a, long b) {

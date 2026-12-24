@@ -145,7 +145,7 @@ public sealed class IrTypeTableTests {
   }
 
   [Fact]
-  public void ManualConstruction_CoversAll22TypeKindsAndRejectsErrorOrUnresolvedTypes() {
+  public void ManualConstruction_CoversAllTypeKindsAndRejectsErrorOrUnresolvedTypes() {
     var table = new IrTypeTable();
 
     IrTypeId enumId = table.GetEnum("Dir", ["North", "South"]);
@@ -182,7 +182,7 @@ public sealed class IrTypeTableTests {
     Assert.True(tupleType.IsPointerFree);
     Assert.Equal(16, tupleType.SizeBytes);
 
-    // Verify all 22 IrTypeKinds are represented across the table.
+    // Verify all IrTypeKinds are represented across the table.
     var kinds = table.Types.Select(static t => t.Kind).ToHashSet();
     Assert.Equal(Enum.GetValues<IrTypeKind>().Length, kinds.Count);
 

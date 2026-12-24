@@ -30,7 +30,7 @@ public sealed partial class CEmitter {
         _sb.Append("  return pino_bool_to_str(v != 0);\n");
         break;
 
-      case IrPrimitiveType { Kind: IrTypeKind.Int }:
+      case IrPrimitiveType { Kind: IrTypeKind.Int or IrTypeKind.Byte }:
         _sb.Append("  return pino_i64_to_str(v);\n");
         break;
 

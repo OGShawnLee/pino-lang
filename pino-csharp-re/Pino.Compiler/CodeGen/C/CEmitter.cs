@@ -289,7 +289,7 @@ public sealed partial class CEmitter {
     IrType t = _types.GetType(id);
     return t.Kind switch {
       IrTypeKind.Void or IrTypeKind.Never => "void",
-      IrTypeKind.Bool => "uint8_t",
+      IrTypeKind.Bool or IrTypeKind.Byte => "uint8_t",
       IrTypeKind.Int => "int64_t",
       IrTypeKind.Float => "double",
       IrTypeKind.Rune => "int32_t",
@@ -428,7 +428,7 @@ public sealed partial class CEmitter {
   private string ZeroInitFor(IrTypeId id) {
     IrType t = _types.GetType(id);
     return t.Kind switch {
-      IrTypeKind.Bool or IrTypeKind.Int or IrTypeKind.Rune or IrTypeKind.Enum => "0",
+      IrTypeKind.Bool or IrTypeKind.Byte or IrTypeKind.Int or IrTypeKind.Rune or IrTypeKind.Enum => "0",
       IrTypeKind.Float => "0.0",
       IrTypeKind.Regex or IrTypeKind.Vector or IrTypeKind.Map or IrTypeKind.Set
           or IrTypeKind.Pool or IrTypeKind.Ptr or IrTypeKind.Cell or IrTypeKind.Env => "NULL",

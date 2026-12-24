@@ -1,7 +1,7 @@
 namespace Pino.Compiler.IR.Passes;
 
 /// <summary>
-/// Forward dominator/CFG-based Bounds-Check Elimination (BCE) pass for vector indexing and swaps.
+/// Forward dominator/CFG-based Bounds-Check Elimination (BCE) pass for vector indexing, swaps and UTF-8 byte access.
 /// </summary>
 /// <remarks>
 /// Proves <c>0 &lt;= idx &lt; vec_len(v)</c> on every reaching CFG path using flow-sensitive
@@ -9,12 +9,14 @@ namespace Pino.Compiler.IR.Passes;
 /// and dominated-check propagation, while soundly invalidating length facts on any vector resize
 /// (<see cref="VecPush"/>, <see cref="VecPop"/>, container overwrites, resizing <c>@mut</c> calls,
 /// or <c>WritesModuleState</c> calls for globals). Marks provably safe <see cref="VecGet"/>,
-/// <see cref="VecElemAddr"/>, and <see cref="VecSwap"/> instructions with <c>Unchecked = true</c>.
+/// <see cref="VecElemAddr"/>, <see cref="VecSwap"/> and <see cref="StrByteAt"/> instructions with <c>Unchecked = true</c>.
 /// </remarks>
 public static class BoundsCheckElimPass {
   private const int MinVecOffset = -16;
   private const long MaxSafeVecStep = 65536;
 
+  // A key identifies a typed location or value. For strings it tracks only the byte
+  // length, never the rune count. Replacing the string kills the same facts as a resize.
   private enum VecKeyKind : byte {
     Param,
     MutParam,
@@ -663,7 +665,8 @@ public static class BoundsCheckElimPass {
     bool hasCandidate = false;
     foreach (IrBasicBlock block in fn.Blocks) {
       foreach (IrInstruction instr in block.Instructions) {
-        if ((instr is VecGet vg && !vg.Unchecked)
+        if (instr is StrByteAt { Unchecked: false }
+            || (instr is VecGet vg && !vg.Unchecked)
             || (instr is VecElemAddr vea && !vea.Unchecked)
             || (instr is VecSwap vs && !vs.Unchecked)) {
           hasCandidate = true;
@@ -968,7 +971,7 @@ public static class BoundsCheckElimPass {
               IntFactSnapshot snap = state.CaptureIntFacts(slotVar);
               state.ApplyIntFacts(IntVar.Temp(ls.Dest.Index), snap);
               state.TempIntAlias[ls.Dest.Index] = slotVar;
-            } else if (types.GetType(slotType).Kind == IrTypeKind.Vector) {
+            } else if (types.GetType(slotType).Kind is IrTypeKind.Vector or IrTypeKind.String) {
               state.TempVecKey[ls.Dest.Index] = VecKey.Slot(ls.Slot.Index);
             }
             break;
@@ -981,7 +984,7 @@ public static class BoundsCheckElimPass {
               IntVar slotVar = IntVar.Slot(ss.Slot.Index);
               state.InvalidateIntVar(slotVar);
               state.ApplyIntFacts(slotVar, snap);
-            } else if (types.GetType(slotType).Kind == IrTypeKind.Vector) {
+            } else if (types.GetType(slotType).Kind is IrTypeKind.Vector or IrTypeKind.String) {
               VecKey srcKey = state.ResolveVecValue(ss.Value);
               bool hasMinLen = state.MinVecLen.TryGetValue(srcKey, out long minLen);
               VecKey dstKey = VecKey.Slot(ss.Slot.Index);
@@ -1005,7 +1008,7 @@ public static class BoundsCheckElimPass {
                 state.ApplyIntFacts(IntVar.Temp(lp.Dest.Index), snap);
                 state.TempIntAlias[lp.Dest.Index] = slotVar;
               }
-            } else if (types.GetType(destType).Kind == IrTypeKind.Vector) {
+            } else if (types.GetType(destType).Kind is IrTypeKind.Vector or IrTypeKind.String) {
               if (ResolveVecPtr(lp.Ptr, aliases, fieldPtrOrigin) is { } vk) {
                 state.TempVecKey[lp.Dest.Index] = vk;
               }
@@ -1015,7 +1018,7 @@ public static class BoundsCheckElimPass {
 
         case FieldGet fg: {
             IrTypeId destType = fn.Temps[fg.Dest.Index].Type;
-            if (types.GetType(destType).Kind == IrTypeKind.Vector) {
+            if (types.GetType(destType).Kind is IrTypeKind.Vector or IrTypeKind.String) {
               if (fg.Target.IsParam) {
                 state.TempVecKey[fg.Dest.Index] = VecKey.FieldOfParam(fg.Target.Index, fg.FieldIndex);
               }
@@ -1041,15 +1044,29 @@ public static class BoundsCheckElimPass {
           }
           break;
 
-        case VecLen vl: {
-            VecKey vk = state.ResolveVecValue(vl.Vec);
-            IntVar dv = IntVar.Temp(vl.Dest.Index);
-            state.SetLowerBound(dv, 0);
-            state.SetVecUpperBound(dv, vk, 0);
-            state.VecLenOf[dv] = vk;
-            if (state.MinVecLen.TryGetValue(vk, out long minL)) {
-              state.SetLowerBound(dv, minL);
+        case VecLen vl:
+          LearnLength(state, vl.Dest, vl.Vec);
+          break;
+
+        case StrByteLen sl:
+          LearnLength(state, sl.Dest, sl.Str);
+          break;
+
+        case StrAppendSlot append:
+          state.InvalidateVecKey(VecKey.Slot(append.Slot.Index));
+          break;
+
+        case StrAppendPtr append:
+          InvalidateVecPtrTarget(fn, append.Ptr, state, aliases, isDerivedSubobjectPtr, fieldPtrOrigin);
+          break;
+
+        case StrByteAt read: {
+            VecKey vk = state.ResolveVecValue(read.Str);
+            if (rewrite && !read.Unchecked && IsProvenInBounds(state, vk, read.ByteIndex)) {
+              instrs[i] = read with { Unchecked = true };
             }
+
+            LearnValidIndexAccess(state, vk, read.ByteIndex);
             break;
           }
 
@@ -1136,7 +1153,7 @@ public static class BoundsCheckElimPass {
       if (source.IsTemp && state.TempIntAlias.TryGetValue(source.Index, out IntVar aliasSlot)) {
         state.TempIntAlias[dest.Index] = aliasSlot;
       }
-    } else if (types.GetType(destType).Kind == IrTypeKind.Vector) {
+    } else if (types.GetType(destType).Kind is IrTypeKind.Vector or IrTypeKind.String) {
       VecKey srcKey = state.ResolveVecValue(source);
       if (srcKey.Kind != VecKeyKind.Temp) {
         state.TempVecKey[dest.Index] = srcKey;
@@ -1256,7 +1273,7 @@ public static class BoundsCheckElimPass {
       Dictionary<int, VecKey> fieldPtrOrigin) {
     IrTypeId valType = IrPassHelpers.GetOperandTypeId(fn, sp.Value);
     bool isIntStore = valType == types.Int;
-    bool isVecStore = types.GetType(valType).Kind == IrTypeKind.Vector;
+    bool isVecStore = types.GetType(valType).Kind is IrTypeKind.Vector or IrTypeKind.String;
     bool isStructStore = types.GetType(valType).Kind == IrTypeKind.Struct;
 
     if (TryGetDirectSlot(sp.Ptr, aliases, out int directSlot)) {
@@ -1511,6 +1528,14 @@ public static class BoundsCheckElimPass {
   // ---------------------------------------------------------------------------
   // Bounds checking query, post-access learning, and branch refinement
   // ---------------------------------------------------------------------------
+
+  private static void LearnLength(FactState state, IrTempId dest, IrOperand value) {
+    VecKey vk = state.ResolveVecValue(value);
+    IntVar dv = IntVar.Temp(dest.Index);
+    state.SetLowerBound(dv, state.MinVecLen.GetValueOrDefault(vk));
+    state.SetVecUpperBound(dv, vk, 0);
+    state.VecLenOf[dv] = vk;
+  }
 
   private static bool IsProvenInBounds(FactState state, VecKey vk, IrOperand indexOp) {
     IntVar iv = IntVar.FromOperand(indexOp);

@@ -47,6 +47,7 @@ public sealed partial class PinoVm {
         sb.Append(value.AsBool ? "true" : "false");
         break;
 
+      case IrTypeKind.Byte:
       case IrTypeKind.Int:
         sb.Append(value.Raw.ToString(CultureInfo.InvariantCulture));
         break;

@@ -27,6 +27,8 @@ public sealed class TypeInterner {
 
   public PrimitiveType Float => PrimitiveType.Float;
 
+  public PrimitiveType Byte => PrimitiveType.Byte;
+
   public PrimitiveType Rune => PrimitiveType.Rune;
 
   public PrimitiveType String => PrimitiveType.String;
