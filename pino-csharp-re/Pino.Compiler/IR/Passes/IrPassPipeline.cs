@@ -11,13 +11,15 @@ public sealed record IrPassOptions(
     bool EnableFusion = true,
     bool EnableDropSpec = true,
     bool EnableUniqueness = true,
-    bool EnableBce = true);
+    bool EnableBce = true,
+    bool EnableInlining = true);
 
 /// <summary>
-/// Ordered IR pass pipeline executing Step 1 RC insertion (<see cref="RcInsertPass"/>) followed
-/// by the Step 2 Perceus optimization passes (2a moves, 2e reset/reuse, 2b SCC borrow inference,
-/// 2c dup/drop fusion &amp; loop-invariant RC elimination, 2d drop specialization, and 2f uniqueness
-/// propagation) and bounds-check elimination (<see cref="BoundsCheckElimPass"/>).
+/// Ordered IR pass pipeline executing Pre-RC inlining (<see cref="InlinePass"/>), Step 1 RC
+/// insertion (<see cref="RcInsertPass"/>), Step 2 Perceus optimization passes (2a moves, 2e
+/// reset/reuse, 2b SCC borrow inference, 2c dup/drop fusion &amp; loop-invariant RC elimination,
+/// 2d drop specialization, and 2f uniqueness propagation), and bounds-check elimination
+/// (<see cref="BoundsCheckElimPass"/>).
 /// </summary>
 public static class IrPassPipeline {
   public static IrModule Run(IrModule module, IrPassOptions? options = null) {
@@ -25,6 +27,10 @@ public static class IrPassPipeline {
     IrPassOptions opts = options ?? new IrPassOptions();
 
     if (module.Stage == IrPassStage.PreRc) {
+      if (opts.OptimizeRc && opts.EnableInlining) {
+        InlinePass.Run(module);
+      }
+
       RcInsertPass.Run(module);
     }
 
