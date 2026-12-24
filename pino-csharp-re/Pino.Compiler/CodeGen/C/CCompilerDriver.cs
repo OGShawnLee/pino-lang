@@ -1,8 +1,12 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Pino.Compiler.CodeGen.C;
+
+public enum COptLevel { Low, Medium, High }
 
 public sealed record CBuildOptions(
     string CSource,
@@ -16,7 +20,10 @@ public sealed record CBuildOptions(
     string? PathOverride = null,
     OSPlatform? TargetPlatform = null,
     bool Stats = false,
-    IReadOnlyList<string>? PrecompiledRuntimeObjects = null);
+    IReadOnlyList<string>? PrecompiledRuntimeObjects = null,
+    COptLevel? OptLevel = null,
+    bool UseRuntimeCache = true,
+    string? RuntimeCacheDirectory = null);
 
 public sealed record CBuildResult(
     bool Succeeded,
@@ -205,97 +212,41 @@ public static class CCompilerDriver {
       File.WriteAllText(cFilePath, options.CSource, CEmitter.Utf8NoBom);
 
       var sw = Stopwatch.StartNew();
-      if (options.Release) {
-        string? cc = FindReleaseCompiler(options.PathOverride, targetPlatform);
-        if (cc is null) {
-          sw.Stop();
-          return new CBuildResult(
-              Succeeded: false,
-              CompilerUsed: "gcc/clang",
-              OutputPath: outExe,
-              EmittedCPath: options.EmitCPath,
-              Stdout: string.Empty,
-              Stderr: FormatMissingCompilerMessage(targetPlatform),
-              CompileElapsed: sw.Elapsed,
-              IsUserFacingError: true);
-        }
-
-        List<string> args = BuildSystemCompilerArgs(
-            cFilePath,
-            runtimeReDir,
-            outExe,
-            optimize: true,
-            debugRc: options.DebugRc,
-            stats: options.Stats,
-            precompiledRuntimeObjects: options.PrecompiledRuntimeObjects);
-
-        CExecResult res = RunProcess(cc, args, repoRoot, timeout: TimeSpan.FromMinutes(2));
-        sw.Stop();
-        return FinishCompileResult(res, cc, outExe, options.EmitCPath, sw.Elapsed, targetPlatform);
-      } else {
-        string? bundledTcc = FindBundledTcc(repoRoot, targetPlatform);
-        if (bundledTcc is not null) {
-          List<string> args = BuildTccArgs(
-              bundledTcc,
-              isBundled: true,
-              cFilePath,
-              runtimeReDir,
-              outExe,
-              options.DebugRc,
-              targetPlatform,
-              options.Stats,
-              options.PrecompiledRuntimeObjects);
-
-          CExecResult res = RunProcess(bundledTcc, args, repoRoot, timeout: TimeSpan.FromMinutes(1));
-          sw.Stop();
-          return FinishCompileResult(res, bundledTcc, outExe, options.EmitCPath, sw.Elapsed, targetPlatform);
-        }
-
-        string? systemCc = FindSystemCompiler(options.PathOverride, targetPlatform);
-        if (systemCc is not null) {
-          List<string> args = BuildSystemCompilerArgs(
-              cFilePath,
-              runtimeReDir,
-              outExe,
-              optimize: false,
-              debugRc: options.DebugRc,
-              stats: options.Stats,
-              precompiledRuntimeObjects: options.PrecompiledRuntimeObjects);
-
-          CExecResult res = RunProcess(systemCc, args, repoRoot, timeout: TimeSpan.FromMinutes(2));
-          sw.Stop();
-          return FinishCompileResult(res, systemCc, outExe, options.EmitCPath, sw.Elapsed, targetPlatform);
-        }
-
-        string? pathTcc = FindOnPath("tcc", options.PathOverride, targetPlatform);
-        if (pathTcc is not null) {
-          List<string> args = BuildTccArgs(
-              pathTcc,
-              isBundled: false,
-              cFilePath,
-              runtimeReDir,
-              outExe,
-              options.DebugRc,
-              targetPlatform,
-              options.Stats,
-              options.PrecompiledRuntimeObjects);
-
-          CExecResult res = RunProcess(pathTcc, args, repoRoot, timeout: TimeSpan.FromMinutes(1));
-          sw.Stop();
-          return FinishCompileResult(res, pathTcc, outExe, options.EmitCPath, sw.Elapsed, targetPlatform);
-        }
-
-        sw.Stop();
-        return new CBuildResult(
-            Succeeded: false,
-            CompilerUsed: "none",
-            OutputPath: outExe,
-            EmittedCPath: options.EmitCPath,
-            Stdout: string.Empty,
-            Stderr: FormatMissingCompilerMessage(targetPlatform),
-            CompileElapsed: sw.Elapsed,
-            IsUserFacingError: true);
+      COptLevel level = options.OptLevel ?? (options.Release ? COptLevel.High : COptLevel.Low);
+      string? tcc = level == COptLevel.Low ? FindBundledTcc(repoRoot, targetPlatform) : null;
+      string? cc = level == COptLevel.Low
+          ? tcc ?? FindSystemCompiler(options.PathOverride, targetPlatform)
+          : FindReleaseCompiler(options.PathOverride, targetPlatform);
+      if (cc is null && level == COptLevel.Low) {
+        cc = tcc = FindOnPath("tcc", options.PathOverride, targetPlatform);
       }
+
+      if (cc is null) {
+        return new CBuildResult(false, level == COptLevel.Low ? "none" : "gcc/clang",
+            outExe, options.EmitCPath, string.Empty, FormatMissingCompilerMessage(targetPlatform),
+            sw.Elapsed, IsUserFacingError: true);
+      }
+
+      var flags = CompilerFlags(level, options.DebugRc, options.Stats, tcc is not null);
+      var objects = options.PrecompiledRuntimeObjects;
+      if (objects is null && options.UseRuntimeCache && level != COptLevel.High) {
+        objects = TryCacheRuntime(cc, repoRoot, runtimeReDir, flags, options.RuntimeCacheDirectory);
+      }
+
+      CExecResult Compile(IReadOnlyList<string>? runtimeObjects) {
+        var args = tcc is null
+            ? BuildSystemCompilerArgs(cFilePath, runtimeReDir, outExe, level, options.DebugRc, options.Stats, runtimeObjects)
+            : BuildLinkArgs(flags, cFilePath, runtimeReDir, outExe, runtimeObjects, linkMath: targetPlatform != OSPlatform.Windows);
+        return RunProcess(cc, args, repoRoot, closeStdin: true, timeout: TimeSpan.FromMinutes(tcc is null ? 2 : 1));
+      }
+
+      CExecResult res = Compile(objects);
+      if (res.ExitCode != 0 && objects is not null && options.PrecompiledRuntimeObjects is null) {
+        // A cached object may have disappeared or become unreadable before linking.
+        res = Compile(null);
+      }
+
+      return FinishCompileResult(res, cc, outExe, options.EmitCPath, sw.Elapsed, targetPlatform);
     } finally {
       if (tempDir is not null) {
         try {
@@ -311,88 +262,132 @@ public static class CCompilerDriver {
       string cFilePath,
       string runtimeReDir,
       string outExe,
-      bool optimize,
+      COptLevel level,
       bool debugRc,
       bool stats = false,
-      IReadOnlyList<string>? precompiledRuntimeObjects = null) {
-    List<string> args = [];
-    if (optimize) {
-      args.Add("-O3");
-      args.Add("-flto");
-    }
+      IReadOnlyList<string>? precompiledRuntimeObjects = null) =>
+      BuildLinkArgs(CompilerFlags(level, debugRc, stats, false), cFilePath, runtimeReDir, outExe,
+          precompiledRuntimeObjects, linkMath: true);
 
-    args.Add("-std=c99");
+  private static List<string> CompilerFlags(COptLevel level, bool debugRc, bool stats, bool tcc) {
+    List<string> flags = tcc ? [] : level switch {
+      COptLevel.Low => ["-O0", "-std=c99"],
+      COptLevel.Medium => ["-O2", "-std=c99"],
+      COptLevel.High => ["-O3", "-flto", "-std=c99"],
+      _ => throw new ArgumentOutOfRangeException(nameof(level)),
+    };
     if (debugRc) {
-      args.Add("-DPINO_DEBUG_RC");
+      flags.Add("-DPINO_DEBUG_RC");
     }
 
     if (stats) {
-      args.Add("-DPINO_STATS");
+      flags.Add("-DPINO_STATS");
     }
 
-    args.Add($"-I{runtimeReDir}");
-    args.Add(cFilePath);
-    if (precompiledRuntimeObjects is { Count: > 0 }) {
-      foreach (string obj in precompiledRuntimeObjects) {
-        args.Add(obj);
-      }
-    } else {
-      foreach (string src in s_runtimeReSources) {
-        args.Add(Path.Combine(runtimeReDir, src));
-      }
-    }
-
-    args.Add("-lm");
-    args.Add("-o");
-    args.Add(outExe);
-    return args;
+    return flags;
   }
 
-  private static List<string> BuildTccArgs(
-      string tccPath,
-      bool isBundled,
-      string cFilePath,
-      string runtimeReDir,
-      string outExe,
-      bool debugRc,
-      OSPlatform targetPlatform,
-      bool stats = false,
-      IReadOnlyList<string>? precompiledRuntimeObjects = null) {
-    List<string> args = [];
-    if (isBundled && targetPlatform != OSPlatform.Windows) {
-      string? tccDir = Path.GetDirectoryName(tccPath);
-      if (!string.IsNullOrEmpty(tccDir)) {
-        args.Add($"-B{tccDir}");
-      }
-    }
-
-    if (debugRc) {
-      args.Add("-DPINO_DEBUG_RC");
-    }
-
-    if (stats) {
-      args.Add("-DPINO_STATS");
-    }
-
-    args.Add($"-I{runtimeReDir}");
-    args.Add(cFilePath);
-    if (precompiledRuntimeObjects is { Count: > 0 }) {
-      foreach (string obj in precompiledRuntimeObjects) {
-        args.Add(obj);
-      }
-    } else {
-      foreach (string src in s_runtimeReSources) {
-        args.Add(Path.Combine(runtimeReDir, src));
-      }
-    }
-
-    if (targetPlatform != OSPlatform.Windows) {
+  private static List<string> BuildLinkArgs(
+      List<string> flags, string source, string runtimeDir, string output,
+      IReadOnlyList<string>? objects, bool linkMath) {
+    List<string> args = [.. flags, $"-I{runtimeDir}", source];
+    args.AddRange(objects is { Count: > 0 } ? objects : s_runtimeReSources.Select(src => Path.Combine(runtimeDir, src)));
+    if (linkMath) {
       args.Add("-lm");
     }
 
     args.Add("-o");
-    args.Add(outExe);
+    args.Add(output);
     return args;
+  }
+
+  private static readonly ConcurrentDictionary<string, SemaphoreSlim> s_cacheLocks = new();
+
+  private static string DefaultCacheDirectory() {
+    string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    return string.IsNullOrEmpty(home)
+        ? Path.Combine(Path.GetTempPath(), "pino-rt-cache")
+        : Path.Combine(home, ".pino", "cache", "rt");
+  }
+
+  private static string RuntimeKey(string compiler, List<string> flags, string runtimeDir) {
+    using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+    void Append(byte[] bytes) {
+      hash.AppendData(BitConverter.GetBytes(bytes.Length));
+      hash.AppendData(bytes);
+    }
+
+    var info = new FileInfo(compiler);
+    Append(Encoding.UTF8.GetBytes(info.FullName));
+    Append(BitConverter.GetBytes(info.Length));
+    Append(BitConverter.GetBytes(info.LastWriteTimeUtc.Ticks));
+    Append(Encoding.UTF8.GetBytes(string.Join(" ", flags)));
+    foreach (string path in Directory.EnumerateFiles(runtimeDir).Order(StringComparer.Ordinal)) {
+      if (Path.GetExtension(path) is ".c" or ".h") {
+        Append(Encoding.UTF8.GetBytes(Path.GetFileName(path)));
+        Append(File.ReadAllBytes(path));
+      }
+    }
+
+    return Convert.ToHexStringLower(hash.GetHashAndReset());
+  }
+
+  private static bool HasObject(string path) => new FileInfo(path) is { Exists: true, Length: > 0 };
+
+  private static string[]? TryCacheRuntime(
+      string compiler, string repoRoot, string runtimeDir, List<string> flags, string? cacheRoot) {
+    try {
+      string key = RuntimeKey(compiler, flags, runtimeDir);
+      string dir = Path.Combine(Path.GetFullPath(cacheRoot ?? DefaultCacheDirectory()), key);
+      string[] objects = [.. s_runtimeReSources.Select(src => Path.Combine(dir, Path.ChangeExtension(src, ".o")))];
+      var gate = s_cacheLocks.GetOrAdd(dir, static _ => new SemaphoreSlim(1, 1));
+      gate.Wait();
+      try {
+        Directory.CreateDirectory(dir);
+        for (int i = 0; i < objects.Length; i++) {
+          string target = objects[i];
+          if (HasObject(target)) {
+            continue;
+          }
+
+          string temp = Path.Combine(dir, $"{Guid.NewGuid():N}.tmp.o");
+          try {
+            string source = Path.Combine(runtimeDir, s_runtimeReSources[i]);
+            var result = RunProcess(compiler, [.. flags, $"-I{runtimeDir}", "-c", source, "-o", temp],
+                repoRoot, closeStdin: true, timeout: TimeSpan.FromMinutes(2));
+            if (result.ExitCode != 0 || !HasObject(temp)) {
+              return null;
+            }
+
+            PublishObject(temp, target);
+          } finally {
+            File.Delete(temp);
+          }
+        }
+
+        return objects;
+      } finally {
+        gate.Release();
+      }
+    } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+        or NotSupportedException or System.ComponentModel.Win32Exception) {
+      return null;
+    }
+  }
+
+  private static void PublishObject(string temp, string target) {
+    for (int attempt = 1; ; attempt++) {
+      try {
+        File.Move(temp, target, overwrite: true);
+        return;
+      } catch (Exception ex) when (attempt < 5 && ex is IOException or UnauthorizedAccessException) {
+        if (HasObject(target)) {
+          return; // Another process published the same object.
+        }
+
+        Thread.Sleep(25 * attempt);
+      }
+    }
   }
 
   private static CBuildResult FinishCompileResult(

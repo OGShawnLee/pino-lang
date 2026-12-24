@@ -3,6 +3,8 @@ using System.Runtime.InteropServices;
 using Pino.Cli;
 using Pino.Compiler.CodeGen.C;
 
+using Xunit.Abstractions;
+
 namespace Pino.Compiler.Tests.CodeGen;
 
 /// <summary>
@@ -12,7 +14,10 @@ namespace Pino.Compiler.Tests.CodeGen;
 public sealed class CCompilerDriverTests : IDisposable {
   private readonly string _root = Path.Combine(Path.GetTempPath(), "pino-driver-tests-" + Guid.NewGuid().ToString("N"));
 
-  public CCompilerDriverTests() {
+  private readonly ITestOutputHelper _output;
+
+  public CCompilerDriverTests(ITestOutputHelper output) {
+    _output = output;
     Directory.CreateDirectory(_root);
   }
 
@@ -22,6 +27,61 @@ public sealed class CCompilerDriverTests : IDisposable {
     } catch (IOException) {
     } catch (UnauthorizedAccessException) {
     }
+  }
+
+  [Fact]
+  public void MediumBuild_ReusesObjectsAndInvalidatesOnRuntimeChanges() {
+    if (CCompilerDriver.FindReleaseCompiler() is null) {
+      return;
+    }
+
+    CopyRealRuntimeFiles(CCompilerDriver.FindRepositoryRoot(), _root);
+    string cache = Path.Combine(_root, "cache");
+    var options = new CBuildOptions(
+        "#include <stdio.h>\nint main(void) { puts(\"medium\"); return 0; }",
+        Path.Combine(_root, "medium.exe"), RepoRoot: _root, OptLevel: COptLevel.Medium,
+        RuntimeCacheDirectory: cache);
+
+    TimeSpan Build(CBuildOptions input) {
+      var build = RuntimeObjectCache.RunWithGccGate(() => CCompilerDriver.Build(input));
+      Assert.True(build.Succeeded, build.Stderr);
+      var run = CCompilerDriver.RunExecutable(build.OutputPath, closeStdin: true);
+      Assert.Equal(0, run.ExitCode);
+      Assert.Equal("medium\n", run.Stdout.ReplaceLineEndings("\n"));
+      return build.CompileElapsed;
+    }
+
+    TimeSpan cold = Build(options);
+    string[] objects = Directory.GetFiles(Assert.Single(Directory.GetDirectories(cache)), "*.o");
+    Assert.Equal(4, objects.Length);
+    var stamps = objects.Select(File.GetLastWriteTimeUtc).ToArray();
+    TimeSpan warm = Build(options);
+    _output.WriteLine($"Medium cold {cold.TotalMilliseconds:F1} ms, warm {warm.TotalMilliseconds:F1} ms");
+    Assert.Equal(stamps, objects.Select(File.GetLastWriteTimeUtc));
+    Assert.Single(Directory.GetDirectories(cache));
+
+    File.AppendAllText(Path.Combine(_root, "runtime-re", "pino_rt.h"), "\n/* header */\n");
+    Build(options);
+    Assert.Equal(2, Directory.GetDirectories(cache).Length);
+    File.AppendAllText(Path.Combine(_root, "runtime-re", "pino_alloc.c"), "\n/* source */\n");
+    Build(options);
+    Assert.Equal(3, Directory.GetDirectories(cache).Length);
+
+    // A file in place of a directory makes cache creation fail even for administrators.
+    Build(options with { RuntimeCacheDirectory = objects[0] });
+  }
+
+  [Fact]
+  public void LowBuild_CachesUnlessDisabled() {
+    string cache = Path.Combine(_root, "cache");
+    var options = new CBuildOptions("int main(void) { return 0; }", Path.Combine(_root, "low.exe"),
+        RuntimeCacheDirectory: cache);
+    var direct = CCompilerDriver.Build(options with { UseRuntimeCache = false });
+    Assert.True(direct.Succeeded, direct.Stderr);
+    Assert.False(Directory.Exists(cache));
+    var cached = CCompilerDriver.Build(options);
+    Assert.True(cached.Succeeded, cached.Stderr);
+    Assert.Equal(4, Directory.GetFiles(cache, "*.o", SearchOption.AllDirectories).Length);
   }
 
   [Fact]
@@ -219,7 +279,7 @@ public sealed class CCompilerDriverTests : IDisposable {
         "prog.c",
         "runtime-re",
         "prog.exe",
-        optimize: true,
+        level: COptLevel.High,
         debugRc: false);
 
     Assert.Contains("-O3", releaseArgs);
@@ -230,9 +290,13 @@ public sealed class CCompilerDriverTests : IDisposable {
         "prog.c",
         "runtime-re",
         "prog.exe",
-        optimize: false,
+        level: COptLevel.Low,
         debugRc: false);
 
+    var medium = CCompilerDriver.BuildSystemCompilerArgs("prog.c", "runtime-re", "prog.exe", COptLevel.Medium, false);
+    Assert.Contains("-O2", medium);
+    Assert.DoesNotContain("-flto", medium);
+    Assert.Contains("-O0", devArgs);
     Assert.DoesNotContain("-O3", devArgs);
     Assert.DoesNotContain("-flto", devArgs);
     Assert.DoesNotContain("-DPINO_STATS", devArgs);
@@ -241,7 +305,7 @@ public sealed class CCompilerDriverTests : IDisposable {
         "prog.c",
         "runtime-re",
         "prog.exe",
-        optimize: true,
+        level: COptLevel.High,
         debugRc: false,
         stats: true);
 
@@ -323,7 +387,7 @@ public sealed class CCompilerDriverTests : IDisposable {
         "prog.c",
         "runtime-re",
         "prog.exe",
-        optimize: false,
+        level: COptLevel.Low,
         debugRc: true,
         precompiledRuntimeObjects: objects);
 

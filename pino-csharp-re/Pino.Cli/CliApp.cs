@@ -30,6 +30,8 @@ public static partial class CliApp {
   private const string OptVerifyRc = "--verify-rc";
   private const string OptDebugRc = "--debug-rc";
   private const string OptOutput = "-o";
+  private const string OptLevel = "--opt";
+  private const string OptCheckMemory = "--check-memory";
   private const string OptRelease = "--release";
   private const string OptEmitC = "--emit-c";
   private const string OptStrict = "--strict";
@@ -60,28 +62,29 @@ public static partial class CliApp {
     new CliCommandSpec("pino run [opts] [file]", "Run a .pino file (defaults to main.pino).", [
       new CliOptionSpec(OptVm, null, "Run with Pino's built-in runner (the default)."),
       new CliOptionSpec(OptC, null, "Compile to a native program, then run it."),
-      new CliOptionSpec(OptVerifyRc, null, "Check for memory that is never freed while running on the built-in runner (slower)."),
-      new CliOptionSpec(OptDebugRc, null, "With --c, build in checks for memory that is never freed or used after it's freed (slower)."),
+      new CliOptionSpec(OptLevel, "low|medium|high", "With --c, choose a quick build (low, the default), a balance (medium), or the fastest program (high)."),
+      new CliOptionSpec(OptCheckMemory, null, "Check for memory that is never freed while the program runs (slower)."),
     ]),
     new CliCommandSpec("pino build [opts] [file]", "Compile a .pino file to a native program (defaults to main.pino).", [
       new CliOptionSpec(OptOutput, "<out>", "Output program path."),
-      new CliOptionSpec(OptRelease, null, "Build an optimized program with GCC or Clang."),
-      new CliOptionSpec(OptDebugRc, null, "Build in checks for memory that is never freed or used after it's freed (slower)."),
+      new CliOptionSpec(OptLevel, "low|medium|high", "Choose a quick build (low, the default), a balance (medium), or the fastest program (high)."),
+      new CliOptionSpec(OptRelease, null, "Same as --opt high."),
+      new CliOptionSpec(OptCheckMemory, null, "Build in checks for memory that is never freed or used after it's freed (slower)."),
       new CliOptionSpec(OptEmitC, "<path>", "Write the generated C code to <path>."),
     ]),
     new CliCommandSpec("pino compile [file] [out]", "Write the generated C code for a file (alias: c).", []),
     new CliCommandSpec("pino watch [opts] [file]", "Run a .pino file and rerun on save (defaults to main.pino).", [
       new CliOptionSpec(OptVm, null, "Run with Pino's built-in runner (the default)."),
       new CliOptionSpec(OptC, null, "Compile to a native program, then run it."),
-      new CliOptionSpec(OptVerifyRc, null, "Check for memory that is never freed while running on the built-in runner (slower)."),
-      new CliOptionSpec(OptDebugRc, null, "With --c, build in checks for memory that is never freed or used after it's freed (slower)."),
+      new CliOptionSpec(OptLevel, "low|medium|high", "With --c, choose a quick build (low, the default), a balance (medium), or the fastest program (high)."),
+      new CliOptionSpec(OptCheckMemory, null, "Check for memory that is never freed while the program runs (slower)."),
     ]),
     new CliCommandSpec("pino check <path>...", "Check .pino files or folders for errors.", [
       new CliOptionSpec(OptColor, "auto|always|never", "Color error and warning output."),
       new CliOptionSpec(OptVoice, "pino|plain", "Show or hide Pino's friendly notes under errors."),
     ]),
     new CliCommandSpec("pino repl [opts]", "Start an interactive Pino session.", [
-      new CliOptionSpec(OptVerifyRc, null, "Report memory that is never freed on :quit (slower; for finding bugs)."),
+      new CliOptionSpec(OptCheckMemory, null, "Report memory that is never freed on :quit (slower; for finding bugs)."),
     ]),
     new CliCommandSpec("pino play [game]", "Play a game from ./games/ or the installed games folder.", []),
     new CliCommandSpec("pino play update", "Download the official Pino games for this version.", []),
@@ -319,6 +322,26 @@ public static partial class CliApp {
       TextWriter stdout,
       TextWriter stderr,
       CliEnvironment environment) {
+    var (requestedFile, useC, verifyRc, debugRc, level) = ParseRunOptions(args, "run");
+    string file = ValidateSingleFilePath(requestedFile, "run", environment);
+
+    // A flag that does not apply to the chosen engine is ignored: --verify-rc is VM-only, --debug-rc is C-only.
+    return useC
+        ? RunWithCEngine(file, requestedFile, level, debugRc, diagOptions, stdout, stderr, environment, CancellationToken.None)
+        : RunOnVm(file, requestedFile, verifyRc, diagOptions, stdin, stdout, stderr, CancellationToken.None);
+  }
+
+  private static COptLevel ReadLevel(List<string> args, ref int index) =>
+      ReadAnyOptionValue(args, ref index) switch {
+        "low" => COptLevel.Low,
+        "medium" => COptLevel.Medium,
+        "high" => COptLevel.High,
+        var value => throw new CliUsageException($"invalid value '{value}' for '--opt' (expected low, medium, or high)"),
+      };
+
+  private static (string File, bool UseC, bool VerifyRc, bool DebugRc, COptLevel? Level) ParseRunOptions(
+      List<string> args, string command) {
+    COptLevel? level = null;
     bool useVm = false;
     bool useC = false;
     bool verifyRc = false;
@@ -333,6 +356,12 @@ public static partial class CliApp {
           break;
         case OptC:
           useC = true;
+          break;
+        case OptLevel:
+          level = ReadLevel(args, ref i);
+          break;
+        case OptCheckMemory:
+          verifyRc = debugRc = true;
           break;
         case OptVerifyRc:
           verifyRc = true;
@@ -354,17 +383,16 @@ public static partial class CliApp {
       throw new CliUsageException("cannot combine '--vm' and '--c'");
     }
 
+    if (level.HasValue && !useC) {
+      throw new CliUsageException(useVm ? "cannot combine '--opt' with '--vm'" : "'--opt' requires '--c'");
+    }
+
     if (files.Count > 1) {
-      throw new CliUsageException("'run' takes at most one file");
+      throw new CliUsageException($"'{command}' takes at most one file");
     }
 
     string requestedFile = files.Count == 1 ? files[0] : "main.pino";
-    string file = ValidateSingleFilePath(requestedFile, "run", environment);
-
-    // A flag that does not apply to the chosen engine is ignored: --verify-rc is VM-only, --debug-rc is C-only.
-    return useC
-        ? RunWithCEngine(file, requestedFile, debugRc, diagOptions, stdout, stderr, environment, CancellationToken.None)
-        : RunOnVm(file, requestedFile, verifyRc, diagOptions, stdin, stdout, stderr, CancellationToken.None);
+    return (requestedFile, useC, verifyRc, debugRc, level);
   }
 
   private static int RunBuild(
@@ -373,6 +401,7 @@ public static partial class CliApp {
       TextWriter stdout,
       TextWriter stderr,
       CliEnvironment environment) {
+    COptLevel? level = null;
     bool release = false;
     bool debugRc = false;
     string? outputPath = null;
@@ -382,9 +411,13 @@ public static partial class CliApp {
     for (int i = 0; i < args.Count; i++) {
       string arg = args[i];
       switch (arg) {
+        case OptLevel:
+          level = ReadLevel(args, ref i);
+          break;
         case OptRelease:
           release = true;
           break;
+        case OptCheckMemory:
         case OptDebugRc:
           debugRc = true;
           break;
@@ -409,15 +442,20 @@ public static partial class CliApp {
     }
 
     string requestedFile = files.Count == 1 ? files[0] : "main.pino";
+    if (release && level is COptLevel.Low or COptLevel.Medium) {
+      throw new CliUsageException($"cannot combine '--release' with '--opt {level.Value.ToString().ToLowerInvariant()}'");
+    }
+
     string file = ValidateSingleFilePath(requestedFile, "build", environment);
     string? resolvedOutput = outputPath is null ? null : ResolvePath(outputPath, environment);
     string? resolvedEmitC = emitCPath is null ? null : ResolvePath(emitCPath, environment);
-    return BuildWithCEngine(file, requestedFile, resolvedOutput, release, debugRc, resolvedEmitC, diagOptions, stdout, stderr, environment);
+    return BuildWithCEngine(file, requestedFile, resolvedOutput, release ? COptLevel.High : level, debugRc, resolvedEmitC, diagOptions, stdout, stderr, environment);
   }
 
   private static int RunWithCEngine(
       string filePath,
       string requestedDisplayPath,
+      COptLevel? level,
       bool debugRc,
       DiagnosticRenderOptions diagOptions,
       TextWriter stdout,
@@ -437,7 +475,7 @@ public static partial class CliApp {
       CBuildResult build = CCompilerDriver.Build(new CBuildOptions(
           CSource: cSource!,
           OutputExecutablePath: exePath,
-          Release: false,
+          OptLevel: level,
           DebugRc: debugRc,
           ExecutableDirectory: environment.EffectiveExecutableDirectory,
           WorkingDirectory: environment.EffectiveWorkingDirectory,
@@ -544,7 +582,7 @@ public static partial class CliApp {
       string filePath,
       string requestedDisplayPath,
       string? outputPath,
-      bool release,
+      COptLevel? level,
       bool debugRc,
       string? emitCPath,
       DiagnosticRenderOptions diagOptions,
@@ -563,7 +601,7 @@ public static partial class CliApp {
     CBuildResult build = CCompilerDriver.Build(new CBuildOptions(
         CSource: cSource!,
         OutputExecutablePath: resolvedOut,
-        Release: release,
+        OptLevel: level,
         DebugRc: debugRc,
         EmitCPath: emitCPath,
         ExecutableDirectory: environment.EffectiveExecutableDirectory,
@@ -850,7 +888,7 @@ public static partial class CliApp {
       CliEnvironment environment) {
     bool verifyRc = false;
     foreach (string arg in args) {
-      if (arg == OptVerifyRc) {
+      if (arg is OptVerifyRc or OptCheckMemory) {
         verifyRc = true;
       } else if (arg.StartsWith('-')) {
         throw new CliUsageException($"unknown option '{arg}'");

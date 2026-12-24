@@ -27,6 +27,21 @@ public sealed class CliAppTests : IDisposable {
     }
   }
 
+  [Theory]
+  [InlineData("build --release --opt low", "cannot combine '--release' with '--opt low'")]
+  [InlineData("build --opt medium --release", "cannot combine '--release' with '--opt medium'")]
+  [InlineData("build --opt turbo", "invalid value 'turbo'")]
+  [InlineData("build --opt", "missing value")]
+  [InlineData("run --opt medium", "'--opt' requires '--c'")]
+  [InlineData("watch --opt medium", "'--opt' requires '--c'")]
+  [InlineData("run --vm --opt medium", "cannot combine '--opt' with '--vm'")]
+  [InlineData("watch --vm --opt medium", "cannot combine '--opt' with '--vm'")]
+  public void InvalidOptimizationOptionsReportUsage(string command, string message) {
+    var result = Run(command.Split(' '));
+    Assert.Equal(2, result.ExitCode);
+    Assert.Contains(message, result.Stderr, StringComparison.Ordinal);
+  }
+
   [Fact]
   public void CheckOnACleanFileSucceedsWithOnlyTheSummary() {
     string file = WriteFile("clean.pino", "val x = 1\n");
@@ -371,7 +386,11 @@ public sealed class CliAppTests : IDisposable {
   [InlineData("-h")]
   [InlineData("check", "--help")]
   public void HelpPrintsUsageAndSucceeds(params string[] args) {
-    AssertUsage(Run(args));
+    var result = Run(args);
+    AssertUsage(result);
+    foreach (string option in new[] { "--opt low|medium|high", "--check-memory", "--vm", "--release" }) {
+      Assert.Contains(option, result.Stdout, StringComparison.Ordinal);
+    }
   }
 
   private const string SemicolonExplanation = """

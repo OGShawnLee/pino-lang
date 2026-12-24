@@ -196,46 +196,7 @@ public static partial class CliApp {
       TextWriter stdout,
       TextWriter stderr,
       CliEnvironment environment) {
-    bool useVm = false;
-    bool useC = false;
-    bool verifyRc = false;
-    bool debugRc = false;
-    var files = new List<string>();
-
-    for (int i = 0; i < args.Count; i++) {
-      string arg = args[i];
-      switch (arg) {
-        case OptVm:
-          useVm = true;
-          break;
-        case OptC:
-          useC = true;
-          break;
-        case OptVerifyRc:
-          verifyRc = true;
-          break;
-        case OptDebugRc:
-          debugRc = true;
-          break;
-        default:
-          if (arg.StartsWith('-')) {
-            throw new CliUsageException($"unknown option '{arg}'");
-          }
-
-          files.Add(arg);
-          break;
-      }
-    }
-
-    if (useVm && useC) {
-      throw new CliUsageException("cannot combine '--vm' and '--c'");
-    }
-
-    if (files.Count > 1) {
-      throw new CliUsageException("'watch' takes at most one file");
-    }
-
-    string requestedFile = files.Count == 1 ? files[0] : "main.pino";
+    var (requestedFile, useC, verifyRc, debugRc, level) = ParseRunOptions(args, "watch");
     string resolvedFile = ValidateSingleFilePath(requestedFile, "watch", environment);
     string watchDir = Path.GetDirectoryName(resolvedFile) ?? environment.EffectiveWorkingDirectory;
     IWatchDriver driver = environment.WatchDriver ?? DefaultWatchDriver.Instance;
@@ -249,7 +210,7 @@ public static partial class CliApp {
       stdout.Flush();
 
       if (useC) {
-        _ = RunWithCEngine(resolvedFile, requestedFile, debugRc, diagOptions, stdout, stderr, environment, token);
+        _ = RunWithCEngine(resolvedFile, requestedFile, level, debugRc, diagOptions, stdout, stderr, environment, token);
       } else {
         _ = RunOnVm(resolvedFile, requestedFile, verifyRc, diagOptions, stdin, stdout, stderr, token);
       }

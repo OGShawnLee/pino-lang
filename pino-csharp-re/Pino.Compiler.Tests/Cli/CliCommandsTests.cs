@@ -29,6 +29,47 @@ public sealed class CliCommandsTests : IDisposable {
     }
   }
 
+  [Theory]
+  [InlineData("low")]
+  [InlineData("medium")]
+  [InlineData("high")]
+  public void NativeCommandsAcceptOptimizationAndMemoryChecks(string level) {
+    if (level != "low" && CCompilerDriver.FindReleaseCompiler() is null) {
+      return;
+    }
+
+    WriteFile("main.pino", "println(\"native\")\n");
+    var build = Run(["build", "--opt", level, "--check-memory", "-o", "app.exe"]);
+    Assert.True(build.ExitCode == 0, build.Stderr);
+    Assert.True(File.Exists(Path.Combine(_root, "app.exe")));
+    var run = Run(["run", "--c", "--opt", level, "--check-memory", "main.pino"]);
+    Assert.True(run.ExitCode == 0, run.Stderr);
+    Assert.Equal("native\n", run.Stdout.ReplaceLineEndings("\n"));
+    var watch = Run(["watch", "--opt", level, "--c", "--check-memory"],
+        watchDriver: new FakeWatchDriver(trigger => trigger(CancellationToken.None)));
+    Assert.Equal(0, watch.ExitCode);
+    Assert.Contains("native\n", watch.Stdout.ReplaceLineEndings("\n"), StringComparison.Ordinal);
+  }
+
+  [Theory]
+  [InlineData("run --vm --check-memory")]
+  [InlineData("run --verify-rc")]
+  [InlineData("run --c --debug-rc")]
+  [InlineData("build --debug-rc")]
+  [InlineData("build --release")]
+  [InlineData("build --release --opt high")]
+  [InlineData("repl --check-memory")]
+  [InlineData("repl --verify-rc")]
+  public void MemoryAndReleaseOptionsRemainAvailable(string command) {
+    if (command.Contains("--release", StringComparison.Ordinal) && CCompilerDriver.FindReleaseCompiler() is null) {
+      return;
+    }
+
+    WriteFile("main.pino", "println(\"ok\")\n");
+    var result = Run(command.Split(' '), stdinText: ":quit\n");
+    Assert.True(result.ExitCode == 0, result.Stderr);
+  }
+
   [Fact]
   public void NoArgs_RunsMainPinoWhenPresent_AndPrintsUsageWhenAbsent() {
     CliResult empty = Run([]);
@@ -96,7 +137,12 @@ public sealed class CliCommandsTests : IDisposable {
       string src = File.ReadAllText(filePath);
       foreach (System.Text.RegularExpressions.Match match in flagRegex.Matches(src)) {
         string flag = match.Groups[1].Value;
-        Assert.Contains(flag, usage, StringComparison.Ordinal);
+        if (flag is "--verify-rc" or "--debug-rc") {
+          Assert.DoesNotContain(flag, usage, StringComparison.Ordinal);
+          Assert.Contains("--check-memory", usage, StringComparison.Ordinal);
+        } else {
+          Assert.Contains(flag, usage, StringComparison.Ordinal);
+        }
       }
     }
 
