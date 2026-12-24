@@ -30,8 +30,8 @@ A regular expression is a value of type `regex` created with the global function
 | Flags | `(?i)`, `(?m)`, `(?s)`, combined like `(?is)`, negated like `(?-i)`, scoped `(?i:...)` |
 
 ## Rules
-- RGX-1: `regex(pattern)` compiles the pattern string and returns a value whose `type` is `"regex"`. [src: LANGUAGE_REFERENCE.md §9 "`regex(pattern)`"; StdlibTests.TestRegexConstructorAndPattern]
-- RGX-2: `r:pattern` returns the original pattern string that `r` was compiled from. [src: LANGUAGE_REFERENCE.md §10 "Regex Methods"; StdlibTests.TestRegexConstructorAndPattern]
+- RGX-1: `regex(pattern)` compiles the pattern string and returns a value whose `type` is `"regex"`. [src: LANGUAGE_REFERENCE.md §9 "`regex(pattern)`"; StdlibTests.TestRegexConstructorAndPattern; LANGUAGE_REFERENCE.md §9 "Global Built-in Functions"]
+- RGX-2: `r:pattern` returns the original pattern string that `r` was compiled from. [src: LANGUAGE_REFERENCE.md §10 "Regex Methods"; StdlibTests.TestRegexConstructorAndPattern; LANGUAGE_REFERENCE.md §9 "Global Built-in Functions"]
 - RGX-3: `r:has_match(text)` returns `true` when the pattern matches anywhere in `text` and `false` otherwise. [src: LANGUAGE_REFERENCE.md §10 "Regex Methods"; StdlibTests.TestRegexHasMatch]
 - RGX-4: `r:match_prefix(text)` matches the pattern anchored at the beginning of `text` and returns the matched substring, or `""` when `text` does not start with a match. [src: LANGUAGE_REFERENCE.md §10 "Regex Methods"; StdlibTests.TestRegexMatchPrefix]
 - RGX-5: `r:find(text)` returns the first match of the pattern anywhere in `text`, or `""` when there is none. [src: LANGUAGE_REFERENCE.md §10 "Regex Methods"; StdlibTests.TestRegexFind]

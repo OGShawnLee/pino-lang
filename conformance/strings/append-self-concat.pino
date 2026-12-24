@@ -1,4 +1,4 @@
-# covers: STR-6, STRLIB-18
+# covers: STR-6, STRLIB-8
 fn echo(x string) string {
   return x
 }

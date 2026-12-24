@@ -1,4 +1,4 @@
-# covers: BUILTIN-16
+# covers: TYPE-11
 println(int(3.5))
 println(float(7))
 match int("42") {

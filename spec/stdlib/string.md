@@ -1,6 +1,6 @@
 # String methods and properties
 
-Status: pending regeneration (ticket 009)
+Status: [Conformance results](../../conformance/STATUS.md)
 
 Members are accessed with the `:` operator on a `string` value, for example `"PINO":lower()` or `s:len`.
 
@@ -44,8 +44,8 @@ Members are accessed with the `:` operator on a `string` value, for example `"PI
 - STRLIB-15: `s:trim_start()` returns a new string with all leading whitespace removed and trailing whitespace kept. [src: LANGUAGE_REFERENCE.md §10 "String Methods"; StdlibTests.TestStringTrimStart]
 - STRLIB-16: `s:trim_end()` returns a new string with all trailing whitespace removed and leading whitespace kept. [src: LANGUAGE_REFERENCE.md §10 "String Methods"; StdlibTests.TestStringTrimEnd]
 - STRLIB-17: `sub in s` is `true` when the string `sub` occurs in the string `s` and `false` otherwise. [src: StdlibTests.TestInOperatorString]
-- STRLIB-18: `s:substring(start, len)` is an O(1) zero-copy slice that shares the memory of `s` and allocates no heap memory in the native runtime. [src: LANGUAGE_REFERENCE.md §10 "String Methods"; proposals/013-immutable-string-slices-zero-copy.md] [no-case: memory sharing and allocation are not observable from a Pino program]
-- STRLIB-19: `s[i]` returns the `rune` at zero-based Unicode code-point index `i`, consistent with `s:len`. [src: spec/decisions/D-023-string-indexing.md]
+
+Implementation note (native runtime): `substring` locates offsets in O(1) time for ASCII strings and walks UTF-8 runes for non-ASCII strings. Results of at most 22 bytes are stored inline (small-string optimization). Longer results share the source buffer through reference counting.
 
 ## Errors
 - STRLIB-E1: `s:substring(start, len)` panics at run time (ERR-3, exit code 101 per ERR-5) when `start < 0`, `len < 0`, or `start + len > s:len` with `Substring starting at <start> with length <len> is out of range for a string of length <s:len>.`. [src: spec/decisions/D-028-substring-out-of-range.md; spec/decisions/D-189-runtime-texts.md]

@@ -1,5 +1,5 @@
 {
-  "ruleCount": 635,
+  "ruleCount": 591,
   "rules": [
     {
       "id": "IF-1",
@@ -139,7 +139,7 @@
       "file": "spec/features/entry-point.md",
       "line": 19,
       "section": "Errors",
-      "summary": "A `fn main` that declares parameters is rejected by the checker with a message containing \"cannot take parameters\", until the design of `main` arguments (D-036) is decided. [src: spec/decisions/D-36-main-with-parameters.md (interim rule, ticket 031 OQ-18)]"
+      "summary": "A `fn main` that declares parameters is rejected by the checker with a message containing \"cannot take parameters\", until the design of `main` arguments (D-036) is decided. [src: spec/decisions/D-036-main-with-parameters.md (interim rule, ticket 031 OQ-18)]"
     },
     {
       "id": "ENUM-1",
@@ -163,60 +163,39 @@
       "summary": "Members may be separated by commas (`enum LogLevel { Info, Warning, Error }`) as well as by newlines. [src: DataStructureTests.TestEnumComparisonAndEvaluation]"
     },
     {
-      "id": "ENUM-4",
-      "file": "spec/features/enums.md",
-      "line": 13,
-      "section": "Rules",
-      "summary": "Two enum values are equal (`==`) when they are the same member of the same enum, and `!=` is the negation. [src: DataStructureTests.TestEnumComparisonAndEvaluation]"
-    },
-    {
       "id": "ENUM-5",
       "file": "spec/features/enums.md",
-      "line": 14,
+      "line": 13,
       "section": "Rules",
       "summary": "`str(Enum::Member)` returns the text `\"Enum::Member\"`. [src: DataStructureTests.TestEnumBuiltInFunctions]"
     },
     {
       "id": "ENUM-6",
       "file": "spec/features/enums.md",
-      "line": 15,
+      "line": 14,
       "section": "Rules",
       "summary": "`type(Enum::Member)` returns the text `\"enum\"`. [src: LANGUAGE_REFERENCE.md §9 \"`type(val)`\"; DataStructureTests.TestEnumBuiltInFunctions]"
     },
     {
       "id": "ENUM-7",
       "file": "spec/features/enums.md",
-      "line": 16,
+      "line": 15,
       "section": "Rules",
       "summary": "An enum is a type usable for parameters and struct fields, and its values can be compared and passed around like other values. [src: LANGUAGE_REFERENCE.md §7 \"Enums\"]"
     },
     {
-      "id": "ENUM-8",
-      "file": "spec/features/enums.md",
-      "line": 17,
-      "section": "Rules",
-      "summary": "`match` over an enum value selects the branch whose `when Enum::Member` equals the value. [src: proposals/005-tagged-unions-and-patterns-roadmap.md]"
-    },
-    {
       "id": "ENUM-9",
       "file": "spec/features/enums.md",
-      "line": 18,
+      "line": 16,
       "section": "Rules",
       "summary": "`value is Enum::Member` and `value is not Enum::Member` test whether an enum value is a given member. [src: LANGUAGE_REFERENCE.md §7 \"Variant Testing (`is` and `is not`)\"]"
     },
     {
-      "id": "ENUM-E1",
-      "file": "spec/features/enums.md",
-      "line": 21,
-      "section": "Errors",
-      "summary": "A `match` over an enum that omits a member and has no `else` is rejected with a message containing \"is not exhaustive\". [src: proposals/005-tagged-unions-and-patterns-roadmap.md]"
-    },
-    {
       "id": "ENUM-E2",
       "file": "spec/features/enums.md",
-      "line": 22,
+      "line": 19,
       "section": "Errors",
-      "summary": "Naming an enum member that the enum does not declare, as `Direction::Up` for an enum without `Up`, is rejected by the checker with a message containing \"has no member\". [src: spec/decisions/D-77-unknown-enum-member.md]"
+      "summary": "Naming an enum member that the enum does not declare, as `Direction::Up` for an enum without `Up`, is rejected by the checker with a message containing \"has no member\". [src: spec/decisions/D-077-unknown-enum-member.md]"
     },
     {
       "id": "EQ-1",
@@ -258,14 +237,14 @@
       "file": "spec/features/equality.md",
       "line": 15,
       "section": "Rules",
-      "summary": "`==` on two union values is `true` when they are the same variant and their payloads are equal under `==`. [src: LANGUAGE_REFERENCE.md §3 \"Structural Equality vs. Reference Identity Operators\"; ArithmeticTests.TestUnionEquality; ArithmeticTests.TestUnionEqualityWithValues]"
+      "summary": "Two union values compare equal (`==`) exactly when they have the same variant and, if present, equal payloads under `==`. `!=` is the negation. [src: LANGUAGE_REFERENCE.md §3 \"Structural Equality vs. Reference Identity Operators\"; ArithmeticTests.TestUnionEquality; ArithmeticTests.TestUnionEqualityWithValues; LANGUAGE_REFERENCE.md §7 \"Equality\"]"
     },
     {
       "id": "EQ-7",
       "file": "spec/features/equality.md",
       "line": 16,
       "section": "Rules",
-      "summary": "`==` on two enum values is `true` when they are the same enum member. [src: LANGUAGE_REFERENCE.md §3 \"Structural Equality vs. Reference Identity Operators\"; ArithmeticTests.TestEnumEquality]"
+      "summary": "Two enum values compare equal (`==`) exactly when they are the same member of the same enum. `!=` is the negation. [src: LANGUAGE_REFERENCE.md §3 \"Structural Equality vs. Reference Identity Operators\"; ArithmeticTests.TestEnumEquality; DataStructureTests.TestEnumComparisonAndEvaluation]"
     },
     {
       "id": "EQ-8",
@@ -279,7 +258,7 @@
       "file": "spec/features/equality.md",
       "line": 18,
       "section": "Rules",
-      "summary": "The comparison of EQ-3 to EQ-6 recurses into nested elements and fields, so vectors of vectors and structs holding vectors are compared by content. [src: LANGUAGE_REFERENCE.md §3 \"Structural Equality vs. Reference Identity Operators\"]"
+      "summary": "The comparison of EQ-3 to EQ-6 recurses into nested elements, fields and union payloads, so vectors of vectors, structs holding vectors and unions containing unions are compared by content. [src: LANGUAGE_REFERENCE.md §3 \"Structural Equality vs. Reference Identity Operators\"; LANGUAGE_REFERENCE.md §7 \"Equality\"]"
     },
     {
       "id": "EQ-13",
@@ -436,93 +415,86 @@
       "summary": "In Program Mode, if `main` returns an `Option` and the value is `None`, the runtime ends the program with a failure. [src: LANGUAGE_REFERENCE.md §8 \"The `main()` Entry Point Failure Handler\"]"
     },
     {
-      "id": "ERR-20",
+      "id": "ERR-21",
       "file": "spec/features/errors.md",
       "line": 29,
       "section": "Rules",
-      "summary": "When `main` ends the program because of a failure, the process exit code is 1 and the message is written to `stderr`. [src: LANGUAGE_REFERENCE.md §8 \"The `main()` Entry Point Failure Handler\"] [no-case: the exit code and stderr stream of the in-process engines are not observable by the conformance runner, and the C backend does not produce a valid exit code for main (D-080)]"
-    },
-    {
-      "id": "ERR-21",
-      "file": "spec/features/errors.md",
-      "line": 30,
-      "section": "Rules",
-      "summary": "A `panic` prints a stack backtrace of the calling frames to `stderr`. [src: LANGUAGE_REFERENCE.md §8 \"The `panic` Mechanism\"; ErrorHandlingTests.TestPanicHaltAndBacktrace] [no-case: the backtrace goes to stderr, which the conformance runner does not capture for the in-process engines; see D-081]"
+      "summary": "A `panic` prints a stack backtrace of the calling frames to `stderr`. [src: LANGUAGE_REFERENCE.md §8 \"The `panic` Mechanism\"; ErrorHandlingTests.TestPanicHaltAndBacktrace] [no-case: the conformance runner strips traces before comparing stderr, so dedicated backtrace tests check the frames; see D-081]"
     },
     {
       "id": "ERR-22",
       "file": "spec/features/errors.md",
-      "line": 32,
+      "line": 31,
       "section": "Rules",
       "summary": "`or { ... }` is a postfix recovery operator binding at the same precedence level as `?`, so `a + b or { yield 0 }` recovers only `b`. [src: spec/decisions/D-140-or-recovery-precedence.md]"
     },
     {
       "id": "ERR-23",
       "file": "spec/features/errors.md",
-      "line": 33,
+      "line": 32,
       "section": "Rules",
       "summary": "The success value of a `Result[void, E]` is written `Result::Success` (bare, with no parentheses, like `Option::None`), as in `return Result::Success` in a function declared `Result[void, E]`. [src: spec/decisions/D-162-void-as-a-writable-type.md]"
     },
     {
       "id": "ERR-24",
       "file": "spec/features/errors.md",
-      "line": 34,
+      "line": 33,
       "section": "Rules",
-      "summary": "When `main` ends the program with a failure (`ERR-18`, `ERR-19`), the runtime writes `Error: <str(e)>` to `stderr` for `Result::Failure(e)`, or `Error: Option::None` for `Option::None`, followed by a newline, and exits with code 1 (`ERR-20`). [src: spec/decisions/D-080-main-failure-handler-output.md; spec/decisions/D-186-print-forms-and-ir-prereqs.md] [no-case: the stderr text and exit code of the in-process engines are not observable by the conformance runner]"
+      "summary": "When `main` ends the program with a failure (`ERR-18`, `ERR-19`), the runtime writes `Error: <str(e)>` to `stderr` for `Result::Failure(e)`, or `Error: Option::None` for `Option::None`, followed by a newline, and exits with code 1. [src: spec/decisions/D-080-main-failure-handler-output.md; spec/decisions/D-186-print-forms-and-ir-prereqs.md; VmProgramTests.MainFailure_WritesErrorLineToStderrAndExitsOne; LANGUAGE_REFERENCE.md §8 \"The `main()` Entry Point Failure Handler\"] [no-case: the runner checks exit codes and stderr fragments, but only the dedicated VM test asserts both complete error lines]"
     },
     {
       "id": "ERR-E1",
       "file": "spec/features/errors.md",
-      "line": 37,
+      "line": 36,
       "section": "Errors",
       "summary": "Using `?` outside a function body is rejected with a message containing \"without a declared Result or Option return type\". [src: LANGUAGE_REFERENCE.md §8 \"The Bubble Operator (`?`)\"; ErrorHandlingTests.TestCheckerEnforcesSafetyRules]"
     },
     {
       "id": "ERR-E2",
       "file": "spec/features/errors.md",
-      "line": 38,
+      "line": 37,
       "section": "Errors",
       "summary": "Using `?` in a function whose declared return type is not `Result` or `Option` is rejected with a message containing \"Enclosing function must return a Result\". [src: LANGUAGE_REFERENCE.md §8 \"The Bubble Operator (`?`)\"; ErrorHandlingTests.TestCheckerEnforcesSafetyRules]"
     },
     {
       "id": "ERR-E3",
       "file": "spec/features/errors.md",
-      "line": 39,
+      "line": 38,
       "section": "Errors",
       "summary": "Bubbling an error whose type differs from the enclosing function's declared error type is rejected with a message containing \"Cannot bubble error of type\". [src: LANGUAGE_REFERENCE.md §8 \"The Bubble Operator (`?`)\"; CheckerTests.TestUnionBubbleMismatchingErrorTypes; CheckerTests.TestUnionBubbleMismatchingErrorTypesComplex]"
     },
     {
       "id": "ERR-E4",
       "file": "spec/features/errors.md",
-      "line": 40,
+      "line": 39,
       "section": "Errors",
       "summary": "Using `?` on a `Result` inside a function that returns `Option` is rejected with a message containing \"Enclosing function must return a Result\". [src: CheckerTests.TestUnionBubbleOptionResultMismatch]"
     },
     {
       "id": "ERR-E5",
       "file": "spec/features/errors.md",
-      "line": 41,
+      "line": 40,
       "section": "Errors",
       "summary": "`yield` outside an `or` recovery block or a `match` expression block arm is rejected as a compile error. [src: ErrorHandlingTests.TestCheckerEnforcesSafetyRules; spec/decisions/D-143-return-in-match-and-yield-scope.md]"
     },
     {
       "id": "ERR-E6",
       "file": "spec/features/errors.md",
-      "line": 42,
+      "line": 41,
       "section": "Errors",
       "summary": "Yielding a value whose type differs from the success type of the recovered expression is rejected with a message containing \"Yield statement expected type\". [src: LANGUAGE_REFERENCE.md §8 \"Suffix Recovery Blocks (`or`)\"; CheckerTests.TestUnionYieldMismatchingType]"
     },
     {
       "id": "ERR-E7",
       "file": "spec/features/errors.md",
-      "line": 43,
+      "line": 42,
       "section": "Errors",
       "summary": "Using `?` on an expression that is neither a `Result` nor an `Option` is rejected with a message containing \"non-union type\". [src: LANGUAGE_REFERENCE.md §8 \"The Bubble Operator (`?`)\"]"
     },
     {
       "id": "ERR-E8",
       "file": "spec/features/errors.md",
-      "line": 44,
+      "line": 43,
       "section": "Errors",
       "summary": "Writing `Result::Success()` with empty parentheses for a `Result[void, E]` is rejected by the checker with help text \"write `Result::Success`\". [src: spec/decisions/D-162-void-as-a-writable-type.md]"
     },
@@ -555,352 +527,331 @@
       "summary": "The parentheses of the parameter list may be omitted when a function has no parameters, as in `fn name { ... }`. [src: ScopingExecutionTests.TestScopeLeakageFromCallerToCalleeExecution; ParserTests.TestParseStructDeclaration]"
     },
     {
-      "id": "FN-5",
-      "file": "spec/features/functions.md",
-      "line": 14,
-      "section": "Rules",
-      "summary": "Commas between parameters are optional. [src: LANGUAGE_REFERENCE.md §1 \"Syntax Guidelines\"]"
-    },
-    {
-      "id": "FN-6",
-      "file": "spec/features/functions.md",
-      "line": 15,
-      "section": "Rules",
-      "summary": "Commas between call arguments are optional. [src: LANGUAGE_REFERENCE.md §1 \"Syntax Guidelines\"]"
-    },
-    {
       "id": "FN-7",
       "file": "spec/features/functions.md",
-      "line": 16,
+      "line": 14,
       "section": "Rules",
       "summary": "A function with an empty parameter list `()` is declared and called with empty parentheses. [src: ScopingExecutionTests.TestScopeLeakageFromCallerToCalleeExecution; CheckerTests.TestTypeCheckerTupleValid]"
     },
     {
       "id": "FN-8",
       "file": "spec/features/functions.md",
-      "line": 17,
+      "line": 15,
       "section": "Rules",
       "summary": "`fn (params) -> expr` is an expression whose value is a function that returns `expr`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\" (`map`); DataStructureTests.TestStructLambdaFieldExecution; spec/decisions/D-100-arrow-token.md]"
     },
     {
       "id": "FN-9",
       "file": "spec/features/functions.md",
-      "line": 18,
+      "line": 16,
       "section": "Rules",
       "summary": "`fn (params) { ... }` is an expression whose value is a function with a block body that uses `return`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\" (`each`)]"
     },
     {
       "id": "FN-10",
       "file": "spec/features/functions.md",
-      "line": 19,
+      "line": 17,
       "section": "Rules",
       "summary": "A lambda with no parameters is written `fn () -> expr`. [src: ScopingExecutionTests.TestLambdaCaptureScopingExecution; spec/decisions/D-100-arrow-token.md]"
     },
     {
       "id": "FN-11",
       "file": "spec/features/functions.md",
-      "line": 20,
+      "line": 18,
       "section": "Rules",
       "summary": "A function value, whether a lambda or the name of a declared function, can be stored in a variable, passed as an argument and called through that variable or parameter. [src: ScopingExecutionTests.TestLambdaCaptureScopingExecution; DataStructureTests.TestStructCallableFieldsAndBoundMethods; CheckerTests.TestTypeCheckerTupleReturningFunction]"
     },
     {
       "id": "FN-12",
       "file": "spec/features/functions.md",
-      "line": 21,
+      "line": 19,
       "section": "Rules",
       "summary": "The type of a function value is written `fn (T1, T2) -> R`, carrying per-parameter `mut` qualifiers (`fn (mut T1, T2) -> R`), and `fn (mut T) -> R` is distinct and non-convertible from `fn (T) -> R`. [src: DataStructureTests.TestStructCallableFieldsAndBoundMethods; StdlibTests.TestCustomGenericShorthandLambda; spec/decisions/D-101-function-type-syntax.md; spec/decisions/D-180-mut-parameters-calls-and-closures.md]"
     },
     {
       "id": "FN-13",
       "file": "spec/features/functions.md",
-      "line": 22,
+      "line": 20,
       "section": "Rules",
       "summary": "A function may declare a function type as its return type and return a function value, as in `fn get_adder() fn (int) -> int { ... }`. [src: CheckerTests.TestTypeCheckerTupleReturningFunction; LANGUAGE_REFERENCE.md §3 \"Labeled Tuples (Return-Exclusive)\"; spec/decisions/D-101-function-type-syntax.md]"
     },
     {
       "id": "FN-14",
       "file": "spec/features/functions.md",
-      "line": 23,
+      "line": 21,
       "section": "Rules",
       "summary": "A function declaration may appear inside another function's body, and it is callable from that body. [src: CheckerTests.TestTypeCheckerTupleReturningFunction]"
     },
     {
       "id": "FN-15",
       "file": "spec/features/functions.md",
-      "line": 24,
+      "line": 22,
       "section": "Rules",
-      "summary": "A lambda can read the variables of the scopes enclosing it, including the locals of the enclosing function and of an enclosing block. [src: ScopingExecutionTests.TestLambdaCaptureScopingExecution]"
+      "summary": "A lambda can read the variables of the scopes enclosing it, including the locals of the enclosing function and of an enclosing block. [src: ScopingExecutionTests.TestLambdaCaptureScopingExecution; CheckerTests.TestLambdaCaptureScoping]"
     },
     {
       "id": "FN-16",
       "file": "spec/features/functions.md",
-      "line": 25,
+      "line": 23,
       "section": "Rules",
       "summary": "A call argument that uses the undeclared name `it` is an implicit lambda with the single parameter `it`, so `xs:filter(it:len <= 4)` filters by that expression. [src: ParserTests.TestImplicitLambdaArgumentWrapping; StdlibTests.TestShorthandLambdaItResolution; LANGUAGE_REFERENCE.md §10 \"Vector Methods\" (`count`)]"
     },
     {
       "id": "FN-17",
       "file": "spec/features/functions.md",
-      "line": 26,
+      "line": 24,
       "section": "Rules",
       "summary": "When `it` is declared as a parameter of the enclosing function, an argument using `it` refers to that parameter and is not turned into a lambda. [src: ParserTests.TestNoImplicitLambdaWrappingWhenDeclared]"
     },
     {
-      "id": "FN-18",
-      "file": "spec/features/functions.md",
-      "line": 27,
-      "section": "Rules",
-      "summary": "A called function does not see the local variables of its caller. [src: ScopingExecutionTests.TestScopeLeakageFromCallerToCalleeExecution]"
-    },
-    {
       "id": "FN-19",
       "file": "spec/features/functions.md",
-      "line": 28,
+      "line": 25,
       "section": "Rules",
       "summary": "A `val` declared in an inner block shadows an outer variable of the same name inside that block only, and the outer binding is visible again after the block. [src: ScopingExecutionTests.TestScopeShadowingInLocalBlocksExecution]"
     },
     {
       "id": "FN-20",
       "file": "spec/features/functions.md",
-      "line": 29,
+      "line": 26,
       "section": "Rules",
       "summary": "In a function type, parentheses may be omitted when there are no parameters (`fn -> R`), per-parameter `mut` precedes the parameter type (`fn (mut T) -> R`), and an omitted return type means `void`, so `fn` alone is `fn () -> void` and `fn (mut T)` is `fn (mut T) -> void`. [src: spec/decisions/D-101-function-type-syntax.md; spec/decisions/D-180-mut-parameters-calls-and-closures.md]"
     },
     {
       "id": "FN-21",
       "file": "spec/features/functions.md",
-      "line": 30,
+      "line": 27,
       "section": "Rules",
       "summary": "Closures capture enclosing `var` and `val mut` bindings that they mutate by reference per closure instance (both direct reassignment of a `var` and interior mutation of a `var` or `val mut` count as mutation), so mutations persist across calls to that closure without affecting other instances, while captured `val` bindings are captured deeply immutably by value. [src: spec/decisions/D-056-closure-mutable-capture.md; spec/decisions/D-180-mut-parameters-calls-and-closures.md; spec/decisions/D-183-val-mut-and-module-state.md]"
     },
     {
       "id": "FN-22",
       "file": "spec/features/functions.md",
-      "line": 32,
+      "line": 29,
       "section": "Rules",
       "summary": "`return` at the end of a line continues onto the next line like a trailing binary operator, and is bare (returns `void`) only when the next token is `}` or end of file. [src: spec/decisions/D-142-return-newline-continuation.md]"
     },
     {
       "id": "FN-23",
       "file": "spec/features/functions.md",
-      "line": 33,
+      "line": 30,
       "section": "Rules",
       "summary": "A line break before `(` ends the preceding expression, so a call's `(` must appear on the same line as its callee. [src: spec/decisions/D-144-newline-before-open-paren.md]"
     },
     {
       "id": "FN-24",
       "file": "spec/features/functions.md",
-      "line": 34,
+      "line": 31,
       "section": "Rules",
       "summary": "Untyped lambda parameters must be separated by commas (`fn (n, m) -> n + m`), whereas typed parameters remain comma-optional, so `fn (n m)` declares one parameter `n` of type `m`. [src: spec/decisions/D-145-untyped-lambda-param-commas.md]"
     },
     {
       "id": "FN-25",
       "file": "spec/features/functions.md",
-      "line": 35,
+      "line": 32,
       "section": "Rules",
       "summary": "Calling an indexed expression such as `fns[0](9)` calls the indexed element when the brackets contain an expression rather than type arguments. [src: spec/decisions/D-055-indexed-element-call.md]"
     },
     {
       "id": "FN-26",
       "file": "spec/features/functions.md",
-      "line": 37,
+      "line": 34,
       "section": "Rules",
       "summary": "Declarations (`fn`, `struct`, `enum`, `union` and `interface`) are hoisted at module level and inside nested blocks, so they can be used before their textual position in the same scope; `val` and `var` are not hoisted. [src: spec/decisions/D-165-declaration-hoisting.md]"
     },
     {
       "id": "FN-27",
       "file": "spec/features/functions.md",
-      "line": 38,
+      "line": 35,
       "section": "Rules",
       "summary": "A named function without a declared return type has the type of its `return` statements as its return type, and is `void` when it has no value-returning `return`. [src: spec/decisions/D-050-function-return-type-inference.md]"
     },
     {
       "id": "FN-28",
       "file": "spec/features/functions.md",
-      "line": 39,
+      "line": 36,
       "section": "Rules",
       "summary": "Return-type inference does not depend on the order of the base case and a recursive call, so `if n > 0 { return n * f(n - 1) } return 1` infers `int` just as the early-base-case form does, and mutual recursion works in any declaration order. [src: spec/decisions/D-050-function-return-type-inference.md]"
     },
     {
       "id": "FN-29",
       "file": "spec/features/functions.md",
-      "line": 40,
+      "line": 37,
       "section": "Rules",
       "summary": "When one `return` of an unannotated function yields `float` and the others yield `int`, the inferred return type is `float`. [src: spec/decisions/D-050-function-return-type-inference.md; spec/decisions/D-019-int-float-mixing-and-division.md]"
     },
     {
       "id": "FN-30",
       "file": "spec/features/functions.md",
-      "line": 41,
+      "line": 38,
       "section": "Rules",
       "summary": "Untyped lambda parameters take their types from the context the lambda appears in: a typed `val` or `var`, a `return` in a function with a known return type, a struct field type, a collection element type or a call argument. [src: spec/decisions/D-167-lambda-parameter-inference.md]"
     },
     {
       "id": "FN-31",
       "file": "spec/features/functions.md",
-      "line": 42,
+      "line": 39,
       "section": "Rules",
       "summary": "A single `mut` argument or mutating receiver combined with one or more read-only arguments rooted at the same binding (such as `f(mut a, a)`, `v:push(v[0])`, or `p:add(p:x)`) is allowed; the read arguments are evaluated as values left to right before the call's mutable access begins. [src: spec/decisions/D-180-mut-parameters-calls-and-closures.md]"
     },
     {
       "id": "FN-32",
       "file": "spec/features/functions.md",
-      "line": 43,
+      "line": 40,
       "section": "Rules",
       "summary": "Two `mut` accesses in the same call that share a root binding are allowed with no diagnostic and no run-time check when their place paths are proven disjoint by differing at a field step (`p:x` vs `p:y`) or at an index step whose index expressions are proven different (FN-33). [src: spec/decisions/D-184-disjoint-mut-slots.md]"
     },
     {
       "id": "FN-33",
       "file": "spec/features/functions.md",
-      "line": 44,
+      "line": 41,
       "section": "Rules",
       "summary": "Index expressions at the same depth of two place paths are compared syntactically without constant folding and with parentheses unwrapped: integer literals (including unary `-` on an integer literal) are proven equal when their values match and proven different otherwise; non-interpolated string literals are proven equal when their texts match and proven different otherwise; literals of other types (`bool`, `rune`, `float`, enum members) are unknown; `n`, `n + k`, and `n - k` for the same immutable binding symbol `n` (`val` not `val mut`, non-`mut` parameter, loop variable per D-182, pattern binding, or `it`; never `var`, `val mut`, `mut` parameter, or field) and integer literal `k` are proven equal when their net offsets match (for any index or key type) and proven different when their net offsets differ (for `int` indexes only); two distinct immutable bindings `a` and `b` compared by resolved symbol are proven different inside the then-branch of an `if` statement or `if` expression whose entire unwrapped condition is `a != b` or `b != a` (holding through nested `if`s, loops, and blocks, but not inside lambda bodies, `else` branches, after the `if`, or for `and`/`or` conditions); all other forms are unknown. [src: spec/decisions/D-184-disjoint-mut-slots.md]"
     },
     {
       "id": "FN-34",
       "file": "spec/features/functions.md",
-      "line": 45,
+      "line": 42,
       "section": "Rules",
       "summary": "When two `mut` accesses in a call share a root binding and are neither proven disjoint (FN-32) nor proven overlapping (FN-E16), the call is accepted by the checker and requires a run-time exclusivity check over their list of unknown index-step pairs: after all arguments are evaluated and their slots resolved (with any absent map key in `mut m[k]` panicking first per MAP-E1) and before the callee runs, the two places alias only if every unknown step pair resolves to the same slot address at that prefix depth; if they alias, the program panics (ERR-3, exit code 101 per ERR-5) with `Cannot pass the same element of '<collection>' as two 'mut' arguments to <target>.`, where `<collection>` is the first identifier of the path as written at the call site (`enemies` for `enemies[i]`, `items` for bare field `items[i]`, `self` for `self:items[i]`) and `<target>` is the unqualified function or method name as written at the call site in single quotes (`'duel'` for `duel(...)`, `Mod::duel(...)`, `x:duel(...)`) or the unquoted words `this function` for a call through a function value. [src: spec/decisions/D-184-disjoint-mut-slots.md]"
     },
     {
       "id": "FN-35",
       "file": "spec/features/functions.md",
-      "line": 46,
+      "line": 43,
       "section": "Rules",
       "summary": "Call-site `mut` exclusivity (FN-E16, FN-32, FN-33, FN-34) applies pairwise to every pair of `mut` accesses in a call that share a root binding, including mutating method receivers with their full place path (or `self` with no steps for an implicit-`self` sibling method call) and bare fields inside methods modeled as `self` followed by `:field`. [src: spec/decisions/D-184-disjoint-mut-slots.md]"
     },
     {
       "id": "FN-36",
       "file": "spec/features/functions.md",
-      "line": 47,
+      "line": 44,
       "section": "Rules",
       "summary": "A `mut` parameter can be reassigned inside the function, and the caller's variable then holds the new value, because a `mut` parameter is the caller's own variable (`inout`) per D-180; this is how `fn swap(mut a int, mut b int)` works. [src: spec/decisions/D-180-mut-parameters-calls-and-closures.md]"
     },
     {
       "id": "FN-37",
       "file": "spec/features/functions.md",
-      "line": 48,
+      "line": 45,
       "section": "Rules",
       "summary": "A `mut` argument must have exactly the parameter's type, with no `int` to `float` widening and no struct to interface conversion, because the callee may assign any value of the parameter's type (for example another struct that implements the interface) into the caller's variable, which must be able to hold it; otherwise the checker reports `PN3102` with `A 'mut' argument must have exactly the parameter's type '<ParamType>', but '<name>' is '<ArgType>'.` and help `declare '<name>' with type '<ParamType>', for example 'var <name> <ParamType> = ...'`. [src: spec/decisions/D-180-mut-parameters-calls-and-closures.md]"
     },
     {
       "id": "FN-E1",
       "file": "spec/features/functions.md",
-      "line": 51,
+      "line": 48,
       "section": "Errors",
       "summary": "Calling a function with an argument of the wrong type is rejected with a type check error. [src: CheckerTests.TestEnumDefinitionAndTypeChecking; CheckerTests.TestRuneTypeChecker]"
     },
     {
       "id": "FN-E2",
       "file": "spec/features/functions.md",
-      "line": 52,
+      "line": 49,
       "section": "Errors",
       "summary": "Named functions and methods must have block bodies (`{ ... }`); an arrow body on a named function or method (`fn f() int -> 1`) is rejected as a parse error. [src: spec/decisions/D-052-arrow-bodied-function-declarations.md]"
     },
     {
       "id": "FN-E3",
       "file": "spec/features/functions.md",
-      "line": 53,
+      "line": 50,
       "section": "Errors",
       "summary": "A lambda with an explicit return type (`fn (n int) int -> n`) is rejected as a parse error. [src: spec/decisions/D-053-lambda-return-type-annotation.md]"
     },
     {
       "id": "FN-E4",
       "file": "spec/features/functions.md",
-      "line": 55,
+      "line": 52,
       "section": "Errors",
       "summary": "Recursion in an unannotated function with no non-recursive `return` is rejected by the checker with a message containing \"explicit return type\". [src: spec/decisions/D-050-function-return-type-inference.md]"
     },
     {
       "id": "FN-E5",
       "file": "spec/features/functions.md",
-      "line": 56,
+      "line": 53,
       "section": "Errors",
-      "summary": "`return` statements of an unannotated function whose types differ, apart from `int` with `float` (FN-29), are rejected by the checker with a message containing \"conflicting return types\": `int` with `string`, `bool` with `int`, two different struct types, and a struct with an interface alike; a declared return type is how a function returns an interface. [src: spec/decisions/D-50-function-return-type-inference.md]"
+      "summary": "`return` statements of an unannotated function whose types differ, apart from `int` with `float` (FN-29), are rejected by the checker with a message containing \"conflicting return types\": `int` with `string`, `bool` with `int`, two different struct types, and a struct with an interface alike; a declared return type is how a function returns an interface. [src: spec/decisions/D-050-function-return-type-inference.md]"
     },
     {
       "id": "FN-E6",
       "file": "spec/features/functions.md",
-      "line": 57,
+      "line": 54,
       "section": "Errors",
       "summary": "A function whose return type is not `void` and that does not return on every path is rejected by the checker with a message containing \"always return\". [src: spec/decisions/D-050-function-return-type-inference.md]"
     },
     {
       "id": "FN-E7",
       "file": "spec/features/functions.md",
-      "line": 58,
+      "line": 55,
       "section": "Errors",
-      "summary": "A bare `return` in a function whose return type is not `void`, whether it is declared or inferred from the function's other `return`s, as in `fn f(b bool) { if b { return } return 1 }`, is rejected by the checker with a message containing \"must return a value\". [src: spec/decisions/D-50-function-return-type-inference.md]"
+      "summary": "A bare `return` in a function whose return type is not `void`, whether it is declared or inferred from the function's other `return`s, as in `fn f(b bool) { if b { return } return 1 }`, is rejected by the checker with a message containing \"must return a value\". [src: spec/decisions/D-050-function-return-type-inference.md]"
     },
     {
       "id": "FN-E8",
       "file": "spec/features/functions.md",
-      "line": 59,
+      "line": 56,
       "section": "Errors",
-      "summary": "A keyword used as a parameter name, such as `val`, is rejected as a parse error with a message containing \"Expected Identifier\". [src: spec/decisions/D-54-keyword-parameter-names.md; LEX-2]"
+      "summary": "A keyword used as a parameter name, such as `val`, is rejected as a parse error with a message containing \"Expected Identifier\". [src: spec/decisions/D-054-keyword-parameter-names.md; LEX-2]"
     },
     {
       "id": "FN-E9",
       "file": "spec/features/functions.md",
-      "line": 60,
+      "line": 57,
       "section": "Errors",
-      "summary": "Calling a function with the wrong number of arguments is rejected by the checker with a message containing \"expected N arguments\" with the real count, as in \"expected 2 arguments\". [src: spec/decisions/D-57-function-call-error-checks.md]"
+      "summary": "Calling a function with the wrong number of arguments is rejected by the checker with a message containing \"expected N arguments\" with the real count, as in \"expected 2 arguments\". [src: spec/decisions/D-057-function-call-error-checks.md]"
     },
     {
       "id": "FN-E10",
       "file": "spec/features/functions.md",
-      "line": 61,
+      "line": 58,
       "section": "Errors",
-      "summary": "A `return` whose value does not match the declared return type is rejected by the checker with `PN3411`: \"'<fn>' should return '<declared>', but this returns '<actual>'.\" [src: spec/decisions/D-57-function-call-error-checks.md]"
+      "summary": "A `return` whose value does not match the declared return type is rejected by the checker with `PN3411`: \"'<fn>' should return '<declared>', but this returns '<actual>'.\" [src: spec/decisions/D-057-function-call-error-checks.md]"
     },
     {
       "id": "FN-E11",
       "file": "spec/features/functions.md",
-      "line": 62,
+      "line": 59,
       "section": "Errors",
       "summary": "A lambda with an untyped parameter and no typed context to infer it from, such as `val f = fn (x) -> x + 1`, is rejected by the checker with a message containing \"Cannot infer parameter type\". [src: spec/decisions/D-167-lambda-parameter-inference.md]"
     },
     {
       "id": "FN-E12",
       "file": "spec/features/functions.md",
-      "line": 63,
+      "line": 60,
       "section": "Errors",
       "summary": "A default value on a parameter, typed (`x int = 1`) or typeless (`x = 1`), is rejected by the checker with a message containing \"default value\", until the feature is designed. [src: spec/decisions/D-173-parameter-default-values.md]"
     },
     {
       "id": "FN-E13",
       "file": "spec/features/functions.md",
-      "line": 64,
+      "line": 61,
       "section": "Errors",
       "summary": "Declaring a second function with a name already declared in the same scope is rejected by the checker with a message containing \"already declared\", even when its parameter list differs, because Pino has no user-defined overloading. [src: spec/decisions/D-176-no-user-overloading.md; spec/decisions/D-018-redeclaration-in-same-scope.md]"
     },
     {
       "id": "FN-E14",
       "file": "spec/features/functions.md",
-      "line": 65,
+      "line": 62,
       "section": "Errors",
       "summary": "Reassigning or mutating the interior of a non-`mut` parameter (including lambda parameters, implicit `it`, and stdlib callback parameters) is rejected by the checker. [src: spec/decisions/D-180-mut-parameters-calls-and-closures.md]"
     },
     {
       "id": "FN-E15",
       "file": "spec/features/functions.md",
-      "line": 66,
+      "line": 63,
       "section": "Errors",
       "summary": "Omitting `mut` at a call site for a `mut` parameter, passing `mut` for a non-`mut` parameter, or passing an immutable binding, read-only field, or non-place rvalue expression as a `mut` argument is rejected by the checker. [src: spec/decisions/D-180-mut-parameters-calls-and-closures.md]"
     },
     {
       "id": "FN-E16",
       "file": "spec/features/functions.md",
-      "line": 67,
+      "line": 64,
       "section": "Errors",
       "summary": "Passing two `mut` accesses in the same call (including a mutating method receiver as one `mut` access, per FN-35) that share a root binding and are *proven* to overlap — meaning walking their place paths from the root reaches the end of one or both paths with every compared step proven equal and no unknown index-step pairs (such as `swap(mut a, mut a)`, `f(mut a, mut a:x)`, `f(mut v, mut v[i])`, `f(mut v[0], mut v[0])`, `f(mut v[i], mut v[i])` with immutable `i`, `a:merge(mut a)`, or `v[i]:hit(mut v[i])` with immutable `i`) — is statically rejected by the checker (`PN3226`). If the two paths share at least one index step (such as `f(mut v[0], mut v[0])` or `es[i]:hit(mut es[i])`), the message is `Cannot pass the same element of '<collection>' as two 'mut' arguments to <target>.` with help `use two different elements, or make one argument a plain read`. Otherwise (a whole value or a field, such as `swap(mut a, mut a)`, `f(mut a, mut a:x)` or `a:merge(mut a)`) the message is `Cannot use '<name>' twice as 'mut' in one call to <target>.` with help `pass it once as 'mut', or pass a copy for the other argument`. `<collection>` is the first identifier of the path as written, `<name>` is the shorter of the two paths as written (`a` for `f(mut a, mut a:x)`, `p:x` for `f(mut p:x, mut p:x)`), and `<target>` follows FN-34. [src: spec/decisions/D-180-mut-parameters-calls-and-closures.md; spec/decisions/D-184-disjoint-mut-slots.md]"
     },
     {
       "id": "FN-E17",
       "file": "spec/features/functions.md",
-      "line": 68,
+      "line": 65,
       "section": "Errors",
       "summary": "Capturing a `mut` parameter (or mutably capturing `self` inside a `mut fn`) inside a closure is rejected by the checker. [src: spec/decisions/D-180-mut-parameters-calls-and-closures.md]"
     },
@@ -1154,7 +1105,7 @@
       "file": "spec/features/lexical.md",
       "line": 11,
       "section": "Rules",
-      "summary": "The words `var`, `val`, `mut`, `fn`, `if`, `else`, `match`, `when`, `for`, `struct`, `enum`, `break`, `continue` and `return` are keywords, not identifiers; `mut` is used strictly as a modifier on struct fields, mutating methods, interfaces, parameters, function types, and call-site arguments, never as a variable-binding keyword. [src: LexerTests.TestIdentifiersAndKeywords; spec/decisions/D-177-value-semantics-cow-and-mut.md]"
+      "summary": "The words `var`, `val`, `mut`, `fn`, `if`, `else`, `match`, `when`, `for`, `struct`, `enum`, `break`, `continue` and `return` are keywords, not identifiers. `mut` modifies struct fields, mutating methods, interfaces, parameters, function types, call-site arguments and `val` bindings. `mut` alone cannot introduce a binding, but `val mut` can (VAR-12). [src: LexerTests.TestIdentifiersAndKeywords; spec/decisions/D-177-value-semantics-cow-and-mut.md; spec/decisions/D-183-val-mut-and-module-state.md]"
     },
     {
       "id": "LEX-3",
@@ -1224,7 +1175,7 @@
       "file": "spec/features/lexical.md",
       "line": 21,
       "section": "Rules",
-      "summary": "Commas between the names in an `import` list are optional when the names are separated by whitespace. [src: LANGUAGE_REFERENCE.md §1 \"Syntax Guidelines\"]"
+      "summary": "Commas between the names in a `from ... import` list are optional when the names are separated by whitespace. [src: LANGUAGE_REFERENCE.md §1 \"Syntax Guidelines\"]"
     },
     {
       "id": "LEX-13",
@@ -1273,7 +1224,7 @@
       "file": "spec/features/lexical.md",
       "line": 28,
       "section": "Rules",
-      "summary": "Commas in comma-separated lists are optional when separated by whitespace, but a trailing comma after the last element is disallowed. [src: spec/decisions/D-108-trailing-commas-disallowed.md]"
+      "summary": "Whitespace may replace commas in the contexts listed in LEX-9 through LEX-14. Untyped lambda parameters (FN-24) and positional union payload types (UNION-20) require commas between them. Trailing commas are disallowed (LEX-E4). [src: spec/decisions/D-108-trailing-commas-disallowed.md; spec/decisions/D-145-untyped-lambda-param-commas.md; spec/decisions/D-146-positional-union-payload-commas.md]"
     },
     {
       "id": "LEX-20",
@@ -1287,14 +1238,14 @@
       "file": "spec/features/lexical.md",
       "line": 31,
       "section": "Rules",
-      "summary": "Beyond LEX-20 the spelling of a name is not checked: `snake_case`, `SCREAMING_SNAKE_CASE`, acronyms such as `HTTPServer`, digits and underscores are accepted in the names of variables, properties, functions, methods and constants, and in type-like names after the first capital letter. [src: spec/decisions/D-14-naming-convention-enforcement.md]"
+      "summary": "Beyond LEX-20 the spelling of a name is not checked: `snake_case`, `SCREAMING_SNAKE_CASE`, acronyms such as `HTTPServer`, digits and underscores are accepted in the names of variables, properties, functions, methods and constants, and in type-like names after the first capital letter. [src: spec/decisions/D-014-naming-convention-enforcement.md]"
     },
     {
       "id": "LEX-22",
       "file": "spec/features/lexical.md",
       "line": 32,
       "section": "Rules",
-      "summary": "An identifier that is also a C keyword, such as `char`, `double` or `register`, is a valid identifier for a variable, a parameter or a loop variable and is not reserved by the checker; a backend that needs to renames it. [src: LANGUAGE_REFERENCE.md §5 \"The Universal Loop (`for`)\"; spec/decisions/D-5-c-keyword-identifiers.md]"
+      "summary": "An identifier that is also a C keyword, such as `char`, `double` or `register`, is a valid identifier for a variable, a parameter or a loop variable and is not reserved by the checker; a backend that needs to renames it. [src: LANGUAGE_REFERENCE.md §5 \"The Universal Loop (`for`)\"; spec/decisions/D-005-c-keyword-identifiers.md]"
     },
     {
       "id": "LEX-23",
@@ -1455,7 +1406,7 @@
       "file": "spec/features/loops.md",
       "line": 25,
       "section": "Rules",
-      "summary": "`it` is declared in the scope of a `for N { ... }` body, so inside the body it always refers to the loop's index, also inside call arguments such as `println(\"$it\")`, which are therefore not turned into implicit lambdas (FN-17); a lambda passed inside such a body is written explicitly. [src: spec/decisions/D-2-it-as-call-argument.md]"
+      "summary": "`it` is declared in the scope of a `for N { ... }` body, so inside the body it always refers to the loop's index, also inside call arguments such as `println(\"$it\")`, which are therefore not turned into implicit lambdas (FN-17); a lambda passed inside such a body is written explicitly. [src: spec/decisions/D-002-it-as-call-argument.md]"
     },
     {
       "id": "LOOP-18",
@@ -1507,114 +1458,107 @@
       "summary": "`map[K, V] { k1 -> v1, k2 -> v2 }` creates a map from keys of type `K` to values of type `V`. [src: LANGUAGE_REFERENCE.md §4 \"Maps (Dictionaries)\"; spec/decisions/D-100-arrow-token.md]"
     },
     {
-      "id": "MAP-2",
-      "file": "spec/features/maps.md",
-      "line": 11,
-      "section": "Rules",
-      "summary": "The entries of a map literal may be separated by whitespace or newlines instead of commas. [src: LANGUAGE_REFERENCE.md §1 \"Syntax Guidelines\"]"
-    },
-    {
       "id": "MAP-3",
       "file": "spec/features/maps.md",
-      "line": 12,
+      "line": 11,
       "section": "Rules",
       "summary": "`map[K, V]` with no braces creates an empty map. [src: ParserTests.TestMapParserEdgeCases; spec/decisions/D-102-set-type-and-literal.md]"
     },
     {
       "id": "MAP-4",
       "file": "spec/features/maps.md",
-      "line": 13,
+      "line": 12,
       "section": "Rules",
       "summary": "`m[key]` reads the value associated with `key`. [src: LANGUAGE_REFERENCE.md §4 \"Maps (Dictionaries)\"]"
     },
     {
       "id": "MAP-5",
       "file": "spec/features/maps.md",
-      "line": 14,
+      "line": 13,
       "section": "Rules",
       "summary": "`m[key] = value` requires `m` to be a mutable place and inserts the entry when `key` is absent or replaces the value when `key` is present. [src: LANGUAGE_REFERENCE.md §4 \"Maps (Dictionaries)\"; DataStructureTests.TestMapEvaluatorRuntimeBehavior; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
     },
     {
       "id": "MAP-6",
       "file": "spec/features/maps.md",
-      "line": 15,
+      "line": 14,
       "section": "Rules",
       "summary": "`m[key] += n` requires `m` to be a mutable place and adds `n` to the value stored under `key`, evaluating the key expression once per VAR-4. [src: DataStructureTests.TestMapEvaluatorRuntimeBehavior; StdlibTests.TestMapCompoundAssignment; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md; spec/decisions/D-182-union-payload-and-loop-variable-immutability.md]"
     },
     {
       "id": "MAP-7",
       "file": "spec/features/maps.md",
-      "line": 16,
+      "line": 15,
       "section": "Rules",
       "summary": "`k in m` is true when `m` has an entry for `k`, and `k not in m` is its negation. [src: DataStructureTests.TestMapAndVectorInNotInOperators; StdlibTests.TestInOperatorMap]"
     },
     {
       "id": "MAP-8",
       "file": "spec/features/maps.md",
-      "line": 17,
+      "line": 16,
       "section": "Rules",
       "summary": "The value type of a map may be a vector or another composite type, as in `map[string, []int]`. [src: ParserTests.TestMapParserEdgeCases]"
     },
     {
       "id": "MAP-9",
       "file": "spec/features/maps.md",
-      "line": 18,
+      "line": 17,
       "section": "Rules",
       "summary": "`str(m)` of a map has the form `map[K, V] { key -> value, ... }`, where `K` and `V` are the concrete key and value types, each entry is written with `->` (as in a map literal, `D-100`), strings are shown in double quotes, entries are separated by a comma and a space in insertion order (assigning to an existing key keeps its position; removing a key and inserting it again puts it at the end), and an empty map prints as `map[K, V] { }`. [src: spec/decisions/D-186-print-forms-and-ir-prereqs.md; spec/decisions/D-004-map-iteration.md; spec/decisions/D-100-arrow-token.md]"
     },
     {
       "id": "MAP-10",
       "file": "spec/features/maps.md",
-      "line": 19,
+      "line": 18,
       "section": "Rules",
       "summary": "`type(m)` of a map is the string `map`. [src: StdlibTests.TestMapDeclarationAndAccess]"
     },
     {
       "id": "MAP-11",
       "file": "spec/features/maps.md",
-      "line": 21,
+      "line": 20,
       "section": "Rules",
       "summary": "In expression position, `map[...]` is always parsed as a map form (including brace-less empty `map[K, V]`) rather than indexing a variable named `map`, while member calls such as `xs:map(f)` remain unaffected. [src: spec/decisions/D-147-set-map-expression-forms.md]"
     },
     {
       "id": "MAP-12",
       "file": "spec/features/maps.md",
-      "line": 23,
+      "line": 22,
       "section": "Rules",
       "summary": "A map literal `map[K, float] { ... }` whose values mix `int` and `float` has the value type `float`, and the `int` values widen to `float`. [src: spec/decisions/D-168-literal-widening.md]"
     },
     {
       "id": "MAP-13",
       "file": "spec/features/maps.md",
-      "line": 24,
+      "line": 23,
       "section": "Rules",
       "summary": "Maps have value semantics with copy-on-write (CoW): assignment and non-`mut` argument passing produce logically independent maps, and mutating a caller's map requires a `mut` parameter and call-site `mut`. [src: spec/decisions/D-177-value-semantics-cow-and-mut.md]"
     },
     {
       "id": "MAP-E1",
       "file": "spec/features/maps.md",
-      "line": 27,
+      "line": 26,
       "section": "Errors",
       "summary": "Reading a key that is not in the map with `m[key]` panics at run time (ERR-3, exit code 101 per ERR-5) with `Key <key> was not found in map.`, where `<key>` is formatted as by `str(key)` with strings in double quotes. [src: DataStructureTests.TestMapEvaluatorRuntimeBehavior; spec/decisions/D-189-runtime-texts.md]"
     },
     {
       "id": "MAP-E2",
       "file": "spec/features/maps.md",
-      "line": 28,
+      "line": 27,
       "section": "Errors",
       "summary": "A key in a map literal whose type is not the declared key type is rejected before execution with a type check error. [src: CheckerTests.TestMapTypeCheckerSemanticValidation]"
     },
     {
       "id": "MAP-E3",
       "file": "spec/features/maps.md",
-      "line": 29,
+      "line": 28,
       "section": "Errors",
       "summary": "A value in a map literal whose type is not the declared value type is rejected before execution with a type check error. [src: CheckerTests.TestMapTypeCheckerSemanticValidation]"
     },
     {
       "id": "MAP-E4",
       "file": "spec/features/maps.md",
-      "line": 30,
+      "line": 29,
       "section": "Errors",
       "summary": "A map type with only one type argument, or a map literal entry without `-> value`, is rejected as a parse error. [src: ParserTests.TestMapParserEdgeCases; spec/decisions/D-100-arrow-token.md]"
     },
@@ -1633,123 +1577,116 @@
       "summary": "A `when` arm may list several values separated by commas, and it matches when any of them matches. [src: LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"; ControlFlowTests.TestMatchStatementExecution]"
     },
     {
-      "id": "MATCH-3",
-      "file": "spec/features/match.md",
-      "line": 12,
-      "section": "Rules",
-      "summary": "The commas between the values of a `when` arm are optional. [src: LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"]"
-    },
-    {
       "id": "MATCH-4",
       "file": "spec/features/match.md",
-      "line": 13,
+      "line": 12,
       "section": "Rules",
       "summary": "The `else` arm executes when no `when` arm matches. [src: LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"; ControlFlowTests.TestMatchStatementExecution]"
     },
     {
       "id": "MATCH-5",
       "file": "spec/features/match.md",
-      "line": 14,
+      "line": 13,
       "section": "Rules",
-      "summary": "When the subject is an enum value, a `when Enum::Member` arm matches that member, and a `match` that covers every member needs no `else` arm. [src: LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"; ControlFlowTests.TestMatchStatementExecution; MatchExpressionTests.TestMatchStatementStillWorks]"
+      "summary": "When the subject is an enum value, a `when Enum::Member` arm matches that member, and a `match` that covers every member needs no `else` arm. [src: LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"; ControlFlowTests.TestMatchStatementExecution; MatchExpressionTests.TestMatchStatementStillWorks; proposals/005-tagged-unions-and-patterns-roadmap.md]"
     },
     {
       "id": "MATCH-6",
       "file": "spec/features/match.md",
-      "line": 15,
+      "line": 14,
       "section": "Rules",
       "summary": "`match` may be used as an expression, and its value is the value produced by the selected arm. [src: LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"; proposals/006-match-expressions.md §1]"
     },
     {
       "id": "MATCH-7",
       "file": "spec/features/match.md",
-      "line": 16,
+      "line": 15,
       "section": "Rules",
       "summary": "In a `match` expression, an arm written `when v -> expr` or `else -> expr` produces the value of the single expression `expr`; arrow arms are allowed only in `match` expressions. [src: LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"; MatchExpressionTests.TestMatchExpressionArrowSyntax; proposals/006-match-expressions.md §5; spec/decisions/D-100-arrow-token.md; spec/decisions/D-148-arrow-arms-only-in-match-expressions.md]"
     },
     {
       "id": "MATCH-8",
       "file": "spec/features/match.md",
-      "line": 17,
+      "line": 16,
       "section": "Rules",
       "summary": "An arm written as a block `{ ... }` inside a `match` expression produces the value of the `yield` statement it executes, and only the block of the selected arm runs. [src: LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"; MatchExpressionTests.TestMatchExpressionBlockYieldSyntax]"
     },
     {
       "id": "MATCH-9",
       "file": "spec/features/match.md",
-      "line": 18,
+      "line": 17,
       "section": "Rules",
       "summary": "A `match` expression may be the operand of `return` and the initializer of a variable declaration. [src: MatchExpressionTests.TestMatchExpressionArrowSyntax; LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"]"
     },
     {
       "id": "MATCH-10",
       "file": "spec/features/match.md",
-      "line": 20,
+      "line": 19,
       "section": "Rules",
       "summary": "A block arm of a `match` expression may execute `return`, which exits the enclosing function without producing a value for the `match` and requires no `yield`. [src: spec/decisions/D-143-return-in-match-and-yield-scope.md]"
     },
     {
       "id": "MATCH-11",
       "file": "spec/features/match.md",
-      "line": 22,
+      "line": 21,
       "section": "Rules",
       "summary": "A statically unreachable arm of a `match` is a checker warning, and warnings never change the exit status; an arm is statically unreachable when it is (a) a duplicate literal, enum or union pattern, (b) after the catch-all `else` arm (`else` is the only catch-all arm) or after every enum member or union variant is already covered, or (c) a pattern that can never equal a constant-folded subject, as `when 2` in `match 1 { ... }`. [src: spec/decisions/D-166-constant-diagnostics.md; spec/decisions/D-034-identifier-pattern-in-when.md] [no-case: warnings are not observable by the conformance runner]"
     },
     {
       "id": "MATCH-E1",
       "file": "spec/features/match.md",
-      "line": 25,
+      "line": 24,
       "section": "Errors",
-      "summary": "A `match` over an enum subject that does not cover every member and has no `else` arm is rejected with a message containing \"is not exhaustive\", in both statement and expression form. [src: LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"; MatchExpressionTests.TestMatchExpressionCheckerExhaustiveness]"
+      "summary": "A `match` over an enum subject that does not cover every member and has no `else` arm is rejected with a message containing \"is not exhaustive\", in both statement and expression form. [src: LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"; MatchExpressionTests.TestMatchExpressionCheckerExhaustiveness; proposals/005-tagged-unions-and-patterns-roadmap.md]"
     },
     {
       "id": "MATCH-E2",
       "file": "spec/features/match.md",
-      "line": 26,
+      "line": 25,
       "section": "Errors",
-      "summary": "A `match` over a union subject that does not cover every variant and has no `else` arm is rejected with a message containing \"is not exhaustive\". [src: LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"]"
+      "summary": "A `match` over a union subject that does not cover every variant and has no `else` arm is rejected with a message containing \"is not exhaustive\". [src: LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"; CheckerTests.TestUnionMatchMissingVariantThrows; proposals/005-tagged-unions-and-patterns-roadmap.md]"
     },
     {
       "id": "MATCH-E3",
       "file": "spec/features/match.md",
-      "line": 27,
+      "line": 26,
       "section": "Errors",
       "summary": "A `match` expression whose arms produce incompatible types is rejected with a message containing \"incompatible types\". [src: MatchExpressionTests.TestMatchExpressionCheckerTypeMismatch; proposals/006-match-expressions.md §4.3]"
     },
     {
       "id": "MATCH-E4",
       "file": "spec/features/match.md",
-      "line": 28,
+      "line": 27,
       "section": "Errors",
       "summary": "A block arm written with `->` before the block, such as `when 2 -> { ... }`, is rejected with a message containing \"Expected expression\". [src: LANGUAGE_REFERENCE.md §5 \"Pattern Matching (`match-when`)\"; spec/decisions/D-100-arrow-token.md]"
     },
     {
       "id": "MATCH-E5",
       "file": "spec/features/match.md",
-      "line": 29,
+      "line": 28,
       "section": "Errors",
       "summary": "A `match` statement or expression whose subject is neither an enum nor a union and that has no `else` arm is rejected with a message containing \"is not exhaustive\". [src: proposals/006-match-expressions.md §4.3; spec/decisions/D-031-match-without-else-on-plain-subjects.md]"
     },
     {
       "id": "MATCH-E6",
       "file": "spec/features/match.md",
-      "line": 31,
+      "line": 30,
       "section": "Errors",
       "summary": "An arrow arm `when X -> return` or `else -> return` is rejected as a parse error because `->` arms accept only an expression. [src: spec/decisions/D-143-return-in-match-and-yield-scope.md]"
     },
     {
       "id": "MATCH-E7",
       "file": "spec/features/match.md",
-      "line": 32,
+      "line": 31,
       "section": "Errors",
       "summary": "An arrow arm (`when v -> expr` or `else -> expr`) in a `match` statement is rejected as a parse error. [src: spec/decisions/D-148-arrow-arms-only-in-match-expressions.md]"
     },
     {
       "id": "MATCH-E8",
       "file": "spec/features/match.md",
-      "line": 33,
+      "line": 32,
       "section": "Errors",
-      "summary": "A bare identifier as the value of a `when` arm, such as `when k { ... }`, is rejected by the checker with a message containing \"bare identifier\"; it neither compares with a variable nor binds a name, and `else` is the catch-all. [src: spec/decisions/D-34-identifier-pattern-in-when.md]"
+      "summary": "A bare identifier as the value of a `when` arm, such as `when k { ... }`, is rejected by the checker with a message containing \"bare identifier\"; it neither compares with a variable nor binds a name, and `else` is the catch-all. [src: spec/decisions/D-034-identifier-pattern-in-when.md]"
     },
     {
       "id": "MOD-1",
@@ -1773,100 +1710,93 @@
       "summary": "`from Name import a, b` brings the named public members into the current scope so they are used without the `Name::` prefix. [src: LANGUAGE_REFERENCE.md §6 \"Modules and Imports\"; TranspilerCTests.TestTranspilerFromImport]"
     },
     {
-      "id": "MOD-4",
-      "file": "spec/features/modules.md",
-      "line": 13,
-      "section": "Rules",
-      "summary": "Commas between the names of a `from` import are optional. [src: LANGUAGE_REFERENCE.md §1 \"Syntax Guidelines\"]"
-    },
-    {
       "id": "MOD-5",
       "file": "spec/features/modules.md",
-      "line": 14,
+      "line": 13,
       "section": "Rules",
       "summary": "A top-level declaration marked `pub` (`fn`, `struct`, `interface`, `enum`, `union`, or `val`, but never `var` or `val mut`) is importable by other modules via `Name::member` or `from Name import member` (`pub val` is a deeply immutable data constant, noting that a `pub val` holding a closure over a module-private `var` or `val mut` still observes and mutates that private binding via D-056); private top-level `var` and `val mut` declarations are allowed in non-root modules in strict textual order (VAR-7). [src: TranspilerCTests.TestTranspilerModuleCompilation; CheckerTests.TestNamespacedEntityVisibility; spec/decisions/D-163-visibility-and-testable.md; spec/decisions/D-182-union-payload-and-loop-variable-immutability.md; spec/decisions/D-183-val-mut-and-module-state.md]"
     },
     {
       "id": "MOD-6",
       "file": "spec/features/modules.md",
-      "line": 15,
+      "line": 14,
       "section": "Rules",
       "summary": "A name that is not listed in a `from` import is not brought into the importing scope. [src: LANGUAGE_REFERENCE.md §6 \"Modules and Imports\"]"
     },
     {
       "id": "MOD-7",
       "file": "spec/features/modules.md",
-      "line": 16,
+      "line": 15,
       "section": "Rules",
       "summary": "`import Name` and `from Name import ...` search the `modules/` directory of the importing file's directory and then each parent directory in turn; at each directory, they try `modules/<Name>.pino` first and then `modules/<name lowercased>.pino` before moving to the parent directory. [src: spec/decisions/D-063-module-file-lookup.md]"
     },
     {
       "id": "MOD-8",
       "file": "spec/features/modules.md",
-      "line": 17,
+      "line": 16,
       "section": "Rules",
-      "summary": "A declaration marked `@@Testable` can be imported from a test file (a file named `*_test.pino` or a file inside a `test/` directory) and is private to its module for every other importing file. [src: spec/decisions/D-64-pub-testing-semantics.md; spec/decisions/D-163-visibility-and-testable.md]"
+      "summary": "A declaration marked `@@Testable` can be imported from a test file (a file named `*_test.pino` or a file inside a `test/` directory) and is private to its module for every other importing file. [src: spec/decisions/D-064-pub-testing-semantics.md; spec/decisions/D-163-visibility-and-testable.md]"
     },
     {
       "id": "MOD-E1",
       "file": "spec/features/modules.md",
-      "line": 20,
+      "line": 19,
       "section": "Errors",
       "summary": "Using a struct that the module does not mark `pub`, as in `Name::S { ... }`, is rejected with a message containing \"Struct 'Name::S' is not public\" (with the real names). [src: CheckerTests.TestNamespacedEntityVisibility]"
     },
     {
       "id": "MOD-E2",
       "file": "spec/features/modules.md",
-      "line": 21,
+      "line": 20,
       "section": "Errors",
       "summary": "Using an interface that the module does not mark `pub` as a type is rejected with a message containing \"Interface 'Name::I' is not public\" (with the real names). [src: CheckerTests.TestNamespacedEntityVisibility]"
     },
     {
       "id": "MOD-E3",
       "file": "spec/features/modules.md",
-      "line": 22,
+      "line": 21,
       "section": "Errors",
       "summary": "Naming a struct that the module does not define, as in `Name::Missing { }`, is rejected with a message containing \"Struct 'Missing' is not defined in module 'Name'\" (with the real names). [src: CheckerTests.TestNamespacedEntityNotDefined]"
     },
     {
       "id": "MOD-E4",
       "file": "spec/features/modules.md",
-      "line": 23,
+      "line": 22,
       "section": "Errors",
       "summary": "An imported module that defines a `main` function is rejected with a type check error. [src: LANGUAGE_REFERENCE.md §6 \"Modules and Imports\"; CheckerTests.TestModuleMainFunctionRestriction]"
     },
     {
       "id": "MOD-E5",
       "file": "spec/features/modules.md",
-      "line": 24,
+      "line": 23,
       "section": "Errors",
       "summary": "Combining `pub` and `@@Testable` on one declaration, in either order, is rejected as a parse error. [src: ParserTests.TestParseModuleAndImports; spec/decisions/D-163-visibility-and-testable.md]"
     },
     {
       "id": "MOD-E6",
       "file": "spec/features/modules.md",
-      "line": 25,
+      "line": 24,
       "section": "Errors",
-      "summary": "A qualified call `Name::f(...)` to a function that the module does not mark `pub` is rejected by the checker with a message containing \"is private\". [src: spec/decisions/D-62-private-function-access-across-modules.md]"
+      "summary": "A qualified call `Name::f(...)` to a function that the module does not mark `pub` is rejected by the checker with a message containing \"is private\". [src: spec/decisions/D-062-private-function-access-across-modules.md]"
     },
     {
       "id": "MOD-E7",
       "file": "spec/features/modules.md",
-      "line": 26,
+      "line": 25,
       "section": "Errors",
-      "summary": "`from Name import f` for a function that the module does not mark `pub` is rejected by the checker with a message containing \"does not export\". [src: spec/decisions/D-62-private-function-access-across-modules.md]"
+      "summary": "`from Name import f` for a function that the module does not mark `pub` is rejected by the checker with a message containing \"does not export\". [src: spec/decisions/D-062-private-function-access-across-modules.md]"
     },
     {
       "id": "MOD-E8",
       "file": "spec/features/modules.md",
-      "line": 27,
+      "line": 26,
       "section": "Errors",
-      "summary": "Importing a `@@Testable` declaration with `from Name import f` from a file that is not a test file is rejected by the checker with a message containing \"does not export\". [src: spec/decisions/D-64-pub-testing-semantics.md]"
+      "summary": "Importing a `@@Testable` declaration with `from Name import f` from a file that is not a test file is rejected by the checker with a message containing \"does not export\". [src: spec/decisions/D-064-pub-testing-semantics.md]"
     },
     {
       "id": "MOD-E9",
       "file": "spec/features/modules.md",
-      "line": 28,
+      "line": 27,
       "section": "Errors",
       "summary": "Marking a top-level `var` or `val mut` as `pub` (`pub var`, `pub val mut`) or `@@Testable` (`@@Testable var`, `@@Testable val mut`) is rejected by the checker with a message suggesting `pub val` or a `pub fn` (or a `@@Testable fn` for tests). [src: spec/decisions/D-163-visibility-and-testable.md; spec/decisions/D-182-union-payload-and-loop-variable-immutability.md; spec/decisions/D-183-val-mut-and-module-state.md]"
     },
@@ -1941,65 +1871,58 @@
       "summary": "A slot whose generation would exceed the runtime's generation limit (implementation-defined, at least `2147483647`) is retired and never reused so a stale handle can never become live again. [src: spec/decisions/D-185-pool-and-handle.md] [no-case: exercising at least 2147483647 generations on a single slot is not feasible in a conformance test]"
     },
     {
-      "id": "POOL-11",
-      "file": "spec/features/pools.md",
-      "line": 20,
-      "section": "Rules",
-      "summary": "Iterating over a pool visits live slots deterministically in increasing slot-index order (explicitly differing from the insertion order of maps in D-004 and sets in D-175 once slots are reused), walking the pool as it was when the loop began with deeply immutable loop variables. [src: spec/decisions/D-185-pool-and-handle.md; spec/decisions/D-177-value-semantics-cow-and-mut.md; spec/decisions/D-182-union-payload-and-loop-variable-immutability.md]"
-    },
-    {
       "id": "POOL-12",
       "file": "spec/features/pools.md",
-      "line": 21,
+      "line": 20,
       "section": "Rules",
       "summary": "Passing two `mut` pool-element arguments sharing a root pool (`duel(mut p[a], mut p[b])`) follows D-184: distinct handle expressions receive a run-time slot-address check unless proven different by a branch fact, while identical immutable handle symbols (`duel(mut p[h], mut p[h])`) are rejected at compile time with `PN3226`. [src: spec/decisions/D-185-pool-and-handle.md; spec/decisions/D-184-disjoint-mut-slots.md]"
     },
     {
       "id": "POOL-13",
       "file": "spec/features/pools.md",
-      "line": 22,
+      "line": 21,
       "section": "Rules",
-      "summary": "`str(p)` of a pool has the form `Pool[T] { Handle(i, g) -> v, ... }`, where `T` is the concrete element type (for example `Pool[Weapon]`), each live slot is written as its handle `Handle(index, generation)` followed by `->` and `str(v)` of its value (strings in double quotes, as in `MAP-9`), the entries are in increasing slot-index order (`POOL-11`) separated by a comma and a space, and an empty pool prints as `Pool[T] { }`. [src: spec/decisions/D-186-print-forms-and-ir-prereqs.md; spec/decisions/D-185-pool-and-handle.md]"
+      "summary": "`str(p)` of a pool has the form `Pool[T] { Handle(i, g) -> v, ... }`, where `T` is the concrete element type (for example `Pool[Weapon]`), each live slot is written as its handle `Handle(index, generation)` followed by `->` and `str(v)` of its value (strings in double quotes, as in `MAP-9`), the entries are in increasing slot-index order (`LOOP-19`, `LOOP-20`) separated by a comma and a space, and an empty pool prints as `Pool[T] { }`. [src: spec/decisions/D-186-print-forms-and-ir-prereqs.md; spec/decisions/D-185-pool-and-handle.md]"
     },
     {
       "id": "POOL-14",
       "file": "spec/features/pools.md",
-      "line": 23,
+      "line": 22,
       "section": "Rules",
       "summary": "`type(p)` of a pool is the string `Pool`, and `type(h)` of a handle is the string `Handle`. [src: spec/decisions/D-186-print-forms-and-ir-prereqs.md; spec/decisions/D-185-pool-and-handle.md]"
     },
     {
       "id": "POOL-E1",
       "file": "spec/features/pools.md",
-      "line": 26,
+      "line": 25,
       "section": "Errors",
       "summary": "Reading or writing `p[h]` with a stale handle panics at run time (ERR-3, exit code 101 per ERR-5) with the message `This handle no longer points to a value in '<pool>'; it was removed.`, where `<pool>` is the pool's first identifier as written. [src: spec/decisions/D-185-pool-and-handle.md; ERR-3; ERR-5]"
     },
     {
       "id": "POOL-E2",
       "file": "spec/features/pools.md",
-      "line": 27,
+      "line": 26,
       "section": "Errors",
       "summary": "Indexing a `Pool[T]` with a value whose type is not `Handle[T]` (including an `int` or a `Handle[U]` for a different type `U`) is rejected by the checker. [src: spec/decisions/D-185-pool-and-handle.md]"
     },
     {
       "id": "POOL-E3",
       "file": "spec/features/pools.md",
-      "line": 28,
+      "line": 27,
       "section": "Errors",
       "summary": "Writing `Handle[T]` in expression position is rejected by the checker with `PN3231` (`A 'Handle[T]' can't be created directly.`) because handles can only be created by `add` on a `Pool[T]`. [src: spec/decisions/D-185-pool-and-handle.md]"
     },
     {
       "id": "POOL-E4",
       "file": "spec/features/pools.md",
-      "line": 29,
+      "line": 28,
       "section": "Errors",
       "summary": "Mutating a pool reached through an immutable binding (such as `val p = Pool[T]` followed by `p:add(...)` or `p[h] = ...`) is rejected by the checker with `PN3220`. [src: spec/decisions/D-185-pool-and-handle.md; spec/decisions/D-177-value-semantics-cow-and-mut.md]"
     },
     {
       "id": "POOL-E5",
       "file": "spec/features/pools.md",
-      "line": 30,
+      "line": 29,
       "section": "Errors",
       "summary": "Declaring a user `struct`, `enum`, `union`, or `interface` named `Pool` or `Handle` is rejected by the checker with `PN3002`, and using `Pool` or `Handle` as a `@@Generic` type parameter name is rejected per `GEN-E4`. [src: spec/decisions/D-185-pool-and-handle.md]"
     },
@@ -2211,49 +2134,42 @@
       "file": "spec/features/strings.md",
       "line": 20,
       "section": "Rules",
-      "summary": "Concatenating a `string` and a `rune` with `+` (`s + ch`) appends the `rune` and gives a `string`, and `s += ch` updates `s` through VAR-4. [src: spec/decisions/D-025-string-with-other-types.md]"
-    },
-    {
-      "id": "STR-12",
-      "file": "spec/features/strings.md",
-      "line": 21,
-      "section": "Rules",
-      "summary": "Concatenating a `rune` and a `string` with `+` (`ch + s`) prepends the `rune` and gives a `string`. [src: spec/decisions/D-025-string-with-other-types.md]"
+      "summary": "Concatenating a `string` and a `rune` with `+` (`s + ch`) appends the `rune` and gives a `string`, and `s += ch` updates `s` through VAR-4. Concatenating a `rune` and a `string` with `+` (`ch + s`) prepends the `rune` and gives a `string`. [src: spec/decisions/D-025-string-with-other-types.md]"
     },
     {
       "id": "STR-E1",
       "file": "spec/features/strings.md",
-      "line": 26,
+      "line": 25,
       "section": "Errors",
       "summary": "Assigning to an element of a string (`s[0] = 'x'`) is rejected because strings are immutable. [src: LANGUAGE_REFERENCE.md §3 \"Strings and Interpolation\"]"
     },
     {
       "id": "STR-E2",
       "file": "spec/features/strings.md",
-      "line": 27,
+      "line": 26,
       "section": "Errors",
       "summary": "Any escape sequence in a string literal other than `\\n`, `\\t`, `\\r`, `\\\"`, `\\\\` and `\\$` is a compile error. [src: spec/decisions/D-020]"
     },
     {
       "id": "STR-E3",
       "file": "spec/features/strings.md",
-      "line": 28,
+      "line": 27,
       "section": "Errors",
       "summary": "Raw NUL (`\\u0000`) and other unescaped C0 control characters inside a string literal are rejected as a lexer error; tab (`\\t`) is allowed, and line breaks are allowed only inside `\"\"\"...\"\"\"`. [src: spec/decisions/D-091-control-chars-in-strings-and-runes.md]"
     },
     {
       "id": "STR-E4",
       "file": "spec/features/strings.md",
-      "line": 29,
+      "line": 28,
       "section": "Errors",
       "summary": "A keyword spelling directly after `$` in a string literal (`\"$if\"`) is rejected with a message suggesting `\\$` for a literal dollar or `$(...)` for an expression. [src: spec/decisions/D-093-keyword-in-simple-interpolation.md]"
     },
     {
       "id": "STR-E5",
       "file": "spec/features/strings.md",
-      "line": 30,
+      "line": 29,
       "section": "Errors",
-      "summary": "Concatenating a `string` with a non-`string` other than `string + rune` (STR-11) or `rune + string` (STR-12) using `+` (such as `string + int` or `int + string`) is rejected by the checker; use string interpolation or `str(v)` instead. [src: spec/decisions/D-025-string-with-other-types.md]"
+      "summary": "Concatenating a `string` with a non-`string` other than `string + rune` or `rune + string` (STR-11) using `+` (such as `string + int` or `int + string`) is rejected by the checker; use string interpolation or `str(v)` instead. [src: spec/decisions/D-025-string-with-other-types.md]"
     },
     {
       "id": "STRUCT-1",
@@ -2477,7 +2393,7 @@
       "file": "spec/features/structs.md",
       "line": 46,
       "section": "Errors",
-      "summary": "A struct literal that omits a field is rejected by the checker with a message containing \"Missing property\", including a field of an embedded struct (STRUCT-8), and the shorthand `Point { x }` counts as naming `x`. [src: spec/decisions/D-78-omitted-struct-fields.md; spec/decisions/D-104-struct-field-shorthand.md]"
+      "summary": "A struct literal that omits a field is rejected by the checker with a message containing \"Missing property\", including a field of an embedded struct (STRUCT-8), and the shorthand `Point { x }` counts as naming `x`. [src: spec/decisions/D-078-omitted-struct-fields.md; spec/decisions/D-104-struct-field-shorthand.md]"
     },
     {
       "id": "STRUCT-E13",
@@ -2491,7 +2407,7 @@
       "file": "spec/features/structs.md",
       "line": 48,
       "section": "Errors",
-      "summary": "A field name declared both by a struct and by a struct it embeds is rejected by the checker with a message containing \"collides with\". [src: spec/decisions/D-78-omitted-struct-fields.md]"
+      "summary": "A field name declared both by a struct and by a struct it embeds is rejected by the checker with a message containing \"collides with\". [src: spec/decisions/D-078-omitted-struct-fields.md]"
     },
     {
       "id": "STRUCT-E15",
@@ -2715,47 +2631,40 @@
       "file": "spec/features/tuples.md",
       "line": 22,
       "section": "Errors",
-      "summary": "A tuple literal anywhere except as the expression of a `return` statement, for example `val t = @(x: 1, y: 2)`, is rejected with a message containing \"Tuple literals can only be used as a return value\". [src: LANGUAGE_REFERENCE.md §3 \"Labeled Tuples (Return-Exclusive)\"; CheckerTests.TestTypeCheckerTupleIllegalContext]"
-    },
-    {
-      "id": "TUP-E2",
-      "file": "spec/features/tuples.md",
-      "line": 23,
-      "section": "Errors",
-      "summary": "A tuple literal passed as a function argument is rejected with a message containing \"Tuple literals can only be used as a return value\". [src: LANGUAGE_REFERENCE.md §3 \"Labeled Tuples (Return-Exclusive)\"]"
+      "summary": "A tuple literal anywhere except as the expression of a `return` statement, for example `val t = @(x: 1, y: 2)` or a call `f(@(x: 1, y: 2))`, is rejected with a message containing \"Tuple literals can only be used as a return value\". [src: LANGUAGE_REFERENCE.md §3 \"Labeled Tuples (Return-Exclusive)\"; CheckerTests.TestTypeCheckerTupleIllegalContext]"
     },
     {
       "id": "TUP-E3",
       "file": "spec/features/tuples.md",
-      "line": 24,
+      "line": 23,
       "section": "Errors",
       "summary": "Returning a tuple whose field types do not match the declared tuple type is rejected with a message containing \"declared return type\". [src: CheckerTests.TestTypeCheckerTupleInvalidReturn]"
     },
     {
       "id": "TUP-E4",
       "file": "spec/features/tuples.md",
-      "line": 25,
+      "line": 24,
       "section": "Errors",
       "summary": "Repeating a label in one tuple literal is rejected with the message \"Duplicate label 'x' in tuple literal.\" (with the repeated label). [src: CheckerTests.TestTypeCheckerTupleDuplicateLabelsReturn]"
     },
     {
       "id": "TUP-E5",
       "file": "spec/features/tuples.md",
-      "line": 26,
+      "line": 25,
       "section": "Errors",
       "summary": "Destructuring a label that the tuple type does not have is rejected with a message containing \"Field 'z' does not exist in tuple type\" (with the unknown label). [src: CheckerTests.TestTypeCheckerTupleDestructuringMismatch]"
     },
     {
       "id": "TUP-E6",
       "file": "spec/features/tuples.md",
-      "line": 27,
+      "line": 26,
       "section": "Errors",
       "summary": "Binding the same variable name twice in one destructuring pattern is rejected with the message \"Duplicate variable name 'a' in destructuring.\" (with the repeated name). [src: CheckerTests.TestTypeCheckerTupleDestructuringDuplicateVariables]"
     },
     {
       "id": "TUP-E7",
       "file": "spec/features/tuples.md",
-      "line": 28,
+      "line": 27,
       "section": "Errors",
       "summary": "Returning a function whose tuple labels differ from the declared function type is rejected with `PN3411`: \"'get_factory_invalid' should return 'fn () -> @(x int, y int)', but this returns 'fn () -> @(a int, b int)'.\" [src: CheckerTests.TestTypeCheckerTupleReturningFunctionInvalid]"
     },
@@ -2827,14 +2736,14 @@
       "file": "spec/features/types.md",
       "line": 19,
       "section": "Rules",
-      "summary": "`println` and `str` format `bool` values as `true`/`false` and keep a fractional part on whole `float` values (`1.0`, `42.0`). [src: spec/decisions/D-022-println-format-of-bool-and-float.md]"
+      "summary": "`println` and `str` format `bool` values as `true` or `false`. For `float` formatting, including `1.0`, `42.0`, `1E+17` and signed zero, see TYPE-20. [src: spec/decisions/D-022-println-format-of-bool-and-float.md; spec/decisions/D-189-runtime-texts.md; spec/decisions/D-037-bool-text-form.md]"
     },
     {
       "id": "TYPE-11",
       "file": "spec/features/types.md",
       "line": 20,
       "section": "Rules",
-      "summary": "`int(v)` and `float(v)` return a plain `int` or `float` for numeric arguments and `Result[int, string]` or `Result[float, string]` for `string` arguments, selected statically from the argument type. [src: spec/decisions/D-015-int-float-return-result.md]"
+      "summary": "`int(v)` and `float(v)` return a plain `int` or `float` for numeric arguments and `Result[int, string]` or `Result[float, string]` for `string` arguments, selected statically from the argument type. [src: spec/decisions/D-015-int-float-return-result.md; spec/decisions/D-038-int-float-return-result.md]"
     },
     {
       "id": "TYPE-12",
@@ -3033,198 +2942,170 @@
       "summary": "A generic union may refer to itself in a payload type (`Cons(T, List[T])`). [src: UnionTests.TestGenericRecursiveUnion]"
     },
     {
-      "id": "UNION-12",
-      "file": "spec/features/unions.md",
-      "line": 21,
-      "section": "Rules",
-      "summary": "`==` and `!=` compare variants without payload: two values are equal exactly when they are the same variant. [src: LANGUAGE_REFERENCE.md §7 \"Equality\"]"
-    },
-    {
-      "id": "UNION-13",
-      "file": "spec/features/unions.md",
-      "line": 22,
-      "section": "Rules",
-      "summary": "`==` on variants with a payload is true exactly when both values are the same variant and their payloads are equal. [src: LANGUAGE_REFERENCE.md §7 \"Equality\"]"
-    },
-    {
-      "id": "UNION-14",
-      "file": "spec/features/unions.md",
-      "line": 23,
-      "section": "Rules",
-      "summary": "Union equality is recursive: a payload that is itself a union is compared with the same rules. [src: LANGUAGE_REFERENCE.md §7 \"Equality\"]"
-    },
-    {
       "id": "UNION-15",
       "file": "spec/features/unions.md",
-      "line": 24,
+      "line": 21,
       "section": "Rules",
       "summary": "`value is Union::Variant` is true when `value` holds that variant and `value is not Union::Variant` is its negation; both can be used in an `if` condition or as a value. [src: LANGUAGE_REFERENCE.md §7 \"Variant Testing (`is` and `is not`)\"; CheckerTests.TestUnionIsExpressionChecking; UnionTests.TestUnionIsExpressionExecution]"
     },
     {
       "id": "UNION-16",
       "file": "spec/features/unions.md",
-      "line": 25,
+      "line": 22,
       "section": "Rules",
       "summary": "`value is Union::Variant(name)` also binds the payload to a deeply immutable binding `name`, visible only inside the `if` block. [src: LANGUAGE_REFERENCE.md §7 \"Variant Testing (`is` and `is not`)\"; UnionTests.TestUnionIsExpressionExecution; spec/decisions/D-182-union-payload-and-loop-variable-immutability.md]"
     },
     {
       "id": "UNION-17",
       "file": "spec/features/unions.md",
-      "line": 26,
+      "line": 23,
       "section": "Rules",
       "summary": "For a generic union the type arguments may be written explicitly in an `is` test (`Option[string]::Some(name)`). [src: LANGUAGE_REFERENCE.md §7 \"Variant Testing (`is` and `is not`)\"; CheckerTests.TestUnionIsExpressionChecking]"
     },
     {
       "id": "UNION-18",
       "file": "spec/features/unions.md",
-      "line": 27,
+      "line": 24,
       "section": "Rules",
       "summary": "An `is` test with a binding can be combined with further conditions using `and`, and the binding can be used in those conditions. [src: UnionTests.TestUnionIsExpressionWithSubsequentCondition]"
     },
     {
       "id": "UNION-19",
       "file": "spec/features/unions.md",
-      "line": 28,
+      "line": 25,
       "section": "Rules",
       "summary": "`is` works on a generic union whose type argument is a function's own type parameter. [src: UnionTests.TestGenericUnionIsExpressionExecution]"
     },
     {
       "id": "UNION-20",
       "file": "spec/features/unions.md",
-      "line": 30,
+      "line": 27,
       "section": "Rules",
       "summary": "Multiple positional payload types in a union variant must be separated by commas (`Pair(int, string)`), whereas named fields remain comma-optional, so `Variant(a B)` declares one named field `a` of type `B`. [src: spec/decisions/D-146-positional-union-payload-commas.md]"
     },
     {
       "id": "UNION-21",
       "file": "spec/features/unions.md",
-      "line": 32,
+      "line": 29,
       "section": "Rules",
       "summary": "`when Union::Variant(@field)` binds the named payload field `field` to a variable of the same name, and `when Union::Variant(@field: name)` binds it to `name`. [src: spec/decisions/D-169-union-variant-match-patterns.md]"
     },
     {
       "id": "UNION-22",
       "file": "spec/features/unions.md",
-      "line": 33,
+      "line": 30,
       "section": "Rules",
       "summary": "Label bindings may bind any subset of the named fields in any order, and are valid only on variants declared with named fields. [src: spec/decisions/D-169-union-variant-match-patterns.md]"
     },
     {
       "id": "UNION-23",
       "file": "spec/features/unions.md",
-      "line": 34,
+      "line": 31,
       "section": "Rules",
       "summary": "An `is` pattern binds positionally only: `value is Union::Variant(a)` binds a prefix of the payload (here the first field), `value is Union::Variant` binds nothing, and `@label` is not allowed in an `is` pattern (UNION-E14). [src: spec/decisions/D-169-union-variant-match-patterns.md]"
     },
     {
       "id": "UNION-24",
       "file": "spec/features/unions.md",
-      "line": 35,
+      "line": 32,
       "section": "Rules",
       "summary": "Union values have value semantics with copy-on-write (CoW), and union payloads and `when`/`is` pattern bindings are deeply immutable once constructed. [src: spec/decisions/D-177-value-semantics-cow-and-mut.md; spec/decisions/D-182-union-payload-and-loop-variable-immutability.md]"
     },
     {
       "id": "UNION-E1",
       "file": "spec/features/unions.md",
-      "line": 38,
+      "line": 35,
       "section": "Errors",
       "summary": "Constructing a variant with an argument of the wrong payload type is rejected with a message containing \"for variant constructor\". [src: CheckerTests.TestUnionConstructorArgumentTypeMismatch]"
     },
     {
-      "id": "UNION-E2",
-      "file": "spec/features/unions.md",
-      "line": 39,
-      "section": "Errors",
-      "summary": "A `match` over a union that omits a variant and has no `else` is rejected with a message containing \"is not exhaustive\". [src: CheckerTests.TestUnionMatchMissingVariantThrows; proposals/005-tagged-unions-and-patterns-roadmap.md]"
-    },
-    {
       "id": "UNION-E3",
       "file": "spec/features/unions.md",
-      "line": 40,
+      "line": 36,
       "section": "Errors",
       "summary": "Passing a generic union value to a parameter of a different instantiation (for example an `Option[string]` to `Option[int]`) is rejected with a message containing \"expected type 'Option[int]'\". [src: CheckerTests.TestGenericUnionMonomorphizationMismatchThrows]"
     },
     {
       "id": "UNION-E4",
       "file": "spec/features/unions.md",
-      "line": 41,
+      "line": 37,
       "section": "Errors",
       "summary": "Constructing a variant whose payload conflicts with the expected instantiation (`Container::Value(\"x\")` for `Container[int]`) is rejected with a message containing \"expected type 'Container[int]'\". [src: CheckerTests.TestUnionGenericAsParameterThrows]"
     },
     {
       "id": "UNION-E5",
       "file": "spec/features/unions.md",
-      "line": 42,
+      "line": 38,
       "section": "Errors",
       "summary": "`is` with a variant the union does not have is rejected with a message containing \"has no variant\". [src: CheckerTests.TestUnionIsExpressionErrors]"
     },
     {
       "id": "UNION-E6",
       "file": "spec/features/unions.md",
-      "line": 43,
+      "line": 39,
       "section": "Errors",
       "summary": "`is` on a value that is not a union or enum is rejected with a message containing \"Cannot match union pattern\". [src: CheckerTests.TestUnionIsExpressionErrors]"
     },
     {
       "id": "UNION-E7",
       "file": "spec/features/unions.md",
-      "line": 44,
+      "line": 40,
       "section": "Errors",
       "summary": "`is` with explicit generic arguments that differ from the value's type is rejected with a message containing \"Cannot match union pattern\". [src: LANGUAGE_REFERENCE.md §7 \"Variant Testing (`is` and `is not`)\"; CheckerTests.TestUnionIsExpressionErrors]"
     },
     {
       "id": "UNION-E8",
       "file": "spec/features/unions.md",
-      "line": 45,
+      "line": 41,
       "section": "Errors",
       "summary": "Mixing named payload fields (`Int(n int)`) and positional payload types (`Str(string)`) in the same union declaration is rejected as a compile error. [src: spec/decisions/D-103-union-payload-forms.md]"
     },
     {
       "id": "UNION-E9",
       "file": "spec/features/unions.md",
-      "line": 47,
+      "line": 43,
       "section": "Errors",
       "summary": "Mixing positional and label bindings in one pattern, such as `when U::Pair(x, @b)`, is rejected by the checker with a message containing \"cannot mix\". [src: spec/decisions/D-169-union-variant-match-patterns.md]"
     },
     {
       "id": "UNION-E10",
       "file": "spec/features/unions.md",
-      "line": 48,
+      "line": 44,
       "section": "Errors",
       "summary": "A label that is not a field of the variant, such as `when U::Pair(@c)`, is rejected by the checker with a message containing \"is not a field\". [src: spec/decisions/D-169-union-variant-match-patterns.md]"
     },
     {
       "id": "UNION-E11",
       "file": "spec/features/unions.md",
-      "line": 49,
+      "line": 45,
       "section": "Errors",
       "summary": "A label binding on a variant whose payload is positional, such as `when P::Pair(@a)` for `Pair(int, string)`, is rejected by the checker with a message containing \"named fields\". [src: spec/decisions/D-169-union-variant-match-patterns.md]"
     },
     {
       "id": "UNION-E12",
       "file": "spec/features/unions.md",
-      "line": 50,
+      "line": 46,
       "section": "Errors",
       "summary": "A `when` pattern with more positional bindings than the variant has fields, such as `when U::Pair(a, b, c)` for `Pair(int, string)`, is rejected by the checker with a message containing \"too many bindings\". [src: spec/decisions/D-169-union-variant-match-patterns.md]"
     },
     {
       "id": "UNION-E13",
       "file": "spec/features/unions.md",
-      "line": 51,
+      "line": 47,
       "section": "Errors",
       "summary": "A `when` pattern that binds the same label twice, such as `when U::Pair(@a, @a: x)`, is rejected by the checker with a message containing \"duplicate label\". [src: spec/decisions/D-169-union-variant-match-patterns.md]"
     },
     {
       "id": "UNION-E14",
       "file": "spec/features/unions.md",
-      "line": 52,
+      "line": 48,
       "section": "Errors",
       "summary": "A `@label` binding in an `is` pattern, such as `value is U::Pair(@a)`, is rejected as a parse error with a message containing \"label\". [src: spec/decisions/D-169-union-variant-match-patterns.md]"
     },
     {
       "id": "UNION-E15",
       "file": "spec/features/unions.md",
-      "line": 53,
+      "line": 49,
       "section": "Errors",
       "summary": "An `is` pattern with more positional bindings than the variant has fields, such as `value is U::Pair(a, b, c)` for `Pair(int, string)`, is rejected by the checker with a message containing \"too many bindings\". [src: spec/decisions/D-169-union-variant-match-patterns.md]"
     },
@@ -3278,135 +3159,128 @@
       "summary": "Functions and struct methods can read the top-level `val` and `var` declarations that appear above them in the file (private top-level `var` declarations are allowed in non-root imported modules, while Program Mode root files forbid top-level `var` per MAIN-E3); a top-level `val` or `var` declared below a function is not visible to it (VAR-E8). [src: CheckerTests.TestScopeLeakageGlobalPreservation; ScopingExecutionTests.TestDeeplyNestedCallerScopesExecution; spec/decisions/D-165-declaration-hoisting.md; spec/decisions/D-182-union-payload-and-loop-variable-immutability.md]"
     },
     {
-      "id": "VAR-8",
-      "file": "spec/features/variables.md",
-      "line": 17,
-      "section": "Rules",
-      "summary": "A lambda reads the variables of its enclosing scopes, including variables declared in enclosing blocks. [src: ScopingExecutionTests.TestLambdaCaptureScopingExecution; CheckerTests.TestLambdaCaptureScoping]"
-    },
-    {
       "id": "VAR-9",
       "file": "spec/features/variables.md",
-      "line": 19,
+      "line": 18,
       "section": "Rules",
       "summary": "Assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`) is a right-associative expression at the loosest precedence level, so `a = b = 0` assigns `0` to `b` and then to `a`. [src: spec/decisions/D-141-assignment-and-relational-precedence.md]"
     },
     {
       "id": "VAR-10",
       "file": "spec/features/variables.md",
-      "line": 21,
+      "line": 20,
       "section": "Rules",
       "summary": "A declaration may write a type after the name and before `=`, as in `val n int = 12` or `var p Person[string] = Person { ... }`; the initializer is still required and the declared type is the type of the variable. [src: spec/decisions/D-012-explicit-type-annotation-syntax.md]"
     },
     {
       "id": "VAR-11",
       "file": "spec/features/variables.md",
-      "line": 22,
+      "line": 21,
       "section": "Rules",
       "summary": "A `{ ... }` at the start of a statement is a block statement that opens a nested scope, in which a declaration shadows an outer name until the block ends. [src: spec/decisions/D-161-standalone-blocks.md]"
     },
     {
       "id": "VAR-12",
       "file": "spec/features/variables.md",
-      "line": 23,
+      "line": 22,
       "section": "Rules",
       "summary": "`val mut name = expr` (or `val mut name Type = expr`) declares a non-reassignable binding whose contents may be mutated at any depth like a `var` (mutating methods, index writes, `mut` field writes, `mut fn` calls, and `mut` arguments, still subject to STRUCT-E15), with value semantics unchanged (D-177), while `var mut`, `mut val`, and `val mut @(...)` are parse errors. [src: spec/decisions/D-183-val-mut-and-module-state.md]"
     },
     {
       "id": "VAR-13",
       "file": "spec/features/variables.md",
-      "line": 24,
+      "line": 23,
       "section": "Rules",
       "summary": "Passing a `val mut` binding (or a mutable path rooted in it) as a `mut` argument (`f(mut x)`) is allowed, and the callee follows its own `mut`-parameter rules (D-180). [src: spec/decisions/D-183-val-mut-and-module-state.md]"
     },
     {
       "id": "VAR-E1",
       "file": "spec/features/variables.md",
-      "line": 27,
+      "line": 26,
       "section": "Errors",
       "summary": "Assigning to a `val` (or any other immutable binding: a non-`mut` parameter, a loop variable, a `when`/`is` pattern binding, or implicit `it`) after its declaration (with `=` or a compound assignment) is rejected by the checker before execution. [src: LANGUAGE_REFERENCE.md §2 \"Variables and Constants\"; spec/decisions/D-017-val-reassignment-detection.md; spec/decisions/D-177-value-semantics-cow-and-mut.md; spec/decisions/D-180-mut-parameters-calls-and-closures.md; spec/decisions/D-182-union-payload-and-loop-variable-immutability.md]"
     },
     {
       "id": "VAR-E2",
       "file": "spec/features/variables.md",
-      "line": 28,
+      "line": 27,
       "section": "Errors",
       "summary": "Assigning a value of a different type, such as a string to an `int` variable, is rejected by the checker. [src: LANGUAGE_REFERENCE.md §2 \"Variables and Constants\"]"
     },
     {
       "id": "VAR-E3",
       "file": "spec/features/variables.md",
-      "line": 29,
+      "line": 28,
       "section": "Errors",
       "summary": "Using a variable whose inferred type is `string` where an `int` is required is rejected by the checker. [src: LANGUAGE_REFERENCE.md §3 \"Type System and Data Types\"]"
     },
     {
       "id": "VAR-E4",
       "file": "spec/features/variables.md",
-      "line": 30,
+      "line": 29,
       "section": "Errors",
       "summary": "Redeclaring a name in the same scope is rejected by the checker, while shadowing in a nested block remains allowed. [src: spec/decisions/D-018-redeclaration-in-same-scope.md]"
     },
     {
       "id": "VAR-E5",
       "file": "spec/features/variables.md",
-      "line": 31,
+      "line": 30,
       "section": "Errors",
       "summary": "Assigning a `float` value to an `int` variable is rejected as a type error. [src: spec/decisions/D-019-int-float-mixing-and-division.md]"
     },
     {
       "id": "VAR-E6",
       "file": "spec/features/variables.md",
-      "line": 33,
+      "line": 32,
       "section": "Errors",
       "summary": "An initializer whose type is not assignable to the declared type, such as `val n int = \"x\"`, is rejected by the checker with a message containing \"Cannot assign\". [src: spec/decisions/D-012-explicit-type-annotation-syntax.md]"
     },
     {
       "id": "VAR-E7",
       "file": "spec/features/variables.md",
-      "line": 34,
+      "line": 33,
       "section": "Errors",
       "summary": "A `val` whose initializer is `Option::None`, such as `val x Option[int] = Option::None`, is rejected by the checker with a message containing \"Option::None\" because it can never hold a value; `var x Option[int] = Option::None` is the form for an empty variable. [src: spec/decisions/D-160-option-none-in-val.md]"
     },
     {
       "id": "VAR-E8",
       "file": "spec/features/variables.md",
-      "line": 35,
+      "line": 34,
       "section": "Errors",
       "summary": "A function or method that reads a top-level `val` or `var` declared below it, in script mode and in program mode alike, is rejected by the checker with a message containing \"is not declared\", even when the function is only called after the `val` or `var` has been initialized. [src: spec/decisions/D-165-declaration-hoisting.md]"
     },
     {
       "id": "VAR-E9",
       "file": "spec/features/variables.md",
-      "line": 36,
+      "line": 35,
       "section": "Errors",
       "summary": "Using `/=` on an `int` target is rejected by the checker because `/` produces a `float` that cannot be stored into an `int` variable, with a message suggesting `//=` for integer division; `/=` on a `float` target is unchanged. [src: spec/decisions/D-019-int-float-mixing-and-division.md]"
     },
     {
       "id": "VAR-E10",
       "file": "spec/features/variables.md",
-      "line": 37,
+      "line": 36,
       "section": "Errors",
       "summary": "Mutating the interior of a `val` (direct or nested field assignment, collection index assignment, calling a `mut fn` or mutating stdlib method, or passing a `val` or its interior as a `mut` argument) is rejected by the checker. [src: spec/decisions/D-177-value-semantics-cow-and-mut.md]"
     },
     {
       "id": "VAR-E11",
       "file": "spec/features/variables.md",
-      "line": 38,
+      "line": 37,
       "section": "Errors",
       "summary": "Mutating a temporary rvalue expression (such as `[1, 2]:push(3)`, `Point { x: 1 }:inc()`, or assigning to a field or index of a call result) is rejected by the checker because mutation requires a mutable variable place. [src: spec/decisions/D-177-value-semantics-cow-and-mut.md]"
     },
     {
       "id": "VAR-E12",
       "file": "spec/features/variables.md",
-      "line": 39,
+      "line": 38,
       "section": "Errors",
       "summary": "Reassigning a `val mut` binding itself (with `=` or a compound assignment `op=`) is rejected by the checker with a message stating that the binding is `val mut` and cannot be reassigned and suggesting declaring it with `var` to allow reassignment. [src: spec/decisions/D-183-val-mut-and-module-state.md]"
     },
     {
       "id": "VAR-E13",
       "file": "spec/features/variables.md",
-      "line": 40,
+      "line": 39,
       "section": "Errors",
       "summary": "Declaring a `val mut` binding whose declared or inferred type has no mutable interior (primitives, `Handle[T]`, enums, unions including `Option` and `Result`, tuples, function types, structs with no `mut` field counting embedded fields, or interfaces with no `mut` property or `mut fn`) is rejected by the checker with a message stating that the type has nothing to mutate and suggesting `val` or `var`; `Pool[T]` has mutable contents and is allowed alongside vectors, maps, and sets. [src: spec/decisions/D-183-val-mut-and-module-state.md; spec/decisions/D-185-pool-and-handle.md]"
     },
@@ -3418,156 +3292,149 @@
       "summary": "`[a, b, c]` creates a vector whose element type is inferred from its elements. [src: LANGUAGE_REFERENCE.md §4 \"Vectors (Arrays)\"]"
     },
     {
-      "id": "VEC-2",
-      "file": "spec/features/vectors.md",
-      "line": 11,
-      "section": "Rules",
-      "summary": "The elements of a vector literal may be separated by whitespace or newlines instead of commas. [src: LANGUAGE_REFERENCE.md §1 \"Syntax Guidelines\"]"
-    },
-    {
       "id": "VEC-3",
       "file": "spec/features/vectors.md",
-      "line": 12,
+      "line": 11,
       "section": "Rules",
       "summary": "`v[i]` reads the element at zero-based index `i`. [src: LANGUAGE_REFERENCE.md §4 \"Vectors (Arrays)\"]"
     },
     {
       "id": "VEC-4",
       "file": "spec/features/vectors.md",
-      "line": 13,
+      "line": 12,
       "section": "Rules",
       "summary": "`v[i] = x` replaces the element at index `i` and requires `v` to be a mutable place. [src: LANGUAGE_REFERENCE.md §4 \"Vectors (Arrays)\"; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
     },
     {
       "id": "VEC-5",
       "file": "spec/features/vectors.md",
-      "line": 14,
+      "line": 13,
       "section": "Rules",
       "summary": "`[]T` creates an empty vector of element type `T`, without curly braces. [src: LANGUAGE_REFERENCE.md §4 \"Vectors (Arrays)\"; DataStructureTests.TestVectorEmptyInitialization]"
     },
     {
       "id": "VEC-6",
       "file": "spec/features/vectors.md",
-      "line": 15,
+      "line": 14,
       "section": "Rules",
       "summary": "The element type of `[]T` may itself be a vector, a map or a function type, as in `[][]int`, `[]map[string, int]` and `[]fn (int) -> int`. [src: DataStructureTests.TestVectorEmptyInitializationComplex; spec/decisions/D-101-function-type-syntax.md]"
     },
     {
       "id": "VEC-7",
       "file": "spec/features/vectors.md",
-      "line": 16,
+      "line": 15,
       "section": "Rules",
       "summary": "`[]T { cap: n }` creates an empty vector of length 0 whose capacity is `n`. [src: LANGUAGE_REFERENCE.md §4 \"Vectors (Arrays)\"; DataStructureTests.TestVectorCapacityInitialization]"
     },
     {
       "id": "VEC-8",
       "file": "spec/features/vectors.md",
-      "line": 17,
+      "line": 16,
       "section": "Rules",
       "summary": "`[]T { len: n, init: expr }` creates a vector of length `n` whose element `i` is the value of `expr` with the implicit constant `it` bound to `i`. [src: LANGUAGE_REFERENCE.md §4 \"Vectors (Arrays)\"]"
     },
     {
       "id": "VEC-9",
       "file": "spec/features/vectors.md",
-      "line": 18,
+      "line": 17,
       "section": "Rules",
       "summary": "`[]T { len: n, init: expr, cap: m }` creates the same vector as VEC-8 with capacity `m`. [src: LANGUAGE_REFERENCE.md §4 \"Vectors (Arrays)\"]"
     },
     {
       "id": "VEC-10",
       "file": "spec/features/vectors.md",
-      "line": 19,
+      "line": 18,
       "section": "Rules",
       "summary": "`x in v` is true when `v` contains an element equal to `x`, and `x not in v` is its negation. [src: DataStructureTests.TestMapAndVectorInNotInOperators; StdlibTests.TestInOperatorVector]"
     },
     {
       "id": "VEC-11",
       "file": "spec/features/vectors.md",
-      "line": 20,
+      "line": 19,
       "section": "Rules",
       "summary": "When `len` is computed at run time and is negative, the vector gets length 0. [src: LANGUAGE_REFERENCE.md §4 \"Vector Validation & Safety Semantics\"; DataStructureTests.TestVectorRuntimeSafeClamping]"
     },
     {
       "id": "VEC-12",
       "file": "spec/features/vectors.md",
-      "line": 21,
+      "line": 20,
       "section": "Rules",
       "summary": "When `cap` is computed at run time and is smaller than `len`, the capacity is clamped to `len`. [src: LANGUAGE_REFERENCE.md §4 \"Vector Validation & Safety Semantics\"]"
     },
     {
       "id": "VEC-13",
       "file": "spec/features/vectors.md",
-      "line": 22,
+      "line": 21,
       "section": "Rules",
       "summary": "Every dynamically sized vector gets a capacity of at least 4. [src: LANGUAGE_REFERENCE.md §4 \"Vector Validation & Safety Semantics\"; DataStructureTests.TestVectorRuntimeSafeClamping]"
     },
     {
       "id": "VEC-14",
       "file": "spec/features/vectors.md",
-      "line": 23,
+      "line": 22,
       "section": "Rules",
       "summary": "Clamping a dynamic length or capacity does not terminate the program. [src: LANGUAGE_REFERENCE.md §4 \"Vector Validation & Safety Semantics\"]"
     },
     {
       "id": "VEC-15",
       "file": "spec/features/vectors.md",
-      "line": 24,
+      "line": 23,
       "section": "Rules",
       "summary": "Clamping a dynamic length or capacity writes a `[WARNING]` message describing the adjusted bounds to standard error and nothing to standard output. [src: LANGUAGE_REFERENCE.md §4 \"Vector Validation & Safety Semantics\"]"
     },
     {
       "id": "VEC-16",
       "file": "spec/features/vectors.md",
-      "line": 25,
+      "line": 24,
       "section": "Rules",
       "summary": "`println` of an integer vector writes its elements in order between square brackets, separated by a comma and a space, for example `[1, 2, 3]`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\" (`map`, `filter`)]"
     },
     {
       "id": "VEC-17",
       "file": "spec/features/vectors.md",
-      "line": 26,
+      "line": 25,
       "section": "Rules",
       "summary": "A line break before `[` ends the expression, so a `[` at the start of a new line begins a new statement (a vector literal) rather than indexing the previous expression; indexing must be on the same line as its operand. [src: spec/decisions/D-058-bracket-starts-line-after-expression.md]"
     },
     {
       "id": "VEC-18",
       "file": "spec/features/vectors.md",
-      "line": 28,
+      "line": 27,
       "section": "Rules",
       "summary": "A vector literal whose elements mix `int` and `float` has the type `[]float`, so `[1, 2.5]` holds the floats `1.0` and `2.5`. [src: spec/decisions/D-168-literal-widening.md; spec/decisions/D-019-int-float-mixing-and-division.md]"
     },
     {
       "id": "VEC-19",
       "file": "spec/features/vectors.md",
-      "line": 29,
+      "line": 28,
       "section": "Rules",
       "summary": "Vectors have value semantics with copy-on-write (CoW): assignment and non-`mut` argument passing produce logically independent vectors, and mutating a caller's vector requires a `mut` parameter and call-site `mut`. [src: spec/decisions/D-177-value-semantics-cow-and-mut.md]"
     },
     {
       "id": "VEC-E1",
       "file": "spec/features/vectors.md",
-      "line": 32,
+      "line": 31,
       "section": "Errors",
       "summary": "A literal negative `len`, such as `[]int { len: -5, init: 0 }`, is rejected before execution with a type check error whose message contains \"cannot be negative\". [src: LANGUAGE_REFERENCE.md §4 \"Vector Validation & Safety Semantics\"; DataStructureTests.TestVectorCompileTimeValidation]"
     },
     {
       "id": "VEC-E2",
       "file": "spec/features/vectors.md",
-      "line": 33,
+      "line": 32,
       "section": "Errors",
       "summary": "A literal negative `cap`, such as `[]int { cap: -10 }`, is rejected before execution with a type check error whose message contains \"cannot be negative\". [src: LANGUAGE_REFERENCE.md §4 \"Vector Validation & Safety Semantics\"; DataStructureTests.TestVectorCompileTimeValidation]"
     },
     {
       "id": "VEC-E3",
       "file": "spec/features/vectors.md",
-      "line": 34,
+      "line": 33,
       "section": "Errors",
       "summary": "A literal `cap` smaller than a literal `len`, such as `[]int { len: 20, init: 0, cap: 10 }`, is rejected before execution with a type check error whose message contains \"cannot be less than\". [src: LANGUAGE_REFERENCE.md §4 \"Vector Validation & Safety Semantics\"; DataStructureTests.TestVectorCompileTimeValidation]"
     },
     {
       "id": "VEC-E4",
       "file": "spec/features/vectors.md",
-      "line": 35,
+      "line": 34,
       "section": "Errors",
       "summary": "Indexing a vector `v[i]` with `i < 0` or `i >= v:len` (or swapping out-of-range indexes with `v:swap`) panics at run time (ERR-3, exit code 101 per ERR-5) with `Index <i> is out of range for a vector of length <len>.`. [src: spec/decisions/D-059-vector-index-out-of-range.md; spec/decisions/D-189-runtime-texts.md]"
     },
@@ -3583,110 +3450,75 @@
       "file": "spec/stdlib/builtins.md",
       "line": 32,
       "section": "Rules",
-      "summary": "`println(args...)` prints its arguments separated by single spaces and followed by a newline. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"]"
-    },
-    {
-      "id": "BUILTIN-3",
-      "file": "spec/stdlib/builtins.md",
-      "line": 33,
-      "section": "Rules",
-      "summary": "`println()` with no arguments prints only a newline. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"]"
-    },
-    {
-      "id": "BUILTIN-4",
-      "file": "spec/stdlib/builtins.md",
-      "line": 34,
-      "section": "Rules",
-      "summary": "`println` returns no value (`void`). [src: spec/decisions/D-013-null-primitive-versus-option.md] [no-case: void produces no runtime value]"
+      "summary": "`println(args...)` prints its arguments separated by single spaces and followed by a newline. `println()` with no arguments prints only a newline. `println` returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-013-null-primitive-versus-option.md]"
     },
     {
       "id": "BUILTIN-5",
       "file": "spec/stdlib/builtins.md",
-      "line": 35,
+      "line": 33,
       "section": "Rules",
       "summary": "`rand()` with no argument returns a `float` in the range `[0.0, 1.0)`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestRandFunction]"
     },
     {
       "id": "BUILTIN-6",
       "file": "spec/stdlib/builtins.md",
-      "line": 36,
+      "line": 34,
       "section": "Rules",
       "summary": "`rand(limit)` with an integer `limit` returns an `int` in the range `[0, limit)`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestRandFunction]"
     },
     {
       "id": "BUILTIN-7",
       "file": "spec/stdlib/builtins.md",
-      "line": 37,
+      "line": 35,
       "section": "Rules",
       "summary": "`time()` returns a `float`: the number of milliseconds since the Unix epoch, 1970-01-01 00:00:00 UTC, on every platform (including Windows; it is wall-clock time, not a monotonic boot timer). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestTimeFunction; spec/decisions/D-186-print-forms-and-ir-prereqs.md]"
     },
     {
-      "id": "BUILTIN-8",
-      "file": "spec/stdlib/builtins.md",
-      "line": 38,
-      "section": "Rules",
-      "summary": "`regex(pattern)` returns a `regex` value for the pattern string, and the value's `pattern` property is that string. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestRegexConstructorAndPattern]"
-    },
-    {
       "id": "BUILTIN-9",
       "file": "spec/stdlib/builtins.md",
-      "line": 39,
+      "line": 36,
       "section": "Rules",
       "summary": "`readline(prompt)` optionally prints `prompt`, then blocks reading one line from standard input and returns `Result[string, string]`, yielding `Result::Failure(\"There is no more input to read.\")` at end of input or on read errors. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-030-readline-end-of-input.md; spec/decisions/D-189-runtime-texts.md] [no-case: reads standard input, which the conformance runner leaves empty]"
     },
     {
       "id": "BUILTIN-10",
       "file": "spec/stdlib/builtins.md",
-      "line": 40,
+      "line": 37,
       "section": "Rules",
       "summary": "`sleep(ms)` pauses the current thread for `ms` milliseconds and returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestSleepFunction; spec/decisions/D-013-null-primitive-versus-option.md] [no-case: the observable effect is elapsed wall-clock time, which is not deterministic]"
     },
     {
       "id": "BUILTIN-11",
       "file": "spec/stdlib/builtins.md",
-      "line": 41,
+      "line": 38,
       "section": "Rules",
       "summary": "`clear()` clears the terminal and returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-013-null-primitive-versus-option.md] [no-case: the effect is on the terminal, not on captured standard output]"
     },
     {
       "id": "BUILTIN-12",
       "file": "spec/stdlib/builtins.md",
-      "line": 42,
+      "line": 39,
       "section": "Rules",
       "summary": "`read_file(path)` returns the whole text content of the file at `path` as a `Result[string, IOError]`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"] [no-case: depends on file-system state outside the case]"
     },
     {
       "id": "BUILTIN-13",
       "file": "spec/stdlib/builtins.md",
-      "line": 43,
+      "line": 40,
       "section": "Rules",
       "summary": "`write_file(path, content)` writes `content` to the file at `path` and returns `Result[string, IOError]`, yielding `Result::Success(path)` on success. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-189-runtime-texts.md] [no-case: writes to the file system]"
     },
     {
       "id": "BUILTIN-14",
       "file": "spec/stdlib/builtins.md",
-      "line": 44,
+      "line": 41,
       "section": "Rules",
       "summary": "`file_exists(path)` returns `true` when a file or directory exists at `path` and `false` otherwise. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"] [no-case: depends on file-system state outside the case]"
     },
     {
-      "id": "BUILTIN-15",
-      "file": "spec/stdlib/builtins.md",
-      "line": 45,
-      "section": "Rules",
-      "summary": "`println` and `str` format `bool` values as `true`/`false` and keep a fractional part on whole `float` values (`1.0`, `42.0`). [src: spec/decisions/D-037-bool-text-form.md; spec/decisions/D-022-println-format-of-bool-and-float.md]"
-    },
-    {
-      "id": "BUILTIN-16",
-      "file": "spec/stdlib/builtins.md",
-      "line": 46,
-      "section": "Rules",
-      "summary": "`int(v)` and `float(v)` return a plain `int` or `float` for numeric arguments and `Result[int, string]` or `Result[float, string]` for `string` arguments. [src: spec/decisions/D-038-int-float-return-result.md; spec/decisions/D-015-int-float-return-result.md]"
-    },
-    {
       "id": "BUILTIN-17",
       "file": "spec/stdlib/builtins.md",
-      "line": 47,
+      "line": 42,
       "section": "Rules",
       "summary": "On failure, `read_file(path)` and `write_file(path, content)` return `Result::Failure(err)` where `err` is `IOError::NotFound(path)`, `IOError::PermissionDenied(path)` (or a host-supplied message when file access is disabled by the host), `IOError::AlreadyExists(path)`, or `IOError::Gremlin(message)` carrying the host's OS error message. [src: spec/decisions/D-189-runtime-texts.md]"
     },
@@ -3695,103 +3527,75 @@
       "file": "spec/stdlib/map.md",
       "line": 17,
       "section": "Rules",
-      "summary": "`m:len` returns the number of entries of `m`. [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"; StdlibTests.TestMapLength]"
-    },
-    {
-      "id": "MAPLIB-2",
-      "file": "spec/stdlib/map.md",
-      "line": 18,
-      "section": "Rules",
-      "summary": "`m:length` is an alias of `m:len`. [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"; StdlibTests.TestMapLength]"
+      "summary": "`m:len` returns the number of entries of `m`. `m:length` is an alias of `m:len`. [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"; StdlibTests.TestMapLength]"
     },
     {
       "id": "MAPLIB-3",
       "file": "spec/stdlib/map.md",
-      "line": 19,
+      "line": 18,
       "section": "Rules",
       "summary": "`m:keys()` returns a new vector containing every key of `m` in insertion order (assigning to an existing key keeps its position; removing a key and inserting it again puts it at the end). [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"; StdlibTests.TestMapKeys; spec/decisions/D-004-map-iteration.md]"
     },
     {
       "id": "MAPLIB-4",
       "file": "spec/stdlib/map.md",
-      "line": 20,
+      "line": 19,
       "section": "Rules",
-      "summary": "`m:values()` returns a new vector containing every value of `m` in insertion order. [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"; DataStructureTests.TestMapEvaluatorRuntimeBehavior; spec/decisions/D-004-map-iteration.md]"
-    },
-    {
-      "id": "MAPLIB-5",
-      "file": "spec/stdlib/map.md",
-      "line": 21,
-      "section": "Rules",
-      "summary": "The vector returned by `m:values()` is in the order of the keys returned by `m:keys()`, so element `i` of one belongs to element `i` of the other. [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"]"
+      "summary": "`m:values()` returns a new vector containing every value of `m` in insertion order. The vector returned by `m:values()` is in the order of the keys returned by `m:keys()`, so element `i` of one belongs to element `i` of the other. [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"; DataStructureTests.TestMapEvaluatorRuntimeBehavior; spec/decisions/D-004-map-iteration.md]"
     },
     {
       "id": "MAPLIB-6",
       "file": "spec/stdlib/map.md",
-      "line": 22,
+      "line": 20,
       "section": "Rules",
-      "summary": "`m:remove(k)` requires `m` to be a mutable place, removes the entry for `k` from `m` and returns `Option::Some(v)` with the value `v` it had. [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"; StdlibTests.TestMapRemove; spec/decisions/D-013-null-primitive-versus-option.md; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
-    },
-    {
-      "id": "MAPLIB-7",
-      "file": "spec/stdlib/map.md",
-      "line": 23,
-      "section": "Rules",
-      "summary": "`m:remove(k)` returns `Option::None` and leaves `m` unchanged when `k` is not in `m`. [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"; spec/decisions/D-013-null-primitive-versus-option.md]"
+      "summary": "`m:remove(k)` requires `m` to be a mutable place, removes the entry for `k` from `m` and returns `Option::Some(v)` with the value `v` it had. `m:remove(k)` returns `Option::None` and leaves `m` unchanged when `k` is not in `m`. [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"; StdlibTests.TestMapRemove; spec/decisions/D-013-null-primitive-versus-option.md; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
     },
     {
       "id": "POOLLIB-1",
       "file": "spec/stdlib/pool.md",
       "line": 22,
       "section": "Rules",
-      "summary": "`p:len` returns the number of live slots in `p`. [src: spec/decisions/D-185-pool-and-handle.md]"
-    },
-    {
-      "id": "POOLLIB-2",
-      "file": "spec/stdlib/pool.md",
-      "line": 23,
-      "section": "Rules",
-      "summary": "`p:length` is an alias of `p:len`. [src: spec/decisions/D-185-pool-and-handle.md]"
+      "summary": "`p:len` returns the number of live slots in `p`. `p:length` is an alias of `p:len`. [src: spec/decisions/D-185-pool-and-handle.md]"
     },
     {
       "id": "POOLLIB-3",
       "file": "spec/stdlib/pool.md",
-      "line": 24,
+      "line": 23,
       "section": "Rules",
       "summary": "`p:add(x)` requires `p` to be a mutable place, stores `x` of type `T` in the pool (reusing the most recently freed slot first, or increasing index order after `clear()`, before appending), and returns its `Handle[T]`. [src: spec/decisions/D-185-pool-and-handle.md]"
     },
     {
       "id": "POOLLIB-4",
       "file": "spec/stdlib/pool.md",
-      "line": 25,
+      "line": 24,
       "section": "Rules",
       "summary": "`p:remove(h)` requires `p` to be a mutable place; when `h` is live it frees the slot with an incremented generation and returns `Option::Some(value)`, and when `h` is stale it leaves `p` unchanged and returns `Option::None`. [src: spec/decisions/D-185-pool-and-handle.md]"
     },
     {
       "id": "POOLLIB-5",
       "file": "spec/stdlib/pool.md",
-      "line": 26,
+      "line": 25,
       "section": "Rules",
       "summary": "`p:get(h)` returns `Option::Some(value)` when `h` is live in `p` and `Option::None` when `h` is stale. [src: spec/decisions/D-185-pool-and-handle.md]"
     },
     {
       "id": "POOLLIB-6",
       "file": "spec/stdlib/pool.md",
-      "line": 27,
+      "line": 26,
       "section": "Rules",
       "summary": "`p:handles()` returns a `[]Handle[T]` of all live handles in `p` in increasing slot-index order. [src: spec/decisions/D-185-pool-and-handle.md]"
     },
     {
       "id": "POOLLIB-7",
       "file": "spec/stdlib/pool.md",
-      "line": 28,
+      "line": 27,
       "section": "Rules",
       "summary": "`p:clear()` requires `p` to be a mutable place, frees every live slot with an incremented generation so every existing handle becomes stale, and returns `void`. [src: spec/decisions/D-185-pool-and-handle.md]"
     },
     {
       "id": "POOLLIB-8",
       "file": "spec/stdlib/pool.md",
-      "line": 29,
+      "line": 28,
       "section": "Rules",
       "summary": "`h in p` is `true` exactly when handle `h` of type `Handle[T]` is live in `p`, `h not in p` is its negation, and as a read of `p` it follows FN-31 when combined with a `mut` call. [src: spec/decisions/D-185-pool-and-handle.md; spec/decisions/D-141-assignment-and-relational-precedence.md; spec/decisions/D-180-mut-parameters-calls-and-closures.md]"
     },
@@ -3800,14 +3604,14 @@
       "file": "spec/stdlib/regex.md",
       "line": 33,
       "section": "Rules",
-      "summary": "`regex(pattern)` compiles the pattern string and returns a value whose `type` is `\"regex\"`. [src: LANGUAGE_REFERENCE.md §9 \"`regex(pattern)`\"; StdlibTests.TestRegexConstructorAndPattern]"
+      "summary": "`regex(pattern)` compiles the pattern string and returns a value whose `type` is `\"regex\"`. [src: LANGUAGE_REFERENCE.md §9 \"`regex(pattern)`\"; StdlibTests.TestRegexConstructorAndPattern; LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"]"
     },
     {
       "id": "RGX-2",
       "file": "spec/stdlib/regex.md",
       "line": 34,
       "section": "Rules",
-      "summary": "`r:pattern` returns the original pattern string that `r` was compiled from. [src: LANGUAGE_REFERENCE.md §10 \"Regex Methods\"; StdlibTests.TestRegexConstructorAndPattern]"
+      "summary": "`r:pattern` returns the original pattern string that `r` was compiled from. [src: LANGUAGE_REFERENCE.md §10 \"Regex Methods\"; StdlibTests.TestRegexConstructorAndPattern; LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"]"
     },
     {
       "id": "RGX-3",
@@ -4038,63 +3842,49 @@
       "file": "spec/stdlib/set.md",
       "line": 20,
       "section": "Rules",
-      "summary": "`s:len` returns the number of elements of `s`. [src: spec/decisions/D-175-set-library-api.md]"
-    },
-    {
-      "id": "SETLIB-2",
-      "file": "spec/stdlib/set.md",
-      "line": 21,
-      "section": "Rules",
-      "summary": "`s:length` is an alias of `s:len`. [src: spec/decisions/D-175-set-library-api.md]"
+      "summary": "`s:len` returns the number of elements of `s`. `s:length` is an alias of `s:len`. [src: spec/decisions/D-175-set-library-api.md]"
     },
     {
       "id": "SETLIB-3",
       "file": "spec/stdlib/set.md",
-      "line": 22,
+      "line": 21,
       "section": "Rules",
       "summary": "`s:add(x)` requires `s` to be a mutable place, adds the element `x` of type `T` to `s` and returns `void`; adding an element that is already in `s` leaves `s` unchanged, because a set holds unique elements (SET-1). [src: spec/decisions/D-175-set-library-api.md; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
     },
     {
       "id": "SETLIB-4",
       "file": "spec/stdlib/set.md",
-      "line": 23,
+      "line": 22,
       "section": "Rules",
-      "summary": "`s:remove(x)` requires `s` to be a mutable place, removes the element `x` from `s` and returns `void`. [src: spec/decisions/D-175-set-library-api.md; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
+      "summary": "`s:remove(x)` requires `s` to be a mutable place, removes the element `x` from `s` and returns `void`. `s:remove(x)` for an element `x` that is not in `s` silently does nothing and returns `void`, leaving `s` unchanged. [src: spec/decisions/D-175-set-library-api.md; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
     },
     {
       "id": "SETLIB-5",
       "file": "spec/stdlib/set.md",
-      "line": 24,
+      "line": 23,
       "section": "Rules",
       "summary": "`s:any(f)` visits the elements of `s` in insertion order, returning true when `f` returns true for at least one element and false otherwise, where `f` takes one parameter of the element type. [src: spec/decisions/D-175-set-library-api.md]"
     },
     {
       "id": "SETLIB-6",
       "file": "spec/stdlib/set.md",
-      "line": 25,
+      "line": 24,
       "section": "Rules",
       "summary": "`s:all(f)` visits the elements of `s` in insertion order, returning true when `f` returns true for every element and false otherwise, where `f` takes one parameter of the element type. [src: spec/decisions/D-175-set-library-api.md]"
     },
     {
       "id": "SETLIB-7",
       "file": "spec/stdlib/set.md",
-      "line": 26,
+      "line": 25,
       "section": "Rules",
       "summary": "`s:each(f)` calls `f`, which takes one parameter of the element type, once with every element of `s` in insertion order (removing an element and inserting it again puts it at the end) and returns `void`. [src: spec/decisions/D-175-set-library-api.md]"
     },
     {
       "id": "SETLIB-8",
       "file": "spec/stdlib/set.md",
-      "line": 27,
+      "line": 26,
       "section": "Rules",
       "summary": "`x in s` is true exactly when `x` is an element of `s`, and `x not in s` is its negation. [src: spec/decisions/D-175-set-library-api.md; spec/decisions/D-141-assignment-and-relational-precedence.md]"
-    },
-    {
-      "id": "SETLIB-9",
-      "file": "spec/stdlib/set.md",
-      "line": 28,
-      "section": "Rules",
-      "summary": "`s:remove(x)` for an element `x` that is not in `s` silently does nothing and returns `void`, leaving `s` unchanged. [src: spec/decisions/D-175-set-library-api.md]"
     },
     {
       "id": "STRLIB-1",
@@ -4216,20 +4006,6 @@
       "summary": "`sub in s` is `true` when the string `sub` occurs in the string `s` and `false` otherwise. [src: StdlibTests.TestInOperatorString]"
     },
     {
-      "id": "STRLIB-18",
-      "file": "spec/stdlib/string.md",
-      "line": 47,
-      "section": "Rules",
-      "summary": "`s:substring(start, len)` is an O(1) zero-copy slice that shares the memory of `s` and allocates no heap memory in the native runtime. [src: LANGUAGE_REFERENCE.md §10 \"String Methods\"; proposals/013-immutable-string-slices-zero-copy.md] [no-case: memory sharing and allocation are not observable from a Pino program]"
-    },
-    {
-      "id": "STRLIB-19",
-      "file": "spec/stdlib/string.md",
-      "line": 48,
-      "section": "Rules",
-      "summary": "`s[i]` returns the `rune` at zero-based Unicode code-point index `i`, consistent with `s:len`. [src: spec/decisions/D-023-string-indexing.md]"
-    },
-    {
       "id": "STRLIB-E1",
       "file": "spec/stdlib/string.md",
       "line": 51,
@@ -4248,201 +4024,117 @@
       "file": "spec/stdlib/vector.md",
       "line": 27,
       "section": "Rules",
-      "summary": "`v:len` returns the number of elements of `v`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
-    },
-    {
-      "id": "VECLIB-2",
-      "file": "spec/stdlib/vector.md",
-      "line": 28,
-      "section": "Rules",
-      "summary": "`v:length` is an alias of `v:len`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
+      "summary": "`v:len` returns the number of elements of `v`. `v:length` is an alias of `v:len`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-3",
       "file": "spec/stdlib/vector.md",
-      "line": 29,
+      "line": 28,
       "section": "Rules",
-      "summary": "`v:cap` returns the allocated capacity of `v`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
-    },
-    {
-      "id": "VECLIB-4",
-      "file": "spec/stdlib/vector.md",
-      "line": 30,
-      "section": "Rules",
-      "summary": "`v:capacity` is an alias of `v:cap`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; DataStructureTests.TestVectorCapacityInitialization]"
+      "summary": "`v:cap` returns the allocated capacity of `v`. `v:capacity` is an alias of `v:cap`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; DataStructureTests.TestVectorCapacityInitialization]"
     },
     {
       "id": "VECLIB-5",
       "file": "spec/stdlib/vector.md",
-      "line": 31,
+      "line": 29,
       "section": "Rules",
-      "summary": "`v:push(x)` requires `v` to be a mutable place and appends `x` to the end of `v`, modifying `v` in place. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
-    },
-    {
-      "id": "VECLIB-6",
-      "file": "spec/stdlib/vector.md",
-      "line": 32,
-      "section": "Rules",
-      "summary": "`v:push(x)` and `v:add(x)` return `void` (matching `set:add`), so chaining such as `v:push(a):push(b)` is retired and rejected (VECLIB-E1). [src: spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
-    },
-    {
-      "id": "VECLIB-7",
-      "file": "spec/stdlib/vector.md",
-      "line": 33,
-      "section": "Rules",
-      "summary": "`v:add(x)` is an alias of `v:push(x)`, requiring a mutable receiver place and returning `void`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
+      "summary": "`v:push(x)` and its alias `v:add(x)` require `v` to be a mutable place and append `x` to the end of `v` in place. Both return `void` (like `set:add`), so chaining calls such as `v:push(a):push(b)` is rejected (VECLIB-E1). [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
     },
     {
       "id": "VECLIB-8",
       "file": "spec/stdlib/vector.md",
-      "line": 34,
+      "line": 30,
       "section": "Rules",
-      "summary": "`v:pop()` requires `v` to be a mutable place, removes the last element `x` of `v` and returns `Option::Some(x)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; spec/decisions/D-013-null-primitive-versus-option.md; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
-    },
-    {
-      "id": "VECLIB-9",
-      "file": "spec/stdlib/vector.md",
-      "line": 35,
-      "section": "Rules",
-      "summary": "`v:pop()` on an empty vector returns `Option::None`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; spec/decisions/D-013-null-primitive-versus-option.md]"
+      "summary": "`v:pop()` requires `v` to be a mutable place, removes the last element `x` of `v` and returns `Option::Some(x)`. `v:pop()` on an empty vector returns `Option::None`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; spec/decisions/D-013-null-primitive-versus-option.md; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
     },
     {
       "id": "VECLIB-10",
       "file": "spec/stdlib/vector.md",
-      "line": 36,
+      "line": 31,
       "section": "Rules",
-      "summary": "`v:each(fn)` calls `fn` with each element in index order. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; StdlibTests.TestStringSplit]"
-    },
-    {
-      "id": "VECLIB-11",
-      "file": "spec/stdlib/vector.md",
-      "line": 37,
-      "section": "Rules",
-      "summary": "A callback of `each` may take the index as a second parameter, `fn(item, index)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
+      "summary": "`v:each(fn)` calls `fn` with each element in index order. A callback of `each` may take the index as a second parameter, `fn(item, index)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; StdlibTests.TestStringSplit]"
     },
     {
       "id": "VECLIB-12",
       "file": "spec/stdlib/vector.md",
-      "line": 38,
+      "line": 32,
       "section": "Rules",
-      "summary": "`v:map(fn)` returns a new vector of the results of `fn` applied to each element in index order, and leaves `v` unchanged. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
-    },
-    {
-      "id": "VECLIB-13",
-      "file": "spec/stdlib/vector.md",
-      "line": 39,
-      "section": "Rules",
-      "summary": "A callback of `map` may take the index as a second parameter, `fn(item, index)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
+      "summary": "`v:map(fn)` returns a new vector of the results of `fn` applied to each element in index order, and leaves `v` unchanged. A callback of `map` may take the index as a second parameter, `fn(item, index)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-14",
       "file": "spec/stdlib/vector.md",
-      "line": 40,
+      "line": 33,
       "section": "Rules",
-      "summary": "`v:filter(fn)` returns a new vector of the elements for which `fn` is true, in their original order, and leaves `v` unchanged. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; StdlibTests.TestShorthandLambdaItResolution]"
-    },
-    {
-      "id": "VECLIB-15",
-      "file": "spec/stdlib/vector.md",
-      "line": 41,
-      "section": "Rules",
-      "summary": "A callback of `filter` may take the index as a second parameter, `fn(item, index)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
+      "summary": "`v:filter(fn)` returns a new vector of the elements for which `fn` is true, in their original order, and leaves `v` unchanged. A callback of `filter` may take the index as a second parameter, `fn(item, index)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; StdlibTests.TestShorthandLambdaItResolution]"
     },
     {
       "id": "VECLIB-16",
       "file": "spec/stdlib/vector.md",
-      "line": 42,
+      "line": 34,
       "section": "Rules",
-      "summary": "`v:find(fn)` returns `Option::Some(x)` for the first element `x` for which `fn` is true. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; spec/decisions/D-013-null-primitive-versus-option.md]"
-    },
-    {
-      "id": "VECLIB-17",
-      "file": "spec/stdlib/vector.md",
-      "line": 43,
-      "section": "Rules",
-      "summary": "`v:find(fn)` returns `Option::None` when no element satisfies `fn`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; spec/decisions/D-013-null-primitive-versus-option.md]"
+      "summary": "`v:find(fn)` returns `Option::Some(x)` for the first element `x` for which `fn` is true. `v:find(fn)` returns `Option::None` when no element satisfies `fn`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; spec/decisions/D-013-null-primitive-versus-option.md]"
     },
     {
       "id": "VECLIB-18",
       "file": "spec/stdlib/vector.md",
-      "line": 44,
+      "line": 35,
       "section": "Rules",
-      "summary": "`v:find_index(fn)` returns the zero-based index of the first element for which `fn` is true. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
-    },
-    {
-      "id": "VECLIB-19",
-      "file": "spec/stdlib/vector.md",
-      "line": 45,
-      "section": "Rules",
-      "summary": "`v:find_index(fn)` returns `-1` when no element satisfies `fn`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
+      "summary": "`v:find_index(fn)` returns the zero-based index of the first element for which `fn` is true. `v:find_index(fn)` returns `-1` when no element satisfies `fn`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-20",
       "file": "spec/stdlib/vector.md",
-      "line": 46,
+      "line": 36,
       "section": "Rules",
       "summary": "`v:any(fn)` is true when at least one element satisfies `fn`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-21",
       "file": "spec/stdlib/vector.md",
-      "line": 47,
+      "line": 37,
       "section": "Rules",
       "summary": "`v:all(fn)` is true when every element satisfies `fn`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-22",
       "file": "spec/stdlib/vector.md",
-      "line": 48,
+      "line": 38,
       "section": "Rules",
       "summary": "`v:count(fn)` returns the number of elements that satisfy `fn`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-23",
       "file": "spec/stdlib/vector.md",
-      "line": 49,
+      "line": 39,
       "section": "Rules",
-      "summary": "The callbacks of `find`, `find_index`, `any`, `all` and `count` may take the index as a second parameter, `fn(item, index)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
-    },
-    {
-      "id": "VECLIB-24",
-      "file": "spec/stdlib/vector.md",
-      "line": 50,
-      "section": "Rules",
-      "summary": "The callback of `count` may be written with the implicit `it`, as in `v:count(it % 2 == 0)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
+      "summary": "The callbacks of `find`, `find_index`, `any`, `all` and `count` may take the index as a second parameter, `fn(item, index)`. The callback of `count` may be written with the implicit `it`, as in `v:count(it % 2 == 0)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-25",
       "file": "spec/stdlib/vector.md",
-      "line": 51,
+      "line": 40,
       "section": "Rules",
       "summary": "`v:join(sep)` returns the elements converted to strings and joined with `sep`, and returns the empty string for an empty vector. [src: DataStructureTests.TestVectorJoinMethod]"
     },
     {
       "id": "VECLIB-26",
       "file": "spec/stdlib/vector.md",
-      "line": 52,
+      "line": 41,
       "section": "Rules",
-      "summary": "`v:swap(i, j)` requires `v` to be a mutable place, exchanges the elements at zero-based indexes `i` and `j`, and returns `void`. [src: spec/decisions/D-184-disjoint-mut-slots.md]"
-    },
-    {
-      "id": "VECLIB-27",
-      "file": "spec/stdlib/vector.md",
-      "line": 53,
-      "section": "Rules",
-      "summary": "`v:swap(i, i)` is a no-op when `i` is in range (`0 <= i < v:len`). [src: spec/decisions/D-184-disjoint-mut-slots.md]"
+      "summary": "`v:swap(i, j)` requires `v` to be a mutable place, exchanges the elements at zero-based indexes `i` and `j`, and returns `void`. `v:swap(i, i)` is a no-op when `i` is in range (`0 <= i < v:len`). [src: spec/decisions/D-184-disjoint-mut-slots.md]"
     },
     {
       "id": "VECLIB-E1",
       "file": "spec/stdlib/vector.md",
-      "line": 56,
+      "line": 44,
       "section": "Errors",
       "summary": "Chaining `v:push(a):push(b)` or using the result of `v:push(x)` or `v:add(x)` as a value is rejected by the checker because both return `void`. [src: spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
     },
     {
       "id": "VECLIB-E2",
       "file": "spec/stdlib/vector.md",
-      "line": 57,
+      "line": 45,
       "section": "Errors",
       "summary": "`v:swap(i, j)` bounds-checks both `i` and `j` first and panics at run time per VEC-E4 if either index is out of range, even when `i == j` (such as `v:swap(99, 99)`). [src: spec/decisions/D-184-disjoint-mut-slots.md]"
     }

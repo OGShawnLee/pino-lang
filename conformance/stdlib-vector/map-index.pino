@@ -1,2 +1,2 @@
-# covers: VECLIB-13
+# covers: VECLIB-12
 println([10, 20, 30]:map(fn(v int, i int) -> v + i))

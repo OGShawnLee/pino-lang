@@ -1,15 +1,16 @@
 # Pino Language Specification
 
-`spec/` is the **normative** definition of the Pino language. [`LANGUAGE_REFERENCE.md`](../docs/archive/LANGUAGE_REFERENCE.md) is the human-readable guide, and [`conformance/`](../conformance/) is the executable proof: every rule below is exercised by `.pino` cases that run against the tree-walk evaluator, the bytecode VM and the C backend. Read this index first, then the feature file you need.
+`spec/` is the **normative** definition of Pino. The [conformance suite](../conformance/) exercises rules on the IR virtual machine (ReVm) and C backend (ReC). See [current results](../conformance/STATUS.md) for coverage by engine. Rules without a case explain why in a `[no-case: ...]` marker.
 
 ## Source-of-truth rule
 
 A rule may be written into the spec only if it is backed by at least one of:
 - (a) `LANGUAGE_REFERENCE.md`
 - (b) an assertion in an existing xUnit test
-- (c) a proposal in `proposals/` whose status line reads `Implemented` (today: 004, 005, 006 and 013). Proposals marked `Draft` or `Proposed` count only as evidence for a decision file.
+- (c) an implemented proposal in `proposals/`
+- (d) an accepted [decision](decisions/README.md)
 
-Cite the source on the rule line. If the sources are silent, contradict each other, or disagree with what the implementation does, **don't write a rule**. Open a decision file (`D-xxx`) instead. Never invent syntax or semantics.
+Draft and proposed documents may inform a decision. Cite the source on the rule line. If the sources are silent, contradict each other, or disagree with what the implementation does, **don't write a rule**. Open a decision file (`D-xxx`) instead. Never invent syntax or semantics.
 
 Decisions live in [`decisions/`](decisions/README.md) and are made only by the project owner. Every feature file follows [`TEMPLATE.md`](TEMPLATE.md). The grammar is in [`grammar.ebnf`](grammar.ebnf).
 

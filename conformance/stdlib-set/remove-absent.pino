@@ -1,4 +1,4 @@
-# covers: SETLIB-9
+# covers: SETLIB-4
 var s = set[string] { "a", "b" }
 s:remove("missing")
 println(s:len)

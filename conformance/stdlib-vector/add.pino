@@ -1,4 +1,4 @@
-# covers: VECLIB-7
+# covers: VECLIB-5
 var v = []int
 v:add(1)
 v:add(2)

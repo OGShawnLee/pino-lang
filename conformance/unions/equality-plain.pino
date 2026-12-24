@@ -1,4 +1,4 @@
-# covers: UNION-12
+# covers: EQ-6
 union Foo {
   A
   B

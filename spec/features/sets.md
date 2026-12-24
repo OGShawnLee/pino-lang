@@ -1,6 +1,6 @@
 # Sets
 
-Status: tree-walk 0/0 | VM 0/0 | C 0/0   (from conformance/STATUS.md)
+Status: [Conformance results](../../conformance/STATUS.md)
 
 ## Syntax
 Grammar productions: see `spec/grammar.ebnf` section `set`.

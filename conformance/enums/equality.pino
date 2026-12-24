@@ -1,4 +1,4 @@
-# covers: ENUM-4
+# covers: EQ-7
 enum LogLevel { Info, Warning, Error }
 
 fn yn(b bool) string {

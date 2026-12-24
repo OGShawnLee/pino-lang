@@ -1,4 +1,4 @@
-# covers: FN-18
+# covers: VAR-6
 var result = ""
 fn foo() string {
   val local_main = "not an int"

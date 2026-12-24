@@ -1,4 +1,4 @@
-# covers: VECLIB-9
+# covers: VECLIB-8
 var v = []int
 val x = v:pop()
 println(x)

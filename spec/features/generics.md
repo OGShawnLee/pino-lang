@@ -1,6 +1,6 @@
 # Generics
 
-Status: tree-walk 26/26 | VM 14/26 | C 21/26   (from conformance/STATUS.md)
+Status: [Conformance results](../../conformance/STATUS.md)
 
 ## Syntax
 Grammar productions: see `spec/grammar.ebnf` section `gen`.

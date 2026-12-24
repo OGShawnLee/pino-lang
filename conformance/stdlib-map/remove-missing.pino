@@ -1,4 +1,4 @@
-# covers: MAPLIB-7
+# covers: MAPLIB-6
 var m = map[string, int] { "a" -> 1 }
 val removed = m:remove("zzz")
 println(removed)

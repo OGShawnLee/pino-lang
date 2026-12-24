@@ -1,4 +1,4 @@
-# covers: BUILTIN-8
+# covers: RGX-1, RGX-2
 val r = regex("[0-9]+")
 println(type(r))
 println(r:pattern)

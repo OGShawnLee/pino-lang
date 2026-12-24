@@ -1,4 +1,4 @@
-# covers: POOL-11, LOOP-19, LOOP-20
+# covers: LOOP-19, LOOP-20
 var names = Pool[string]
 val h0 = names:add("first")
 val h1 = names:add("second")

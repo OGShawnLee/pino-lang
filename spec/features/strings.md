@@ -1,6 +1,6 @@
 # Strings and interpolation
 
-Status: tree-walk 14/14 | VM 8/14 | C 12/14   (from conformance/STATUS.md)
+Status: [Conformance results](../../conformance/STATUS.md)
 
 ## Syntax
 Grammar productions: see `spec/grammar.ebnf` section `str`.
@@ -17,8 +17,7 @@ A string literal is text between double quotes. Inside it, `$name` inserts the v
 - STR-8: Multi-line string literals delimited by `"""..."""` may span lines and support escapes and `$name` / `$(expr)` interpolation. [src: LexerStringTests.MultilineStringSpansLines]
 - STR-9: In a run of 3–5 `"` characters at the end of a `"""..."""` multi-line string literal, the last three close it and one or two quotes stay inside the string. [src: spec/decisions/D-090-multiline-string-trailing-quotes.md]
 - STR-10: Strings support `<`, `<=`, `>`, `>=`, compared lexicographically by Unicode code point. [src: spec/decisions/D-025-string-with-other-types.md]
-- STR-11: Concatenating a `string` and a `rune` with `+` (`s + ch`) appends the `rune` and gives a `string`, and `s += ch` updates `s` through VAR-4. [src: spec/decisions/D-025-string-with-other-types.md]
-- STR-12: Concatenating a `rune` and a `string` with `+` (`ch + s`) prepends the `rune` and gives a `string`. [src: spec/decisions/D-025-string-with-other-types.md]
+- STR-11: Concatenating a `string` and a `rune` with `+` (`s + ch`) appends the `rune` and gives a `string`, and `s += ch` updates `s` through VAR-4. Concatenating a `rune` and a `string` with `+` (`ch + s`) prepends the `rune` and gives a `string`. [src: spec/decisions/D-025-string-with-other-types.md]
 
 Note (non-normative): Repeatedly appending to an unshared mutable `string` place — a local `var`, struct field, vector element, or `mut` parameter (`target = target + x` or `target += x`) — is amortized linear in total bytes appended on both engines; strings, structs, and vectors remain values (D-184), so any other holder keeps its previous value.
 
@@ -27,7 +26,7 @@ Note (non-normative): Repeatedly appending to an unshared mutable `string` place
 - STR-E2: Any escape sequence in a string literal other than `\n`, `\t`, `\r`, `\"`, `\\` and `\$` is a compile error. [src: spec/decisions/D-020]
 - STR-E3: Raw NUL (`\u0000`) and other unescaped C0 control characters inside a string literal are rejected as a lexer error; tab (`\t`) is allowed, and line breaks are allowed only inside `"""..."""`. [src: spec/decisions/D-091-control-chars-in-strings-and-runes.md]
 - STR-E4: A keyword spelling directly after `$` in a string literal (`"$if"`) is rejected with a message suggesting `\$` for a literal dollar or `$(...)` for an expression. [src: spec/decisions/D-093-keyword-in-simple-interpolation.md]
-- STR-E5: Concatenating a `string` with a non-`string` other than `string + rune` (STR-11) or `rune + string` (STR-12) using `+` (such as `string + int` or `int + string`) is rejected by the checker; use string interpolation or `str(v)` instead. [src: spec/decisions/D-025-string-with-other-types.md]
+- STR-E5: Concatenating a `string` with a non-`string` other than `string + rune` or `rune + string` (STR-11) using `+` (such as `string + int` or `int + string`) is rejected by the checker; use string interpolation or `str(v)` instead. [src: spec/decisions/D-025-string-with-other-types.md]
 
 ## Examples
 Conformance cases: `conformance/strings/`.

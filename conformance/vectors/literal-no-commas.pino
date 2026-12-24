@@ -1,4 +1,4 @@
-# covers: VEC-2
+# covers: LEX-9
 val spaced = [1 2 3]
 println(spaced)
 val multi = [

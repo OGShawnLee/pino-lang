@@ -1,6 +1,6 @@
 # Pool methods
 
-Status: tree-walk 0/0 | VM 0/0 | C 0/0   (from conformance/STATUS.md)
+Status: [Conformance results](../../conformance/STATUS.md)
 
 Members are called on a `Pool[T]` with `:`, for example `p:len` for a property and `p:add(x)` for a method. Pool creation, handle rules, slot reuse, and stale-handle panics are in `spec/features/pools.md`. The API follows `spec/decisions/D-185-pool-and-handle.md`.
 
@@ -19,8 +19,7 @@ Members are called on a `Pool[T]` with `:`, for example `p:len` for a property a
 | `p[h] = x`, `p[h]:field = x`, `p[h] op= x` | index write | `T` (requires mutable place; panics when `h` is stale) |
 
 ## Rules
-- POOLLIB-1: `p:len` returns the number of live slots in `p`. [src: spec/decisions/D-185-pool-and-handle.md]
-- POOLLIB-2: `p:length` is an alias of `p:len`. [src: spec/decisions/D-185-pool-and-handle.md]
+- POOLLIB-1: `p:len` returns the number of live slots in `p`. `p:length` is an alias of `p:len`. [src: spec/decisions/D-185-pool-and-handle.md]
 - POOLLIB-3: `p:add(x)` requires `p` to be a mutable place, stores `x` of type `T` in the pool (reusing the most recently freed slot first, or increasing index order after `clear()`, before appending), and returns its `Handle[T]`. [src: spec/decisions/D-185-pool-and-handle.md]
 - POOLLIB-4: `p:remove(h)` requires `p` to be a mutable place; when `h` is live it frees the slot with an incremented generation and returns `Option::Some(value)`, and when `h` is stale it leaves `p` unchanged and returns `Option::None`. [src: spec/decisions/D-185-pool-and-handle.md]
 - POOLLIB-5: `p:get(h)` returns `Option::Some(value)` when `h` is live in `p` and `Option::None` when `h` is stale. [src: spec/decisions/D-185-pool-and-handle.md]

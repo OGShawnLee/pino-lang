@@ -1,4 +1,4 @@
-# covers: UNION-E2
+# covers: MATCH-E2
 union Entity {
   Person(string)
   Ghost

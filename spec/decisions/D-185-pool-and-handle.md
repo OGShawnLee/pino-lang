@@ -39,7 +39,7 @@ Option 1, decided by the owner on 2026-11-21:
   - `str(h)` formats a handle as `Handle(<index>, <generation>)`, for example `Handle(0, 0)`.
   - `Handle[T]` has no literal and no constructor; only `p:add(x)` creates one. Writing `Handle[T]` in expression position is rejected with `PN3231` (`A 'Handle[Weapon]' can't be created directly.`, help `get one from 'add' on a 'Pool[Weapon]'`).
   - Passing or using a `Handle[A]` where a `Handle[B]` is expected is a type error. Optional handles use `Option[Handle[T]]`.
-- `str(p)`, `type(p)`, and `type(h)` are unspecified.
+- `str(p)`, `type(p)`, and `type(h)` are unspecified here. See [D-186](D-186-print-forms-and-ir-prereqs.md) for their defined forms.
 
 ### 4. Members, slots, generations, and stale handles
 - Members (`spec/stdlib/pool.md`): `len` / `length` (`int`), `add(x) -> Handle[T]` (`mut fn`), `remove(h) -> Option[T]` (`mut fn`), `get(h) -> Option[T]`, `handles() -> []Handle[T]`, `clear() -> void` (`mut fn`), `h in p` / `h not in p` (`bool`, left operand `Handle[T]`, reading `p` per `FN-31`), and index read/write `p[h]`, `p[h] = x`, `p[h]:field = x`, `p[h] op= x`.

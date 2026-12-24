@@ -1,4 +1,4 @@
-# covers: FN-5, FN-6
+# covers: LEX-14
 fn sum3(a int b int c int) int {
   return a + b + c
 }

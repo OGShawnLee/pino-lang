@@ -1,6 +1,6 @@
 # Maps
 
-Status: tree-walk 14/14 | VM 4/14 | C 11/14   (from conformance/STATUS.md)
+Status: [Conformance results](../../conformance/STATUS.md)
 
 ## Syntax
 Grammar productions: see `spec/grammar.ebnf` section `map`.
@@ -8,7 +8,6 @@ A map associates unique keys with values. It is created with `map[KeyType, Value
 
 ## Rules
 - MAP-1: `map[K, V] { k1 -> v1, k2 -> v2 }` creates a map from keys of type `K` to values of type `V`. [src: LANGUAGE_REFERENCE.md §4 "Maps (Dictionaries)"; spec/decisions/D-100-arrow-token.md]
-- MAP-2: The entries of a map literal may be separated by whitespace or newlines instead of commas. [src: LANGUAGE_REFERENCE.md §1 "Syntax Guidelines"]
 - MAP-3: `map[K, V]` with no braces creates an empty map. [src: ParserTests.TestMapParserEdgeCases; spec/decisions/D-102-set-type-and-literal.md]
 - MAP-4: `m[key]` reads the value associated with `key`. [src: LANGUAGE_REFERENCE.md §4 "Maps (Dictionaries)"]
 - MAP-5: `m[key] = value` requires `m` to be a mutable place and inserts the entry when `key` is absent or replaces the value when `key` is present. [src: LANGUAGE_REFERENCE.md §4 "Maps (Dictionaries)"; DataStructureTests.TestMapEvaluatorRuntimeBehavior; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]

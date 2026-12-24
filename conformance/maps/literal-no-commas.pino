@@ -1,4 +1,4 @@
-# covers: MAP-2
+# covers: LEX-10
 val spaced = map[string, int] { "x" -> 10 "y" -> 20 }
 println(spaced["x"])
 println(spaced["y"])

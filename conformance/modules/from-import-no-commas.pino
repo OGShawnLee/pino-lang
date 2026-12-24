@@ -1,4 +1,4 @@
-# covers: MOD-4
+# covers: LEX-12
 from Geometry import Point add greet
 val p = Point { x: 1, y: 2 }
 println(add(p:x, p:y))

@@ -1,4 +1,4 @@
-# covers: UNION-13, UNION-14
+# covers: EQ-6, EQ-9
 union Data {
   Int(int)
   Text(string)

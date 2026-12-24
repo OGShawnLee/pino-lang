@@ -1,6 +1,6 @@
 # Error handling
 
-Status: tree-walk 28/29 | VM 11/29 | C 23/29   (from conformance/STATUS.md)
+Status: [Conformance results](../../conformance/STATUS.md)
 
 ## Syntax
 Grammar productions: see `spec/grammar.ebnf` section `err`.
@@ -26,12 +26,11 @@ Pino has no exceptions. Unrecoverable failures call the global `panic(message)`.
 - ERR-17: A `?` is accepted on `Option` inside a function that returns `Option`. [src: LANGUAGE_REFERENCE.md §8 "The Bubble Operator (`?`)"; CheckerTests.TestUnionBubbleOptionOperator]
 - ERR-18: In Program Mode, if `main` returns a `Result` and the value is a `Failure` (returned or bubbled), the runtime ends the program and reports the failure message; a `Success` ends normally. [src: LANGUAGE_REFERENCE.md §8 "The `main()` Entry Point Failure Handler"]
 - ERR-19: In Program Mode, if `main` returns an `Option` and the value is `None`, the runtime ends the program with a failure. [src: LANGUAGE_REFERENCE.md §8 "The `main()` Entry Point Failure Handler"]
-- ERR-20: When `main` ends the program because of a failure, the process exit code is 1 and the message is written to `stderr`. [src: LANGUAGE_REFERENCE.md §8 "The `main()` Entry Point Failure Handler"] [no-case: the exit code and stderr stream of the in-process engines are not observable by the conformance runner, and the C backend does not produce a valid exit code for main (D-080)]
-- ERR-21: A `panic` prints a stack backtrace of the calling frames to `stderr`. [src: LANGUAGE_REFERENCE.md §8 "The `panic` Mechanism"; ErrorHandlingTests.TestPanicHaltAndBacktrace] [no-case: the backtrace goes to stderr, which the conformance runner does not capture for the in-process engines; see D-081]
+- ERR-21: A `panic` prints a stack backtrace of the calling frames to `stderr`. [src: LANGUAGE_REFERENCE.md §8 "The `panic` Mechanism"; ErrorHandlingTests.TestPanicHaltAndBacktrace] [no-case: the conformance runner strips traces before comparing stderr, so dedicated backtrace tests check the frames; see D-081]
 
 - ERR-22: `or { ... }` is a postfix recovery operator binding at the same precedence level as `?`, so `a + b or { yield 0 }` recovers only `b`. [src: spec/decisions/D-140-or-recovery-precedence.md]
 - ERR-23: The success value of a `Result[void, E]` is written `Result::Success` (bare, with no parentheses, like `Option::None`), as in `return Result::Success` in a function declared `Result[void, E]`. [src: spec/decisions/D-162-void-as-a-writable-type.md]
-- ERR-24: When `main` ends the program with a failure (`ERR-18`, `ERR-19`), the runtime writes `Error: <str(e)>` to `stderr` for `Result::Failure(e)`, or `Error: Option::None` for `Option::None`, followed by a newline, and exits with code 1 (`ERR-20`). [src: spec/decisions/D-080-main-failure-handler-output.md; spec/decisions/D-186-print-forms-and-ir-prereqs.md] [no-case: the stderr text and exit code of the in-process engines are not observable by the conformance runner]
+- ERR-24: When `main` ends the program with a failure (`ERR-18`, `ERR-19`), the runtime writes `Error: <str(e)>` to `stderr` for `Result::Failure(e)`, or `Error: Option::None` for `Option::None`, followed by a newline, and exits with code 1. [src: spec/decisions/D-080-main-failure-handler-output.md; spec/decisions/D-186-print-forms-and-ir-prereqs.md; VmProgramTests.MainFailure_WritesErrorLineToStderrAndExitsOne; LANGUAGE_REFERENCE.md §8 "The `main()` Entry Point Failure Handler"] [no-case: the runner checks exit codes and stderr fragments, but only the dedicated VM test asserts both complete error lines]
 
 ## Errors
 - ERR-E1: Using `?` outside a function body is rejected with a message containing "without a declared Result or Option return type". [src: LANGUAGE_REFERENCE.md §8 "The Bubble Operator (`?`)"; ErrorHandlingTests.TestCheckerEnforcesSafetyRules]

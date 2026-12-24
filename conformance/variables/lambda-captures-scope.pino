@@ -1,4 +1,4 @@
-# covers: VAR-8
+# covers: FN-15
 fn run_test() {
   val x = 5
   var f = fn() -> x

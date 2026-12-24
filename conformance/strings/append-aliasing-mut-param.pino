@@ -1,4 +1,4 @@
-# covers: STR-6, FN-5
+# covers: STR-6, LEX-14
 struct Box {
   mut buf string
 }

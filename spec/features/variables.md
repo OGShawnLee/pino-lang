@@ -1,6 +1,6 @@
 # Variables and constants
 
-Status: tree-walk 14/14 | VM 9/14 | C 11/14   (from conformance/STATUS.md)
+Status: [Conformance results](../../conformance/STATUS.md)
 
 ## Syntax
 Grammar productions: see `spec/grammar.ebnf` section `var`.
@@ -14,7 +14,6 @@ A variable is declared with `val name = expression` (deeply immutable), `val mut
 - VAR-5: A declaration inside a block (`if`, `for`, function body) is visible only in that block and shadows a same-named outer variable until the block ends, without changing the outer variable. [src: CheckerTests.TestScopeShadowingInLocalBlocks; ScopingExecutionTests.TestScopeShadowingInLocalBlocksExecution]
 - VAR-6: A function body does not see the local variables of its caller, and its own locals do not affect the caller's locals of the same name. [src: CheckerTests.TestScopeLeakageFromCallerToCallee; ScopingExecutionTests.TestScopeLeakageFromCallerToCalleeExecution]
 - VAR-7: Functions and struct methods can read the top-level `val` and `var` declarations that appear above them in the file (private top-level `var` declarations are allowed in non-root imported modules, while Program Mode root files forbid top-level `var` per MAIN-E3); a top-level `val` or `var` declared below a function is not visible to it (VAR-E8). [src: CheckerTests.TestScopeLeakageGlobalPreservation; ScopingExecutionTests.TestDeeplyNestedCallerScopesExecution; spec/decisions/D-165-declaration-hoisting.md; spec/decisions/D-182-union-payload-and-loop-variable-immutability.md]
-- VAR-8: A lambda reads the variables of its enclosing scopes, including variables declared in enclosing blocks. [src: ScopingExecutionTests.TestLambdaCaptureScopingExecution; CheckerTests.TestLambdaCaptureScoping]
 
 - VAR-9: Assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`) is a right-associative expression at the loosest precedence level, so `a = b = 0` assigns `0` to `b` and then to `a`. [src: spec/decisions/D-141-assignment-and-relational-precedence.md]
 

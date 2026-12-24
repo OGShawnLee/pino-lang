@@ -1,4 +1,4 @@
-# covers: BUILTIN-3
+# covers: BUILTIN-2
 println("before")
 println()
 println("after")

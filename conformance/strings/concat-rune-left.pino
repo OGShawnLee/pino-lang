@@ -1,4 +1,4 @@
-# covers: STR-12, STR-11
+# covers: STR-11
 println('a' + "bc")
 val ch = 'x'
 val s = "yz"

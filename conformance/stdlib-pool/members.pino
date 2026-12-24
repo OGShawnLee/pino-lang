@@ -1,4 +1,4 @@
-# covers: POOLLIB-2, POOLLIB-6, POOLLIB-8
+# covers: POOLLIB-1, POOLLIB-6, POOLLIB-8
 struct Unit {
   pub mut hp int
 }

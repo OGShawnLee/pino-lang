@@ -1,4 +1,4 @@
-# covers: BUILTIN-15
+# covers: TYPE-10
 println(str(true))
 println(str(false))
 println(1.0)

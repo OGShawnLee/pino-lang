@@ -1,4 +1,4 @@
-# covers: ENUM-E1
+# covers: MATCH-E1
 enum Direction { North, South, East }
 
 fn label(d Direction) string {

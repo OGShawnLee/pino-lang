@@ -1,6 +1,6 @@
 # Primitive types and conversions
 
-Status: tree-walk 8/8 | VM 8/8 | C 5/8   (from conformance/STATUS.md)
+Status: [Conformance results](../../conformance/STATUS.md)
 
 ## Syntax
 Grammar productions: see `spec/grammar.ebnf` section `type`.
@@ -16,8 +16,8 @@ The primitive types are `bool`, `int`, `float`, `rune` and `string`. Values of t
 - TYPE-7: `not` binds tighter than `and`, so `not true and false` is `false` while `not (true and false)` is `true`. [src: ArithmeticTests.TestUnaryOperators]
 - TYPE-8: Postfix `[i]`, `:` member access and calls bind tighter than unary `-` and `not`, so `-arr[0]` is `-(arr[0])`. [src: spec/decisions/D-107-postfix-tighter-than-unary.md]
 - TYPE-9: `int` widens implicitly to `float` in arithmetic and comparison (`1 + 2.5` is `3.5`; `1 == 1.0` is `true`), and `/` always returns a `float` (`5 / 2` is `2.5`). [src: spec/decisions/D-019-int-float-mixing-and-division.md]
-- TYPE-10: `println` and `str` format `bool` values as `true`/`false` and keep a fractional part on whole `float` values (`1.0`, `42.0`). [src: spec/decisions/D-022-println-format-of-bool-and-float.md]
-- TYPE-11: `int(v)` and `float(v)` return a plain `int` or `float` for numeric arguments and `Result[int, string]` or `Result[float, string]` for `string` arguments, selected statically from the argument type. [src: spec/decisions/D-015-int-float-return-result.md]
+- TYPE-10: `println` and `str` format `bool` values as `true` or `false`. For `float` formatting, including `1.0`, `42.0`, `1E+17` and signed zero, see TYPE-20. [src: spec/decisions/D-022-println-format-of-bool-and-float.md; spec/decisions/D-189-runtime-texts.md; spec/decisions/D-037-bool-text-form.md]
+- TYPE-11: `int(v)` and `float(v)` return a plain `int` or `float` for numeric arguments and `Result[int, string]` or `Result[float, string]` for `string` arguments, selected statically from the argument type. [src: spec/decisions/D-015-int-float-return-result.md; spec/decisions/D-038-int-float-return-result.md]
 - TYPE-12: `null` is not a type or value of the language; absence is expressed only with `Option[T]`. [src: spec/decisions/D-013-null-primitive-versus-option.md]
 
 - TYPE-13: `in` and `not in` bind at the relational comparison level (`<`, `<=`, `>`, `>=`), while `is` and `is not` bind at the equality level (`==`, `!=`). [src: spec/decisions/D-141-assignment-and-relational-precedence.md; spec/decisions/D-178-remove-identity-operators.md]

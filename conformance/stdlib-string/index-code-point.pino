@@ -1,4 +1,4 @@
-# covers: STRLIB-19
+# covers: RUNE-8
 val s = "a🌲b"
 println(s:len)
 println(s[1] == '🌲')

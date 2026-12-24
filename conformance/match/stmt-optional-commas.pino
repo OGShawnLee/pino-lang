@@ -1,4 +1,4 @@
-# covers: MATCH-3
+# covers: LEX-13
 fn execute(command string) {
   match command {
     when "start" "run" {

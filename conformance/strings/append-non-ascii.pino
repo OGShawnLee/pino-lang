@@ -1,4 +1,4 @@
-# covers: STR-6, STRLIB-1, STRLIB-19
+# covers: STR-6, STRLIB-1, RUNE-8
 var s = "hi"
 s = s + "!"
 println(s:len)

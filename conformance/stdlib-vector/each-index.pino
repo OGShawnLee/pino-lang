@@ -1,4 +1,4 @@
-# covers: VECLIB-11
+# covers: VECLIB-10
 [10, 20]:each(fn(item int, idx int) {
   println("Index $idx: $item")
 })

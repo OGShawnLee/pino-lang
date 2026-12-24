@@ -1,6 +1,6 @@
 # Unions and `is`
 
-Status: tree-walk 25/25 | VM 7/25 | C 23/25   (from conformance/STATUS.md)
+Status: [Conformance results](../../conformance/STATUS.md)
 
 ## Syntax
 Grammar productions: see `spec/grammar.ebnf` section `union`.
@@ -18,9 +18,6 @@ A `union` declares tagged variants, each optionally carrying a payload of one or
 - UNION-9: When a variant constructor alone cannot determine the generic arguments (for example `Option::None` or `Result::Failure("x")`), they are taken from the expected type of the context, such as a parameter type or a function return type. [src: proposals/005-tagged-unions-and-patterns-roadmap.md; UnionTests.TestGenericUnionAssignmentAndArgDisambiguation; UnionTests.TestGenericResultDisambiguation]
 - UNION-10: A generic union may have several type parameters, each used by a different variant. [src: LANGUAGE_REFERENCE.md §7 "Generic Unions"; UnionTests.TestMultiGenericUnionExpectedType]
 - UNION-11: A generic union may refer to itself in a payload type (`Cons(T, List[T])`). [src: UnionTests.TestGenericRecursiveUnion]
-- UNION-12: `==` and `!=` compare variants without payload: two values are equal exactly when they are the same variant. [src: LANGUAGE_REFERENCE.md §7 "Equality"]
-- UNION-13: `==` on variants with a payload is true exactly when both values are the same variant and their payloads are equal. [src: LANGUAGE_REFERENCE.md §7 "Equality"]
-- UNION-14: Union equality is recursive: a payload that is itself a union is compared with the same rules. [src: LANGUAGE_REFERENCE.md §7 "Equality"]
 - UNION-15: `value is Union::Variant` is true when `value` holds that variant and `value is not Union::Variant` is its negation; both can be used in an `if` condition or as a value. [src: LANGUAGE_REFERENCE.md §7 "Variant Testing (`is` and `is not`)"; CheckerTests.TestUnionIsExpressionChecking; UnionTests.TestUnionIsExpressionExecution]
 - UNION-16: `value is Union::Variant(name)` also binds the payload to a deeply immutable binding `name`, visible only inside the `if` block. [src: LANGUAGE_REFERENCE.md §7 "Variant Testing (`is` and `is not`)"; UnionTests.TestUnionIsExpressionExecution; spec/decisions/D-182-union-payload-and-loop-variable-immutability.md]
 - UNION-17: For a generic union the type arguments may be written explicitly in an `is` test (`Option[string]::Some(name)`). [src: LANGUAGE_REFERENCE.md §7 "Variant Testing (`is` and `is not`)"; CheckerTests.TestUnionIsExpressionChecking]
@@ -36,7 +33,6 @@ A `union` declares tagged variants, each optionally carrying a payload of one or
 
 ## Errors
 - UNION-E1: Constructing a variant with an argument of the wrong payload type is rejected with a message containing "for variant constructor". [src: CheckerTests.TestUnionConstructorArgumentTypeMismatch]
-- UNION-E2: A `match` over a union that omits a variant and has no `else` is rejected with a message containing "is not exhaustive". [src: CheckerTests.TestUnionMatchMissingVariantThrows; proposals/005-tagged-unions-and-patterns-roadmap.md]
 - UNION-E3: Passing a generic union value to a parameter of a different instantiation (for example an `Option[string]` to `Option[int]`) is rejected with a message containing "expected type 'Option[int]'". [src: CheckerTests.TestGenericUnionMonomorphizationMismatchThrows]
 - UNION-E4: Constructing a variant whose payload conflicts with the expected instantiation (`Container::Value("x")` for `Container[int]`) is rejected with a message containing "expected type 'Container[int]'". [src: CheckerTests.TestUnionGenericAsParameterThrows]
 - UNION-E5: `is` with a variant the union does not have is rejected with a message containing "has no variant". [src: CheckerTests.TestUnionIsExpressionErrors]

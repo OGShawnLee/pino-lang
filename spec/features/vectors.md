@@ -1,6 +1,6 @@
 # Vectors
 
-Status: tree-walk 13/15 | VM 3/15 | C 12/15   (from conformance/STATUS.md)
+Status: [Conformance results](../../conformance/STATUS.md)
 
 ## Syntax
 Grammar productions: see `spec/grammar.ebnf` section `vec`.
@@ -8,7 +8,6 @@ Vectors are dynamic arrays whose elements all have one type. A vector is created
 
 ## Rules
 - VEC-1: `[a, b, c]` creates a vector whose element type is inferred from its elements. [src: LANGUAGE_REFERENCE.md §4 "Vectors (Arrays)"]
-- VEC-2: The elements of a vector literal may be separated by whitespace or newlines instead of commas. [src: LANGUAGE_REFERENCE.md §1 "Syntax Guidelines"]
 - VEC-3: `v[i]` reads the element at zero-based index `i`. [src: LANGUAGE_REFERENCE.md §4 "Vectors (Arrays)"]
 - VEC-4: `v[i] = x` replaces the element at index `i` and requires `v` to be a mutable place. [src: LANGUAGE_REFERENCE.md §4 "Vectors (Arrays)"; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]
 - VEC-5: `[]T` creates an empty vector of element type `T`, without curly braces. [src: LANGUAGE_REFERENCE.md §4 "Vectors (Arrays)"; DataStructureTests.TestVectorEmptyInitialization]
