@@ -65,7 +65,7 @@ public static class PlaygroundRunner {
     }
 
     IrModule module = IrLowerer.Lower(compilation);
-    RcInsertPass.Run(module);
+    IrPassPipeline.Run(module);
     IrVerificationResult verification = IrVerifier.VerifyAfterRc(module);
     if (!verification.IsValid) {
       stderrBuilder.Append("The program could not be run because its IR failed verification: ");

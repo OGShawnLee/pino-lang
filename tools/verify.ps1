@@ -209,12 +209,17 @@ try {
 
   function Invoke-WithDotNetEnv {
     param(
-      [Parameter(Mandatory = $true)][scriptblock]$ScriptBlock
+      [Parameter(Mandatory = $true)][scriptblock]$ScriptBlock,
+      [switch]$KeepServerGc
     )
     $prevGcServer = $env:DOTNET_gcServer
     $prevNoReuse = $env:MSBUILDDISABLENODEREUSE
     try {
-      $env:DOTNET_gcServer = '0'
+      if ($KeepServerGc) {
+        Remove-Item Env:DOTNET_gcServer -ErrorAction SilentlyContinue
+      } else {
+        $env:DOTNET_gcServer = '0'
+      }
       $env:MSBUILDDISABLENODEREUSE = '1'
       & $ScriptBlock
     } finally {
@@ -307,10 +312,12 @@ try {
     param([switch]$OnlyChanged)
     Write-Host '--- .NET Verification ---'
     Invoke-DotNetFormat -OnlyChanged:$OnlyChanged
-    Invoke-WithDotNetEnv {
-      $noRestore = Get-NoRestoreArg
+    $noRestore = Get-NoRestoreArg
+    Invoke-WithDotNetEnv -KeepServerGc {
       Invoke-CmdClosedStdin -CommandLine "dotnet build pino-csharp-re/Pino.sln -warnaserror -m:1 -nr:false$noRestore" -Description 'dotnet build -warnaserror -m:1 -nr:false'
       Invoke-CmdClosedStdin -CommandLine 'dotnet build-server shutdown' -Description 'dotnet build-server shutdown'
+    }
+    Invoke-WithDotNetEnv {
       $testDll = 'pino-csharp-re\Pino.Compiler.Tests\bin\Debug\net11.0\Pino.Compiler.Tests.dll'
       Invoke-CmdClosedStdin -CommandLine "dotnet vstest `"$testDll`"" -Description 'dotnet vstest (full suite)'
     }
@@ -319,9 +326,12 @@ try {
   function Invoke-DotNetQuick {
     param([string]$TestFilter = '')
     Write-Host '--- .NET Quick Verification ---'
-    Invoke-WithDotNetEnv {
-      $noRestore = Get-NoRestoreArg
+    $noRestore = Get-NoRestoreArg
+    Invoke-WithDotNetEnv -KeepServerGc {
       Invoke-CmdClosedStdin -CommandLine "dotnet build pino-csharp-re/Pino.Compiler.Tests/Pino.Compiler.Tests.csproj -m:1 -nr:false -p:RunAnalyzers=false$noRestore" -Description 'dotnet build Pino.Compiler.Tests -m:1 -nr:false -p:RunAnalyzers=false'
+      Invoke-CmdClosedStdin -CommandLine 'dotnet build-server shutdown' -Description 'dotnet build-server shutdown'
+    }
+    Invoke-WithDotNetEnv {
       if ($TestFilter -ne '') {
         if ($TestFilter -match '[=~&|!]') {
           $effectiveFilter = $TestFilter

@@ -70,10 +70,11 @@ try {
     throw 'gcc not found on PATH (and C:\msys64\ucrt64\bin was not found or missing gcc).'
   }
   Write-Host '==> Checking gcc'
-  cmd /c "gcc --version < NUL" | Select-Object -First 1
+  $gccLines = @(cmd /c "gcc --version < NUL")
   if ($LASTEXITCODE -ne 0) {
     throw "gcc verification failed with exit code $LASTEXITCODE."
   }
+  $gccLines | Select-Object -First 1
 
   Write-Host 'Worktree setup complete: tooling\tcc\tcc.exe and gcc are ready.'
 } finally {

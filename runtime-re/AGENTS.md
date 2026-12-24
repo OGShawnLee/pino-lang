@@ -14,7 +14,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - Every `.c` and `.h` file must be **UTF-8 without BOM** with **LF line endings** in git (TCC 0.9.27 rejects a UTF-8 BOM).
 - Plain **C99** only: must compile cleanly with **TCC 0.9.27** and **`gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror`**.
 - No `<gc.h>`, no `<stdatomic.h>`, and no `__sync_*` builtins under TCC (TCC uses the inline `lock; xaddl` shim in `pino_rt.h`; GCC/Clang use `__atomic_add_fetch`).
-- Preserve C99 layout assertions: `sizeof(PinoRcHeader) == 8`, `sizeof(PinoHandle) == 8`, and on 64-bit `sizeof(PinoClosure) == 16`, `sizeof(PinoString) == 24`.
+- Preserve C99 layout assertions: `sizeof(PinoRcHeader) == 8`, `sizeof(PinoHandle) == 8`, and on 64-bit `sizeof(PinoClosure) == 16`, `sizeof(PinoString) == 24` (22-byte SSO with byte-23 tag; `{0}` is a valid empty string).
 
 ## Allocator (`pino_alloc.c`)
 - In non-debug, non-ASan builds (`PINO_USE_FREELIST`), small allocations (`<= 128 B`) use a 6-class aligned-slab free list:
@@ -24,7 +24,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - `pino_dealloc` / `pino_realloc_at` require `size` to match the original allocation size.
 
 ## Debug, Stats & Sanitizer Modes
-- **`-DPINO_DEBUG_RC`**: disables the slab free list; uses direct `malloc`/`free` with a 64-byte `PinoDebugNode` prefix, `0xDD` poisoning + `0xDEADFACE` magic + quarantine ring, and leak reporting (`PINO_FAIL_ON_LEAK=1` fails on leaks).
+- **`-DPINO_DEBUG_RC`**: disables the slab free list; uses direct `malloc`/`free` with a 64-byte `PinoDebugNode` prefix, `0xDD` poisoning + `0xDEADFACE` magic + quarantine ring, and leak reporting (`PINO_FAIL_ON_LEAK=1` fails on leaks; `pino_debug_reset_leaks()` clears leak tracking).
 - **`-DPINO_STATS`**: prints `PINO_STATS allocs=... reallocs=... frees=... alloc_bytes=... peak_live_bytes=... rc_inc=... rc_dec=...` on exit (`atexit`).
 - **ASan/UBSan (Linux CI)**: automatically disables the slab free list (`PINO_HAS_ASAN`) so ASan keeps per-object redzones and checks.
 
