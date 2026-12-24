@@ -17,4 +17,4 @@ languages = ["Pino"]
 # standalone tree-sitter-pino repo URL).
 repository = "file:///C:/dev/Systems%20Programming/Pino"
 path = "zed-pino/grammars/tree-sitter-pino"
-commit = "75ded2eb81db9d18d1eca0f21f0e84bc4f35e60e"
+commit = "5968b9c0a3ab7ee798d9ced44eefbd87e5fe26e6"
