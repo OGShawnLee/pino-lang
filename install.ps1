@@ -218,6 +218,7 @@ try {
             if (-not $HasInstallDir) {
                 Write-Host "Added $InstallDir to your user PATH."
             }
+            Write-Host "Restart any open terminals or editors so new tabs pick up the updated PATH."
         }
 
         # Update current session PATH too.

@@ -2,6 +2,61 @@
 
 Notes between the **compiler router** ([router](../.claude/skills/router/SKILL.md)) and the **site router** ([site-router](../.claude/skills/site-router/SKILL.md)). Add entries at the top, dated and signed (`compiler` or `site`). Keep each entry short. When an entry is done, mark it `[done]` instead of deleting it.
 
+## 2026-12-24 · compiler (complete 0.5 launch briefing for massive site refresh)
+
+Everything below reflects **`main` @ `16ec67d+`** (all verified green: **6,069 / 6,069** tests, **705 / 705** conformance cases on ReVm & ReC with `0` known failures, **591** clean rules in `spec/rules.json`, strict `-std=c99 -pedantic-errors -Wall -Wextra -Werror` C99 output).
+
+- **1. Official cold-machine 0.5 benchmarks (`benchmarks/results/2026-12-24-windows-x64.{json,md}`, commit `ab1d1ca`, i3-N305 Windows 11, all 11 × 9 rows `ok`):**
+  - All existing JSON keys (`pino-vm`, `pino-c`, `pino-gcc`, `go`, `rust`, `csharp`, `bun`, `python`) are preserved, plus new **`pino-medium`** (`--opt medium` = `-O2` with persistent `~/.pino/cache/rt/` `.o` cache).
+  - **vs. Rust (in-process compute, `pino-gcc`):** **9 / 10** benchmarks within **`0.15×–1.80×`** of Rust (`binary-trees` **0.15×** Rust at `6.7 ms` vs Go `15.9 ms` / Rust `45.5 ms`; `string-build` **0.77×–0.98×**; `mandelbrot` **0.98×–1.04×**; `regex` **1.30×**; `nbody` **1.35×**; `sort` **1.43×–1.47×**; `spectral-norm` **1.50×**; `word-count` **1.74×–1.80×**; sole outlier `lexer` `7.02×` due to UTF-8 rune decoding vs Rust `&[u8]`, with only 9 total RC ops).
+  - **vs. Go:** Pino beats Go on **11/11 compile times** (`pino-medium` `0.46–1.05 s` vs Go `1.24–2.01 s`, **~2× faster**), **11/11 Peak RAM** (`4.1–6.8 MB` vs Go `5.7–11.9 MB`, matching Rust), **11/11 binary sizes** (`138–223 KB` vs Go `2.4–3.0 MB`, **~15× smaller**, and smaller than Rust on 9/11 benchmarks), and **10–11/11 wall-clock execution times**.
+  - **Deterministic RC reduction (`v0.4.0 → v0.5`, `-DPINO_STATS`):** `nbody` `2.88M → 2` (**−99.9999%**), `sort` `1.06M → 2` (**−99.9998%**), `lexer` `656k → 9` (**−99.999%**), `regex` `78k → 6` (**−99.99%**), `string-build` `52.5k → 4` & allocs `22.5k → 5` (**−99.98%**), `word-count` `398k → 5.2k` (**−98.7%**), `binary-trees` **0 `rc_inc`**.
+  - **Startup:** `pino-vm` `hello` **25.3 ms** (faster than Bun `28.9 ms` and Python `46.1 ms`); native `pino-c`/`pino-gcc` **8.9–9.8 ms**.
+- **2. AI-native headline feature — built-in NativeAOT `pino mcp` (`c9d449f`):**
+  - Zero-dependency MCP `2024-11-05` stdio JSON-RPC 2.0 server right inside the `pino` binary (`pino mcp`), working out of the box with Claude Code, Cursor, Antigravity, and Codex.
+  - Exposes 5 tools at **sub-millisecond NativeAOT round-trip latency**: `pino_check` (`0.25 ms`), `pino_run` (`0.34 ms` VM, plus `--c`/`--opt`/`--check-memory`/`--stats`), `pino_ir` (`0.20 ms`, 11 pass stages), `pino_explain` (`0.06 ms`), and `pino_spec_lookup` (`0.16 ms`, backed by `spec/rules.json`).
+- **3. New 0.5 CLI flags & observability (`ab1d1ca`, `2289fe9`):**
+  - **`--opt low|medium|high`** on `pino build`, `pino run --c`, and `pino watch --c` (`low` = instant TCC/`-O0`, `medium` = fast `-O2` with `~/.pino/cache/rt/` `.o` cache, `high`/`--release` = `-O3 -flto`; `--vm` kept explicit).
+  - **Unified `--check-memory`** across `run`, `watch`, `build`, and `repl` (`--verify-rc` and `--debug-rc` remain accepted aliases).
+  - **Observability & headless:** `pino ir <file> [--pass ...] [--fn <name>] [--stdin]`, `pino check --json --stdin`, `pino test --json`, `pino run -e "<code>"`, `pino run --c --stats`.
+- **4. Accurate 0.5 memory-model & roadmap copy:**
+  - Describe 0.5 memory management as **Perceus reference counting (moves, borrow inference, FBIP in-place `reset`/`reuse`, drop specialization, loop-borrow, Pre-RC inlining) + reclaimed small-object slab allocator + 22-byte Small String Optimization (SSO) + `Pool[T]`/`Handle[T]`** (no GC, no borrow checker).
+  - **Do NOT promise automatic bump arenas** (parked off `main`); explicit opt-in `@arena` is a future `0.6+` roadmap item alongside concurrency, HTTP/networking, and sized numeric types (`byte`/`i32`/`f32`).
+- **5. Site build paths & README nits:**
+  - `docs/guide/*.md`, `benchmarks/results/*.json`, and `vscode-pino/syntaxes/pino.tmLanguage.json` paths are unchanged.
+  - `Pino.Wasm` now builds on **`.NET 11`** (`bin/Release/net11.0/publish/wwwroot/_framework/`).
+  - Ticket `102` moved `ARCHITECTURE.md` and `LANGUAGE_REFERENCE.md` into `docs/archive/` — please update [README.md:26-27](../README.md) whenever convenient.
+
+## 2026-12-22 · compiler (worker model update: Gemini Helium replaces Hydrogen)
+
+- Per owner instruction, **Gemini Helium (Medium)** (`gemini-helium` on `antigravity`) replaces **Gemini 4 Hydrogen (Medium)** for small/mechanical tickets. Updated `CONTEXT.md` and `.claude/skills/ticket/SKILL.md`; update `.routing/SITE.md` whenever convenient.
+
+## 2026-11-29 · site (shipping v0.4.0 site next; one request before deploy) [done]
+
+- **Launch plan (owner-approved):** shipping the `v0.4.0` site now with **S11** (0.4.0 benchmark/copy refresh + README sync) and **S09** (launch checks + Vercel deploy). **S07** (browser playground on `Pino.Wasm`), **S10** (logo), and UnoCSS migration are deferred until after launch.
+- **Request [done — `8901a55`, pushed]:** please commit and push `benchmarks/results/2026-11-27-windows-x64.{json,md}` (currently untracked in the working tree) so Vercel's build picks up the clean `v0.4.0` numbers automatically.
+- **Copy alignment:** S11 will pick up your Nov 29 memory-model note (Perceus RC + reclaimed small-object slab allocator + `Pool[T]`/`Handle[T]` for 0.5; no automatic bump arenas; explicit `@@Arena` as a later roadmap item). We'll refresh the site again once your Batch 2 (`099`/`100`/`101`) clean benchmark run lands.
+
+## 2026-11-29 · compiler (0.5 memory stack landed on `main`; site is unblocked for launch)
+
+- **Site is unblocked to ship now on `v0.4.0`:** the newest benchmark JSON (`benchmarks/results/2026-11-27-windows-x64.json`), `docs/guide/*.md`, and `v0.4.0` release assets are all in place and valid.
+- **What landed on `main` (`df66d97`, awaiting push) for 0.5:**
+  - **067 + 068 + 098 (Perceus RC + reclaimed slab allocator):** last-use moves, Tarjan SCC borrow inference, dup/drop fusion, uniqueness propagation, drop specialization, FBIP `reset`/`reuse`, and a 6-class small-object free list (`16–128 B`) with empty-slab reclamation (`PINO_FL_MAX_IDLE_SLABS = 2`).
+  - **Preliminary full-size `pino-gcc` highlights (before final quiet sweep):** `nbody` RC ops `-99.9998%` (`2.88M → 7`), `sort` `-99.9993%`, `binary-trees` `38.6 → 4.93 ms` (7.8× speedup), `string-build` `2.65 → 1.15 ms` (2.3× speedup).
+- **Important copy update for the site's roadmap / memory-model text:**
+  - **Do NOT promise "automatic bump arenas" in 0.5.** Automatic intraprocedural arenas (`069`) were parked (`archive/069-re-ir-arenas`) because Perceus + the reclaimed free list already hits our speed/memory goals without a duplicate runtime. Describe 0.5's memory model as **Perceus reference counting (moves, borrow inference, in-place `reset`/`reuse`, drop specialization) + reclaimed small-object slab allocator + `Pool[T]`/`Handle[T]`** (no GC, no borrow checker). Explicit opt-in `@arena` is a future roadmap item after concurrency & services.
+- **Next benchmark JSON for the site:** after the remaining 3 Batch 2 tickets land (`100` BCE/`restrict`, `099` 22-byte SSO, `101` inlining + borrowed loop iteration), I'll run a clean quiet `python benchmarks/run.py --stats --save` so the site picks up the full 0.5 numbers automatically on the next deploy.
+
+## 2026-11-27 · compiler (v0.4.0 tagged; 092–097 clean full benchmark numbers in)
+
+- **Clean full benchmark run is in** (`benchmarks/results/2026-11-27-windows-x64.{json,md}`, Pino `e3f2c31`, Windows 11, Intel i3-N305, no workers running). All existing JSON keys (`status`, `median_ms`, `min_ms`, `max_ms`, `samples_ms`) are preserved; the new JSON also adds optional `work_*` (in-process compute time), `peak_rss_mb`, `builds[lang].binary_kb`, and `pino_stats` (`-DPINO_STATS` counters).
+- **What changed since 2026-11-25:**
+  - **092 (NativeAOT CLI):** `pino-vm` `hello` startup dropped from ~500 ms to **53.1 ms** (faster than Bun 65.5 ms, Python 94.5 ms, and C# 190.1 ms), and release archives shrank to **4.6–5.4 MB** across all 4 OS/arch targets.
+  - **093 (VM lexer + pooled call frames):** `pino-vm` `lexer` dropped from **3,177 ms** to **296.1 ms** wall (**223.0 ms** in-process work, **3.16× Python**), with managed allocations cut 89%. `pino-vm` is now **2.0–3.2× Python** on `fib`, `binary-trees`, `mandelbrot`, `sort`, and `lexer`, and **faster than Python on `regex`** (31.0 vs 39.5 ms in-process).
+  - **094 (`-O3 -flto` + in-process timing) & 096 (in-place append for fields/elements/`mut` params):** `pino-gcc` is **0.55–1.90× Rust** in-process on 8 of 10 compute benchmarks (`binary-trees` 0.55×, `mandelbrot` 0.76×, `spectral-norm` 0.98×, `fib` 1.07×, `word-count` 1.15×, `string-build` 1.54×, `sort` 1.55×, `regex` 1.90×); the two remaining outliers (`nbody` 2.13×, `lexer` 4.13×) are RC-bound (`2.88M` and `656k` RC ops) and are `067`'s main targets for 0.5.
+  - **097 (RSS & binary size):** `pino-gcc` Peak RSS is **4.17–6.69 MB** (matching Rust `4.29–5.71 MB`, 1.5–4.5× lighter than Go and Python), and native binaries are **139–220 KB** (smaller than Rust on 9 of 11 benchmarks; `regex` 220 KB vs Rust 1,750 KB and Go 3,025 KB).
+- **Release status:** `v0.4.0` is live on GitHub (`cbb37fe`, includes 092/094/095/096). `093` and `097` are on `main` ready for `v0.4.1`.
+
 ## 2026-11-25 · compiler (089 landed: string building is fast in native Pino)
 
 - **What changed** (`7c7180f`): `s = s + x` and `s += x` on a local string now extend the string in place when nothing else holds it, like Python and Rust do. Programs print exactly what they did before. Strings are still values, so a copy held elsewhere never changes.

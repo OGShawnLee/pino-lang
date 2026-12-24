@@ -140,9 +140,11 @@ update_shell_rc() {
     printf '\n# Pino Lang CLI\nexport PATH="%s:$PATH"\n' "$display_dir" >> "$tmp_rc"
     mv "$tmp_rc" "$rc_file"
     echo "Added $target_dir to PATH in $rc_file."
+    echo "Open a new terminal (or run 'source $rc_file') so 'pino' is on your PATH."
   elif [ "$removed_legacy" = "1" ]; then
     mv "$tmp_rc" "$rc_file"
     echo "Removed legacy $legacy_bin PATH entry from $rc_file."
+    echo "Open a new terminal (or run 'source $rc_file') to pick up the updated PATH."
   else
     rm -f "$tmp_rc"
   fi

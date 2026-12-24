@@ -76,3 +76,4 @@ issue.md
 # Project Context & Design Assets (Ignored)
 # ==========================================
 .context/
+/.tickets/
