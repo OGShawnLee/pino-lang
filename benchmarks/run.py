@@ -38,9 +38,12 @@ ALL_BENCHMARKS = [
     "lexer",
 ]
 
+PINO_NATIVE = {"pino-c": "low", "pino-medium": "medium", "pino-gcc": "high"}
+
 ALL_LANGS = [
     "pino-vm",
     "pino-c",
+    "pino-medium",
     "pino-gcc",
     "go",
     "rust",
@@ -336,7 +339,7 @@ def detect_available_langs(requested: list[str]) -> tuple[list[str], dict[str, s
                 skipped[lang] = "TinyCC (tooling/tcc/tcc.exe) not found"
             else:
                 available.append(lang)
-        elif lang == "pino-gcc":
+        elif lang in ("pino-medium", "pino-gcc"):
             if not has_dotnet:
                 skipped[lang] = "'dotnet' not found on PATH"
             elif not has_gcc:
@@ -513,15 +516,14 @@ def build_go_one(bench: str) -> tuple[Path | None, float, str | None]:
     return out_bin, elapsed_ms, None
 
 
-def build_pino_native_one(pino_exe: Path, bench: str, release: bool) -> tuple[Path | None, float, str | None]:
-    sub = "pino-gcc" if release else "pino-c"
+def build_pino_native_one(pino_exe: Path, bench: str, opt: str) -> tuple[Path | None, float, str | None]:
+    sub = next(lang for lang, level in PINO_NATIVE.items() if level == opt)
     out_dir = BUILD_DIR / sub
     out_dir.mkdir(parents=True, exist_ok=True)
     out_bin = out_dir / f"{bench}{exe_suffix()}"
     src = BENCH_ROOT / bench / "main.pino"
     cmd = [str(pino_exe), "build"]
-    if release:
-        cmd.append("--release")
+    cmd.extend(["--opt", opt])
     cmd.extend(["-o", str(out_bin), str(src)])
     t0 = time.perf_counter()
     p = subprocess.run(
@@ -971,9 +973,9 @@ def render_markdown(report: dict[str, Any]) -> str:
     # Build time table
     lines.append("## Build / Compile Time (ms)")
     lines.append("")
-    lines.append("Measured separately from execution time. Rust and C# build their shared project once; Go, `pino-c`, and `pino-gcc` compile per benchmark.")
+    lines.append("Measured separately from execution time. Rust and C# build their shared project once; Go, `pino-c`, `pino-medium`, and `pino-gcc` compile per benchmark.")
     lines.append("")
-    build_langs = [l for l in langs if l in ("pino-c", "pino-gcc", "go", "rust", "csharp")]
+    build_langs = [l for l in langs if l in (*PINO_NATIVE, "go", "rust", "csharp")]
     if build_langs:
         lines.append("| Benchmark | " + " | ".join(build_langs) + " |")
         lines.append("| :--- | " + " | ".join(["---:"] * len(build_langs)) + " |")
@@ -981,7 +983,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         for l in build_langs:
             if l in ("rust", "csharp"):
                 proj_row.append(fmt_ms(builds.get(l, {}).get("project_ms")))
-            elif l in ("pino-c", "pino-gcc"):
+            elif l in PINO_NATIVE:
                 proj_row.append(fmt_ms(builds.get("pino-cli", {}).get("project_ms")))
             else:
                 proj_row.append("-")
@@ -1015,7 +1017,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("")
 
     # Binary size (KB) table
-    size_langs = [l for l in langs if l in ("pino-c", "pino-gcc", "go", "rust")]
+    size_langs = [l for l in langs if l in (*PINO_NATIVE, "go", "rust")]
     if size_langs:
         lines.append("## Binary Size (KB)")
         lines.append("")
@@ -1102,11 +1104,10 @@ def main() -> int:
     csharp_exe: Path | None = None
     rust_bins: dict[str, Path] = {}
     go_bins: dict[str, Path | None] = {}
-    pino_c_bins: dict[str, Path | None] = {}
-    pino_gcc_bins: dict[str, Path | None] = {}
+    native_bins: dict[tuple[str, str], Path | None] = {}
     build_errors: dict[tuple[str, str], str] = {}
 
-    if any(l in langs for l in ("pino-vm", "pino-c", "pino-gcc")):
+    if any(l in langs for l in ("pino-vm", *PINO_NATIVE)):
         mode_label = "Release" if args.no_aot else "NativeAOT"
         print(f"Building Pino.Cli ({mode_label})...")
         pino_exe, ms, err = build_pino_cli(no_aot=args.no_aot)
@@ -1140,27 +1141,18 @@ def main() -> int:
             if err:
                 build_errors[(b, "go")] = err
 
-    if "pino-c" in langs and pino_exe is not None:
-        builds["pino-c"] = {"per_benchmark_ms": {}, "binary_kb": {}}
+    for lang, opt in PINO_NATIVE.items():
+        if lang not in langs or pino_exe is None:
+            continue
+        builds[lang] = {"per_benchmark_ms": {}, "binary_kb": {}}
         for b in benchmarks:
-            bin_path, ms, err = build_pino_native_one(pino_exe, b, release=False)
-            builds["pino-c"]["per_benchmark_ms"][b] = round(ms, 2)
-            pino_c_bins[b] = bin_path
+            bin_path, ms, err = build_pino_native_one(pino_exe, b, opt)
+            builds[lang]["per_benchmark_ms"][b] = round(ms, 2)
+            native_bins[b, lang] = bin_path
             if bin_path is not None and bin_path.exists():
-                builds["pino-c"]["binary_kb"][b] = round(bin_path.stat().st_size / 1024.0, 1)
+                builds[lang]["binary_kb"][b] = round(bin_path.stat().st_size / 1024.0, 1)
             if err:
-                build_errors[(b, "pino-c")] = err
-
-    if "pino-gcc" in langs and pino_exe is not None:
-        builds["pino-gcc"] = {"per_benchmark_ms": {}, "binary_kb": {}}
-        for b in benchmarks:
-            bin_path, ms, err = build_pino_native_one(pino_exe, b, release=True)
-            builds["pino-gcc"]["per_benchmark_ms"][b] = round(ms, 2)
-            pino_gcc_bins[b] = bin_path
-            if bin_path is not None and bin_path.exists():
-                builds["pino-gcc"]["binary_kb"][b] = round(bin_path.stat().st_size / 1024.0, 1)
-            if err:
-                build_errors[(b, "pino-gcc")] = err
+                build_errors[(b, lang)] = err
 
     python_exe = shutil.which("python") or shutil.which("python3") or sys.executable
     quick_arg = ["--quick"] if args.quick else []
@@ -1189,18 +1181,10 @@ def main() -> int:
                     any_failure = True
                     continue
                 cmd = [str(pino_exe), "run", str(BENCH_ROOT / b / "main.pino")]
-            elif lang == "pino-c":
-                bin_path = pino_c_bins.get(b)
+            elif lang in PINO_NATIVE:
+                bin_path = native_bins.get((b, lang))
                 if bin_path is None:
-                    entry = {"status": "BUILD_ERR", "error": "pino-c binary missing"}
-                    results[b][lang] = entry
-                    any_failure = True
-                    continue
-                cmd = [str(bin_path)]
-            elif lang == "pino-gcc":
-                bin_path = pino_gcc_bins.get(b)
-                if bin_path is None:
-                    entry = {"status": "BUILD_ERR", "error": "pino-gcc binary missing"}
+                    entry = {"status": "BUILD_ERR", "error": f"{lang} binary missing"}
                     results[b][lang] = entry
                     any_failure = True
                     continue
