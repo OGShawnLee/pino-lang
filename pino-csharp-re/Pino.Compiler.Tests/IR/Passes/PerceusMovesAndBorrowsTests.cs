@@ -412,7 +412,7 @@ public sealed class PerceusMovesAndBorrowsTests : IDisposable {
 
     foreach (string rel in files) {
       try {
-        Compilation compilation = CompileConformanceFile(rel);
+        Compilation compilation = ParserTestHelpers.CompileConformanceFile(s_conformanceRoot, rel);
         IrModule module = IrLowerer.Lower(compilation);
         RcInsertPass.Run(module);
 
@@ -465,7 +465,7 @@ public sealed class PerceusMovesAndBorrowsTests : IDisposable {
     }
 
     string expected = File.ReadAllText(expectedPath).Replace("\r\n", "\n", StringComparison.Ordinal).TrimEnd();
-    Compilation compilation = CompileConformanceFile(relativePath);
+    Compilation compilation = ParserTestHelpers.CompileConformanceFile(s_conformanceRoot, relativePath);
     IrModule module = IrLowerer.Lower(compilation);
     IrPassPipeline.Run(module);
 
@@ -651,16 +651,6 @@ public sealed class PerceusMovesAndBorrowsTests : IDisposable {
     Assert.Equal(0, exec.ExitCode);
     Assert.Equal(string.Empty, exec.Stderr.Trim());
     Assert.Equal(expectedOutput, NormalizeLf(exec.Stdout).TrimEnd());
-  }
-
-  private static Compilation CompileConformanceFile(string relativePath) {
-    string fullPath = Path.Combine(s_conformanceRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
-    string content = File.ReadAllText(fullPath);
-    var parsed = Parser.Parse(new SourceText(content, fullPath));
-    Assert.Empty(parsed.Diagnostics.Where(static d => d.Severity != DiagnosticSeverity.Hint));
-    Compilation compilation = Compilation.Create(parsed, FileSystemModuleSource.Instance);
-    Assert.Empty(compilation.Diagnostics.Where(static d => d.Severity == DiagnosticSeverity.Error));
-    return compilation;
   }
 
   private static int CountInstructions<T>(IrFunction fn) where T : IrInstruction =>

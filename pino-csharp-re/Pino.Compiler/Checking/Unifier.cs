@@ -42,8 +42,6 @@ internal sealed class Unifier {
     return variable;
   }
 
-  public TypeParameterSymbol GetParameter(TypeVariableType variable) => _slots[variable.Id].Parameter;
-
   public bool IsBound(TypeVariableType variable) => Resolve(variable) is not TypeVariableType;
 
   public TypeSymbol Resolve(TypeSymbol type) {

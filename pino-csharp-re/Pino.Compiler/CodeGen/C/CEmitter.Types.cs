@@ -390,6 +390,9 @@ public sealed partial class CEmitter {
     _sb.Append("/* Immortal empty singletons (PINO_RC_IMMORTAL, 0 heap allocations) */\n");
     for (int i = 0; i < _types.Count; i++) {
       IrType t = _types.Types[i];
+      if (t is not IrUnionType && !_emptySingletons.Contains(t.Id)) {
+        continue;
+      }
       switch (t) {
         case IrVectorType when !IsStringVector(t.Id):
           _sb.Append("static ").Append(VectorStructCName(t.Id)).Append(' ')
@@ -426,8 +429,10 @@ public sealed partial class CEmitter {
     _sb.Append('\n');
   }
 
-  private string EmptySingletonCName(IrTypeId id) =>
-      IsStringVector(id) ? "pino_vec_string_empty" : $"pg_empty_t{id.Index}";
+  private string EmptySingletonCName(IrTypeId id) {
+    _emptySingletons.Add(id);
+    return IsStringVector(id) ? "pino_vec_string_empty" : $"pg_empty_t{id.Index}";
+  }
 
   private static string RecursiveUnionSingletonCName(IrTypeId id, int tagOrdinal) =>
       $"pg_usingleton_t{id.Index}_v{tagOrdinal}";
@@ -447,25 +452,31 @@ public sealed partial class CEmitter {
       string cType = CType(t.Id);
 
       if (t.IsRcManaged) {
-        _sb.Append("static void ").Append(IncFnName(t.Id)).Append('(').Append(cType).Append(" v);\n");
-        _sb.Append("static void ").Append(DropFnName(t.Id)).Append('(').Append(cType).Append(" v);\n");
+        _sb.Append("static inline void ").Append(IncFnName(t.Id)).Append('(').Append(cType).Append(" v);\n");
+        _sb.Append("static inline void ").Append(DropFnName(t.Id)).Append('(').Append(cType).Append(" v);\n");
       }
 
       if (t.Kind is not (IrTypeKind.Cell or IrTypeKind.Env)) {
-        _sb.Append("static bool ").Append(EqFnName(t.Id)).Append('(').Append(cType).Append(" a, ")
+        _sb.Append("static inline bool ").Append(EqFnName(t.Id)).Append('(').Append(cType).Append(" a, ")
             .Append(cType).Append(" b);\n");
-        _sb.Append("static uint64_t ").Append(HashFnName(t.Id)).Append('(').Append(cType).Append(" v);\n");
-        _sb.Append("static PinoString ").Append(StrFnName(t.Id)).Append('(').Append(cType).Append(" v);\n");
-        _sb.Append("static PinoString ").Append(ReprFnName(t.Id)).Append('(').Append(cType).Append(" v);\n");
+        _sb.Append("static inline uint64_t ").Append(HashFnName(t.Id)).Append('(').Append(cType).Append(" v);\n");
       }
 
       if (t is IrEnvType) {
-        _sb.Append("static void ").Append(EnvDropCallbackCName(t.Id)).Append("(PinoAlloc* a, void* raw);\n");
+        _sb.Append("static inline void ").Append(EnvDropCallbackCName(t.Id)).Append("(PinoAlloc* a, void* raw);\n");
       }
     }
 
     _sb.Append('\n');
+    foreach (var (id, repr) in _formatters) {
+      _sb.Append("static PinoString ").Append(FormatterName(id, repr)).Append('(').Append(CType(id)).Append(" v);\n");
+    }
+
+    // Collection APIs include operations a particular module may never call.
+    int start = _sb.Length;
     EmitCollectionPrototypes();
+    _sb.Replace("static ", "static inline ", start, _sb.Length - start);
+    _sb.Replace("inline inline ", "inline ", start, _sb.Length - start);
   }
 
   private static string EnvDropCallbackCName(IrTypeId envId) => $"pino_env_drop_t{envId.Index}";
@@ -1038,7 +1049,8 @@ public sealed partial class CEmitter {
         break;
 
       case IrClosureType:
-        _sb.Append("  return pino_hash_combine(pino_hash_mix64((uint64_t)(uintptr_t)v.fn_ptr), pino_hash_mix64((uint64_t)(uintptr_t)v.env));\n");
+        // Equal closures share an environment. Avoid converting function pointers to integers.
+        _sb.Append("  return pino_hash_mix64((uint64_t)(uintptr_t)v.env);\n");
         break;
 
       case IrInterfaceType:

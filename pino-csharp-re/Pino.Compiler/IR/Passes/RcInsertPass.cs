@@ -376,7 +376,7 @@ public static class RcInsertPass {
 
     // 1. Build CFG reachability, predecessors, successors, dominators, and panic-only classification.
     BuildCfg(fn, out bool[] reachable, out List<int>[] preds, out List<int>[] succs, out int[] idom);
-    bool[] panicOnly = ComputePanicOnlyBlocks(fn, reachable, succs);
+    bool[] panicOnly = IrCfg.ComputePanicOnlyBlocks(fn, reachable, succs);
 
     // 2. Identify RC-managed temps, slots, and pointer-alias pinning (AddrLocal -> slot, CellAddr -> cell).
     bool[] isRcTemp = new bool[origTempCount];
@@ -1403,53 +1403,6 @@ public static class RcInsertPass {
     }
 
     return f1;
-  }
-
-  private static bool[] ComputePanicOnlyBlocks(IrFunction fn, bool[] reachable, List<int>[] succs) {
-    int n = fn.Blocks.Count;
-    var canReachNonPanic = new bool[n];
-    var canReachPanic = new bool[n];
-
-    for (int b = 0; b < n; b++) {
-      if (!reachable[b]) {
-        continue;
-      }
-
-      if (fn.Blocks[b].Terminator is Panic) {
-        canReachPanic[b] = true;
-      } else if (fn.Blocks[b].Terminator is Ret or RetVoid or Unreachable) {
-        canReachNonPanic[b] = true;
-      }
-    }
-
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      for (int b = 0; b < n; b++) {
-        if (!reachable[b]) {
-          continue;
-        }
-
-        foreach (int s in succs[b]) {
-          if (canReachNonPanic[s] && !canReachNonPanic[b]) {
-            canReachNonPanic[b] = true;
-            changed = true;
-          }
-
-          if (canReachPanic[s] && !canReachPanic[b]) {
-            canReachPanic[b] = true;
-            changed = true;
-          }
-        }
-      }
-    }
-
-    var panicOnly = new bool[n];
-    for (int b = 0; b < n; b++) {
-      panicOnly[b] = reachable[b] && canReachPanic[b] && !canReachNonPanic[b];
-    }
-
-    return panicOnly;
   }
 
   private static void ComputePointerAliases(

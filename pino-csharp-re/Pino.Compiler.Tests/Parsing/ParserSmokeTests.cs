@@ -9,7 +9,7 @@ using Xunit.Abstractions;
 namespace Pino.Compiler.Tests.Parsing;
 
 public sealed class ParserSmokeTests(ITestOutputHelper output) {
-  private static readonly string s_repositoryRoot = FindRepositoryRoot();
+  private static readonly string s_repositoryRoot = ParserTestHelpers.FindRepositoryRoot();
 
   public static TheoryData<string> SmokeFiles {
     get {
@@ -82,17 +82,5 @@ public sealed class ParserSmokeTests(ITestOutputHelper output) {
     foreach (var entry in codeCounts.OrderByDescending(static kv => kv.Value.Count).ThenBy(static kv => kv.Key, StringComparer.Ordinal).Take(10)) {
       output.WriteLine($"  {entry.Key}: {entry.Value.Count} (e.g. {entry.Value.ExampleFile})");
     }
-  }
-
-  private static string FindRepositoryRoot() {
-    for (DirectoryInfo? directory = new(AppContext.BaseDirectory); directory is not null; directory = directory.Parent) {
-      if (File.Exists(Path.Combine(directory.FullName, "main.pino"))
-          && Directory.Exists(Path.Combine(directory.FullName, "projects", "pino-compiler"))) {
-        return directory.FullName;
-      }
-    }
-
-    throw new DirectoryNotFoundException(
-        $"Could not locate the repository root (main.pino + projects/pino-compiler) above '{AppContext.BaseDirectory}'.");
   }
 }

@@ -2326,7 +2326,7 @@ public static class IrVerifier {
       }
     }
 
-    bool[] panicOnly = ComputeVerifierPanicOnlyBlocks(fn, reachable, succs);
+    bool[] panicOnly = IrCfg.ComputePanicOnlyBlocks(fn, reachable, succs);
 
     // Map init-flag slot -> guarded RC slot (if any), and validate InitFlagSlot types.
     var flagToGuardedSlot = new Dictionary<int, int>();
@@ -3302,53 +3302,6 @@ public static class IrVerifier {
     }
 
     return null;
-  }
-
-  private static bool[] ComputeVerifierPanicOnlyBlocks(IrFunction fn, bool[] reachable, List<int>[] succs) {
-    int n = fn.Blocks.Count;
-    var canReachNonPanic = new bool[n];
-    var canReachPanic = new bool[n];
-
-    for (int b = 0; b < n; b++) {
-      if (!reachable[b]) {
-        continue;
-      }
-
-      if (fn.Blocks[b].Terminator is Panic) {
-        canReachPanic[b] = true;
-      } else if (fn.Blocks[b].Terminator is Ret or RetVoid or Unreachable) {
-        canReachNonPanic[b] = true;
-      }
-    }
-
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      for (int b = 0; b < n; b++) {
-        if (!reachable[b]) {
-          continue;
-        }
-
-        foreach (int s in succs[b]) {
-          if (canReachNonPanic[s] && !canReachNonPanic[b]) {
-            canReachNonPanic[b] = true;
-            changed = true;
-          }
-
-          if (canReachPanic[s] && !canReachPanic[b]) {
-            canReachPanic[b] = true;
-            changed = true;
-          }
-        }
-      }
-    }
-
-    var panicOnly = new bool[n];
-    for (int b = 0; b < n; b++) {
-      panicOnly[b] = reachable[b] && canReachPanic[b] && !canReachNonPanic[b];
-    }
-
-    return panicOnly;
   }
 
   private static string FormatTypeName(IrTypeTable types, IrTypeId id) =>

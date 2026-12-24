@@ -235,7 +235,7 @@ public sealed partial class CEmitter {
 
   private void EmitFunctionSignature(IrFunction fn) {
     string retCType = CType(fn.ReturnType);
-    _sb.Append("static ").Append(retCType).Append(' ').Append(FuncCName(fn.Id)).Append('(');
+    _sb.Append("static inline ").Append(retCType).Append(' ').Append(FuncCName(fn.Id)).Append('(');
     if (fn.Parameters.IsEmpty) {
       _sb.Append("void");
     } else {
@@ -356,9 +356,16 @@ public sealed partial class CEmitter {
     int lastLine = -1;
     string? lastFile = null;
 
+    var targets = new List<IrBlockId>();
+    foreach (IrBasicBlock block in fn.Blocks) {
+      block.Terminator?.CollectTargets(targets);
+    }
+    var labels = targets.ToHashSet();
     for (int b = 0; b < fn.Blocks.Count; b++) {
       IrBasicBlock bb = fn.Blocks[b];
-      _sb.Append(BlockLabel(bb.Id)).Append(":;\n");
+      if (labels.Contains(bb.Id)) {
+        _sb.Append(BlockLabel(bb.Id)).Append(":;\n");
+      }
 
       foreach (IrInstruction instr in bb.Instructions) {
         EmitLineDirectiveIfNeeded(source, instr.Span, ref lastLine, ref lastFile);
@@ -842,7 +849,7 @@ public sealed partial class CEmitter {
           IrTypeId closId = fn.Temps[cm.Dest.Index].Type;
           string thunkName = _closureThunks[(cm.Function, closId)];
           string envExpr = cm.Env is { } envOp ? $"&(({OperandExpr(fn, envOp)})->hdr)" : "NULL";
-          _sb.Append("  ").Append(TempCName(cm.Dest)).Append(" = (PinoClosure){(void*)").Append(thunkName)
+          _sb.Append("  ").Append(TempCName(cm.Dest)).Append(" = (PinoClosure){(void (*)(void))").Append(thunkName)
               .Append(", ").Append(envExpr).Append("};\n");
           break;
         }
@@ -1230,11 +1237,13 @@ public sealed partial class CEmitter {
         break;
 
       case StrDecodeRune sdr:
+        _needsDecode = true;
         _sb.Append("  ").Append(TempCName(sdr.Dest)).Append(" = pino_str_decode_at(")
             .Append(OperandExpr(fn, sdr.Str)).Append(", ").Append(OperandExpr(fn, sdr.BytePos)).Append(");\n");
         break;
 
       case StrNextBytePos snbp:
+        _needsNextPos = true;
         _sb.Append("  ").Append(TempCName(snbp.Dest)).Append(" = pino_str_next_pos(")
             .Append(OperandExpr(fn, snbp.Str)).Append(", ").Append(OperandExpr(fn, snbp.BytePos)).Append(");\n");
         break;
@@ -1541,6 +1550,7 @@ public sealed partial class CEmitter {
         break;
 
       case IrRuntimeOp.Eprintln:
+        _needsEprintln = true;
         _sb.Append("  pino_eprintln(").Append(OperandExpr(fn, crt.Arguments[0])).Append(");\n");
         break;
 

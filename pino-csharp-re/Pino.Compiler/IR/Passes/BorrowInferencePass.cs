@@ -31,7 +31,7 @@ public static class BorrowInferencePass {
 
     // 2. Build direct call graph and compute Tarjan SCCs (callees before callers).
     List<int>[] callees = BuildDirectCallGraph(module);
-    List<List<int>> sccs = ComputeTarjanSccs(n, callees);
+    var sccs = GraphAlgorithms.StronglyConnectedComponents(callees, out _);
 
     // 3. Initialize mustBeOwned[fn][p].
     //    Candidates (non-pinned, Owned, IsRcManaged || PassByConstPtr) start optimistic (false).
@@ -217,70 +217,6 @@ public static class BorrowInferencePass {
     }
 
     return callees;
-  }
-
-  private static List<List<int>> ComputeTarjanSccs(int n, List<int>[] callees) {
-    int[] index = new int[n];
-    int[] lowlink = new int[n];
-    bool[] onStack = new bool[n];
-    Array.Fill(index, -1);
-
-    var tarjanStack = new Stack<int>();
-    var callStack = new Stack<(int Node, int EdgeIndex)>();
-    var sccs = new List<List<int>>();
-    int nextIndex = 0;
-
-    for (int start = 0; start < n; start++) {
-      if (index[start] != -1) {
-        continue;
-      }
-
-      index[start] = lowlink[start] = nextIndex++;
-      onStack[start] = true;
-      tarjanStack.Push(start);
-      callStack.Push((start, 0));
-
-      while (callStack.Count > 0) {
-        (int v, int edgeIdx) = callStack.Pop();
-        List<int> edges = callees[v];
-
-        if (edgeIdx < edges.Count) {
-          callStack.Push((v, edgeIdx + 1));
-          int w = edges[edgeIdx];
-          if (index[w] == -1) {
-            index[w] = lowlink[w] = nextIndex++;
-            onStack[w] = true;
-            tarjanStack.Push(w);
-            callStack.Push((w, 0));
-          } else if (onStack[w] && index[w] < lowlink[v]) {
-            lowlink[v] = index[w];
-          }
-        } else {
-          if (lowlink[v] == index[v]) {
-            var component = new List<int>();
-            while (true) {
-              int w = tarjanStack.Pop();
-              onStack[w] = false;
-              component.Add(w);
-              if (w == v) {
-                break;
-              }
-            }
-
-            sccs.Add(component);
-          }
-
-          if (callStack.Count > 0) {
-            int parent = callStack.Peek().Node;
-            if (lowlink[v] < lowlink[parent]) {
-              lowlink[parent] = lowlink[v];
-            }
-          }
-        }
-      }
-    }
-
-    return sccs;
   }
 
   private static bool HasAnyCandidate(bool[] isCandidate, bool[] mustBeOwned) {

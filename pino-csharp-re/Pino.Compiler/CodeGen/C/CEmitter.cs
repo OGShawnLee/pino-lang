@@ -28,9 +28,14 @@ public sealed partial class CEmitter {
   private readonly IrTypeTable _types;
   private readonly Compilation? _compilation;
   private readonly CEmitOptions _options;
-  private readonly StringBuilder _sb = new(16384);
+  private StringBuilder _sb = new(16384);
   private readonly Dictionary<string, SourceText> _sourcesByModuleName = new(StringComparer.Ordinal);
   private readonly SourceText? _rootSource;
+
+  private bool _needsEprintln, _needsDecode, _needsNextPos;
+  private readonly HashSet<IrTypeId> _emptySingletons = [];
+  private readonly HashSet<(IrTypeId, bool)> _formatterSet = [];
+  private readonly List<(IrTypeId, bool)> _formatters = [];
 
   // Collected closure thunks: (IrFuncId, IrClosureTypeId) -> C function name.
   private readonly Dictionary<(IrFuncId FuncId, IrTypeId ClosureTypeId), string> _closureThunks = [];
@@ -81,24 +86,44 @@ public sealed partial class CEmitter {
   private string EmitProgram() {
     CollectClosureThunks();
 
-    EmitFileHeader();
-    EmitStringPool();
-    EmitForwardTypeDecls();
-    EmitConcreteTypeDefs();
-    EmitImmortalSingletons();
-    EmitHelperPrototypes();
+    // Collect dependencies while emitting callers, then prepend their declarations.
     EmitVTableDefinitions();
     EmitGlobals();
     EmitFunctionPrototypes();
     EmitClosureThunks();
     EmitRcAndEqHashHelperBodies();
     EmitCollectionHelperBodies();
-    EmitFormattingHelperBodies();
     EmitVTableHelperBodies();
     EmitFunctionBodies();
     EmitMainEntrypoint();
 
-    return _sb.ToString();
+    // Formatting a composite can enqueue more formatters, including recursive types.
+    bool needsOwnedAppend = false;
+    for (int i = 0; i < _formatters.Count; i++) {
+      var (id, repr) = _formatters[i];
+      IrType type = _types.GetType(id);
+      if (repr) {
+        EmitReprBody(type);
+      } else {
+        needsOwnedAppend |= type is IrVectorType or IrMapType or IrSetType or IrPoolType
+            or IrStructType { Fields.IsEmpty: false } or IrTupleType { Fields.IsEmpty: false }
+            || type is IrUnionType union && union.Variants.Any(HasRuntimeFields);
+        EmitStrBody(type);
+      }
+    }
+
+    StringBuilder bodies = _sb;
+    _sb = new StringBuilder();
+    EmitFileHeader();
+    if (needsOwnedAppend || _formatterSet.Contains((_types.Regex, false)) || _formatterSet.Contains((_types.String, true))) {
+      EmitFormatBuffer(needsOwnedAppend);
+    }
+    EmitStringPool();
+    EmitForwardTypeDecls();
+    EmitConcreteTypeDefs();
+    EmitImmortalSingletons();
+    EmitHelperPrototypes();
+    return _sb.Append(bodies).ToString();
   }
 
   private void EmitFileHeader() {
@@ -130,7 +155,10 @@ public sealed partial class CEmitter {
     _sb.Append("  return pino_hash_mix64(bits);\n");
     _sb.Append("}\n\n");
 
-    // String builder helper used by generated formatting functions.
+    EmitRuntimeHelpers();
+  }
+
+  private void EmitFormatBuffer(bool needsOwnedAppend) {
     _sb.Append("typedef struct PinoFmtBuf {\n");
     _sb.Append("  PinoStrBuf* buf;\n");
     _sb.Append("  int64_t len;\n");
@@ -161,10 +189,12 @@ public sealed partial class CEmitter {
     _sb.Append("  pino_fb_append_bytes(fb, s, (int64_t)strlen(s));\n");
     _sb.Append("}\n\n");
 
-    _sb.Append("static void pino_fb_append_str_owned(PinoFmtBuf* fb, PinoString s) {\n");
-    _sb.Append("  pino_fb_append_bytes(fb, pino_str_data(&s), pino_str_len(&s));\n");
-    _sb.Append("  pino_str_release(s);\n");
-    _sb.Append("}\n\n");
+    if (needsOwnedAppend) {
+      _sb.Append("static void pino_fb_append_str_owned(PinoFmtBuf* fb, PinoString s) {\n");
+      _sb.Append("  pino_fb_append_bytes(fb, pino_str_data(&s), pino_str_len(&s));\n");
+      _sb.Append("  pino_str_release(s);\n");
+      _sb.Append("}\n\n");
+    }
 
     _sb.Append("static PinoString pino_fb_finish(PinoFmtBuf* fb) {\n");
     _sb.Append("  if (fb->len == 0) {\n");
@@ -178,35 +208,41 @@ public sealed partial class CEmitter {
     _sb.Append("  }\n");
     _sb.Append("  return pino_strbuf_seal(fb->buf, fb->len);\n");
     _sb.Append("}\n\n");
+  }
 
-    // Runtime stderr line printing helper for Eprintln.
-    _sb.Append("static void pino_eprintln(PinoString s) {\n");
-    _sb.Append("  fflush(stdout);\n");
-    _sb.Append("  int64_t len = pino_str_len(&s);\n");
-    _sb.Append("  if (len > 0) {\n");
-    _sb.Append("    fwrite(pino_str_data(&s), 1, (size_t)len, stderr);\n");
-    _sb.Append("  }\n");
-    _sb.Append("  fputc('\\n', stderr);\n");
-    _sb.Append("  fflush(stderr);\n");
-    _sb.Append("}\n\n");
+  private void EmitRuntimeHelpers() {
+    if (_needsEprintln) {
+      _sb.Append("static void pino_eprintln(PinoString s) {\n");
+      _sb.Append("  fflush(stdout);\n");
+      _sb.Append("  int64_t len = pino_str_len(&s);\n");
+      _sb.Append("  if (len > 0) {\n");
+      _sb.Append("    fwrite(pino_str_data(&s), 1, (size_t)len, stderr);\n");
+      _sb.Append("  }\n");
+      _sb.Append("  fputc('\\n', stderr);\n");
+      _sb.Append("  fflush(stderr);\n");
+      _sb.Append("}\n\n");
+    }
 
-    // UTF-8 rune iteration helpers for StrDecodeRune / StrNextBytePos.
-    _sb.Append("static int32_t pino_str_decode_at(PinoString s, int64_t byte_pos) {\n");
-    _sb.Append("  int64_t len = pino_str_len(&s);\n");
-    _sb.Append("  if (byte_pos < 0 || byte_pos >= len) return 0;\n");
-    _sb.Append("  const char* data = pino_str_data(&s);\n");
-    _sb.Append("  int used = 0;\n");
-    _sb.Append("  return pino_utf8_decode(data + byte_pos, data + len, &used);\n");
-    _sb.Append("}\n\n");
+    if (_needsDecode) {
+      _sb.Append("static int32_t pino_str_decode_at(PinoString s, int64_t byte_pos) {\n");
+      _sb.Append("  int64_t len = pino_str_len(&s);\n");
+      _sb.Append("  if (byte_pos < 0 || byte_pos >= len) return 0;\n");
+      _sb.Append("  const char* data = pino_str_data(&s);\n");
+      _sb.Append("  int used = 0;\n");
+      _sb.Append("  return pino_utf8_decode(data + byte_pos, data + len, &used);\n");
+      _sb.Append("}\n\n");
+    }
 
-    _sb.Append("static int64_t pino_str_next_pos(PinoString s, int64_t byte_pos) {\n");
-    _sb.Append("  int64_t len = pino_str_len(&s);\n");
-    _sb.Append("  if (byte_pos < 0 || byte_pos >= len) return len;\n");
-    _sb.Append("  const char* data = pino_str_data(&s);\n");
-    _sb.Append("  int used = 0;\n");
-    _sb.Append("  (void)pino_utf8_decode(data + byte_pos, data + len, &used);\n");
-    _sb.Append("  return byte_pos + (used > 0 ? used : 1);\n");
-    _sb.Append("}\n\n");
+    if (_needsNextPos) {
+      _sb.Append("static int64_t pino_str_next_pos(PinoString s, int64_t byte_pos) {\n");
+      _sb.Append("  int64_t len = pino_str_len(&s);\n");
+      _sb.Append("  if (byte_pos < 0 || byte_pos >= len) return len;\n");
+      _sb.Append("  const char* data = pino_str_data(&s);\n");
+      _sb.Append("  int used = 0;\n");
+      _sb.Append("  (void)pino_utf8_decode(data + byte_pos, data + len, &used);\n");
+      _sb.Append("  return byte_pos + (used > 0 ? used : 1);\n");
+      _sb.Append("}\n\n");
+    }
   }
 
   private void EmitStringPool() {
@@ -356,9 +392,16 @@ public sealed partial class CEmitter {
 
   private static string HashFnName(IrTypeId id) => $"pino_hash_t{id.Index}";
 
-  private static string StrFnName(IrTypeId id) => $"pino_str_t{id.Index}";
+  private string FormatterName(IrTypeId id, bool repr) {
+    if (_formatterSet.Add((id, repr))) {
+      _formatters.Add((id, repr));
+    }
+    return repr ? $"pino_repr_t{id.Index}" : $"pino_str_t{id.Index}";
+  }
 
-  private static string ReprFnName(IrTypeId id) => $"pino_repr_t{id.Index}";
+  private string StrFnName(IrTypeId id) => FormatterName(id, false);
+
+  private string ReprFnName(IrTypeId id) => FormatterName(id, true);
 
   private static string Sanitize(string name) {
     if (string.IsNullOrEmpty(name)) {

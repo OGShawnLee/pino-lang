@@ -326,7 +326,6 @@ public sealed class IrTypeTable {
     }
 
     structType.Fields = normalized;
-    structType.HasDefinedFields = true;
     RecomputeMetadata();
   }
 
@@ -354,7 +353,6 @@ public sealed class IrTypeTable {
     }
 
     unionType.Variants = normalized;
-    unionType.HasDefinedVariants = true;
     RecomputeMetadata();
   }
 
@@ -392,7 +390,6 @@ public sealed class IrTypeTable {
 
     ifaceType.Properties = normProps;
     ifaceType.Methods = normMethods;
-    ifaceType.HasDefinedMembers = true;
   }
 
   private IrTypeId InternCore(TypeSymbol type, ImmutableArray<(TypeParameterSymbol Param, IrTypeId Arg)> subst) {
@@ -587,7 +584,6 @@ public sealed class IrTypeTable {
 
     var irStruct = (IrStructType) _types[id.Index];
     irStruct.Fields = irFields.ToImmutable();
-    irStruct.HasDefinedFields = true;
     return id;
   }
 
@@ -632,7 +628,6 @@ public sealed class IrTypeTable {
 
     var irStruct = (IrStructType) _types[id.Index];
     irStruct.Fields = irFields.ToImmutable();
-    irStruct.HasDefinedFields = true;
     return id;
   }
 
@@ -689,7 +684,6 @@ public sealed class IrTypeTable {
 
     var irUnion = (IrUnionType) _types[id.Index];
     irUnion.Variants = variants.MoveToImmutable();
-    irUnion.HasDefinedVariants = true;
     return id;
   }
 
@@ -755,7 +749,6 @@ public sealed class IrTypeTable {
     var irIface = (IrInterfaceType) _types[id.Index];
     irIface.Properties = props.MoveToImmutable();
     irIface.Methods = methods.MoveToImmutable();
-    irIface.HasDefinedMembers = true;
     return id;
   }
 
@@ -819,67 +812,7 @@ public sealed class IrTypeTable {
     }
 
     // 2. Iterative Tarjan SCC to detect recursive unions (UNION-11).
-    int[] index = new int[n];
-    int[] lowlink = new int[n];
-    bool[] onStack = new bool[n];
-    int[] sccId = new int[n];
-    Array.Fill(index, -1);
-    Array.Fill(sccId, -1);
-
-    var tarjanStack = new Stack<int>();
-    var callStack = new Stack<(int Node, int EdgeIdx)>();
-    var sccs = new List<List<int>>();
-    int nextIndex = 0;
-
-    for (int start = 0; start < n; start++) {
-      if (index[start] != -1) {
-        continue;
-      }
-
-      index[start] = lowlink[start] = nextIndex++;
-      onStack[start] = true;
-      tarjanStack.Push(start);
-      callStack.Push((start, 0));
-
-      while (callStack.Count > 0) {
-        (int v, int edgeIdx) = callStack.Pop();
-        List<int> adj = edges[v];
-        if (edgeIdx < adj.Count) {
-          callStack.Push((v, edgeIdx + 1));
-          int w = adj[edgeIdx];
-          if (index[w] == -1) {
-            index[w] = lowlink[w] = nextIndex++;
-            onStack[w] = true;
-            tarjanStack.Push(w);
-            callStack.Push((w, 0));
-          } else if (onStack[w] && index[w] < lowlink[v]) {
-            lowlink[v] = index[w];
-          }
-        } else {
-          if (lowlink[v] == index[v]) {
-            int id = sccs.Count;
-            var members = new List<int>();
-            while (true) {
-              int w = tarjanStack.Pop();
-              onStack[w] = false;
-              sccId[w] = id;
-              members.Add(w);
-              if (w == v) {
-                break;
-              }
-            }
-            sccs.Add(members);
-          }
-
-          if (callStack.Count > 0) {
-            int parent = callStack.Peek().Node;
-            if (lowlink[v] < lowlink[parent]) {
-              lowlink[parent] = lowlink[v];
-            }
-          }
-        }
-      }
-    }
+    var sccs = GraphAlgorithms.StronglyConnectedComponents(edges, out int[] sccId);
 
     bool[] sccIsCyclic = new bool[sccs.Count];
     for (int s = 0; s < sccs.Count; s++) {

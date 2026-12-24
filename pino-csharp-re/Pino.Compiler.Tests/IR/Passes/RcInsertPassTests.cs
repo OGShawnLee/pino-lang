@@ -860,7 +860,7 @@ public sealed class RcInsertPassTests {
   [Theory]
   [MemberData(nameof(PositiveConformanceCases))]
   public void PositiveConformanceCase_PostRcVerifiesCleanly(string relativePath) {
-    Compilation compilation = CompileConformanceFile(relativePath);
+    Compilation compilation = ParserTestHelpers.CompileConformanceFile(s_conformanceRoot, relativePath);
     IrModule module = IrLowerer.Lower(compilation);
     RcInsertPass.Run(module);
     IrVerificationResult verification = IrVerifier.VerifyAfterRc(module);
@@ -875,7 +875,7 @@ public sealed class RcInsertPassTests {
   [Theory]
   [MemberData(nameof(RuntimeErrConformanceCases))]
   public void RuntimeErrConformanceCase_PostRcVerifiesCleanly(string relativePath) {
-    Compilation compilation = CompileConformanceFile(relativePath);
+    Compilation compilation = ParserTestHelpers.CompileConformanceFile(s_conformanceRoot, relativePath);
     IrModule module = IrLowerer.Lower(compilation);
     RcInsertPass.Run(module);
     IrVerificationResult verification = IrVerifier.VerifyAfterRc(module);
@@ -900,7 +900,7 @@ public sealed class RcInsertPassTests {
       outTotal++;
       string rel = ToConformanceRelativePath(file);
       try {
-        Compilation compilation = CompileConformanceFile(rel);
+        Compilation compilation = ParserTestHelpers.CompileConformanceFile(s_conformanceRoot, rel);
         IrModule module = IrLowerer.Lower(compilation);
         RcInsertPass.Run(module);
         IrVerificationResult verification = IrVerifier.VerifyAfterRc(module);
@@ -920,7 +920,7 @@ public sealed class RcInsertPassTests {
         .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)) {
       errTotal++;
       try {
-        Compilation compilation = CompileConformanceFile(rel);
+        Compilation compilation = ParserTestHelpers.CompileConformanceFile(s_conformanceRoot, rel);
         IrModule module = IrLowerer.Lower(compilation);
         RcInsertPass.Run(module);
         IrVerificationResult verification = IrVerifier.VerifyAfterRc(module);
@@ -1246,16 +1246,6 @@ public sealed class RcInsertPassTests {
         "Post-RC verification failed:\n" + string.Join("\n", postRc.Errors)
         + "\n\n--- Printed Post-RC IR ---\n" + IrPrinter.Print(module));
     return module;
-  }
-
-  private static Compilation CompileConformanceFile(string relativePath) {
-    string fullPath = Path.Combine(s_conformanceRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
-    string content = File.ReadAllText(fullPath);
-    var parsed = Parser.Parse(new SourceText(content, fullPath));
-    Assert.Empty(parsed.Diagnostics.Where(static d => d.Severity != DiagnosticSeverity.Hint));
-    Compilation compilation = Compilation.Create(parsed, FileSystemModuleSource.Instance);
-    Assert.Empty(compilation.Diagnostics.Where(static d => d.Severity == DiagnosticSeverity.Error));
-    return compilation;
   }
 
   private static int CountInstructions<T>(IrFunction fn) where T : IrInstruction =>

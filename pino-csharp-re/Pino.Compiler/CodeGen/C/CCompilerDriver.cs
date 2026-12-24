@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -310,84 +311,154 @@ public static class CCompilerDriver {
         : Path.Combine(home, ".pino", "cache", "rt");
   }
 
-  private static string RuntimeKey(string compiler, List<string> flags, string runtimeDir) {
-    using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-    void Append(byte[] bytes) {
-      hash.AppendData(BitConverter.GetBytes(bytes.Length));
-      hash.AppendData(bytes);
-    }
-
-    var info = new FileInfo(compiler);
-    Append(Encoding.UTF8.GetBytes(info.FullName));
-    Append(BitConverter.GetBytes(info.Length));
-    Append(BitConverter.GetBytes(info.LastWriteTimeUtc.Ticks));
-    Append(Encoding.UTF8.GetBytes(string.Join(" ", flags)));
-    foreach (string path in Directory.EnumerateFiles(runtimeDir).Order(StringComparer.Ordinal)) {
-      if (Path.GetExtension(path) is ".c" or ".h") {
-        Append(Encoding.UTF8.GetBytes(Path.GetFileName(path)));
-        Append(File.ReadAllBytes(path));
-      }
-    }
-
-    return Convert.ToHexStringLower(hash.GetHashAndReset());
-  }
-
-  private static bool HasObject(string path) => new FileInfo(path) is { Exists: true, Length: > 0 };
-
   private static string[]? TryCacheRuntime(
       string compiler, string repoRoot, string runtimeDir, List<string> flags, string? cacheRoot) {
     try {
-      string key = RuntimeKey(compiler, flags, runtimeDir);
-      string dir = Path.Combine(Path.GetFullPath(cacheRoot ?? DefaultCacheDirectory()), key);
-      string[] objects = [.. s_runtimeReSources.Select(src => Path.Combine(dir, Path.ChangeExtension(src, ".o")))];
-      var gate = s_cacheLocks.GetOrAdd(dir, static _ => new SemaphoreSlim(1, 1));
-      gate.Wait();
-      try {
-        Directory.CreateDirectory(dir);
-        for (int i = 0; i < objects.Length; i++) {
-          string target = objects[i];
-          if (HasObject(target)) {
-            continue;
-          }
-
-          string temp = Path.Combine(dir, $"{Guid.NewGuid():N}.tmp.o");
-          try {
-            string source = Path.Combine(runtimeDir, s_runtimeReSources[i]);
-            var result = RunProcess(compiler, [.. flags, $"-I{runtimeDir}", "-c", source, "-o", temp],
-                repoRoot, closeStdin: true, timeout: TimeSpan.FromMinutes(2));
-            if (result.ExitCode != 0 || !HasObject(temp)) {
-              return null;
-            }
-
-            PublishObject(temp, target);
-          } finally {
-            File.Delete(temp);
-          }
-        }
-
-        return objects;
-      } finally {
-        gate.Release();
-      }
+      return BuildRuntimeObjects(compiler, repoRoot, runtimeDir, flags, cacheRoot ?? DefaultCacheDirectory());
     } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
-        or NotSupportedException or System.ComponentModel.Win32Exception) {
+        or NotSupportedException or System.ComponentModel.Win32Exception or InvalidOperationException) {
       return null;
     }
   }
 
-  private static void PublishObject(string temp, string target) {
-    for (int attempt = 1; ; attempt++) {
+  internal static string[] BuildRuntimeObjects(
+      string compiler, string repoRoot, string runtimeDir, IReadOnlyList<string> flags, string cacheRoot,
+      string prefix = "", Action<int[], Action<int>>? schedule = null) {
+    string key = ComputeCacheKey(compiler, flags, runtimeDir);
+    string dir = Path.Combine(Path.GetFullPath(cacheRoot), prefix + key);
+    string[] objects = [.. s_runtimeReSources.Select(src => Path.Combine(dir, Path.ChangeExtension(src, ".o")))];
+    if (objects.All(IsValidFile)) {
+      return objects;
+    }
+
+    var gate = s_cacheLocks.GetOrAdd(dir, static _ => new SemaphoreSlim(1, 1));
+    gate.Wait();
+    try {
+      Directory.CreateDirectory(dir);
+      int[] missing = [.. Enumerable.Range(0, objects.Length).Where(i => !IsValidFile(objects[i]))];
+      if (schedule is null) {
+        Array.ForEach(missing, Compile);
+      } else if (missing.Length > 0) {
+        schedule(missing, Compile);
+      }
+      return objects;
+    } finally {
+      gate.Release();
+    }
+
+    void Compile(int i) {
+      string source = Path.Combine(runtimeDir, s_runtimeReSources[i]);
+      string temp = Path.Combine(dir, $"{Guid.NewGuid():N}.tmp.o");
       try {
-        File.Move(temp, target, overwrite: true);
+        var result = RunProcess(compiler, [.. flags, $"-I{runtimeDir}", "-c", source, "-o", temp],
+            repoRoot, closeStdin: true, timeout: TimeSpan.FromMinutes(2));
+        if (result.TimedOut || result.ExitCode != 0 || !IsValidFile(temp)) {
+          throw new InvalidOperationException(
+              $"{compiler} failed to compile '{source}' (exit {result.ExitCode}):\n{result.Stderr}\n{result.Stdout}");
+        }
+        AtomicMoveWithRetry(temp, objects[i]);
+      } finally {
+        TryDeleteFile(temp);
+      }
+    }
+  }
+
+  internal static string ComputeCacheKey(
+      string compilerPath,
+      IReadOnlyList<string> compilerFlags,
+      string runtimeReDir,
+      IReadOnlyList<(string Name, byte[] Content)>? extraInputs = null) {
+    ArgumentException.ThrowIfNullOrWhiteSpace(compilerPath);
+    ArgumentNullException.ThrowIfNull(compilerFlags);
+    ArgumentException.ThrowIfNullOrWhiteSpace(runtimeReDir);
+
+    using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+    string fullCompilerPath = Path.GetFullPath(compilerPath);
+    AppendString(hasher, "compiler");
+    AppendString(hasher, fullCompilerPath);
+
+    var compilerInfo = new FileInfo(fullCompilerPath);
+    if (compilerInfo.Exists) {
+      AppendString(hasher, compilerInfo.Length.ToString(CultureInfo.InvariantCulture));
+      AppendString(hasher, compilerInfo.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture));
+    } else {
+      AppendString(hasher, "missing");
+    }
+
+    AppendString(hasher, "flags");
+    AppendString(hasher, compilerFlags.Count.ToString(CultureInfo.InvariantCulture));
+    foreach (string flag in compilerFlags) {
+      AppendString(hasher, flag);
+    }
+
+    AppendString(hasher, "runtime-re");
+    string[] runtimeFiles = [.. Directory.EnumerateFiles(runtimeReDir)
+        .Where(static f => f.EndsWith(".c", StringComparison.Ordinal) || f.EndsWith(".h", StringComparison.Ordinal))
+        .OrderBy(static f => Path.GetFileName(f), StringComparer.Ordinal)];
+
+    foreach (string file in runtimeFiles) {
+      AppendString(hasher, Path.GetFileName(file));
+      AppendBytes(hasher, File.ReadAllBytes(file));
+    }
+
+    if (extraInputs is { Count: > 0 }) {
+      AppendString(hasher, "extra");
+      foreach ((string name, byte[] content) in extraInputs.OrderBy(static e => e.Name, StringComparer.Ordinal)) {
+        AppendString(hasher, name);
+        AppendBytes(hasher, content);
+      }
+    }
+
+    return Convert.ToHexStringLower(hasher.GetHashAndReset());
+  }
+
+  internal static bool IsValidFile(string path) {
+    var info = new FileInfo(path);
+    return info.Exists && info.Length > 0;
+  }
+
+  internal static void AtomicMoveWithRetry(string tempPath, string targetPath) {
+    const int MaxAttempts = 8;
+    for (int attempt = 1; attempt <= MaxAttempts; attempt++) {
+      try {
+        File.Move(tempPath, targetPath, overwrite: true);
         return;
-      } catch (Exception ex) when (attempt < 5 && ex is IOException or UnauthorizedAccessException) {
-        if (HasObject(target)) {
-          return; // Another process published the same object.
+      } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+        if (IsValidFile(targetPath)) {
+          // Another process or worktree published the identical content-addressed file.
+          TryDeleteFile(tempPath);
+          return;
+        }
+
+        if (attempt == MaxAttempts) {
+          throw;
         }
 
         Thread.Sleep(25 * attempt);
       }
     }
+  }
+
+  internal static void TryDeleteFile(string path) {
+    try {
+      if (File.Exists(path)) {
+        File.Delete(path);
+      }
+    } catch (IOException) {
+    } catch (UnauthorizedAccessException) {
+    }
+  }
+
+  private static void AppendString(IncrementalHash hasher, string value) {
+    byte[] bytes = Encoding.UTF8.GetBytes(value);
+    AppendBytes(hasher, bytes);
+  }
+
+  private static void AppendBytes(IncrementalHash hasher, byte[] bytes) {
+    byte[] lenPrefix = BitConverter.GetBytes(bytes.Length);
+    hasher.AppendData(lenPrefix);
+    hasher.AppendData(bytes);
   }
 
   private static CBuildResult FinishCompileResult(

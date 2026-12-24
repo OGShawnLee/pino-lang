@@ -615,28 +615,32 @@ public sealed class BoundsCheckElimTests : IDisposable {
     Assert.Empty(compilation.Diagnostics.Where(static d => d.Severity == DiagnosticSeverity.Error));
 
     IrModule module = IrLowerer.Lower(compilation);
-    IrPassPipeline.Run(module);
+    // Keep the indirect call in the C fixture even when the lambda is small.
+    IrPassPipeline.Run(module, new IrPassOptions(EnableInlining: false));
     AssertValid("RestrictPipeline", module);
 
     string cSource = CEmitter.Emit(module, compilation);
+
+    Assert.Contains("(PinoClosure){(void (*)(void))", cSource, StringComparison.Ordinal);
+    Assert.Contains("((_cl_fn_t)_cl.fn_ptr)", cSource, StringComparison.Ordinal);
 
     // 1. Macro definition present.
     Assert.Contains("#ifndef PINO_RESTRICT", cSource, StringComparison.Ordinal);
     Assert.Contains("#define PINO_RESTRICT __restrict__", cSource, StringComparison.Ordinal);
 
     // 2. @borrowed >16B struct param gets `const T* PINO_RESTRICT`.
-    Match readBigProto = Regex.Match(cSource, @"static double pf_\d+_read_big\(([^)]*)\);");
+    Match readBigProto = Regex.Match(cSource, @"static inline double pf_\d+_read_big\(([^)]*)\);");
     Assert.True(readBigProto.Success, "Expected read_big prototype.");
     Assert.Contains("const ", readBigProto.Groups[1].Value, StringComparison.Ordinal);
     Assert.Contains("* PINO_RESTRICT ", readBigProto.Groups[1].Value, StringComparison.Ordinal);
 
     // 3. @mut pointer params get `T* PINO_RESTRICT`.
-    Match mutateBigProto = Regex.Match(cSource, @"static int64_t pf_\d+_mutate_big\(([^)]*)\);");
+    Match mutateBigProto = Regex.Match(cSource, @"static inline int64_t pf_\d+_mutate_big\(([^)]*)\);");
     Assert.True(mutateBigProto.Success, "Expected mutate_big prototype.");
     Assert.Equal(2, CountOccurrences(mutateBigProto.Groups[1].Value, "* PINO_RESTRICT "));
 
     // 4. Value-passed RC heap pointers (PinoVec*) NEVER get PINO_RESTRICT (dot_same_vec(xs, xs) aliases!).
-    Match dotProto = Regex.Match(cSource, @"static int64_t pf_\d+_dot_same_vec\(([^)]*)\);");
+    Match dotProto = Regex.Match(cSource, @"static inline int64_t pf_\d+_dot_same_vec\(([^)]*)\);");
     Assert.True(dotProto.Success, "Expected dot_same_vec prototype.");
     Assert.DoesNotContain("PINO_RESTRICT", dotProto.Groups[1].Value, StringComparison.Ordinal);
 
@@ -649,8 +653,93 @@ public sealed class BoundsCheckElimTests : IDisposable {
       Assert.DoesNotContain("PINO_RESTRICT", m.Value, StringComparison.Ordinal);
     }
 
-    // 6. Compile and run cleanly under TCC 0.9.27 (--debug-rc, PINO_FAIL_ON_LEAK=1).
-    string tccExe = Path.Combine(_work, OperatingSystem.IsWindows() ? "restrict_tcc.exe" : "restrict_tcc");
+    VerifyTccBuildAndRun(cSource, "restrict_tcc", "29 9 11 6 18");
+    const string PedanticSource = """
+      struct BigVec3 {
+        mut x float
+        y float
+        z float
+        w float
+      }
+      interface Metric {
+        fn measure(b BigVec3) float
+        mut fn bump(delta float)
+      }
+      struct Acc {
+        mut total float
+        fn measure(b BigVec3) float {
+          return self:total + b:x + b:y + b:z + b:w
+        }
+        mut fn bump(delta float) {
+          self:total += delta
+        }
+      }
+      fn read_big(b BigVec3) float {
+        return b:x + b:y + b:z + b:w
+      }
+      fn mutate_big(mut b BigVec3, mut xs []int) int {
+        b:x += 1.0
+        var sum = 0
+        var i = 0
+        for i < xs:len {
+          sum += xs[i]
+          xs[i] = xs[i] + 1
+          i += 1
+        }
+        var j = 0
+        for j < xs:len - 1 {
+          xs:swap(j, j + 1)
+          j += 1
+        }
+        return sum
+      }
+      fn dot_same_vec(a []int, b []int) int {
+        val n = a:len
+        var total = 0
+        var i = 0
+        for i < n {
+          if i < b:len {
+            total += a[i] * b[i]
+          }
+          i += 1
+        }
+        return total
+      }
+      fn main() {
+        var b = BigVec3 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }
+        var xs = [2, 3, 4]
+        val d = dot_same_vec(xs, xs)
+        val m = mutate_big(mut b, mut xs)
+        val r = read_big(b)
+        var acc Metric = Acc { total: 5.0 }
+        acc:bump(2.0)
+        val mv = acc:measure(b)
+        println(d, m, int(r), int(mv), xs[0], xs[2])
+      }
+      """;
+    IrModule pedanticMod = CompileAndRunPipeline(PedanticSource);
+    string pedanticC = CEmitter.Emit(pedanticMod);
+    VerifyTccBuildAndRun(pedanticC, "pedantic_tcc", "29 9 11 18 4 3");
+    if (CCompilerDriver.FindReleaseCompiler() is { } gcc) {
+      VerifyGccStrictBuildAndRun(cSource, "restrict_closures", "29 9 11 6 18", gcc);
+      VerifyGccStrictBuildAndRun(pedanticC, "restrict_pedantic", "29 9 11 18 4 3", gcc);
+    }
+  }
+
+  [Fact]
+  public void MinimalProgramOmitsUnusedHelpersAndEntryLabel() {
+    string source = CEmitter.Emit(CompileAndRunPipeline("fn main() { println(42) }"));
+    foreach (string unused in new[] { "bb_0:", "pino_fb_", "pino_eprintln(", "pino_str_decode_at(", "pino_str_next_pos(" }) {
+      Assert.DoesNotContain(unused, source, StringComparison.Ordinal);
+    }
+    VerifyTccBuildAndRun(source, "minimal_tcc", "42");
+    if (CCompilerDriver.FindReleaseCompiler() is { } gcc) {
+      VerifyGccStrictBuildAndRun(source, "minimal_gcc", "42", gcc);
+    }
+  }
+
+  private void VerifyTccBuildAndRun(string cSource, string name, string expectedOutput) {
+    string tccExe = Path.Combine(_work, OperatingSystem.IsWindows() ? name + ".exe" : name);
     CBuildResult tccBuild = CCompilerDriver.Build(new CBuildOptions(
         CSource: cSource,
         OutputExecutablePath: tccExe,
@@ -660,119 +749,28 @@ public sealed class BoundsCheckElimTests : IDisposable {
         PrecompiledRuntimeObjects: RuntimeObjectCache.GetOrBuildTccObjects(s_repoRoot, debugRc: true)));
     Assert.True(tccBuild.Succeeded, $"TCC build failed:\n{tccBuild.Stderr}\n{tccBuild.Stdout}");
 
+    Assert.Empty(tccBuild.Stderr.Trim());
     CExecResult tccExec = CCompilerDriver.RunExecutable(tccExe, _work, failOnLeak: true, closeStdin: true);
     Assert.Equal(0, tccExec.ExitCode);
-    Assert.Equal("29 9 11 6 18", NormalizeLf(tccExec.Stdout).TrimEnd());
+    Assert.Equal(expectedOutput, NormalizeLf(tccExec.Stdout).TrimEnd());
     Assert.Equal(string.Empty, tccExec.Stderr.Trim());
-
-    // 7. Compile and run with 0 warnings under GCC -std=c99 -Wall -Wextra -Werror -O3 -flto
-    //    (PinoClosure.fn_ptr in runtime-re/pino_rt.h stores function pointers in void*, so closures
-    //     are verified with -Wall -Wextra -Werror and non-closure code below is verified with -pedantic-errors.)
-    string? gcc = CCompilerDriver.FindReleaseCompiler();
-    if (gcc is not null) {
-      VerifyGccStrictBuildAndRun(cSource, "restrict_closures", "29 9 11 6 18", pedanticErrors: false, gcc);
-
-      const string PedanticSource = """
-        struct BigVec3 {
-          mut x float
-          y float
-          z float
-          w float
-        }
-
-        interface Metric {
-          fn measure(b BigVec3) float
-          mut fn bump(delta float)
-        }
-
-        struct Acc {
-          mut total float
-
-          fn measure(b BigVec3) float {
-            return self:total + b:x + b:y + b:z + b:w
-          }
-
-          mut fn bump(delta float) {
-            self:total += delta
-          }
-        }
-
-        fn read_big(b BigVec3) float {
-          return b:x + b:y + b:z + b:w
-        }
-
-        fn mutate_big(mut b BigVec3, mut xs []int) int {
-          b:x += 1.0
-          var sum = 0
-          var i = 0
-          for i < xs:len {
-            sum += xs[i]
-            xs[i] = xs[i] + 1
-            i += 1
-          }
-          var j = 0
-          for j < xs:len - 1 {
-            xs:swap(j, j + 1)
-            j += 1
-          }
-          return sum
-        }
-
-        fn dot_same_vec(a []int, b []int) int {
-          val n = a:len
-          var total = 0
-          var i = 0
-          for i < n {
-            if i < b:len {
-              total += a[i] * b[i]
-            }
-            i += 1
-          }
-          return total
-        }
-
-        fn main() {
-          var b = BigVec3 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }
-          var xs = [2, 3, 4]
-          val d = dot_same_vec(xs, xs)
-          val m = mutate_big(mut b, mut xs)
-          val r = read_big(b)
-          var acc Metric = Acc { total: 5.0 }
-          acc:bump(2.0)
-          val mv = acc:measure(b)
-          println(d, m, int(r), int(mv), xs[0], xs[2])
-        }
-        """;
-
-      IrModule pedanticMod = CompileAndRunPipeline(PedanticSource);
-      string pedanticC = CEmitter.Emit(pedanticMod);
-      VerifyGccStrictBuildAndRun(pedanticC, "restrict_pedantic", "29 9 11 18 4 3", pedanticErrors: true, gcc);
-    }
   }
 
   private void VerifyGccStrictBuildAndRun(
       string cSource,
       string name,
       string expectedOutput,
-      bool pedanticErrors,
       string gcc) {
     string cPath = Path.Combine(_work, $"{name}.c");
     string gccExe = Path.Combine(_work, OperatingSystem.IsWindows() ? $"{name}.exe" : name);
     File.WriteAllText(cPath, cSource, CEmitter.Utf8NoBom);
     string runtimeReDir = Path.Combine(s_repoRoot, "runtime-re");
 
-    List<string> args = ["-std=c99"];
-    if (pedanticErrors) {
-      args.Add("-pedantic-errors");
-    }
-
+    List<string> args = ["-std=c99", "-pedantic-errors"];
     args.AddRange([
       "-Wall",
       "-Wextra",
       "-Werror",
-      "-Wno-unused-function",
-      "-Wno-unused-label",
-      "-Wno-unused-variable",
       "-O3",
       "-flto",
       "-DPINO_DEBUG_RC",

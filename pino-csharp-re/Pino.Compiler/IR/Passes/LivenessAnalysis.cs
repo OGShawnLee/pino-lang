@@ -201,7 +201,7 @@ internal sealed class IrCfg {
     return f1;
   }
 
-  private static bool[] ComputePanicOnlyBlocks(IrFunction fn, bool[] reachable, List<int>[] succs) {
+  internal static bool[] ComputePanicOnlyBlocks(IrFunction fn, bool[] reachable, List<int>[] succs) {
     int n = fn.Blocks.Count;
     var canReachNonPanic = new bool[n];
     var canReachPanic = new bool[n];

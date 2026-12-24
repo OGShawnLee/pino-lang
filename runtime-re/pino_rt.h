@@ -319,7 +319,7 @@ typedef struct PinoEnvHdr {
 } PinoEnvHdr;
 
 typedef struct PinoClosure {
-  void* fn_ptr;
+  void (*fn_ptr)(void);
   PinoEnvHdr* env; /* NULL when the closure captures nothing */
 } PinoClosure;
 

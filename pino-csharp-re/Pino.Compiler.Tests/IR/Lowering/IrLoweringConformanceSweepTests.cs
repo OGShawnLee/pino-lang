@@ -39,7 +39,7 @@ public sealed class IrLoweringConformanceSweepTests {
   [Theory]
   [MemberData(nameof(PositiveConformanceCases))]
   public void PositiveConformanceCase_LowersAndVerifiesCleanly(string relativePath) {
-    Compilation compilation = CompileConformanceFile(relativePath);
+    Compilation compilation = ParserTestHelpers.CompileConformanceFile(s_conformanceRoot, relativePath);
     IrModule module = IrLowerer.Lower(compilation);
     IrVerificationResult verification = IrVerifier.Verify(module);
     Assert.True(
@@ -53,7 +53,7 @@ public sealed class IrLoweringConformanceSweepTests {
   [Theory]
   [MemberData(nameof(RuntimeErrConformanceCases))]
   public void RuntimeErrConformanceCase_LowersAndVerifiesCleanly(string relativePath) {
-    Compilation compilation = CompileConformanceFile(relativePath);
+    Compilation compilation = ParserTestHelpers.CompileConformanceFile(s_conformanceRoot, relativePath);
     IrModule module = IrLowerer.Lower(compilation);
     IrVerificationResult verification = IrVerifier.Verify(module);
     Assert.True(
@@ -76,7 +76,7 @@ public sealed class IrLoweringConformanceSweepTests {
 
       total++;
       string rel = ToConformanceRelativePath(file);
-      Compilation compilation = CompileConformanceFile(rel);
+      Compilation compilation = ParserTestHelpers.CompileConformanceFile(s_conformanceRoot, rel);
 
       try {
         IrModule module = IrLowerer.Lower(compilation);
@@ -178,16 +178,6 @@ public sealed class IrLoweringConformanceSweepTests {
         verification.IsValid,
         $"main.pino ({mainPinoPath}) failed IrVerifier with {verification.Errors.Length} error(s):\n"
         + string.Join("\n", verification.Errors));
-  }
-
-  private static Compilation CompileConformanceFile(string relativePath) {
-    string fullPath = Path.Combine(s_conformanceRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
-    string content = File.ReadAllText(fullPath);
-    var parsed = Parser.Parse(new SourceText(content, fullPath));
-    Assert.Empty(parsed.Diagnostics.Where(static d => d.Severity != DiagnosticSeverity.Hint));
-    Compilation compilation = Compilation.Create(parsed, FileSystemModuleSource.Instance);
-    Assert.Empty(compilation.Diagnostics.Where(static d => d.Severity == DiagnosticSeverity.Error));
-    return compilation;
   }
 
   private static string ToConformanceRelativePath(string fullPath) =>

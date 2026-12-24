@@ -136,8 +136,6 @@ internal sealed class CompiledFunc {
 
   public IrTypeId OperandType(IrOperand op) =>
       op.IsParam ? Fn.Parameters[op.Index].Type : Fn.Temps[op.Index].Type;
-
-  public int RegOf(IrOperand op) => op.IsParam ? op.Index : ParamCount + op.Index;
 }
 
 internal struct Frame {

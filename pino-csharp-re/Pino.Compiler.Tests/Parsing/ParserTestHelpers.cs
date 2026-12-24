@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 
+using Pino.Compiler.Checking;
 using Pino.Compiler.Diagnostics;
 using Pino.Compiler.Lexing;
 using Pino.Compiler.Parsing;
@@ -10,6 +11,16 @@ using Pino.Compiler.Text;
 namespace Pino.Compiler.Tests.Parsing;
 
 internal static class ParserTestHelpers {
+  public static Compilation CompileConformanceFile(string root, string relativePath) {
+    string fullPath = Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar));
+    string content = File.ReadAllText(fullPath);
+    var parsed = Parser.Parse(new SourceText(content, fullPath));
+    Assert.Empty(parsed.Diagnostics.Where(static d => d.Severity != DiagnosticSeverity.Hint));
+    Compilation compilation = Compilation.Create(parsed, FileSystemModuleSource.Instance);
+    Assert.Empty(compilation.Diagnostics.Where(static d => d.Severity == DiagnosticSeverity.Error));
+    return compilation;
+  }
+
   public static string FindRepositoryRoot() {
     for (DirectoryInfo? directory = new(AppContext.BaseDirectory); directory is not null; directory = directory.Parent) {
       if (File.Exists(Path.Combine(directory.FullName, "main.pino"))

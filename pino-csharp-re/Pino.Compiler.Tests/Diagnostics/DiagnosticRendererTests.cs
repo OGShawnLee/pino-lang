@@ -117,7 +117,7 @@ public sealed partial class DiagnosticRendererTests {
 
   [Fact]
   public void RobustnessEveryConformanceErrFileRendersWithoutThrowing() {
-    string repoRoot = FindRepositoryRoot();
+    string repoRoot = Parsing.ParserTestHelpers.FindRepositoryRoot();
     string conformanceDir = Path.Combine(repoRoot, "conformance");
     if (!Directory.Exists(conformanceDir)) {
       return;
@@ -477,18 +477,6 @@ public sealed partial class DiagnosticRendererTests {
         + "  |\n"
         + "1 | @\n"
         + "  | ^\n");
-  }
-
-  private static string FindRepositoryRoot() {
-    for (DirectoryInfo? directory = new(AppContext.BaseDirectory); directory is not null; directory = directory.Parent) {
-      if (File.Exists(Path.Combine(directory.FullName, "main.pino"))
-          && Directory.Exists(Path.Combine(directory.FullName, "projects", "pino-compiler"))) {
-        return directory.FullName;
-      }
-    }
-
-    throw new DirectoryNotFoundException(
-        $"Could not locate the repository root (main.pino + projects/pino-compiler) above '{AppContext.BaseDirectory}'.");
   }
 
   [GeneratedRegex(@"\x1b\[[0-9;]*m")]

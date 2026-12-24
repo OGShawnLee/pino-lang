@@ -55,9 +55,6 @@ internal static class CheckerTestSupport {
   public static LocalSymbol Local(Compilation compilation, string name) =>
       Assert.IsType<LocalSymbol>(compilation.RootModel.GetDeclaredSymbol(Declaration(compilation, name)));
 
-  public static TypeSymbol? InitializerType(Compilation compilation, string name) =>
-      compilation.RootModel.GetType(Declaration(compilation, name).Initializer);
-
   public static ConversionInfo? ConversionOf(Compilation compilation, SyntaxNode node) =>
       compilation.RootModel.GetConversion(node);
 

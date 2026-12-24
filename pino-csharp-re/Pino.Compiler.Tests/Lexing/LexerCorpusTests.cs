@@ -32,7 +32,7 @@ public sealed class LexerCorpusTests {
     "STR-E4",
   };
 
-  private static readonly string s_repositoryRoot = FindRepositoryRoot();
+  private static readonly string s_repositoryRoot = Parsing.ParserTestHelpers.FindRepositoryRoot();
 
   public static TheoryData<string> CorpusFiles {
     get {
@@ -89,18 +89,6 @@ public sealed class LexerCorpusTests {
     s_errorTokenDiagnosticCodes.Contains(diagnostic.Code)
     || (diagnostic.Code == DiagnosticCodes.ControlCharacterInLiteral
       && diagnostic.Message.Contains("in rune literal", StringComparison.Ordinal));
-
-  private static string FindRepositoryRoot() {
-    for (DirectoryInfo? directory = new(AppContext.BaseDirectory); directory is not null; directory = directory.Parent) {
-      if (File.Exists(Path.Combine(directory.FullName, "main.pino"))
-        && Directory.Exists(Path.Combine(directory.FullName, "projects", "pino-compiler"))) {
-        return directory.FullName;
-      }
-    }
-
-    throw new DirectoryNotFoundException(
-      $"Could not locate the repository root (main.pino + projects/pino-compiler) above '{AppContext.BaseDirectory}'.");
-  }
 
   /// <summary>Repository-relative, forward-slash paths of every corpus file, in stable order.</summary>
   private static IEnumerable<string> EnumerateCorpusFiles() {

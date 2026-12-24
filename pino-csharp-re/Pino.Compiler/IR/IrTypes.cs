@@ -208,8 +208,6 @@ public sealed class IrStructType : IrType {
   public ImmutableArray<IrTypeId> TypeArguments { get; }
 
   public ImmutableArray<IrStructField> Fields { get; internal set; }
-
-  internal bool HasDefinedFields { get; set; }
 }
 
 public readonly record struct IrUnionVariantField(
@@ -238,8 +236,6 @@ public sealed class IrUnionType : IrType {
   public ImmutableArray<IrTypeId> TypeArguments { get; }
 
   public ImmutableArray<IrUnionVariant> Variants { get; internal set; }
-
-  internal bool HasDefinedVariants { get; set; }
 }
 
 public readonly record struct IrTupleField(
@@ -313,8 +309,6 @@ public sealed class IrInterfaceType : IrType {
   public ImmutableArray<IrInterfaceProperty> Properties { get; internal set; }
 
   public ImmutableArray<IrInterfaceMethod> Methods { get; internal set; }
-
-  internal bool HasDefinedMembers { get; set; }
 }
 
 public sealed class IrPtrType : IrType {

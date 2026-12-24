@@ -49,12 +49,6 @@ internal static class VmTestHarness {
     return Execute(module, verifyRc, input, new SourceText(source, path), fs);
   }
 
-  public static VmRun RunFile(string fullPath, bool verifyRc = true) {
-    string content = File.ReadAllText(fullPath);
-    IrModule module = BuildPostRc(content, fullPath, useFileSystemModules: true);
-    return Execute(module, verifyRc, string.Empty, new SourceText(content, fullPath), fs: null);
-  }
-
   public static VmRun Execute(IrModule module, bool verifyRc, string input, SourceText? source, IVmFileSystem? fs = null, PinoVmOptions? options = null) {
     var host = new BufferedVmHost(input, fs);
     var vm = new PinoVm(module, host, options ?? new PinoVmOptions { VerifyRc = verifyRc, RootSource = source });
