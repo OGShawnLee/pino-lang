@@ -114,6 +114,7 @@ public static partial class CliApp {
     new CliCommandSpec("pino tree <file>", "Print the syntax tree of one file, then its errors.", []),
     new CliCommandSpec("pino explain <code>", "Explain an error or hint code, for example 'pino explain PN1018'.", []),
     new CliCommandSpec("pino mcp", "Start a Model Context Protocol (MCP) server over stdio for AI agents.", []),
+    new CliCommandSpec("pino lsp", "Start a Language Server Protocol (LSP) server over stdio for editors.", []),
     new CliCommandSpec("pino version", "Print the Pino version (aliases: v, --version).", []),
     new CliCommandSpec("pino update", "Check for and install the latest Pino release.", []),
     new CliCommandSpec("pino help", "Show this help (aliases: h, --help, -h).", []),
@@ -230,7 +231,7 @@ public static partial class CliApp {
 
     if (command is null) {
       throw new CliUsageException(
-          "missing command (expected 'init', 'run', 'build', 'compile', 'ir', 'watch', 'check', 'repl', 'play', 'test', 'tree', 'explain', 'mcp', 'version', 'update', or 'help')");
+          "missing command (expected 'init', 'run', 'build', 'compile', 'ir', 'watch', 'check', 'repl', 'play', 'test', 'tree', 'explain', 'mcp', 'lsp', 'version', 'update', or 'help')");
     }
 
     var options = new DiagnosticRenderOptions {
@@ -239,7 +240,7 @@ public static partial class CliApp {
       Notes = environment.Notes,
     };
 
-    if (command is "tree" or "explain" or "mcp") {
+    if (command is "tree" or "explain" or "mcp" or "lsp") {
       foreach (string arg in commandArgs) {
         if (arg.StartsWith('-')) {
           throw new CliUsageException($"unknown option '{arg}'");
@@ -260,6 +261,8 @@ public static partial class CliApp {
         "explain" => RunExplain(commandArgs, stdout, stderr),
         "mcp" when commandArgs.Count > 0 => throw new CliUsageException($"unexpected argument '{commandArgs[0]}' for 'mcp'"),
         "mcp" => RunMcp(stdin, stdout, stderr, environment),
+        "lsp" when commandArgs.Count > 0 => throw new CliUsageException($"unexpected argument '{commandArgs[0]}' for 'lsp'"),
+        "lsp" => RunLspFromCli(stdin, stdout, stderr, environment),
         "run" => RunProgram(commandArgs, options, stdin, stdout, stderr, environment),
         "build" => RunBuild(commandArgs, options, stdout, stderr, environment),
         "compile" or "c" => RunCompile(commandArgs, options, stdout, stderr, environment),

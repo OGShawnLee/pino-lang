@@ -297,7 +297,9 @@ public sealed class CliAppTests : IDisposable {
   [Fact]
   public void MissingCommandIsAUsageError() {
     AssertUsageError(["--color", "never"]);
-    Assert.Contains("'mcp'", Run(["--color", "never"]).Stderr, StringComparison.Ordinal);
+    string stderr = Run(["--color", "never"]).Stderr;
+    Assert.Contains("'mcp'", stderr, StringComparison.Ordinal);
+    Assert.Contains("'lsp'", stderr, StringComparison.Ordinal);
   }
 
   [Fact]
@@ -305,6 +307,16 @@ public sealed class CliAppTests : IDisposable {
     AssertUsageError(["mcp", "--bogus"]);
     AssertUsageError(["mcp", "file.pino"]);
     var result = Run(["mcp"]);
+    Assert.Equal(0, result.ExitCode);
+    Assert.Empty(result.Stdout);
+    Assert.Empty(result.Stderr);
+  }
+
+  [Fact]
+  public void LspTakesNoArgumentsAndStopsAtEndOfInput() {
+    AssertUsageError(["lsp", "--bogus"]);
+    AssertUsageError(["lsp", "file.pino"]);
+    var result = Run(["lsp"]);
     Assert.Equal(0, result.ExitCode);
     Assert.Empty(result.Stdout);
     Assert.Empty(result.Stderr);
@@ -397,6 +409,8 @@ public sealed class CliAppTests : IDisposable {
   [InlineData("--help")]
   [InlineData("-h")]
   [InlineData("check", "--help")]
+  [InlineData("lsp", "--help")]
+  [InlineData("lsp", "-h")]
   public void HelpPrintsUsageAndSucceeds(params string[] args) {
     var result = Run(args);
     AssertUsage(result);
@@ -514,6 +528,8 @@ public sealed class CliAppTests : IDisposable {
     Assert.Contains("tree", result.Stdout, StringComparison.Ordinal);
     Assert.Contains("pino mcp", result.Stdout, StringComparison.Ordinal);
     Assert.Contains("Start a Model Context Protocol (MCP) server over stdio for AI agents.", result.Stdout, StringComparison.Ordinal);
+    Assert.Contains("pino lsp", result.Stdout, StringComparison.Ordinal);
+    Assert.Contains("Start a Language Server Protocol (LSP) server over stdio for editors.", result.Stdout, StringComparison.Ordinal);
     Assert.Contains("--color", result.Stdout, StringComparison.Ordinal);
     Assert.Contains("--voice", result.Stdout, StringComparison.Ordinal);
   }
