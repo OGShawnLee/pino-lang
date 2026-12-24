@@ -980,7 +980,7 @@ internal static class LspFeatures {
     return CodeBlock(string.Join('\n', lines), footer);
   }
 
-  private static string FormatIntrinsicSignature(
+  internal static string FormatIntrinsicSignature(
       IntrinsicDescriptor desc,
       IntrinsicSignature sig,
       string[] receiverArgNames) {
@@ -1018,7 +1018,7 @@ internal static class LspFeatures {
     return sb.ToString();
   }
 
-  private static string[] GetReceiverTypeArgNames(TypeSymbol? receiverType, StdlibReceiverKind receiverKind) =>
+  internal static string[] GetReceiverTypeArgNames(TypeSymbol? receiverType, StdlibReceiverKind receiverKind) =>
       receiverType switch {
         VectorType v => [v.ElementType.DisplayName],
         MapType m => [m.KeyType.DisplayName, m.ValueType.DisplayName],
@@ -1279,7 +1279,7 @@ internal static class LspFeatures {
     sb.Append("]\n");
   }
 
-  private static void AppendParameters(StringBuilder sb, ImmutableArray<ParameterSymbol> parameters) {
+  internal static void AppendParameters(StringBuilder sb, ImmutableArray<ParameterSymbol> parameters) {
     sb.Append('(');
     for (int i = 0; i < parameters.Length; i++) {
       if (i > 0) {
@@ -1297,7 +1297,7 @@ internal static class LspFeatures {
     sb.Append(')');
   }
 
-  private static string FormatCallableSignatureDetail(
+  internal static string FormatCallableSignatureDetail(
       ImmutableArray<ParameterSymbol> parameters,
       TypeSymbol returnType) {
     var sb = new StringBuilder();
@@ -1307,7 +1307,7 @@ internal static class LspFeatures {
     return sb.ToString();
   }
 
-  private static string FormatUnionVariantFields(ImmutableArray<UnionVariantField> fields) {
+  internal static string FormatUnionVariantFields(ImmutableArray<UnionVariantField> fields) {
     var sb = new StringBuilder();
     sb.Append('(');
     for (int i = 0; i < fields.Length; i++) {
@@ -1327,11 +1327,11 @@ internal static class LspFeatures {
     return sb.ToString();
   }
 
-  private static bool IsMissing(Token token) => (token.Flags & TokenFlags.Missing) != 0;
+  internal static bool IsMissing(Token token) => (token.Flags & TokenFlags.Missing) != 0;
 
-  private static string TokenText(Token token, SourceText source) => SpanText(token.Span, source);
+  internal static string TokenText(Token token, SourceText source) => SpanText(token.Span, source);
 
-  private static string SpanText(SourceSpan span, SourceText source) {
+  internal static string SpanText(SourceSpan span, SourceText source) {
     int start = Math.Clamp(span.Start, 0, source.Length);
     int end = Math.Clamp(span.End, start, source.Length);
     return source.Text.Substring(start, end - start);

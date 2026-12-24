@@ -222,6 +222,18 @@ public static partial class CliApp {
           HandleDocumentSymbol(id, parameters);
           break;
 
+        case "textDocument/completion":
+          HandleCompletion(id, parameters);
+          break;
+
+        case "textDocument/signatureHelp":
+          HandleSignatureHelp(id, parameters);
+          break;
+
+        case "textDocument/inlayHint":
+          HandleInlayHint(id, parameters);
+          break;
+
         default:
           send(w => WriteError(w, id, -32601, $"Method not found: {method}"));
           break;
@@ -296,6 +308,19 @@ public static partial class CliApp {
         result.WriteBoolean("hoverProvider", true);
         result.WriteBoolean("definitionProvider", true);
         result.WriteBoolean("documentSymbolProvider", true);
+        result.WriteStartObject("completionProvider");
+        result.WriteStartArray("triggerCharacters");
+        result.WriteStringValue(":");
+        result.WriteEndArray();
+        result.WriteBoolean("resolveProvider", false);
+        result.WriteEndObject();
+        result.WriteStartObject("signatureHelpProvider");
+        result.WriteStartArray("triggerCharacters");
+        result.WriteStringValue("(");
+        result.WriteStringValue(",");
+        result.WriteEndArray();
+        result.WriteEndObject();
+        result.WriteBoolean("inlayHintProvider", true);
         result.WriteEndObject();
 
         result.WriteStartObject("serverInfo");
@@ -458,6 +483,112 @@ public static partial class CliApp {
         w.WriteStartArray("result");
         foreach (LspDocumentSymbol symbol in symbols) {
           WriteDocumentSymbol(w, symbol);
+        }
+
+        w.WriteEndArray();
+      });
+    }
+
+    private void HandleCompletion(JsonElement id, JsonElement parameters) {
+      if (!TryReadTextDocumentPosition(parameters, out string? uri, out int line, out int character)) {
+        send(w => WriteError(w, id, -32602, "Invalid params"));
+        return;
+      }
+
+      ImmutableArray<LspCompletionItem> items = LspIntelliSense.GetCompletions(_workspace, uri!, line, character);
+      send(w => {
+        WriteEnvelopeHeader(w, id);
+        w.WriteStartArray("result");
+        foreach (LspCompletionItem item in items) {
+          w.WriteStartObject();
+          w.WriteString("label", item.Label);
+          w.WriteNumber("kind", item.Kind);
+          if (!string.IsNullOrEmpty(item.Detail)) {
+            w.WriteString("detail", item.Detail);
+          }
+
+          if (!string.IsNullOrEmpty(item.Documentation)) {
+            w.WriteString("documentation", item.Documentation);
+          }
+
+          if (!string.IsNullOrEmpty(item.SortText)) {
+            w.WriteString("sortText", item.SortText);
+          }
+
+          w.WriteEndObject();
+        }
+
+        w.WriteEndArray();
+      });
+    }
+
+    private void HandleSignatureHelp(JsonElement id, JsonElement parameters) {
+      if (!TryReadTextDocumentPosition(parameters, out string? uri, out int line, out int character)) {
+        send(w => WriteError(w, id, -32602, "Invalid params"));
+        return;
+      }
+
+      LspSignatureHelp? help = LspIntelliSense.GetSignatureHelp(_workspace, uri!, line, character);
+      if (help is null) {
+        send(w => WriteNullResult(w, id));
+        return;
+      }
+
+      send(w => WriteResultObject(w, id, result => {
+        result.WriteStartArray("signatures");
+        foreach (LspSignatureInfo sig in help.Signatures) {
+          result.WriteStartObject();
+          result.WriteString("label", sig.Label);
+          if (!string.IsNullOrEmpty(sig.Documentation)) {
+            result.WriteString("documentation", sig.Documentation);
+          }
+
+          result.WriteStartArray("parameters");
+          foreach (LspParameterInfo param in sig.Parameters) {
+            result.WriteStartObject();
+            result.WriteString("label", param.Label);
+            result.WriteEndObject();
+          }
+
+          result.WriteEndArray();
+          result.WriteEndObject();
+        }
+
+        result.WriteEndArray();
+        result.WriteNumber("activeSignature", help.ActiveSignature);
+        result.WriteNumber("activeParameter", help.ActiveParameter);
+      }));
+    }
+
+    private void HandleInlayHint(JsonElement id, JsonElement parameters) {
+      if (parameters.ValueKind != JsonValueKind.Object
+          || !parameters.TryGetProperty("textDocument", out JsonElement doc)
+          || doc.ValueKind != JsonValueKind.Object
+          || !doc.TryGetProperty("uri", out JsonElement uriEl)
+          || uriEl.ValueKind != JsonValueKind.String
+          || !parameters.TryGetProperty("range", out JsonElement rangeEl)
+          || rangeEl.ValueKind != JsonValueKind.Object
+          || !TryReadRange(rangeEl, out LspRange range)) {
+        send(w => WriteError(w, id, -32602, "Invalid params"));
+        return;
+      }
+
+      string uri = uriEl.GetString()!;
+      ImmutableArray<LspInlayHint> hints = LspIntelliSense.GetInlayHints(_workspace, uri, range);
+      send(w => {
+        WriteEnvelopeHeader(w, id);
+        w.WriteStartArray("result");
+        foreach (LspInlayHint hint in hints) {
+          w.WriteStartObject();
+          w.WriteStartObject("position");
+          w.WriteNumber("line", hint.Position.Line);
+          w.WriteNumber("character", hint.Position.Character);
+          w.WriteEndObject();
+          w.WriteString("label", hint.Label);
+          w.WriteNumber("kind", hint.Kind);
+          w.WriteBoolean("paddingLeft", hint.PaddingLeft);
+          w.WriteBoolean("paddingRight", hint.PaddingRight);
+          w.WriteEndObject();
         }
 
         w.WriteEndArray();

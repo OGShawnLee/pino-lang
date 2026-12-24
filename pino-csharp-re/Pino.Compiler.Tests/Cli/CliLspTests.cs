@@ -276,6 +276,15 @@ public sealed class CliLspTests : IDisposable {
     Assert.True(caps.GetProperty("definitionProvider").GetBoolean());
     Assert.True(caps.GetProperty("documentSymbolProvider").GetBoolean());
 
+    JsonElement completion = caps.GetProperty("completionProvider");
+    Assert.Equal([":"], completion.GetProperty("triggerCharacters").EnumerateArray().Select(e => e.GetString()));
+    Assert.False(completion.GetProperty("resolveProvider").GetBoolean());
+
+    JsonElement sigHelp = caps.GetProperty("signatureHelpProvider");
+    Assert.Equal(["(", ","], sigHelp.GetProperty("triggerCharacters").EnumerateArray().Select(e => e.GetString()));
+
+    Assert.True(caps.GetProperty("inlayHintProvider").GetBoolean());
+
     JsonElement serverInfo = init.GetProperty("serverInfo");
     Assert.Equal("pino-lsp", serverInfo.GetProperty("name").GetString());
     Assert.Equal(CliApp.GetVersion(), serverInfo.GetProperty("version").GetString());
