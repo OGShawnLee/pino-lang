@@ -1,0 +1,81 @@
+==================
+If match and loops
+==================
+
+val kind = if x > 0 then "pos" else "nonpos"
+
+val label = match opt {
+  when Option::Some(v) -> "some"
+  when Option::None -> "none"
+}
+
+fn loop_demo(xs []int) {
+  for i, x in xs {
+    if x == 0 {
+      continue
+    }
+    if x < 0 {
+      break
+    }
+  }
+}
+
+---
+
+(source_file
+  (variable_declaration
+    name: (identifier)
+    value: (if_expression
+      condition: (binary_expression
+        (identifier)
+        (integer_literal))
+      consequence: (string_literal
+        (string_content))
+      alternative: (string_literal
+        (string_content))))
+  (variable_declaration
+    name: (identifier)
+    value: (match_expression
+      value: (identifier)
+      (when_arm
+        (pattern
+          (variant_pattern
+            type: (identifier)
+            variant: (identifier)
+            (pattern
+              (identifier))))
+        (string_literal
+          (string_content)))
+      (when_arm
+        (pattern
+          (variant_pattern
+            type: (identifier)
+            variant: (identifier)))
+        (string_literal
+          (string_content)))))
+  (function_declaration
+    name: (identifier)
+    (parameter_list
+      (parameter
+        name: (identifier)
+        type: (vector_type
+          element: (primitive_type))))
+    body: (block
+      (for_statement
+        binding: (loop_binding
+          (identifier)
+          (identifier))
+        iterable: (identifier)
+        body: (block
+          (if_statement
+            condition: (binary_expression
+              (identifier)
+              (integer_literal))
+            consequence: (block
+              (continue_statement)))
+          (if_statement
+            condition: (binary_expression
+              (identifier)
+              (integer_literal))
+            consequence: (block
+              (break_statement))))))))

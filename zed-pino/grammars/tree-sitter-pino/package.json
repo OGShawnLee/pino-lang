@@ -1,0 +1,30 @@
+{
+  "name": "tree-sitter-pino",
+  "version": "0.1.0",
+  "description": "Tree-sitter grammar for the Pino programming language",
+  "license": "MIT",
+  "repository": "https://github.com/OGShawnLee/Pino",
+  "main": "bindings/node",
+  "types": "bindings/node",
+  "files": [
+    "grammar.js",
+    "tree-sitter.json",
+    "src"
+  ],
+  "keywords": [
+    "incremental",
+    "parsing",
+    "tree-sitter",
+    "pino"
+  ],
+  "scripts": {
+    "generate": "tree-sitter generate",
+    "test": "tree-sitter test"
+  },
+  "peerDependencies": {
+    "tree-sitter": "^0.22.0"
+  },
+  "devDependencies": {
+    "tree-sitter-cli": "^0.27.3"
+  }
+}

@@ -1,0 +1,54 @@
+==================
+Strings and interpolation
+==================
+
+val s1 = "hello $name, next is $(a + b)\n"
+val s2 = "escaped \"quote\" and \$dollar"
+val s3 = r"raw \n text"
+val s4 = re"[a-z]+"
+val c1 = 'a'
+val c2 = '\n'
+val c3 = '\x41'
+
+---
+
+(source_file
+  (variable_declaration
+    name: (identifier)
+    value: (string_literal
+      (string_content)
+      (interpolation
+        name: (identifier))
+      (string_content)
+      (interpolation
+        (binary_expression
+          (identifier)
+          (identifier)))
+      (escape_sequence)))
+  (variable_declaration
+    name: (identifier)
+    value: (string_literal
+      (string_content)
+      (escape_sequence)
+      (string_content)
+      (escape_sequence)
+      (string_content)
+      (escape_sequence)
+      (string_content)))
+  (variable_declaration
+    name: (identifier)
+    value: (raw_string_literal))
+  (variable_declaration
+    name: (identifier)
+    value: (regex_literal))
+  (variable_declaration
+    name: (identifier)
+    value: (char_literal))
+  (variable_declaration
+    name: (identifier)
+    value: (char_literal
+      (escape_sequence)))
+  (variable_declaration
+    name: (identifier)
+    value: (char_literal
+      (escape_sequence))))

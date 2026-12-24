@@ -1,0 +1,132 @@
+==================
+Arithmetic and ranges
+==================
+
+val a = 7 // 2 + 10 % 3
+val b = 0xFF
+val c = 0b1010_0101
+val d = 3.141_59
+val r1 = 0..10
+val r2 = 0..=10
+
+---
+
+(source_file
+  (variable_declaration
+    name: (identifier)
+    value: (binary_expression
+      (binary_expression
+        (integer_literal)
+        (integer_literal))
+      (binary_expression
+        (integer_literal)
+        (integer_literal))))
+  (variable_declaration
+    name: (identifier)
+    value: (integer_literal))
+  (variable_declaration
+    name: (identifier)
+    value: (integer_literal))
+  (variable_declaration
+    name: (identifier)
+    value: (float_literal))
+  (variable_declaration
+    name: (identifier)
+    value: (binary_expression
+      (integer_literal)
+      (integer_literal)))
+  (variable_declaration
+    name: (identifier)
+    value: (binary_expression
+      (integer_literal)
+      (integer_literal))))
+
+==================
+Recovery and calls
+==================
+
+val n = int(sub) or { yield 0 }
+val ok = x in items and y not in banned
+val f = fn (x) -> x * 2
+val g = xs:map(f)
+val h = Mod::helper(mut buf)
+val cap_vec = []int { cap: 16 }
+val m = map[string, int] { "a" -> 1, "b" -> 2 }
+val s = set[string] { "x", "y" }
+
+---
+
+(source_file
+  (variable_declaration
+    name: (identifier)
+    value: (recovery_expression
+      value: (call_expression
+        function: (primitive_type)
+        (argument_list
+          (identifier)))
+      handler: (block
+        (yield_statement
+          (integer_literal)))))
+  (variable_declaration
+    name: (identifier)
+    value: (binary_expression
+      (binary_expression
+        (identifier)
+        (identifier))
+      (binary_expression
+        (identifier)
+        (identifier))))
+  (variable_declaration
+    name: (identifier)
+    value: (lambda_expression
+      (lambda_parameter_list
+        (identifier))
+      (binary_expression
+        (identifier)
+        (integer_literal))))
+  (variable_declaration
+    name: (identifier)
+    value: (call_expression
+      function: (member_expression
+        object: (identifier)
+        property: (identifier))
+      (argument_list
+        (identifier))))
+  (variable_declaration
+    name: (identifier)
+    value: (call_expression
+      function: (path_expression
+        scope: (identifier)
+        name: (identifier))
+      (argument_list
+        (identifier))))
+  (variable_declaration
+    name: (identifier)
+    value: (vector_expression
+      (vector_type
+        element: (primitive_type))
+      (vector_property
+        value: (integer_literal))))
+  (variable_declaration
+    name: (identifier)
+    value: (map_expression
+      (map_type
+        key: (primitive_type)
+        value: (primitive_type))
+      (map_entry
+        key: (string_literal
+          (string_content))
+        value: (integer_literal))
+      (map_entry
+        key: (string_literal
+          (string_content))
+        value: (integer_literal))))
+  (variable_declaration
+    name: (identifier)
+    value: (set_expression
+      (set_type
+        element: (primitive_type))
+      (string_literal
+        (string_content))
+      (string_literal
+        (string_content)))))

@@ -1,0 +1,114 @@
+==================
+Structs enums unions interfaces
+==================
+
+@@Generic[T]
+pub struct Box {
+  pub mut value T
+
+  mut fn set(v T) {
+    self:value = v
+  }
+}
+
+enum Color {
+  Red
+  Green
+  Blue
+}
+
+@@Generic[T]
+union Option {
+  Some(T)
+  None
+}
+
+interface Drawable {
+  mut x float
+  fn draw() void
+}
+
+val pool = Pool[Box]
+val f fn (int, float) -> bool = fn (a int, b float) { return true }
+
+---
+
+(source_file
+  (struct_declaration
+    (generic_decorator
+      (generic_parameter
+        name: (identifier)))
+    name: (identifier)
+    body: (struct_body
+      (field_declaration
+        name: (identifier)
+        type: (type_identifier
+          (identifier)))
+      (method_declaration
+        name: (identifier)
+        (parameter_list
+          (parameter
+            name: (identifier)
+            type: (type_identifier
+              (identifier))))
+        body: (block
+          (expression_statement
+            (assignment_expression
+              left: (member_expression
+                object: (identifier)
+                property: (identifier))
+              right: (identifier)))))))
+  (enum_declaration
+    name: (identifier)
+    body: (enum_body
+      (enum_variant
+        name: (identifier))
+      (enum_variant
+        name: (identifier))
+      (enum_variant
+        name: (identifier))))
+  (union_declaration
+    (generic_decorator
+      (generic_parameter
+        name: (identifier)))
+    name: (identifier)
+    body: (union_body
+      (union_variant
+        name: (identifier)
+        (type_identifier
+          (identifier)))
+      (union_variant
+        name: (identifier))))
+  (interface_declaration
+    name: (identifier)
+    body: (interface_body
+      (interface_property
+        name: (identifier)
+        type: (primitive_type))
+      (interface_method
+        name: (identifier)
+        (parameter_list)
+        return_type: (primitive_type))))
+  (variable_declaration
+    name: (identifier)
+    value: (pool_expression
+      (pool_type
+        element: (type_identifier
+          (identifier)))))
+  (variable_declaration
+    name: (identifier)
+    type: (function_type
+      (primitive_type)
+      (primitive_type)
+      (primitive_type))
+    value: (lambda_expression
+      (lambda_parameter_list
+        (parameter
+          name: (identifier)
+          type: (primitive_type))
+        (parameter
+          name: (identifier)
+          type: (primitive_type)))
+      (block
+        (return_statement
+          (boolean_literal))))))

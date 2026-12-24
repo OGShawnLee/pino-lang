@@ -1,0 +1,20 @@
+id = "pino"
+name = "Pino"
+version = "0.1.0"
+schema_version = 1
+description = "Pino language support (Tree-sitter highlighting + built-in pino lsp)"
+authors = ["Pino Lang Contributors"]
+repository = "https://github.com/OGShawnLee/Pino"
+
+[language_servers.pino-lsp]
+name = "Pino Language Server"
+languages = ["Pino"]
+
+[grammars.pino]
+# Local monorepo checkout for dev-extension testing.
+# After merging ticket 126 onto main, update `commit` to the merge commit SHA
+# (or switch `repository` to "https://github.com/OGShawnLee/Pino" or a
+# standalone tree-sitter-pino repo URL).
+repository = "file:///C:/dev/Systems%20Programming/Pino"
+path = "zed-pino/grammars/tree-sitter-pino"
+commit = "75ded2eb81db9d18d1eca0f21f0e84bc4f35e60e"

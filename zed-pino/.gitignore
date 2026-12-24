@@ -1,0 +1,3 @@
+target/
+grammars/tree-sitter-pino/node_modules/
+grammars/tree-sitter-pino/build/

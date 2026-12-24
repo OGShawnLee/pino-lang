@@ -1,0 +1,120 @@
+==================
+Module and imports
+==================
+
+module math
+import io
+from utils import clamp, lerp
+
+---
+
+(source_file
+  (module_declaration
+    name: (identifier))
+  (import_statement
+    name: (identifier))
+  (from_import_statement
+    module: (identifier)
+    name: (identifier)
+    name: (identifier)))
+
+==================
+Variable declarations
+==================
+
+val a = 42
+var b int = 1_000
+val mut xs []byte = []byte
+val @(x, y: z) = pair()
+
+---
+
+(source_file
+  (variable_declaration
+    name: (identifier)
+    value: (integer_literal))
+  (variable_declaration
+    name: (identifier)
+    type: (primitive_type)
+    value: (integer_literal))
+  (variable_declaration
+    name: (identifier)
+    type: (vector_type
+      element: (primitive_type))
+    value: (vector_expression
+      (vector_type
+        element: (primitive_type))))
+  (tuple_destructuring
+    (destructure_field
+      label: (identifier))
+    (destructure_field
+      label: (identifier)
+      name: (identifier))
+    value: (call_expression
+      function: (identifier)
+      (argument_list))))
+
+==================
+Functions and tests
+==================
+
+@inline
+pub fn add(a int, b int) int {
+  return a + b
+}
+
+fn main {
+  val total = add(1, 2)
+  assert total == 3
+}
+
+test "adds integers" {
+  assert add(2, 3) == 5
+}
+
+---
+
+(source_file
+  (function_declaration
+    (attribute
+      name: (identifier))
+    name: (identifier)
+    (parameter_list
+      (parameter
+        name: (identifier)
+        type: (primitive_type))
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    return_type: (primitive_type)
+    body: (block
+      (return_statement
+        (binary_expression
+          (identifier)
+          (identifier)))))
+  (function_declaration
+    name: (identifier)
+    body: (block
+      (variable_declaration
+        name: (identifier)
+        value: (call_expression
+          function: (identifier)
+          (argument_list
+            (integer_literal)
+            (integer_literal))))
+      (assert_statement
+        (binary_expression
+          (identifier)
+          (integer_literal)))))
+  (test_declaration
+    name: (string_literal
+      (string_content))
+    body: (block
+      (assert_statement
+        (binary_expression
+          (call_expression
+            function: (identifier)
+            (argument_list
+              (integer_literal)
+              (integer_literal)))
+          (integer_literal))))))

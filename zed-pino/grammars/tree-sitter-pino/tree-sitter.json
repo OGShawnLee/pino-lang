@@ -1,0 +1,49 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
+  "grammars": [
+    {
+      "name": "pino",
+      "camelcase": "Pino",
+      "title": "Pino",
+      "scope": "source.pino",
+      "file-types": [
+        "pino"
+      ],
+      "injection-regex": "^pino$",
+      "highlights": [
+        "../../languages/pino/highlights.scm"
+      ],
+      "brackets": [
+        "../../languages/pino/brackets.scm"
+      ],
+      "indents": [
+        "../../languages/pino/indents.scm"
+      ],
+      "outline": [
+        "../../languages/pino/outline.scm"
+      ]
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Tree-sitter grammar for the Pino programming language",
+    "authors": [
+      {
+        "name": "Pino Lang Contributors"
+      }
+    ],
+    "links": {
+      "repository": "https://github.com/OGShawnLee/Pino"
+    }
+  },
+  "bindings": {
+    "c": true,
+    "go": false,
+    "node": false,
+    "python": false,
+    "rust": false,
+    "swift": false,
+    "zig": false
+  }
+}
