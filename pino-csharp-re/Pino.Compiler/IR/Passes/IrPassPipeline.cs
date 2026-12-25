@@ -12,15 +12,17 @@ public sealed record IrPassOptions(
     bool EnableDropSpec = true,
     bool EnableUniqueness = true,
     bool EnableBce = true,
-    bool EnableInlining = true);
+    bool EnableInlining = true,
+    bool EnableDfe = true);
 
 public enum IrPassStop { PreRc, Inline, Rc, Moves, Reuse, Borrows, Fusion, DropSpec, Uniqueness, Bce, All }
 
 /// <summary>
-/// Ordered IR pass pipeline executing Pre-RC inlining (<see cref="InlinePass"/>), Step 1 RC
-/// insertion (<see cref="RcInsertPass"/>), Step 2 Perceus optimization passes (2a moves, 2e
-/// reset/reuse, 2b SCC borrow inference, 2c dup/drop fusion &amp; loop-invariant RC elimination,
-/// 2d drop specialization, and 2f uniqueness propagation), and bounds-check elimination
+/// Ordered IR pass pipeline executing Pre-RC inlining (<see cref="InlinePass"/>), dead function
+/// elimination (<see cref="DeadFunctionElimPass"/>), Step 1 RC insertion (<see cref="RcInsertPass"/>),
+/// Step 2 Perceus optimization passes (2a moves, 2e reset/reuse, 2b SCC borrow inference, 2c dup/drop
+/// fusion &amp; loop-invariant RC elimination, 2d drop specialization, and 2f uniqueness propagation
+/// &amp; loop-invariant <see cref="EnsureUnique"/> hoisting), and bounds-check elimination
 /// (<see cref="BoundsCheckElimPass"/>).
 /// </summary>
 public static class IrPassPipeline {
@@ -34,6 +36,10 @@ public static class IrPassPipeline {
     if (stopAfter >= IrPassStop.Inline && module.Stage == IrPassStage.PreRc) {
       if (opts.OptimizeRc && opts.EnableInlining) {
         InlinePass.Run(module);
+      }
+
+      if (opts.OptimizeRc && opts.EnableDfe) {
+        DeadFunctionElimPass.Run(module);
       }
 
       if (stopAfter >= IrPassStop.Rc) {

@@ -72,7 +72,8 @@ public sealed class ByteTypeTests {
 
     string c = CEmitter.Emit(module);
     Assert.Contains("uint8_t* data;", c, StringComparison.Ordinal);
-    Assert.Contains("((uint8_t)pino_str_data(&", c, StringComparison.Ordinal);
+    Assert.Contains("const uint8_t* _str_data_0 = (const uint8_t*)pino_str_data(&", c, StringComparison.Ordinal);
+    Assert.Contains("_str_data_0[", c, StringComparison.Ordinal);
     Assert.DoesNotContain("Byte index", c, StringComparison.Ordinal);
     Assert.Contains(" >= 97)", c, StringComparison.Ordinal);
     Assert.Contains(" <= 122)", c, StringComparison.Ordinal);

@@ -530,6 +530,101 @@ public sealed class BoundsCheckElimTests : IDisposable {
     Assert.True(qsSwap.Unchecked, "Expected quicksort's arr:swap(i, j) to be proven Unchecked.");
   }
 
+  [Fact]
+  public void Benchmark_SpectralNorm_EliminatesAllVectorBoundsChecks() {
+    IrModule spectral = CompileFileAndRunPipeline(Path.Combine(s_repoRoot, "benchmarks", "spectral-norm", "main.pino"));
+    foreach (string fnName in new[] { "eval_a_times_u", "eval_at_times_u", "main" }) {
+      IrFunction fn = Assert.Single(spectral.Functions, f => f.Name == fnName);
+      (int total, int uncheckedCount) = CountVecChecks(fn);
+      Assert.True(total > 0, $"Expected vector accesses in {fnName}.");
+      Assert.Equal(total, uncheckedCount);
+    }
+  }
+
+  [Fact]
+  public void InterproceduralBce_NegativeSoundness_AddressTakenRecursiveAndMismatchedCallers_StayChecked() {
+    // 1. Address-taken closure target: direct caller passes valid n == xs:len, indirect caller passes OOB n = 10.
+    const string AddressTakenSource = """
+      fn sum_n(n int, v []int) int {
+        var total = 0
+        var i = 0
+        for i < n {
+          total += v[i]
+          i += 1
+        }
+        return total
+      }
+
+      fn call_indirect(f fn (int, []int) -> int, n int, v []int) int {
+        return f(n, v)
+      }
+
+      fn main() {
+        val xs = [10, 20]
+        val ok = sum_n(xs:len, xs)
+        val f = sum_n
+        val bad = call_indirect(f, 10, xs)
+        println(ok, bad)
+      }
+      """;
+
+    IrModule addrMod = CompileWithOptions(AddressTakenSource, new IrPassOptions(EnableInlining: false));
+    IrFunction addrFn = Assert.Single(addrMod.Functions, static f => f.Name == "sum_n");
+    Assert.False(Assert.Single(AllInstructions<VecGet>(addrFn)).Unchecked);
+    VerifyPanicsVecE4OnVmAndC(AddressTakenSource, "neg_interproc_addr_taken.pino");
+
+    // 2. Recursive function: external caller passes n == xs:len, self-call passes n + 1.
+    const string RecursiveSource = """
+      fn rec_sum(n int, v []int, depth int) int {
+        var total = 0
+        var i = 0
+        for i < n {
+          total += v[i]
+          i += 1
+        }
+        if depth == 0 {
+          return total + rec_sum(n + 1, v, 1)
+        }
+        return total
+      }
+
+      fn main() {
+        val xs = [10, 20]
+        println(rec_sum(xs:len, xs, 0))
+      }
+      """;
+
+    IrModule recMod = CompileWithOptions(RecursiveSource, new IrPassOptions(EnableInlining: false));
+    IrFunction recFn = Assert.Single(recMod.Functions, static f => f.Name == "rec_sum");
+    Assert.False(Assert.Single(AllInstructions<VecGet>(recFn)).Unchecked);
+    VerifyPanicsVecE4OnVmAndC(RecursiveSource, "neg_interproc_recursive.pino");
+
+    // 3. Multiple callers: one passes valid n == xs:len, another passes mismatched OOB n = 5.
+    const string MismatchedSource = """
+      fn prefix_sum(n int, v []int) int {
+        var total = 0
+        var i = 0
+        for i < n {
+          total += v[i]
+          i += 1
+        }
+        return total
+      }
+
+      fn main() {
+        val xs = [10, 20]
+        val a = prefix_sum(xs:len, xs)
+        val b = prefix_sum(5, xs)
+        println(a, b)
+      }
+      """;
+
+    IrModule mismatchMod = CompileWithOptions(MismatchedSource, new IrPassOptions(EnableInlining: false));
+    IrFunction mismatchFn = Assert.Single(mismatchMod.Functions, static f => f.Name == "prefix_sum");
+    Assert.False(Assert.Single(AllInstructions<VecGet>(mismatchFn)).Unchecked);
+    VerifyPanicsVecE4OnVmAndC(MismatchedSource, "neg_interproc_mismatched.pino");
+  }
+
   // ---------------------------------------------------------------------------
   // 5. C99 PINO_RESTRICT Emission & Strict GCC / TCC Compilation
   // ---------------------------------------------------------------------------
@@ -739,21 +834,33 @@ public sealed class BoundsCheckElimTests : IDisposable {
       fn main() {
         var bodies = [1.0, 2.0]
         advance(mut bodies, 9.0)
-        println(bodies[1])
+        var local_bodies = [1.0, 2.0]
+        val alias = local_bodies
+        for i in local_bodies:len {
+          local_bodies:swap(i, i)
+          val distance = sqrt(9.0)
+          local_bodies[i] = distance
+        }
+        println(bodies[1], local_bodies[1], alias[0])
       }
       """;
     IrModule module = CompileWithOptions(Source, new IrPassOptions(EnableInlining: false));
     IrFunction fn = Assert.Single(module.Functions, static f => f.Name == "advance");
     Assert.Single(AllInstructions<CallRuntime>(fn), static call => call.Op == IrRuntimeOp.Sqrt);
-    // The swap establishes uniqueness before sqrt. The following write reuses it.
-    Assert.Single(AllInstructions<EnsureUnique>(fn));
+    // Inter-procedural @mut uniqueness eliminates EnsureUnique inside advance; sqrt preserves it.
+    Assert.Empty(AllInstructions<EnsureUnique>(fn));
     Assert.True(Assert.Single(AllInstructions<VecSwap>(fn)).Unchecked);
     Assert.True(Assert.Single(AllInstructions<VecElemAddr>(fn)).Unchecked);
+
+    // For a locally shared vector, sqrt preserves uniqueness established before/by the swap.
+    IrFunction mainFn = Assert.Single(module.Functions, static f => f.Name == "main");
+    Assert.Single(AllInstructions<EnsureUnique>(mainFn));
+
     string source = CEmitter.Emit(module);
     Assert.Contains(" = sqrt(", source, StringComparison.Ordinal);
-    VerifyTccBuildAndRun(source, "sqrt_tcc", "3.0");
+    VerifyTccBuildAndRun(source, "sqrt_tcc", "3.0 3.0 1.0");
     if (CCompilerDriver.FindReleaseCompiler() is { } gcc) {
-      VerifyGccStrictBuildAndRun(source, "sqrt_gcc", "3.0", gcc);
+      VerifyGccStrictBuildAndRun(source, "sqrt_gcc", "3.0 3.0 1.0", gcc);
     }
   }
 

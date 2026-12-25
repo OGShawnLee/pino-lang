@@ -9,14 +9,15 @@ Pino lowers checked ASTs into a single typed IR (PIR) with Perceus reference cou
 ## Pass Pipeline (`Passes/IrPassPipeline.cs`)
 Order executed by `IrPassPipeline.Run(module, options)`:
 1. `InlinePass` (Pre-RC, `OptimizeRc && EnableInlining`) — inlines small functions and callbacks before RC insertion.
-2. `RcInsertPass` (Step 1, runs when `module.Stage == IrPassStage.PreRc`).
-3. `RcMovePass` (Step 2a, `EnableMoves`) — turns last-use slot loads into `Move` (no `rc_inc` + `rc_dec`).
-4. `ResetReusePass` (Step 2e, `EnableResetReuse`) — emits `Reset` / `Reuse` tokens for in-place constructor reuse.
-5. `BorrowInferencePass` (Step 2b, `EnableBorrowInference`) — SCC-based `@borrowed` parameter inference.
-6. `RcFusionPass` (Step 2c, `EnableFusion`) — dup/drop fusion, borrowed loop-element collapse, branch `rc_dec` sinking, and loop-invariant RC elimination.
-7. `DropSpecPass` (Step 2d, `EnableDropSpec`) — specializes drops/moves on inline unions with known tags.
-8. `UniquenessPass` (Step 2f, `EnableUniqueness`) — propagates uniqueness facts to elide redundant CoW checks.
-9. `BoundsCheckElimPass` (`EnableBce`, independent of `OptimizeRc`) — eliminates provably safe bounds checks.
+2. `DeadFunctionElimPass` (Pre-RC, `OptimizeRc && EnableDfe`) — removes unreachable functions (such as fully-inlined helpers) from entry/init/test/shutdown/vtable/closure roots and compacts `IrFuncId`s.
+3. `RcInsertPass` (Step 1, runs when `module.Stage == IrPassStage.PreRc`).
+4. `RcMovePass` (Step 2a, `EnableMoves`) — turns last-use slot loads into `Move` (no `rc_inc` + `rc_dec`).
+5. `ResetReusePass` (Step 2e, `EnableResetReuse`) — emits `Reset` / `Reuse` tokens for in-place constructor reuse.
+6. `BorrowInferencePass` (Step 2b, `EnableBorrowInference`) — SCC-based `@borrowed` parameter inference.
+7. `RcFusionPass` (Step 2c, `EnableFusion`) — dup/drop fusion, borrowed loop-element collapse, branch `rc_dec` sinking, and loop-invariant RC elimination.
+8. `DropSpecPass` (Step 2d, `EnableDropSpec`) — specializes drops/moves on inline unions with known tags.
+9. `UniquenessPass` (Step 2f, `EnableUniqueness`) — inter-procedural `@mut` uniqueness propagation, loop-invariant guarded-preheader `EnsureUnique` hoisting, and redundant CoW check elision.
+10. `BoundsCheckElimPass` (`EnableBce`, independent of `OptimizeRc`) — intra- and inter-procedural bounds-check elimination for vectors and UTF-8 byte indexing.
 
 ## Analysis Helpers (`Passes/LivenessAnalysis.cs`)
 - `IrCfg.Build(fn)`: reachability, `Preds`, `Succs`, `Idom`, `Rpo`, `PanicOnly`, `Dominates()`, `ComputeNaturalLoops()`.

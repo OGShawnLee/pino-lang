@@ -72,6 +72,8 @@ public static class BoundsCheckElimPass {
     public Dictionary<VecKey, long> MinVecLen { get; } = [];
     public Dictionary<int, IntVar> TempIntAlias { get; } = [];
     public Dictionary<int, VecKey> TempVecKey { get; } = [];
+    public Dictionary<IntVar, IntVar> SlotCopiesTemp { get; } = [];
+    public HashSet<VecKey> KnownVecs { get; } = [];
 
     public FactState Clone() {
       var copy = new FactState();
@@ -112,6 +114,14 @@ public static class BoundsCheckElimPass {
         copy.TempVecKey[t] = vk;
       }
 
+      foreach ((IntVar slot, IntVar src) in SlotCopiesTemp) {
+        copy.SlotCopiesTemp[slot] = src;
+      }
+
+      foreach (VecKey vk in KnownVecs) {
+        copy.KnownVecs.Add(vk);
+      }
+
       return copy;
     }
 
@@ -149,33 +159,31 @@ public static class BoundsCheckElimPass {
         }
       }
 
-      // 2. ConstValue: exact match intersection (height 1).
-      List<IntVar>? removeConst = null;
-      foreach ((IntVar k, long c1) in ConstValue) {
-        if (!incoming.ConstValue.TryGetValue(k, out long c2) || c1 != c2) {
-          (removeConst ??= []).Add(k);
-        }
-      }
-
-      if (removeConst is not null) {
-        foreach (IntVar k in removeConst) {
-          ConstValue.Remove(k);
-          changed = true;
-        }
-      }
-
-      // 3. LessThanMaxInt: set intersection (height 1).
-      int prevLtMax = LessThanMaxInt.Count;
-      LessThanMaxInt.IntersectWith(incoming.LessThanMaxInt);
-      if (LessThanMaxInt.Count != prevLtMax) {
-        changed = true;
-      }
-
       // 4. VecUpperBound: intersection of keys, max of offsets (bounded in [MinVecOffset, 0]).
+      // Also honor the universal `0 <= len(vk) + 0` invariant when one side has ConstValue == 0
+      // and the other side has `k <= len(vk) + off` (enables `for n { v:push(...) }` length induction).
       List<IntVar>? removeVecUbVar = null;
       foreach ((IntVar k, Dictionary<VecKey, int> map1) in VecUpperBound) {
+        bool incomingIsZero = incoming.ConstValue.TryGetValue(k, out long incC) && incC == 0;
         if (!incoming.VecUpperBound.TryGetValue(k, out Dictionary<VecKey, int>? map2)) {
-          (removeVecUbVar ??= []).Add(k);
+          if (incomingIsZero) {
+            List<VecKey>? widenZero = null;
+            foreach ((VecKey vk, int off1) in map1) {
+              if (off1 < 0) {
+                (widenZero ??= []).Add(vk);
+              }
+            }
+
+            if (widenZero is not null) {
+              foreach (VecKey vk in widenZero) {
+                map1[vk] = 0;
+                changed = true;
+              }
+            }
+          } else {
+            (removeVecUbVar ??= []).Add(k);
+          }
+
           continue;
         }
 
@@ -183,7 +191,13 @@ public static class BoundsCheckElimPass {
         List<(VecKey Key, int Val)>? updateVk = null;
         foreach ((VecKey vk, int off1) in map1) {
           if (!map2.TryGetValue(vk, out int off2)) {
-            (removeVk ??= []).Add(vk);
+            if (incomingIsZero) {
+              if (off1 < 0) {
+                (updateVk ??= []).Add((vk, 0));
+              }
+            } else {
+              (removeVk ??= []).Add(vk);
+            }
           } else if (off2 > off1) {
             (updateVk ??= []).Add((vk, off2));
           }
@@ -213,6 +227,43 @@ public static class BoundsCheckElimPass {
           VecUpperBound.Remove(k);
           changed = true;
         }
+      }
+
+      // Symmetric case: `this` has ConstValue[k] == 0 (which is about to be widened/removed if incoming differs)
+      // while `incoming` has VecUpperBound[k][vk] <= 0 -> preserve `k <= len(vk) + 0`!
+      foreach ((IntVar k, Dictionary<VecKey, int> incMap) in incoming.VecUpperBound) {
+        if (!ConstValue.TryGetValue(k, out long thisC) || thisC != 0) {
+          continue;
+        }
+
+        foreach (VecKey vk in incMap.Keys) {
+          if (!TryGetVecUpperBound(k, vk, out _)) {
+            SetVecUpperBound(k, vk, 0);
+            changed = true;
+          }
+        }
+      }
+
+      // 2. ConstValue: exact match intersection (height 1).
+      List<IntVar>? removeConst = null;
+      foreach ((IntVar k, long c1) in ConstValue) {
+        if (!incoming.ConstValue.TryGetValue(k, out long c2) || c1 != c2) {
+          (removeConst ??= []).Add(k);
+        }
+      }
+
+      if (removeConst is not null) {
+        foreach (IntVar k in removeConst) {
+          ConstValue.Remove(k);
+          changed = true;
+        }
+      }
+
+      // 3. LessThanMaxInt: set intersection (height 1).
+      int prevLtMax = LessThanMaxInt.Count;
+      LessThanMaxInt.IntersectWith(incoming.LessThanMaxInt);
+      if (LessThanMaxInt.Count != prevLtMax) {
+        changed = true;
       }
 
       // 5. VecLenOf: exact match intersection.
@@ -285,6 +336,28 @@ public static class BoundsCheckElimPass {
         }
       }
 
+      // 9. SlotCopiesTemp: exact match intersection.
+      List<IntVar>? removeSlotCopy = null;
+      foreach ((IntVar s, IntVar orig1) in SlotCopiesTemp) {
+        if (!incoming.SlotCopiesTemp.TryGetValue(s, out IntVar orig2) || orig1 != orig2) {
+          (removeSlotCopy ??= []).Add(s);
+        }
+      }
+
+      if (removeSlotCopy is not null) {
+        foreach (IntVar s in removeSlotCopy) {
+          SlotCopiesTemp.Remove(s);
+          changed = true;
+        }
+      }
+
+      // 10. KnownVecs: intersection.
+      int prevKnown = KnownVecs.Count;
+      KnownVecs.IntersectWith(incoming.KnownVecs);
+      if (KnownVecs.Count != prevKnown) {
+        changed = true;
+      }
+
       return changed;
     }
 
@@ -294,8 +367,24 @@ public static class BoundsCheckElimPass {
         SetLowerBound(v, c);
       }
 
+      if (c == 0) {
+        foreach (VecKey vk in KnownVecs) {
+          SetVecUpperBound(v, vk, 0);
+        }
+      }
+
       if (c < long.MaxValue) {
         LessThanMaxInt.Add(v);
+      }
+    }
+
+    public void RegisterKnownVec(VecKey vk) {
+      if (KnownVecs.Add(vk)) {
+        foreach ((IntVar v, long c) in ConstValue) {
+          if (c == 0) {
+            SetVecUpperBound(v, vk, 0);
+          }
+        }
       }
     }
 
@@ -413,6 +502,7 @@ public static class BoundsCheckElimPass {
       VecLenOf.Remove(target);
 
       if (target.Kind == IntVarKind.Slot) {
+        SlotCopiesTemp.Remove(target);
         List<int>? toRemove = null;
         foreach ((int t, IntVar slot) in TempIntAlias) {
           if (slot == target) {
@@ -520,21 +610,134 @@ public static class BoundsCheckElimPass {
 
   public static IrModule Run(IrModule module) {
     ArgumentNullException.ThrowIfNull(module);
-    if (module.Functions.Count == 0) {
+    int n = module.Functions.Count;
+    if (n == 0) {
       return module;
     }
 
     bool[][] mayResizeMutParam = ComputeMayResizeMutParam(module);
+    bool[] pinned = CollectPinnedFunctions(module);
 
-    foreach (IrFunction fn in module.Functions) {
-      if (module.ShutdownFuncId == fn.Id || fn.Blocks.Count == 0) {
-        continue;
+    // Order SCCs top-down (callers before callees) for sound inter-procedural length-relation summaries.
+    List<int>[] callees = BuildDirectCallGraph(module);
+    List<List<int>> sccs = GraphAlgorithms.StronglyConnectedComponents(callees, out _);
+    var isRecursive = new bool[n];
+    foreach (List<int> scc in sccs) {
+      if (scc.Count > 1) {
+        foreach (int f in scc) {
+          isRecursive[f] = true;
+        }
+      } else {
+        int f = scc[0];
+        if (callees[f].Contains(f)) {
+          isRecursive[f] = true;
+        }
       }
+    }
 
-      OptimizeFunction(module, fn, mayResizeMutParam);
+    var interprocEntryStates = new FactState?[n];
+    var interprocCallCount = new int[n];
+
+    for (int sIdx = sccs.Count - 1; sIdx >= 0; sIdx--) {
+      foreach (int fIdx in sccs[sIdx]) {
+        IrFunction fn = module.Functions[fIdx];
+        if (module.ShutdownFuncId == fn.Id || fn.Blocks.Count == 0) {
+          continue;
+        }
+
+        FactState? seed = !pinned[fIdx] && !isRecursive[fIdx] && interprocCallCount[fIdx] > 0
+            ? interprocEntryStates[fIdx]
+            : null;
+
+        OptimizeFunction(
+            module,
+            fn,
+            mayResizeMutParam,
+            seed,
+            pinned,
+            isRecursive,
+            interprocEntryStates,
+            interprocCallCount);
+      }
     }
 
     return module;
+  }
+
+  private static bool[] CollectPinnedFunctions(IrModule module) {
+    int n = module.Functions.Count;
+    var pinned = new bool[n];
+
+    void Pin(IrFuncId? id) {
+      if (id is { } fid && (uint) fid.Index < (uint) n) {
+        pinned[fid.Index] = true;
+      }
+    }
+
+    Pin(module.EntryFuncId);
+    Pin(module.TestSetupFuncId);
+    Pin(module.ShutdownFuncId);
+    foreach (IrFuncId initId in module.InitFuncIds) {
+      Pin(initId);
+    }
+
+    foreach (IrTestEntry test in module.Tests) {
+      Pin(test.FuncId);
+    }
+
+    foreach (IrVTable vt in module.VTables) {
+      foreach (IrFuncId mId in vt.MethodFuncIds) {
+        Pin(mId);
+      }
+
+      if (!vt.PropertyGetterFuncIds.IsDefault) {
+        foreach (IrFuncId gId in vt.PropertyGetterFuncIds) {
+          Pin(gId);
+        }
+      }
+
+      if (!vt.PropertySetterFuncIds.IsDefault) {
+        foreach (IrFuncId? sId in vt.PropertySetterFuncIds) {
+          Pin(sId);
+        }
+      }
+
+      Pin(vt.DropFuncId);
+      Pin(vt.CloneFuncId);
+      Pin(vt.EqFuncId);
+      Pin(vt.ToStrFuncId);
+    }
+
+    foreach (IrFunction fn in module.Functions) {
+      foreach (IrBasicBlock block in fn.Blocks) {
+        foreach (IrInstruction instr in block.Instructions) {
+          if (instr is ClosureMake cm) {
+            Pin(cm.Function);
+          }
+        }
+      }
+    }
+
+    return pinned;
+  }
+
+  private static List<int>[] BuildDirectCallGraph(IrModule module) {
+    int n = module.Functions.Count;
+    var callees = new List<int>[n];
+    for (int i = 0; i < n; i++) {
+      var set = new HashSet<int>();
+      foreach (IrBasicBlock block in module.Functions[i].Blocks) {
+        foreach (IrInstruction instr in block.Instructions) {
+          if (instr is CallDirect cd && (uint) cd.Callee.Index < (uint) n) {
+            set.Add(cd.Callee.Index);
+          }
+        }
+      }
+
+      callees[i] = [.. set];
+    }
+
+    return callees;
   }
 
   // ---------------------------------------------------------------------------
@@ -661,8 +864,17 @@ public static class BoundsCheckElimPass {
   // Per-function forward dataflow & rewrite
   // ---------------------------------------------------------------------------
 
-  private static void OptimizeFunction(IrModule module, IrFunction fn, bool[][] mayResizeMutParam) {
+  private static void OptimizeFunction(
+      IrModule module,
+      IrFunction fn,
+      bool[][] mayResizeMutParam,
+      FactState? initialEntryState,
+      bool[] pinned,
+      bool[] isRecursive,
+      FactState?[] interprocEntryStates,
+      int[] interprocCallCount) {
     bool hasCandidate = false;
+    bool hasDirectCall = false;
     foreach (IrBasicBlock block in fn.Blocks) {
       foreach (IrInstruction instr in block.Instructions) {
         if (instr is StrByteAt { Unchecked: false }
@@ -670,16 +882,13 @@ public static class BoundsCheckElimPass {
             || (instr is VecElemAddr vea && !vea.Unchecked)
             || (instr is VecSwap vs && !vs.Unchecked)) {
           hasCandidate = true;
-          break;
+        } else if (instr is CallDirect) {
+          hasDirectCall = true;
         }
-      }
-
-      if (hasCandidate) {
-        break;
       }
     }
 
-    if (!hasCandidate) {
+    if (!hasCandidate && !hasDirectCall) {
       return;
     }
 
@@ -788,7 +997,7 @@ public static class BoundsCheckElimPass {
     }
 
     var entryStates = new FactState?[cfg.BlockCount];
-    entryStates[0] = new FactState();
+    entryStates[0] = initialEntryState is not null ? initialEntryState.Clone() : new FactState();
 
     var worklist = new Queue<int>();
     var inQueue = new bool[cfg.BlockCount];
@@ -812,7 +1021,11 @@ public static class BoundsCheckElimPass {
           isDerivedSubobjectPtr,
           fieldPtrOrigin,
           mayResizeMutParam,
-          rewrite: false);
+          rewrite: false,
+          pinned: null,
+          isRecursive: null,
+          interprocEntryStates: null,
+          interprocCallCount: null);
 
       PropagateTerminatorEdges(
           module,
@@ -826,7 +1039,8 @@ public static class BoundsCheckElimPass {
           inQueue);
     }
 
-    // Final replay pass using converged fixed-point entry states to mark provably safe checks.
+    // Final replay pass using converged fixed-point entry states to mark provably safe checks
+    // and propagate inter-procedural length relations to callees.
     foreach (int b in cfg.Rpo) {
       if (entryStates[b] is null) {
         continue;
@@ -842,7 +1056,11 @@ public static class BoundsCheckElimPass {
           isDerivedSubobjectPtr,
           fieldPtrOrigin,
           mayResizeMutParam,
-          rewrite: true);
+          rewrite: true,
+          pinned: pinned,
+          isRecursive: isRecursive,
+          interprocEntryStates: interprocEntryStates,
+          interprocCallCount: interprocCallCount);
     }
   }
 
@@ -944,7 +1162,11 @@ public static class BoundsCheckElimPass {
       bool[] isDerivedSubobjectPtr,
       Dictionary<int, VecKey> fieldPtrOrigin,
       bool[][] mayResizeMutParam,
-      bool rewrite) {
+      bool rewrite,
+      bool[]? pinned,
+      bool[]? isRecursive,
+      FactState?[]? interprocEntryStates,
+      int[]? interprocCallCount) {
     IrTypeTable types = module.Types;
     List<IrInstruction> instrs = block.Instructions;
 
@@ -980,15 +1202,18 @@ public static class BoundsCheckElimPass {
         case StoreSlot ss: {
             IrTypeId slotType = fn.Slots[ss.Slot.Index].Type;
             if (slotType == types.Int) {
-              IntFactSnapshot snap = state.CaptureIntFacts(IntVar.FromOperand(ss.Value));
+              IntVar srcVar = IntVar.FromOperand(ss.Value);
+              IntFactSnapshot snap = state.CaptureIntFacts(srcVar);
               IntVar slotVar = IntVar.Slot(ss.Slot.Index);
               state.InvalidateIntVar(slotVar);
               state.ApplyIntFacts(slotVar, snap);
+              state.SlotCopiesTemp[slotVar] = srcVar;
             } else if (types.GetType(slotType).Kind is IrTypeKind.Vector or IrTypeKind.String) {
               VecKey srcKey = state.ResolveVecValue(ss.Value);
               bool hasMinLen = state.MinVecLen.TryGetValue(srcKey, out long minLen);
               VecKey dstKey = VecKey.Slot(ss.Slot.Index);
               state.InvalidateVecKey(dstKey);
+              state.RegisterKnownVec(dstKey);
               if (hasMinLen) {
                 state.SetMinVecLen(dstKey, minLen);
               }
@@ -1109,7 +1334,7 @@ public static class BoundsCheckElimPass {
           }
 
         case VecPush vp:
-          InvalidateVecPtrTarget(fn, vp.VecPtr, state, aliases, isDerivedSubobjectPtr, fieldPtrOrigin);
+          HandleVecPush(fn, vp.VecPtr, state, aliases, isDerivedSubobjectPtr, fieldPtrOrigin);
           break;
 
         case VecPop vpop:
@@ -1117,6 +1342,10 @@ public static class BoundsCheckElimPass {
           break;
 
         case CallDirect cd:
+          if (rewrite && pinned is not null && isRecursive is not null && interprocEntryStates is not null && interprocCallCount is not null) {
+            RecordInterprocCallFacts(module, fn, cd, state, aliases, fieldPtrOrigin, pinned, isRecursive, interprocEntryStates, interprocCallCount);
+          }
+
           HandleCallDirect(module, fn, cd, state, aliases, isDerivedSubobjectPtr, fieldPtrOrigin, mayResizeMutParam);
           break;
 
@@ -1173,7 +1402,6 @@ public static class BoundsCheckElimPass {
 
     if (lIsConst && rIsConst) {
       state.SetConst(dv, unchecked(lc + rc));
-      return;
     }
 
     if (rIsConst) {
@@ -1193,7 +1421,6 @@ public static class BoundsCheckElimPass {
 
     if (lIsConst && rIsConst) {
       state.SetConst(dv, unchecked(lc - rc));
-      return;
     }
 
     if (rIsConst) {
@@ -1356,6 +1583,141 @@ public static class BoundsCheckElimPass {
 
     if (isVecStore || isStructStore) {
       state.InvalidateVecKeysMatching(static vk => vk.Kind != VecKeyKind.Param);
+    }
+  }
+
+  private static void HandleVecPush(
+      IrFunction fn,
+      IrOperand vecPtr,
+      FactState state,
+      PointerAliasInfo aliases,
+      bool[] isDerivedSubobjectPtr,
+      Dictionary<int, VecKey> fieldPtrOrigin) {
+    VecKey? targetOpt = ResolveVecPtr(vecPtr, aliases, fieldPtrOrigin);
+    if (targetOpt is not { } target) {
+      InvalidateVecPtrTarget(fn, vecPtr, state, aliases, isDerivedSubobjectPtr, fieldPtrOrigin);
+      return;
+    }
+
+    // 1. Detach previously loaded temp snapshots of `target` (their old CoW copy did not grow).
+    List<int>? detachTemps = null;
+    foreach ((int t, VecKey vk) in state.TempVecKey) {
+      if (vk == target) {
+        (detachTemps ??= []).Add(t);
+      }
+    }
+
+    if (detachTemps is not null) {
+      foreach (int t in detachTemps) {
+        state.TempVecKey.Remove(t);
+      }
+    }
+
+    // 2. Old cached lengths of `target` are now strictly less than new len (`<= new_len - 1`).
+    List<IntVar>? oldLenVars = null;
+    foreach ((IntVar v, VecKey vk) in state.VecLenOf) {
+      if (vk == target) {
+        (oldLenVars ??= []).Add(v);
+      }
+    }
+
+    if (oldLenVars is not null) {
+      foreach (IntVar v in oldLenVars) {
+        state.VecLenOf.Remove(v);
+      }
+    }
+
+    // 3. Pushing 1 element increases len(target) by 1. Preserve exact push-builder induction
+    // (`v <= len(target) + 0` -> `v <= new_len - 1`) and conservatively invalidate other bounds
+    // (`off != 0`) and cached minimum lengths so push-before-read after `< v:len` stays checked.
+    state.MinVecLen.Remove(target);
+    foreach ((IntVar v, Dictionary<VecKey, int> map) in state.VecUpperBound) {
+      if (map.TryGetValue(target, out int off)) {
+        if (off == 0) {
+          map[target] = -1;
+          state.LessThanMaxInt.Add(v);
+        } else {
+          map.Remove(target);
+        }
+      }
+    }
+
+    if (target.Kind is VecKeyKind.MutParam or VecKeyKind.FieldOfMutParam) {
+      InvalidateGlobalsIfFunctionObservesState(fn, state);
+    }
+  }
+
+  private static void RecordInterprocCallFacts(
+      IrModule module,
+      IrFunction caller,
+      CallDirect cd,
+      FactState callerState,
+      PointerAliasInfo aliases,
+      Dictionary<int, VecKey> fieldPtrOrigin,
+      bool[] pinned,
+      bool[] isRecursive,
+      FactState?[] interprocEntryStates,
+      int[] interprocCallCount) {
+    int calleeIdx = cd.Callee.Index;
+    if (pinned[calleeIdx] || isRecursive[calleeIdx]) {
+      return;
+    }
+
+    IrFunction callee = module.Functions[calleeIdx];
+    IrTypeTable types = module.Types;
+    var callFacts = new FactState();
+
+    // Map each vector/string parameter of `callee` to the caller's resolved VecKey at this call site.
+    var calleeVecParams = new List<(VecKey CalleeKey, VecKey CallerKey)>();
+    for (int p = 0; p < cd.Arguments.Length && p < callee.Parameters.Length; p++) {
+      IrParam param = callee.Parameters[p];
+      IrType pType = types.GetType(param.Type);
+      if (param.Ownership == IrParamOwnership.Mut) {
+        if (pType is IrPtrType pt && types.GetType(pt.TargetType).Kind is IrTypeKind.Vector or IrTypeKind.String
+            && ResolveVecPtr(cd.Arguments[p], aliases, fieldPtrOrigin) is { } callerPtrKey) {
+          calleeVecParams.Add((VecKey.MutParam(p), callerPtrKey));
+        }
+      } else if (pType.Kind is IrTypeKind.Vector or IrTypeKind.String) {
+        VecKey callerValKey = callerState.ResolveVecValue(cd.Arguments[p]);
+        calleeVecParams.Add((VecKey.Param(p), callerValKey));
+      }
+    }
+
+    // Propagate symbolic `param_i <= len(param_v) + offset` relations (offset <= 0),
+    // and only seed `0 <= param_i` when accompanied by a proven length relation against a
+    // vector/string parameter of `callee` (never widen unrelated index parameters).
+    for (int p = 0; p < cd.Arguments.Length && p < callee.Parameters.Length; p++) {
+      IrParam param = callee.Parameters[p];
+      if (param.Ownership == IrParamOwnership.Mut || param.Type != types.Int) {
+        continue;
+      }
+
+      IntVar callerInt = IntVar.FromOperand(cd.Arguments[p]);
+      IntVar calleeParam = IntVar.Param(p);
+
+      // Do not treat the trivial constant `0 <= len(v)` as an inter-procedural length relation.
+      if (callerState.ConstValue.TryGetValue(callerInt, out long constArg) && constArg == 0) {
+        continue;
+      }
+
+      bool hasVecUpperBound = false;
+      foreach ((VecKey calleeVk, VecKey callerVk) in calleeVecParams) {
+        if (callerState.TryGetVecUpperBound(callerInt, callerVk, out int off) && off <= 0) {
+          callFacts.SetVecUpperBound(calleeParam, calleeVk, off);
+          hasVecUpperBound = true;
+        }
+      }
+
+      if (hasVecUpperBound && callerState.LowerBound.TryGetValue(callerInt, out long lb) && lb >= 0) {
+        callFacts.SetLowerBound(calleeParam, lb);
+      }
+    }
+
+    interprocCallCount[calleeIdx]++;
+    if (interprocEntryStates[calleeIdx] is null) {
+      interprocEntryStates[calleeIdx] = callFacts;
+    } else {
+      interprocEntryStates[calleeIdx]!.JoinFrom(callFacts);
     }
   }
 
@@ -1595,6 +1957,10 @@ public static class BoundsCheckElimPass {
       IntVar lhs,
       IntVar? lhsAlias,
       IntFactSnapshot rhs) {
+    IntVar? lhsOrigin = lhsAlias is { } slotAlias && state.SlotCopiesTemp.TryGetValue(slotAlias, out IntVar orig)
+        ? orig
+        : null;
+
     switch (op) {
       case IrCmpOp.Lt:
         // lhs < rhs
@@ -1603,12 +1969,20 @@ public static class BoundsCheckElimPass {
           state.LessThanMaxInt.Add(la1);
         }
 
+        if (lhsOrigin is { } lo1) {
+          state.LessThanMaxInt.Add(lo1);
+        }
+
         if (rhs.VecUpperBounds is not null) {
           foreach ((VecKey vk, int rOff) in rhs.VecUpperBounds) {
             int newOff = rOff > MinVecOffset ? rOff - 1 : MinVecOffset;
             state.SetVecUpperBound(lhs, vk, newOff);
             if (lhsAlias is { } la) {
               state.SetVecUpperBound(la, vk, newOff);
+            }
+
+            if (lhsOrigin is { } lo) {
+              state.SetVecUpperBound(lo, vk, newOff);
             }
           }
         }
@@ -1621,6 +1995,10 @@ public static class BoundsCheckElimPass {
           if (lhsAlias is { } laLe) {
             state.LessThanMaxInt.Add(laLe);
           }
+
+          if (lhsOrigin is { } loLe) {
+            state.LessThanMaxInt.Add(loLe);
+          }
         }
 
         if (rhs.VecUpperBounds is not null) {
@@ -1628,6 +2006,10 @@ public static class BoundsCheckElimPass {
             state.SetVecUpperBound(lhs, vk, rOff);
             if (lhsAlias is { } la) {
               state.SetVecUpperBound(la, vk, rOff);
+            }
+
+            if (lhsOrigin is { } lo) {
+              state.SetVecUpperBound(lo, vk, rOff);
             }
           }
         }

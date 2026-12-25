@@ -1,6 +1,7 @@
 using System.Globalization;
 
 using Pino.Compiler.IR;
+using Pino.Compiler.IR.Passes;
 using Pino.Compiler.Text;
 
 namespace Pino.Compiler.CodeGen.C;
@@ -311,6 +312,10 @@ public sealed partial class CEmitter {
   }
 
   private readonly Dictionary<IrTempId, string> _byteLiterals = [];
+  private readonly Dictionary<int, string> _hoistedStrParamData = [];
+  private readonly Dictionary<int, string> _hoistedStrTempData = [];
+  private readonly Dictionary<int, string> _hoistedStrSlotData = [];
+  private readonly Dictionary<int, int> _hoistedTempToSlot = [];
 
   private void EmitFunctionBody(IrFunction fn) {
     // Substitute literal bytes even in unoptimized TCC builds. Keep the two endpoints
@@ -325,6 +330,8 @@ public sealed partial class CEmitter {
         }
       }
     }
+
+    AnalyzeHoistableLoopStringData(fn);
 
     SourceText? source = ResolveFunctionSource(fn);
     bool pushFrame = _options.EmitFrames
@@ -370,6 +377,27 @@ public sealed partial class CEmitter {
       _sb.Append("  (void)").Append(tName).Append(";\n");
     }
 
+    // Declare hoisted loop-invariant `const uint8_t*` string data pointers.
+    foreach ((int pIdx, string ptrVar) in _hoistedStrParamData) {
+      IrParam param = fn.Parameters[pIdx];
+      string argExpr = IsPassByConstPtr(param.Type, param.Ownership)
+          ? ParamCName(fn, pIdx)
+          : $"&{ParamCName(fn, pIdx)}";
+      _sb.Append("  const uint8_t* ").Append(ptrVar).Append(" = (const uint8_t*)pino_str_data(")
+          .Append(argExpr).Append(");\n");
+      _sb.Append("  (void)").Append(ptrVar).Append(";\n");
+    }
+
+    foreach (string ptrVar in _hoistedStrTempData.Values) {
+      _sb.Append("  const uint8_t* ").Append(ptrVar).Append(" = NULL;\n");
+      _sb.Append("  (void)").Append(ptrVar).Append(";\n");
+    }
+
+    foreach (string ptrVar in _hoistedStrSlotData.Values) {
+      _sb.Append("  const uint8_t* ").Append(ptrVar).Append(" = NULL;\n");
+      _sb.Append("  (void)").Append(ptrVar).Append(";\n");
+    }
+
     int lastLine = -1;
     string? lastFile = null;
 
@@ -387,6 +415,7 @@ public sealed partial class CEmitter {
       foreach (IrInstruction instr in bb.Instructions) {
         EmitLineDirectiveIfNeeded(source, instr.Span, ref lastLine, ref lastFile);
         EmitInstruction(fn, instr, source);
+        EmitHoistedStrDataUpdateIfNeeded(fn, instr);
       }
 
       if (bb.Terminator is { } term) {
@@ -398,6 +427,231 @@ public sealed partial class CEmitter {
     }
 
     _sb.Append("}\n\n");
+  }
+
+  /// <summary>
+  /// Detects immutable <c>PinoString</c> parameters, loop-invariant SSA string temps, and unmodified
+  /// non-address-taken local string slots indexed by <see cref="StrByteAt"/> inside natural loops so
+  /// <c>pino_str_data(&amp;s)</c> is hoisted outside the inner loop body.
+  /// </summary>
+  private void AnalyzeHoistableLoopStringData(IrFunction fn) {
+    _hoistedStrParamData.Clear();
+    _hoistedStrTempData.Clear();
+    _hoistedStrSlotData.Clear();
+    _hoistedTempToSlot.Clear();
+
+    bool hasStrByteAt = false;
+    foreach (IrBasicBlock block in fn.Blocks) {
+      foreach (IrInstruction instr in block.Instructions) {
+        if (instr is StrByteAt) {
+          hasStrByteAt = true;
+          break;
+        }
+      }
+
+      if (hasStrByteAt) {
+        break;
+      }
+    }
+
+    if (!hasStrByteAt || fn.Blocks.Count == 0) {
+      return;
+    }
+
+    IrCfg cfg = IrCfg.Build(fn);
+    List<IrNaturalLoop> loops = cfg.ComputeNaturalLoops();
+    if (loops.Count == 0) {
+      return;
+    }
+
+    PointerAliasInfo aliases = PointerAliasInfo.Analyze(fn);
+
+    // Map each SSA temp to its defining block and optional LoadSlot origin.
+    var tempDefBlock = new int[fn.Temps.Count];
+    Array.Fill(tempDefBlock, -1);
+    var loadSlotOrigin = new Dictionary<int, int>();
+
+    for (int b = 0; b < fn.Blocks.Count; b++) {
+      if (!cfg.Reachable[b]) {
+        continue;
+      }
+
+      foreach (IrInstruction instr in fn.Blocks[b].Instructions) {
+        if (instr.DefinedTemp is { } d) {
+          tempDefBlock[d.Index] = b;
+        }
+
+        if (instr is LoadSlot ls && fn.Slots[ls.Slot.Index].Type == _types.String) {
+          loadSlotOrigin[ls.Dest.Index] = ls.Slot.Index;
+        } else if (instr is Copy cp && cp.Source.IsTemp && loadSlotOrigin.TryGetValue(cp.Source.Index, out int cs)) {
+          loadSlotOrigin[cp.Dest.Index] = cs;
+        }
+      }
+    }
+
+    // Collect every StrByteAt inside at least one natural loop.
+    var candidateParams = new HashSet<int>();
+    var candidateTemps = new Dictionary<int, List<IrNaturalLoop>>();
+    var candidateSlots = new Dictionary<int, List<IrNaturalLoop>>();
+    var slotLoadTemps = new Dictionary<int, List<int>>();
+
+    for (int b = 0; b < fn.Blocks.Count; b++) {
+      if (!cfg.Reachable[b]) {
+        continue;
+      }
+
+      List<IrNaturalLoop>? enclosingLoops = null;
+      foreach (IrNaturalLoop loop in loops) {
+        if (loop.Body.Contains(b)) {
+          (enclosingLoops ??= []).Add(loop);
+        }
+      }
+
+      if (enclosingLoops is null) {
+        continue;
+      }
+
+      foreach (IrInstruction instr in fn.Blocks[b].Instructions) {
+        if (instr is not StrByteAt read) {
+          continue;
+        }
+
+        if (read.Str.IsParam) {
+          int pIdx = read.Str.Index;
+          if (fn.Parameters[pIdx].Type == _types.String) {
+            candidateParams.Add(pIdx);
+          }
+        } else if (read.Str.IsTemp) {
+          int tIdx = read.Str.Index;
+          int defB = tempDefBlock[tIdx];
+          if (defB < 0) {
+            continue;
+          }
+
+          bool defOutsideAllEnclosing = true;
+          foreach (IrNaturalLoop loop in enclosingLoops) {
+            if (loop.Body.Contains(defB)) {
+              defOutsideAllEnclosing = false;
+              break;
+            }
+          }
+
+          if (defOutsideAllEnclosing) {
+            if (!candidateTemps.TryGetValue(tIdx, out List<IrNaturalLoop>? tLoops)) {
+              tLoops = [];
+              candidateTemps[tIdx] = tLoops;
+            }
+
+            tLoops.AddRange(enclosingLoops);
+          } else if (loadSlotOrigin.TryGetValue(tIdx, out int sIdx)
+              && !aliases.AddressTakenSlots.Contains(sIdx)
+              && fn.Slots[sIdx].InitFlagSlot is null) {
+            if (!candidateSlots.TryGetValue(sIdx, out List<IrNaturalLoop>? sLoops)) {
+              sLoops = [];
+              candidateSlots[sIdx] = sLoops;
+            }
+
+            sLoops.AddRange(enclosingLoops);
+            if (!slotLoadTemps.TryGetValue(sIdx, out List<int>? tempsForSlot)) {
+              tempsForSlot = [];
+              slotLoadTemps[sIdx] = tempsForSlot;
+            }
+
+            tempsForSlot.Add(tIdx);
+          }
+        }
+      }
+    }
+
+    int nextHoistId = 0;
+
+    foreach (int pIdx in candidateParams.OrderBy(static p => p)) {
+      _hoistedStrParamData[pIdx] = $"_str_data_{nextHoistId++}";
+    }
+
+    foreach (int tIdx in candidateTemps.Keys.OrderBy(static t => t)) {
+      _hoistedStrTempData[tIdx] = $"_str_data_{nextHoistId++}";
+    }
+
+    foreach (int sIdx in candidateSlots.Keys.OrderBy(static s => s)) {
+      bool mutatedInLoop = false;
+      foreach (IrNaturalLoop loop in candidateSlots[sIdx]) {
+        foreach (int b in loop.Body) {
+          List<IrInstruction> instrs = fn.Blocks[b].Instructions;
+          for (int i = 0; i < instrs.Count; i++) {
+            IrInstruction cur = instrs[i];
+            if ((cur is StoreSlot ss && ss.Slot.Index == sIdx)
+                || (cur is StrAppendSlot sas && sas.Slot.Index == sIdx)
+                || (cur is AddrLocal al && al.Slot.Index == sIdx)) {
+              mutatedInLoop = true;
+              break;
+            }
+
+            if (cur is LoadSlot ls && ls.Slot.Index == sIdx
+                && i + 1 < instrs.Count
+                && ((instrs[i + 1] is RcDec rd && rd.Value.IsTemp && rd.Value.Index == ls.Dest.Index)
+                    || (instrs[i + 1] is Move mv && mv.Source.IsTemp && mv.Source.Index == ls.Dest.Index))) {
+              mutatedInLoop = true;
+              break;
+            }
+          }
+
+          if (mutatedInLoop) {
+            break;
+          }
+        }
+
+        if (mutatedInLoop) {
+          break;
+        }
+      }
+
+      if (!mutatedInLoop) {
+        _hoistedStrSlotData[sIdx] = $"_str_data_{nextHoistId++}";
+        foreach (int tIdx in slotLoadTemps[sIdx]) {
+          _hoistedTempToSlot[tIdx] = sIdx;
+        }
+      }
+    }
+  }
+
+  private void EmitHoistedStrDataUpdateIfNeeded(IrFunction fn, IrInstruction instr) {
+    if (_hoistedStrTempData.Count > 0
+        && instr.DefinedTemp is { } defId
+        && _hoistedStrTempData.TryGetValue(defId.Index, out string? tmpPtrVar)) {
+      _sb.Append("  ").Append(tmpPtrVar).Append(" = (const uint8_t*)pino_str_data(&")
+          .Append(TempCName(defId)).Append(");\n");
+    }
+
+    if (_hoistedStrSlotData.Count > 0) {
+      if (instr is StoreSlot ss && _hoistedStrSlotData.TryGetValue(ss.Slot.Index, out string? slotPtrVar)) {
+        _sb.Append("  ").Append(slotPtrVar).Append(" = (const uint8_t*)pino_str_data(&")
+            .Append(SlotCName(fn, ss.Slot)).Append(");\n");
+      } else if (instr is StrAppendSlot sas && _hoistedStrSlotData.TryGetValue(sas.Slot.Index, out string? appPtrVar)) {
+        _sb.Append("  ").Append(appPtrVar).Append(" = (const uint8_t*)pino_str_data(&")
+            .Append(SlotCName(fn, sas.Slot)).Append(");\n");
+      }
+    }
+  }
+
+  private bool TryGetHoistedStrDataVar(IrOperand strOp, out string? ptrVar) {
+    if (strOp.IsParam && _hoistedStrParamData.TryGetValue(strOp.Index, out ptrVar)) {
+      return true;
+    }
+
+    if (strOp.IsTemp) {
+      if (_hoistedStrTempData.TryGetValue(strOp.Index, out ptrVar)) {
+        return true;
+      }
+
+      if (_hoistedTempToSlot.TryGetValue(strOp.Index, out int sIdx)
+          && _hoistedStrSlotData.TryGetValue(sIdx, out ptrVar)) {
+        return true;
+      }
+    }
+
+    ptrVar = null;
+    return false;
   }
 
   private string OperandExpr(IrFunction fn, IrOperand op) {
@@ -1280,8 +1534,13 @@ public sealed partial class CEmitter {
                 .Append(index).Append(", (long long)pino_str_len(&").Append(str).Append("));\n")
                 .Append("    pino_panic_cstr_at(msg, ").Append(FormatPinoLoc(source, read.Span)).Append(");\n  }\n");
           }
-          _sb.Append("  ").Append(TempCName(read.Dest)).Append(" = ((uint8_t)pino_str_data(&").Append(str)
-              .Append(")[").Append(index).Append("]);\n");
+          if (TryGetHoistedStrDataVar(read.Str, out string? hoistedDataPtr)) {
+            _sb.Append("  ").Append(TempCName(read.Dest)).Append(" = ").Append(hoistedDataPtr)
+                .Append('[').Append(index).Append("];\n");
+          } else {
+            _sb.Append("  ").Append(TempCName(read.Dest)).Append(" = ((uint8_t)pino_str_data(&").Append(str)
+                .Append(")[").Append(index).Append("]);\n");
+          }
           break;
         }
 
