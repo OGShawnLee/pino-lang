@@ -157,6 +157,7 @@ module.exports = grammar({
 
     method_declaration: $ => seq(
       repeat(choice($.generic_decorator, $.attribute)),
+      optional('pub'),
       optional(choice('static', 'mut')),
       'fn',
       field('name', $.identifier),

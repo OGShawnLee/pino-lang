@@ -112,3 +112,60 @@ val f fn (int, float) -> bool = fn (a int, b float) { return true }
       (block
         (return_statement
           (boolean_literal))))))
+
+==================
+Public static and mut methods
+==================
+
+pub struct Person {
+  pub name string
+  pub age int
+
+  pub static fn create(name string, age int) {
+    return Person { name, age }
+  }
+
+  pub mut fn birthday() {
+    self:age += 1
+  }
+}
+
+---
+
+(source_file
+  (struct_declaration
+    name: (identifier)
+    body: (struct_body
+      (field_declaration
+        name: (identifier)
+        type: (primitive_type))
+      (field_declaration
+        name: (identifier)
+        type: (primitive_type))
+      (method_declaration
+        name: (identifier)
+        (parameter_list
+          (parameter
+            name: (identifier)
+            type: (primitive_type))
+          (parameter
+            name: (identifier)
+            type: (primitive_type)))
+        body: (block
+          (return_statement
+            (struct_literal
+              type: (identifier)
+              (field_initializer
+                name: (identifier))
+              (field_initializer
+                name: (identifier))))))
+      (method_declaration
+        name: (identifier)
+        (parameter_list)
+        body: (block
+          (expression_statement
+            (assignment_expression
+              left: (member_expression
+                object: (identifier)
+                property: (identifier))
+              right: (integer_literal))))))))
