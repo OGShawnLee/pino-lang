@@ -29,6 +29,7 @@
 # Executables
 *.exe
 *.out
+!conformance/**/*.out
 *.app
 main
 main.py

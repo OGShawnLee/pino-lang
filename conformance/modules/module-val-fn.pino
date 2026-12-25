@@ -1,0 +1,8 @@
+# covers: MOD-5, MOD-6
+import ValFn
+from ValFn import get_int
+
+println(ValFn::get_int(42))
+println(get_int(7))
+println(ValFn::add_base(5))
+println(ValFn::format_tag("ok"))

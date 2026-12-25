@@ -533,6 +533,27 @@ internal sealed partial class BodyChecker {
             return CheckDeclaredFunctionCall(call, fnSym, staticAccess, expectedType);
           }
 
+          if (member is LocalSymbol localSym) {
+            TypeSymbol valType = SymbolValueType(localSym);
+            _state.SetNodeType(staticAccess, valType);
+            if (IsSilent(valType)) {
+              SynthesizeCallArguments(call);
+              return _types.Error;
+            }
+
+            if (valType is FunctionType fnType) {
+              CheckFunctionTypeCall(
+                  call,
+                  fnType,
+                  CallKind.IndirectFunctionValue,
+                  localSym,
+                  "function",
+                  $"{module.Name}::{memberName}",
+                  hasImplicitSelf: false);
+              return fnType.ReturnType;
+            }
+          }
+
           SynthesizeCallArguments(call);
           Report(
               DiagnosticCodes.NotCallable,

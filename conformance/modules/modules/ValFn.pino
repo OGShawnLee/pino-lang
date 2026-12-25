@@ -1,0 +1,13 @@
+module ValFn
+
+var base = 10
+
+pub val get_int = fn (x int) {
+  return x
+}
+
+pub val add_base = fn (x int) -> x + base
+
+pub val format_tag = fn (s string) {
+  return "[" + s + "]"
+}

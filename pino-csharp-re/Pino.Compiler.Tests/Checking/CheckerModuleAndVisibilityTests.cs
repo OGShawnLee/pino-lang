@@ -260,4 +260,44 @@ public sealed class CheckerModuleAndVisibilityTests {
       Assert.Empty(compilation.Diagnostics);
     }
   }
+
+  [Fact]
+  public void ModuleQualifiedPubValFunctionValue_IsCallableAndMatchesFromImport() {
+    var source = new InMemoryModuleSource();
+    source.AddFile("proj/modules/Fns.pino", """
+      module Fns
+      pub val get_int = fn (x int) { return x }
+      pub val double_int = fn (x int) -> x * 2
+      pub val answer = 42
+      """);
+
+    const string ValidCode = """
+      import Fns
+      from Fns import get_int
+
+      fn run() int {
+        return Fns::get_int(42) + get_int(1) + Fns::double_int(3)
+      }
+      """;
+
+    Compilation valid = Compilation.Create(
+        Parser.Parse(new SourceText(ValidCode, "proj/app.pino")),
+        source);
+    Assert.Empty(valid.Diagnostics);
+
+    const string InvalidCode = """
+      import Fns
+
+      fn bad() {
+        Fns::answer()
+      }
+      """;
+
+    Compilation invalid = Compilation.Create(
+        Parser.Parse(new SourceText(InvalidCode, "proj/bad.pino")),
+        source);
+    Diagnostic diag = Assert.Single(invalid.Diagnostics);
+    Assert.Equal(DiagnosticCodes.NotCallable, diag.Code);
+    Assert.Equal("'Fns::answer' is not callable.", diag.Message);
+  }
 }
