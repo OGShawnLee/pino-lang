@@ -50,7 +50,7 @@ test "String Conversion: Union with Enum Payload" {
 
 test "String Conversion: Union with String and Bool Payload" {
   val planet_str = str(Planet::Saturn("Saturn", true))
-  assert planet_str == "Planet::Saturn(\"Saturn\", True)"
+  assert planet_str == "Planet::Saturn(\"Saturn\", true)"
 }
 
 test "String Conversion: Union with Struct Payload" {
@@ -65,16 +65,16 @@ test "String Conversion: Union with Vector Payload" {
 
 test "String Conversion: Map" {
   val map_str_str = map[string, string] {
-    "Earth": "Earth"
+    "Earth" -> "Earth"
   }
   val map_str_str_str = str(map_str_str)
-  assert map_str_str_str == "map[string, string] { \"Earth\": \"Earth\" }"
+  assert map_str_str_str == "map[string, string] { \"Earth\" -> \"Earth\" }"
 }
 
 test "String Conversion: Map with Struct" {
   val map_str_moon = map[string, Moon] {
-    "Earth": Moon { name: "Earth" }
+    "Earth" -> Moon { name: "Earth" }
   }
   val map_str_moon_str = str(map_str_moon)
-  assert map_str_moon_str == "map[string, Moon] { \"Earth\": Moon { name: \"Earth\" } }"
+  assert map_str_moon_str == "map[string, Moon] { \"Earth\" -> Moon { name: \"Earth\" } }"
 }

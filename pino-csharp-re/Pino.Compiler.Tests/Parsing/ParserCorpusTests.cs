@@ -47,60 +47,6 @@ public sealed class ParserCorpusTests(ITestOutputHelper output) {
             "Uses deprecated '@generic[...]' (D-072) and legacy 'fn (T) R' type syntax without '->' (D-100).",
             DiagnosticCodes.ExpectedType,
             DiagnosticCodes.DeprecatedGenericSyntax),
-        ["projects/pino-compiler/modules/Checker.pino"] = Allow(
-            "Uses legacy '=>' match arms instead of '->' (D-100).",
-            DiagnosticCodes.DeprecatedFatArrow),
-        ["projects/pino-compiler/modules/Entities.pino"] = Allow(
-            "Uses legacy '=>' match arms instead of '->' (D-100).",
-            DiagnosticCodes.DeprecatedFatArrow),
-        ["projects/pino-compiler/modules/Environment.pino"] = Allow(
-            "Uses legacy '=>' match arms (D-100) and legacy map ':' entries (MAP-E4).",
-            DiagnosticCodes.ExpectedToken,
-            DiagnosticCodes.ExpectedStatement,
-            DiagnosticCodes.DeprecatedFatArrow),
-        ["projects/pino-compiler/modules/Utility.pino"] = Allow(
-            "Uses '@pub_testing' instead of '@@Testable' (D-163).",
-            DiagnosticCodes.DeprecatedVisibilitySyntax),
-        ["projects/pino-compiler/modules/Lexer.pino"] = Allow(
-            "Uses D-020 unescaped regex backslashes.",
-            DiagnosticCodes.InvalidStringEscape),
-        ["projects/pino-compiler/modules/Lexing.pino"] = Allow(
-            "Uses legacy map ':' entries (MAP-E4) and '=>' match arms (D-100).",
-            DiagnosticCodes.ExpectedToken,
-            DiagnosticCodes.DeprecatedFatArrow),
-        ["projects/pino-compiler/modules/Parser.pino"] = Allow(
-            "Uses legacy map ':' entries (MAP-E4), '=>' match arms (D-100) and '@pub_testing' (D-163).",
-            DiagnosticCodes.ExpectedToken,
-            DiagnosticCodes.ExpectedIdentifier,
-            DiagnosticCodes.DeprecatedFatArrow,
-            DiagnosticCodes.DeprecatedVisibilitySyntax),
-        ["projects/pino-compiler/test/match_expr_test.pino"] = Allow(
-            "Uses legacy '=>' match arms instead of '->' (D-100).",
-            DiagnosticCodes.DeprecatedFatArrow),
-        ["projects/pino-compiler/test/reference_equality_test.pino"] = Allow(
-            "Uses legacy map ':' entries instead of '->' (MAP-E4) and removed '==='/'!==' operators (D-178).",
-            DiagnosticCodes.ExpectedIdentifier,
-            DiagnosticCodes.RemovedIdentityOperator),
-        ["projects/pino-compiler/test/str_conversion_test.pino"] = Allow(
-            "Uses legacy map ':' entries instead of '->' (MAP-E4).",
-            DiagnosticCodes.ExpectedToken,
-            DiagnosticCodes.ExpectedIdentifier),
-        ["projects/pino-compiler/test/structural_equality_test.pino"] = Allow(
-            "Uses legacy map ':' entries instead of '->' (MAP-E4).",
-            DiagnosticCodes.ExpectedIdentifier),
-        ["projects/pino-compiler/test/union_equality_test.pino"] = Allow(
-            "Uses deprecated '@generic[...]' instead of '@@Generic[...]' (D-072).",
-            DiagnosticCodes.DeprecatedGenericSyntax),
-        ["projects/pino-compiler/test/union_payload_test.pino"] = Allow(
-            "Uses legacy map ':' entries (MAP-E4) and deprecated '@generic[...]' (D-072).",
-            DiagnosticCodes.ExpectedIdentifier,
-            DiagnosticCodes.DeprecatedGenericSyntax),
-        ["projects/pino-compiler/test/vector_generic_mapping_test.pino"] = Allow(
-            "Uses deprecated '@generic[...]' instead of '@@Generic[...]' (D-072).",
-            DiagnosticCodes.DeprecatedGenericSyntax),
-        ["projects/pino-compiler/test/vector_instance_method_test.pino"] = Allow(
-            "Uses legacy '=>' lambda arrows instead of '->' (D-100).",
-            DiagnosticCodes.DeprecatedFatArrow),
       };
 
   private static AllowedDiagnostics Allow(string reason, params string[] codes) =>

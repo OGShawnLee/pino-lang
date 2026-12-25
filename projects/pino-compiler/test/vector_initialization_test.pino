@@ -41,8 +41,8 @@ test "Vector Initialization: Should allow creating a vector from another vector.
   assert double_int_list[3] == int_list[3] * 2
 }
 
-test "Vector Initialization: Should allow creating a vector with init block using an anonymous function." {
-  val string_list = []string { len: 4, init: fn (idx int) { return "Numeric String $idx" } }
+test "Vector Initialization: Should allow creating a vector with init block using an expression." {
+  val string_list = []string { len: 4, init: "Numeric String $it" }
 
   assert string_list:len == 4
   assert string_list[0] == "Numeric String 0"
@@ -56,7 +56,7 @@ test "Vector Initialization: Should allow creating a vector with init block usin
     return "Numeric String $idx"
   }
 
-  val string_list = []string { len: 4, init: get_string_by_index }
+  val string_list = []string { len: 4, init: get_string_by_index(it) }
 
   assert string_list:len == 4
   assert string_list[0] == "Numeric String 0"
@@ -67,7 +67,7 @@ test "Vector Initialization: Should allow creating a vector with init block usin
 
 test "Vector Initialization: Should allow creating a vector with init block using a function reference with closure." {
   val str_val = "Numeric String"
-  val string_list = []string { len: 4, init: fn (idx int) { return "$str_val $idx" } }
+  val string_list = []string { len: 4, init: "$str_val $it" }
 
   assert string_list:len == 4
   assert string_list[0] == "Numeric String 0"

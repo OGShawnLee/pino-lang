@@ -1,19 +1,22 @@
 module Utility
 
 struct Counter {
-  count int
+  mut count int
 
-  fn increment {
+  mut fn increment {
     count += 1
   }
 
-  fn reset {
+  mut fn reset {
     count = 0
   }
 }
 
-@pub_testing
-val pseudo_name_counter = Counter { count: 0 }
+val mut pseudo_name_counter = Counter { count: 0 }
+
+@@Testable fn reset_pseudo_name_counter() {
+  pseudo_name_counter:reset()
+}
 
 pub fn mangle_name(name string) string {
 	val new_name = "_pino_$(name)_$(pseudo_name_counter:count)"
@@ -21,8 +24,8 @@ pub fn mangle_name(name string) string {
 	return new_name
 }
 
-pub fn demangle_name(name string) {
-  val clean_prefix = if name:starts_with("_pino_") then name:substring(6) else name
+pub fn demangle_name(name string) string {
+  val clean_prefix = if name:starts_with("_pino_") then name:substring(6, name:len - 6) else name
   val last_underscore_pos = clean_prefix:last_index_of("_")
 
   if last_underscore_pos != -1 {

@@ -37,24 +37,24 @@ union Complex {
 
 test "Union Payload: Should be able of defining variants with Complex Types" {
   assert Complex::Vector([1, 2, 3]) == Complex::Vector([1, 2, 3])
-  assert Complex::Map(map[string, int] { "one": 1, "two": 2 }) == Complex::Map(map[string, int] { "one": 1, "two": 2 })
+  assert Complex::Map(map[string, int] { "one" -> 1, "two" -> 2 }) == Complex::Map(map[string, int] { "one" -> 1, "two" -> 2 })
   assert Complex::Struct(Person { name: "John" }) == Complex::Struct(Person { name: "John" })
   assert Complex::Enum(Race::Human) == Complex::Enum(Race::Human)
   assert Complex::Union(Primitive::Integer(42)) == Complex::Union(Primitive::Integer(42))
   
   assert Complex::Vector([1, 2, 3]) != Complex::Vector([1, 2, 4])
-  assert Complex::Map(map[string, int] { "one": 1, "two": 2 }) != Complex::Map(map[string, int] { "one": 1, "two": 3 })
+  assert Complex::Map(map[string, int] { "one" -> 1, "two" -> 2 }) != Complex::Map(map[string, int] { "one" -> 1, "two" -> 3 })
   assert Complex::Struct(Person { name: "John" }) != Complex::Struct(Person { name: "Jane" })
   assert Complex::Enum(Race::Human) != Complex::Enum(Race::Elf)
   assert Complex::Union(Primitive::Integer(42)) != Complex::Union(Primitive::Integer(43))
 }
 
-@generic[T]
+@@Generic[T]
 struct Box {
   value T
 }
 
-@generic[T]
+@@Generic[T]
 union Recursive {
   Node(T, Box[Recursive[T]])
   Leaf(T)
@@ -88,7 +88,7 @@ test "Union Payload: Should be able of defining variants with Option[T] payload"
   assert Optional::Complex(Option::Some(Box { value: "Hello" })) != Optional::Complex(Option::None)
 }
 
-@generic[T]
+@@Generic[T]
 union Array {
   Primitive([]T)
   Complex([]Box[T])

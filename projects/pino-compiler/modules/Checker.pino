@@ -44,19 +44,19 @@ struct Entity {
 
 fn get_kind_name(kind Kind) string {
   return match kind {
-    when Kind::Var => "Variable"
-    when Kind::Val => "Constant"
-    when Kind::Generic => "Generic"
-    when Kind::Function(param_list, index_map) => "Function"
-    when Kind::Enum(constant_list) => "Enum"
-    when Kind::Union(pattern_list, index_map) => "Union"
-    when Kind::Struct(property_list) => "Struct"
-    when Kind::Interface(property_list) => "Interface"
+    when Kind::Var -> "Variable"
+    when Kind::Val -> "Constant"
+    when Kind::Generic -> "Generic"
+    when Kind::Function(param_list, index_map) -> "Function"
+    when Kind::Enum(constant_list) -> "Enum"
+    when Kind::Union(pattern_list, index_map) -> "Union"
+    when Kind::Struct(property_list) -> "Struct"
+    when Kind::Interface(property_list) -> "Interface"
   }
 }
 
 fn copy_variable_map(variable_map map[string, Entity]) map[string, Entity] {
-	val new_variable_map = map[string, Entity] {}
+	val mut new_variable_map = map[string, Entity] {}
 	for name, entity in variable_map {
 		new_variable_map[name] = Entity {
 			unique_name: entity:unique_name
@@ -89,8 +89,8 @@ fn resolve_union_pattern_matching_expr(
   arg_list []Argument,
   variable_map map[string, Entity]
 ) Result[Expression, string] {
-  val new_variable_map = copy_variable_map(variable_map)
-  val binding_list = []Binding
+  val mut new_variable_map = copy_variable_map(variable_map)
+  val mut binding_list = []Binding
   val clean_union_name = demangle_name(entity:unique_name)
 
   for arg in arg_list {
@@ -134,7 +134,7 @@ fn resolve_union_pattern_call_expr(
   arg_list []Argument,
   variable_map map[string, Entity]
 ) Result[Expression, string] {
-  val resolved_arg_list = []Expression
+  val mut resolved_arg_list = []Expression
   val clean_union_name = demangle_name(entity:unique_name)
 
   for arg in arg_list {
@@ -334,7 +334,7 @@ fn resolve_fn_call_arg_list(
   variable_map map[string, Entity]
   is_pattern_matching bool
 ) Result[[]Argument, string] {
-  val resolved_arg_list = []Argument
+  val mut resolved_arg_list = []Argument
 
   for arg in arg_list {
     match arg {
@@ -359,7 +359,7 @@ fn desugar_fn_call_arg_list(
   variable_map map[string, Entity]
   is_pattern_matching bool
 ) Result[[]Argument, string] {
-  val positional_param_slot_list = []Option[Argument] {
+  val mut positional_param_slot_list = []Option[Argument] {
     len: param_list:len,
     init: Option::None
   }
@@ -400,28 +400,26 @@ fn desugar_fn_call_arg_list(
     return Result::Success(arg_list)
   }
 
-  if is_desugaring_possible {
-    val desugared_arg_list = []Argument
+  val mut desugared_arg_list = []Argument
 
-    for param_index, slot in positional_param_slot_list {
-      match slot {
-        when Option::Some(provided_arg) {
-          desugared_arg_list:push(provided_arg)
-        }
-        when Option::None {
-          val param = param_list[param_index]
-          if param:default_expr is Option::Some(default_expr) {
-            val resolved_default = resolve_expr(default_expr, variable_map, is_pattern_matching)?
-            desugared_arg_list:push(Argument::Expression(resolved_default))
-          } else {
-            return Result::Success(arg_list)
-          }
+  for param_index, slot in positional_param_slot_list {
+    match slot {
+      when Option::Some(provided_arg) {
+        desugared_arg_list:push(provided_arg)
+      }
+      when Option::None {
+        val param = param_list[param_index]
+        if param:default_expr is Option::Some(default_expr) {
+          val resolved_default = resolve_expr(default_expr, variable_map, is_pattern_matching)?
+          desugared_arg_list:push(Argument::Expression(resolved_default))
+        } else {
+          return Result::Success(arg_list)
         }
       }
     }
-
-    return Result::Success(desugared_arg_list)
   }
+
+  return Result::Success(desugared_arg_list)
 }
 
 fn resolve_fn_call_expr(
@@ -564,7 +562,7 @@ fn resolve_expr(
     when Expression::Map(key_type, value_type, pair_list) {
       val resolved_key_type = resolve_type(key_type, variable_map)?
       val resolved_value_type = resolve_type(value_type, variable_map)?
-      val resolved_pair_list = []Pair
+      val mut resolved_pair_list = []Pair
 
       for pair in pair_list {
         val resolved_key = resolve_expr(pair:key, variable_map, is_pattern_matching)?
@@ -576,7 +574,7 @@ fn resolve_expr(
       return Result::Success(Expression::Map(resolved_key_type, resolved_value_type, resolved_pair_list))
     }
     when Expression::List(expr_list, list_type) {
-      val resolved_expr_list = []Expression
+      val mut resolved_expr_list = []Expression
 
       for expr in expr_list {
         resolved_expr_list:push(resolve_expr(expr, variable_map, is_pattern_matching)?)
@@ -585,7 +583,7 @@ fn resolve_expr(
       return Result::Success(Expression::List(resolved_expr_list, resolve_type(list_type, variable_map)?))
     }
     when Expression::Set(expr_list, set_type) {
-      val resolved_expr_list = []Expression
+      val mut resolved_expr_list = []Expression
 
       for expr in expr_list {
         resolved_expr_list:push(resolve_expr(expr, variable_map, is_pattern_matching)?)
@@ -607,10 +605,11 @@ fn resolve_expr(
       val entity = variable_map[struct_name]
 
       if entity:kind is Kind::Struct(canonical_property_map) {
-        val resolved_property_map = map[string, Expression] {}
+        val mut resolved_property_map = map[string, Expression] {}
 
         for prop, expr in property_map {
           val resolved_expr = resolve_expr(expr, variable_map, is_pattern_matching)?
+
           resolved_property_map[prop] = resolved_expr
         }
 
@@ -624,17 +623,17 @@ fn resolve_expr(
       return Result::Failure("Type Checker Error: '$struct_name' is not a struct.")
     }
     when Expression::Lambda(param_list, ret_type, block, is_from_implicit_it) {
-      val inner_map = copy_variable_map(variable_map)
-      val resolved_param_list = []Parameter
+      val mut inner_map = copy_variable_map(variable_map)
+      val mut resolved_param_list = []Parameter
 
       for param in param_list {
-        val resolved_param = resolve_param(param, inner_map)?
+        val resolved_param = resolve_param(param, mut inner_map)?
 
         resolved_param_list:push(resolved_param)
       }
 
       val resolved_ret_type = resolve_type(ret_type, inner_map)?
-      val resolved_block = resolve_block(block, inner_map, false)?
+      val resolved_block = resolve_block(block, mut inner_map, false)?
 
       return Result::Success(Expression::Lambda(resolved_param_list, resolved_ret_type, resolved_block, is_from_implicit_it))
     }
@@ -648,12 +647,12 @@ fn resolve_expr(
 }
 
 fn resolve_block_scope(block []AST, variable_map map[string, Entity]) Result[[]AST, string] {
-  val new_variable_map = copy_variable_map(variable_map)
-  return resolve_block(block, new_variable_map, false)
+  val mut new_variable_map = copy_variable_map(variable_map)
+  return resolve_block(block, mut new_variable_map, false)
 }
 
 fn resolve_when(when_case When, variable_map map[string, Entity]) Result[When, string] {
-  val resolved_condition_list = []Expression
+  val mut resolved_condition_list = []Expression
   var new_variable_map = copy_variable_map(variable_map)
 
   for condition in when_case:cond_list {
@@ -672,7 +671,7 @@ fn resolve_when(when_case When, variable_map map[string, Entity]) Result[When, s
     resolved_condition_list:push(resolved_expr)
   }
 
-  val resolved_block = resolve_block(when_case:block, new_variable_map, false)?
+  val resolved_block = resolve_block(when_case:block, mut new_variable_map, false)?
 
   return Result::Success(
     When {
@@ -688,21 +687,21 @@ fn resolve_loop_stmt(
 ) Result[Statement, string] {
   match loop_variant {
     when Loop::Infinite(block) {
-      val new_variable_map = copy_variable_map(variable_map)
-      val resolved_block = resolve_block(block, new_variable_map, true)?
+      val mut new_variable_map = copy_variable_map(variable_map)
+      val resolved_block = resolve_block(block, mut new_variable_map, true)?
 
       return Result::Success(Statement::Loop(Loop::Infinite(resolved_block)))
     }
     when Loop::While(cond_expr, block) {
-      val new_variable_map = copy_variable_map(variable_map)
+      val mut new_variable_map = copy_variable_map(variable_map)
       val resolved_cond_expr = resolve_expr(cond_expr, new_variable_map, false)?
-      val resolved_block = resolve_block(block, new_variable_map, true)?
+      val resolved_block = resolve_block(block, mut new_variable_map, true)?
 
       return Result::Success(Statement::Loop(Loop::While(resolved_cond_expr, resolved_block)))
     }
     when Loop::ForIn(value_var, iterable_expr, block) {
       val resolved_iterable_expr = resolve_expr(iterable_expr, variable_map, false)?
-      val new_variable_map = copy_variable_map(variable_map)
+      val mut new_variable_map = copy_variable_map(variable_map)
       val unique_value_var = mangle_name(value_var)
 
       new_variable_map[value_var] = Entity {
@@ -711,7 +710,7 @@ fn resolve_loop_stmt(
         kind: Kind::Val
       }
 
-      val resolved_block = resolve_block(block, new_variable_map, true)?
+      val resolved_block = resolve_block(block, mut new_variable_map, true)?
 
       return Result::Success(
         Statement::Loop(Loop::ForIn(unique_value_var, resolved_iterable_expr, resolved_block))
@@ -719,7 +718,7 @@ fn resolve_loop_stmt(
     }
     when Loop::PairForIn(key_var, value_var, iterable_expr, block) {
       val resolved_iterable_expr = resolve_expr(iterable_expr, variable_map, false)?
-      val new_variable_map = copy_variable_map(variable_map)
+      val mut new_variable_map = copy_variable_map(variable_map)
       val unique_key_var = mangle_name(key_var)
       val unique_value_var = mangle_name(value_var)
 
@@ -734,7 +733,7 @@ fn resolve_loop_stmt(
         kind: Kind::Val
       }
 
-      val resolved_block = resolve_block(block, new_variable_map, true)?
+      val resolved_block = resolve_block(block, mut new_variable_map, true)?
 
       return Result::Success(
         Statement::Loop(Loop::PairForIn(unique_key_var, unique_value_var, resolved_iterable_expr, resolved_block))
@@ -754,23 +753,23 @@ fn resolve_stmt(stmt Statement, variable_map map[string, Entity]) Result[Stateme
     val resolved_condition = resolve_expr(condition, variable_map, false)?
     val resolved_then_branch = resolve_stmt(then_branch, variable_map)?
     val resolved_else_branch_opt = match else_branch_opt {
-      when Option::Some(stmt) => Option::Some(resolve_stmt(stmt, variable_map)?)
-      when Option::None => Option::None
+      when Option::Some(stmt) -> Option::Some(resolve_stmt(stmt, variable_map)?)
+      when Option::None -> Option[Statement]::None
     }
 
     return Result::Success(Statement::If(resolved_condition, resolved_then_branch, resolved_else_branch_opt))
    }
    when Statement::Match(condition, when_case_list, else_block_opt) {
     val resolved_condition = resolve_expr(condition, variable_map, false)?
-    val resolved_when_case_list = []When
+    val mut resolved_when_case_list = []When
 
     for when_case in when_case_list {
       resolved_when_case_list:push(resolve_when(when_case, variable_map)?)
     }
 
     val resolved_else_block_opt = match else_block_opt {
-      when Option::Some(else_block) => Option::Some(resolve_block_scope(else_block, variable_map)?)
-      when Option::None => Option::None
+      when Option::Some(else_block) -> Option::Some(resolve_block_scope(else_block, variable_map)?)
+      when Option::None -> Option[[]AST]::None
     }
 
     return Result::Success(
@@ -782,8 +781,8 @@ fn resolve_stmt(stmt Statement, variable_map map[string, Entity]) Result[Stateme
     )
    }
    when Statement::Compound(block) {
-    val new_variable_map = copy_variable_map(variable_map)
-    val resolved_block = resolve_block(block, new_variable_map, false)?
+    val mut new_variable_map = copy_variable_map(variable_map)
+    val resolved_block = resolve_block(block, mut new_variable_map, false)?
 
     return Result::Success(Statement::Compound(resolved_block))
    }
@@ -808,7 +807,7 @@ fn resolve_var_or_val_decl(
   expr Expression
   is_constant bool
   type Type
-  variable_map map[string, Entity]
+  mut variable_map map[string, Entity]
 ) Result[Declaration, string] {
   val resolved_expr = resolve_expr(expr, variable_map, false)?
 
@@ -871,16 +870,15 @@ fn resolve_type(target_type Type, variable_map map[string, Entity]) Result[Type 
       return Result::Failure("Type Checker Error: '$unresolved_type_name' is not a type.")
     }
     when Type::Function(param_list, ret_type) {
-      val resolved_param_list = []Parameter
+      val mut resolved_param_list = []Parameter
 
       for param in param_list {
         resolved_param_list:push(Parameter {
           name: param:name,
           type: resolve_type(param:type, variable_map)?,
           default_expr: match param:default_expr {
-            when Option::Some(expr) => Option::Some(resolve_expr(expr, variable_map, false)?)
-            when Option::None => Option::None
-            else => panic("@UNDERLYING PINO CHECKER ERROR")
+            when Option::Some(expr) -> Option::Some(resolve_expr(expr, variable_map, false)?)
+            when Option::None -> Option::None
           }
         })
       }
@@ -908,15 +906,15 @@ fn resolve_type(target_type Type, variable_map map[string, Entity]) Result[Type 
   }
 }
 
-fn resolve_param(param Parameter, variable_map map[string, Entity]) Result[Parameter, string] {
+fn resolve_param(param Parameter, mut variable_map map[string, Entity]) Result[Parameter, string] {
   if param:name in variable_map and variable_map[param:name]:is_from_current_block {
     return Result::Failure("Type Checker Error: Parameter '$(param:name)' has been already declared in the current scope.")
   }
 
   val resolved_type = resolve_type(param:type, variable_map)?
   val resolved_default_expr = match param:default_expr {
-    when Option::Some(expr) => Option::Some(resolve_expr(expr, variable_map, false)?)
-    when Option::None => Option::None
+    when Option::Some(expr) -> Option::Some(resolve_expr(expr, variable_map, false)?)
+    when Option::None -> Option[Expression]::None
   }
   val unique_name = mangle_name(param:name)
 
@@ -930,7 +928,7 @@ fn resolve_param(param Parameter, variable_map map[string, Entity]) Result[Param
 }
 
 fn resolve_union_pattern(pattern Pattern, variable_map map[string, Entity]) Result[Pattern, string] {
-  val resolved_field_list = []Field
+  val mut resolved_field_list = []Field
 
   for field in pattern:field_list {
     val resolved_type = resolve_type(field:type, variable_map)?
@@ -948,17 +946,17 @@ fn resolve_fn_decl(fn_decl FunctionDeclaration, variable_map map[string, Entity]
   }
 
   val unique_name = variable_map[name]:unique_name
-  val inner_map = copy_variable_map(variable_map)
-  val resolved_param_list = []Parameter
+  val mut inner_map = copy_variable_map(variable_map)
+  val mut resolved_param_list = []Parameter
 
   for param in fn_decl:parameter_list {
     resolved_param_list:push(
-      resolve_param(param, inner_map)?
+      resolve_param(param, mut inner_map)?
     )
   }
 
   val resolved_ret_type = resolve_type(fn_decl:return_type, inner_map)?
-  val resolved_block = resolve_block(fn_decl:block, inner_map, false)?
+  val resolved_block = resolve_block(fn_decl:block, mut inner_map, false)?
 
   return Result::Success(
     Declaration::FunctionDeclaration(
@@ -984,7 +982,7 @@ fn resolve_union_decl(
   }
 
   val unique_name = variable_map[name]:unique_name
-  val resolved_pattern_list = []Pattern
+  val mut resolved_pattern_list = []Pattern
 
   for pattern in pattern_list {
     val resolved_pattern = resolve_union_pattern(pattern, variable_map)?
@@ -1002,9 +1000,9 @@ fn resolve_struct_decl(struct_decl StructDeclaration, variable_map map[string, E
   }
 
   val unique_struct_name = variable_map[struct_name]:unique_name
-  val resolved_property_map = map[string, Property] {}
-  val local_variable_map = copy_variable_map(variable_map)
-  val resolved_generic_map = map[string, Type] {}
+  val mut resolved_property_map = map[string, Property] {}
+  val mut local_variable_map = copy_variable_map(variable_map)
+  val mut resolved_generic_map = map[string, Type] {}
 
   for generic, type in struct_decl:generic_map {
     val unique_generic_name = mangle_name(generic)
@@ -1030,7 +1028,7 @@ fn resolve_struct_decl(struct_decl StructDeclaration, variable_map map[string, E
   }
 
   for method_name, method in struct_decl:method_map {
-    val index_map = map[string, int] {}
+    val mut index_map = map[string, int] {}
 
     for param_index, param in method:parameter_list {
       index_map[param:name] = param_index
@@ -1044,7 +1042,7 @@ fn resolve_struct_decl(struct_decl StructDeclaration, variable_map map[string, E
     }
   }
 
-  val resolved_method_map = map[string, FunctionDeclaration] {}
+  val mut resolved_method_map = map[string, FunctionDeclaration] {}
 
   local_variable_map["self"] = Entity {
     unique_name: "$unique_struct_name:self"
@@ -1073,16 +1071,16 @@ fn resolve_struct_decl(struct_decl StructDeclaration, variable_map map[string, E
   )
 }
 
-fn resolve_decl(decl Declaration, variable_map map[string, Entity]) Result[Declaration, string] {
+fn resolve_decl(decl Declaration, mut variable_map map[string, Entity]) Result[Declaration, string] {
   match decl {
     when Declaration::FunctionDeclaration(fn_decl) {
       return resolve_fn_decl(fn_decl, variable_map)
     }
     when Declaration::ConstantDeclaration(name, expr, type) {
-      return resolve_var_or_val_decl(name, expr, true, type, variable_map)
+      return resolve_var_or_val_decl(name, expr, true, type, mut variable_map)
     }
     when Declaration::VariableDeclaration(name, expr, type) {
-      return resolve_var_or_val_decl(name, expr, false, type, variable_map)
+      return resolve_var_or_val_decl(name, expr, false, type, mut variable_map)
     }
     when Declaration::EnumDeclaration(name, constant_list) {
       if name not in variable_map {
@@ -1105,7 +1103,7 @@ fn resolve_decl(decl Declaration, variable_map map[string, Entity]) Result[Decla
       }
 
       val unique_name = variable_map[interface_name]:unique_name
-      val resolved_property_map = map[string, Property] {}
+      val mut resolved_property_map = map[string, Property] {}
 
       for prop_name, prop in property_map {
         val resolved_prop_type = resolve_type(prop:type, variable_map)?
@@ -1117,7 +1115,7 @@ fn resolve_decl(decl Declaration, variable_map map[string, Entity]) Result[Decla
   }
 }
 
-fn hoist_decl_map(block_item_list []AST, variable_map map[string, Entity], is_global_scope bool) Result[map[string, Entity], string] {
+fn hoist_decl_map(block_item_list []AST, mut variable_map map[string, Entity], is_global_scope bool) Result[map[string, Entity], string] {
   for block_item in block_item_list {
     if block_item is AST::Declaration(decl) {
       match decl {
@@ -1129,7 +1127,7 @@ fn hoist_decl_map(block_item_list []AST, variable_map map[string, Entity], is_gl
             return Result::Failure("Type Checker Error: Function '$fn_name' has been already declared in the current scope.")
           }
 
-          val index_map = map[string, int] {}
+          val mut index_map = map[string, int] {}
 
           for index, param in param_list {
             index_map[param:name] = index
@@ -1195,10 +1193,10 @@ fn hoist_decl_map(block_item_list []AST, variable_map map[string, Entity], is_gl
   return Result::Success(variable_map)
 }
 
-fn resolve_block_item(block_item AST, variable_map map[string, Entity]) Result[AST, string] {
+fn resolve_block_item(block_item AST, mut variable_map map[string, Entity]) Result[AST, string] {
   match block_item {
     when AST::Declaration(decl) {
-      val resolved_decl = resolve_decl(decl, variable_map)?
+      val resolved_decl = resolve_decl(decl, mut variable_map)?
       return Result::Success(AST::Declaration(resolved_decl))
     }
     when AST::Statement(stmt) {
@@ -1208,12 +1206,12 @@ fn resolve_block_item(block_item AST, variable_map map[string, Entity]) Result[A
   }
 }
 
-fn resolve_block(block []AST, variable_map map[string, Entity], is_global_scope bool) Result[[]AST, string] {
-  val resolved_block = []AST
-  val hoisted_map = hoist_decl_map(block, variable_map, is_global_scope)?
+fn resolve_block(block []AST, mut variable_map map[string, Entity], is_global_scope bool) Result[[]AST, string] {
+  val mut resolved_block = []AST
+  val mut hoisted_map = hoist_decl_map(block, mut variable_map, is_global_scope)?
 
   for block_item in block {
-    val resolved_block_item = resolve_block_item(block_item, hoisted_map)?
+    val resolved_block_item = resolve_block_item(block_item, mut hoisted_map)?
     resolved_block:push(resolved_block_item)
   }
 
@@ -1221,7 +1219,8 @@ fn resolve_block(block []AST, variable_map map[string, Entity], is_global_scope 
 }
 
 pub fn resolve_program(program Program) Result[Program, string] {
-  val resolved_content = resolve_block(program:content, map[string, Entity] {}, true)?
+  val mut root_map = map[string, Entity] {}
+  val resolved_content = resolve_block(program:content, mut root_map, true)?
   return Result::Success(
     Program { content: resolved_content }
   )
@@ -1244,12 +1243,12 @@ struct StructContent {
   method_map map[string, FunctionDeclaration]
 }
 
-val global_decl_map = map[string, Declaration] {}
-val global_union_map = map[string, UnionContent] {}
-val global_struct_map = map[string, StructContent] {}
-val global_interface_map = map[string, map[string, Property]] {}
-val global_fn_infer_stack = []string
-val global_const_invariant = map[string, Invariant] {}
+val mut global_decl_map = map[string, Declaration] {}
+val mut global_union_map = map[string, UnionContent] {}
+val mut global_struct_map = map[string, StructContent] {}
+val mut global_interface_map = map[string, map[string, Property]] {}
+val mut global_fn_infer_stack = []string
+val mut global_const_invariant = map[string, Invariant] {}
 
 fn is_int_primitive(target_type Type) bool {
   return target_type == Type::Primitive(Primitive::Int)
@@ -1269,12 +1268,14 @@ fn is_numeric_invariant(value Invariant) {
 
 fn coerce_to_float(value Invariant) float {
   if value is Invariant::Int(integer_value) {
-    return float(integer_value) or { panic("Failed to convert integer to float") }
+    return float(integer_value)
   }
 
   if value is Invariant::Float(float_value) {
     return float_value
   }
+
+  panic("Expected numeric invariant.")
 }
 
 fn get_invariant_str_value(value Invariant) {
@@ -1319,15 +1320,15 @@ fn type_check_lambda_expr(
   param_list []Parameter
   ret_type Type
   block []AST
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
-  val resolved_param_list = []Parameter
+  val mut resolved_param_list = []Parameter
 
   for param in param_list {
     match param:default_expr {
       when Option::Some(default_expr) {
-        val infered_type = type_check_expr(default_expr, symbol_table, error_list)
+        val infered_type = type_check_expr(default_expr, mut symbol_table, mut error_list)
         val resolved_param = match infered_type {
           when Type::Void {
             val clean_name = demangle_name(param:name)
@@ -1373,7 +1374,7 @@ fn type_check_lambda_expr(
 
   symbol_table[unique_lambda_name] = Type::Function(resolved_param_list, ret_type)
 
-  val has_ret_guaranteed = type_check_block(block, symbol_table, error_list, Option::Some(unique_lambda_name))
+  val has_ret_guaranteed = type_check_block(block, mut symbol_table, mut error_list, Option::Some(unique_lambda_name))
   var resolved_ret_type = get_fn_ret_type(unique_lambda_name, symbol_table)
 
   if block:len == 0 or resolved_ret_type is Type::Implicit {
@@ -1388,15 +1389,15 @@ fn type_check_lambda_expr(
 fn type_check_struct_instance(
   struct_name string
   property_map map[string, Expression]
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
   if struct_name not in symbol_table {
     panic("Undeclared struct '$struct_name' should have been caught by Identifier Resolution Pass.")
   }
 
   val struct_type = symbol_table[struct_name]
-  val covered_prop_names = []string
+  val mut covered_prop_names = []string
 
   if struct_type is Type::Struct(struct_name) {
     val struct_content = global_struct_map[struct_name]
@@ -1410,7 +1411,7 @@ fn type_check_struct_instance(
         covered_prop_names:push(candidate_name)
 
         val canonical_type = prop_map[candidate_name]:type
-        val candidate_type = type_check_expr(candidate_expr, symbol_table, error_list)
+        val candidate_type = type_check_expr(candidate_expr, mut symbol_table, mut error_list)
 
         if candidate_type == Type::Invalid {
           continue
@@ -1426,12 +1427,12 @@ fn type_check_struct_instance(
           canonical_type,
           candidate_type,
           "in property '$candidate_name' of struct '$clean_struct_name'",
-          error_list
+          mut error_list
         )
       }
     }
 
-    for canonical_name in prop_map {
+    for canonical_name, _ in prop_map {
       if canonical_name not in covered_prop_names {
         val canonical_type_name = Program::get_type_name(prop_map[canonical_name]:type)
         error_list:push("Missing property '$canonical_name' in struct instance of '$clean_struct_name'. Expected '$canonical_type_name'.")
@@ -1448,11 +1449,11 @@ fn type_check_struct_instance(
 fn type_check_index_expr(
   target_expr Expression
   index_expr Expression
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
-  val target_type = type_check_expr(target_expr, symbol_table, error_list)
-  val index_type = type_check_expr(index_expr, symbol_table, error_list)
+  val target_type = type_check_expr(target_expr, mut symbol_table, mut error_list)
+  val index_type = type_check_expr(index_expr, mut symbol_table, mut error_list)
 
   if target_type == Type::Invalid or index_type == Type::Invalid {
     return Type::Invalid
@@ -1470,7 +1471,7 @@ fn type_check_index_expr(
       return item_type
     }
     when Type::Map(key_type, value_type) {
-      if type_check_type_compatibility(key_type, index_type, "in map index expression", error_list) == Type::Invalid {
+      if type_check_type_compatibility(key_type, index_type, "in map index expression", mut error_list) == Type::Invalid {
         return Type::Invalid
       }
 
@@ -1488,10 +1489,10 @@ fn type_check_index_expr(
 fn get_constant_value(expr Expression) {
   if expr is Expression::Constant(value) {
     return match value {
-      when Constant::Int(int_value) => str(int_value)
-      when Constant::Bool(bool_value) => str(bool_value)
-      when Constant::Float(float_value) => str(float_value)
-      else => panic("Internal Error: Expected a constant value but got an expression: $expr.")
+      when Constant::Int(int_value) -> str(int_value)
+      when Constant::Bool(bool_value) -> str(bool_value)
+      when Constant::Float(float_value) -> str(float_value)
+      else -> panic("Internal Error: Expected a constant value but got an expression: $expr.")
     }
   }
 
@@ -1502,22 +1503,22 @@ fn type_check_map_expr(
   canonical_key_type Type
   canonical_value_type Type
   pair_list []Pair
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
   if canonical_key_type is Type::Primitive {
-    val key_expr_list = []Expression
+    val mut key_expr_list = []Expression
 
     for pair in pair_list {
-      val candidate_key_type = type_check_expr(pair:key, symbol_table, error_list)
-      val candidate_value_type = type_check_expr(pair:value, symbol_table, error_list)
+      val candidate_key_type = type_check_expr(pair:key, mut symbol_table, mut error_list)
+      val candidate_value_type = type_check_expr(pair:value, mut symbol_table, mut error_list)
 
       if candidate_key_type != Type::Invalid {
-        type_check_type_compatibility(canonical_key_type, candidate_key_type, "in map expression. All keys must have a compatible type", error_list)
+        type_check_type_compatibility(canonical_key_type, candidate_key_type, "in map expression. All keys must have a compatible type", mut error_list)
       }
 
       if candidate_value_type != Type::Invalid {
-        type_check_type_compatibility(canonical_value_type, candidate_value_type, "in map expression. All values must have a compatible type", error_list)
+        type_check_type_compatibility(canonical_value_type, candidate_value_type, "in map expression. All values must have a compatible type", mut error_list)
       }
 
       for key_expr in key_expr_list {
@@ -1534,15 +1535,15 @@ fn type_check_map_expr(
   }
 
   for pair in pair_list {
-    val candidate_key_type = type_check_expr(pair:key, symbol_table, error_list)
-    val candidate_value_type = type_check_expr(pair:value, symbol_table, error_list)
+    val candidate_key_type = type_check_expr(pair:key, mut symbol_table, mut error_list)
+    val candidate_value_type = type_check_expr(pair:value, mut symbol_table, mut error_list)
 
     if candidate_key_type != Type::Invalid {
-      type_check_type_compatibility(canonical_key_type, candidate_key_type, "in map expression. All keys must have a compatible type", error_list)
+      type_check_type_compatibility(canonical_key_type, candidate_key_type, "in map expression. All keys must have a compatible type", mut error_list)
     }
 
     if candidate_value_type != Type::Invalid {
-      type_check_type_compatibility(canonical_value_type, candidate_value_type, "in map expression. All values must have a compatible type", error_list)
+      type_check_type_compatibility(canonical_value_type, candidate_value_type, "in map expression. All values must have a compatible type", mut error_list)
     }
   }
 
@@ -1552,18 +1553,18 @@ fn type_check_map_expr(
 fn type_check_list_expr(
   expr_list []Expression
   list_type Type
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
   if expr_list:len == 0 {
     return Type::List(list_type)
   }
 
-  val type_list = []Type
+  val mut type_list = []Type
   var is_invalid = false
 
   for expr in expr_list {
-    val expr_type = type_check_expr(expr, symbol_table, error_list)
+    val expr_type = type_check_expr(expr, mut symbol_table, mut error_list)
 
     if expr_type == Type::Invalid {
       return Type::Invalid
@@ -1571,7 +1572,7 @@ fn type_check_list_expr(
 
     type_list:push(expr_type)
 
-    if type_check_type_compatibility(type_list[0], expr_type, "in list expression. All elements must have a compatible type", error_list) == Type::Invalid {
+    if type_check_type_compatibility(type_list[0], expr_type, "in list expression. All elements must have a compatible type", mut error_list) == Type::Invalid {
       is_invalid = true
     }
   }
@@ -1582,8 +1583,8 @@ fn type_check_list_expr(
 fn type_check_set_expr(
   expr_list []Expression
   set_type Type
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
   if expr_list:len == 0 {
     return Type::Set(set_type)
@@ -1592,13 +1593,13 @@ fn type_check_set_expr(
   var is_invalid = false
 
   for expr in expr_list {
-    val expr_type = type_check_expr(expr, symbol_table, error_list)
+    val expr_type = type_check_expr(expr, mut symbol_table, mut error_list)
 
     if expr_type == Type::Invalid {
       return Type::Invalid
     }
 
-    if type_check_type_compatibility(set_type, expr_type, "in set expression. All elements must have a compatible type", error_list) == Type::Invalid {
+    if type_check_type_compatibility(set_type, expr_type, "in set expression. All elements must have a compatible type", mut error_list) == Type::Invalid {
       is_invalid = true
     }
   }
@@ -1608,8 +1609,8 @@ fn type_check_set_expr(
 
 fn infer_implicit_return_type(
   name string
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
   val clean_name = demangle_name(name)
 
@@ -1637,7 +1638,7 @@ fn infer_implicit_return_type(
     val param_list = fn_decl_data:parameter_list
 
     if param_list:any(it:type is Type::Implicit) {
-      val resolved_param_list = type_check_fn_param_list(name, param_list, symbol_table, error_list)
+      val resolved_param_list = type_check_fn_param_list(name, param_list, mut symbol_table, mut error_list)
 
       for param in resolved_param_list {
         symbol_table[param:name] = param:type
@@ -1647,7 +1648,7 @@ fn infer_implicit_return_type(
     }
 
     global_fn_infer_stack:push(name)
-    type_check_block(fn_decl_data:block, symbol_table, error_list, Option::Some(name))
+    type_check_block(fn_decl_data:block, mut symbol_table, mut error_list, Option::Some(name))
     global_fn_infer_stack:pop()
 
     if name not in symbol_table {
@@ -1671,7 +1672,7 @@ fn infer_implicit_return_type(
   panic("Expected a function declaration for '$clean_name'. Type Checking Hoisted Declarations Pass should not have produced an invalid state")
 }
 
-fn report_type_mismatch(exp_type Type, can_type Type, content_message string, error_list []string) Type {
+fn report_type_mismatch(exp_type Type, can_type Type, content_message string, mut error_list []string) Type {
   val expected_name = Program::get_type_name(exp_type)
   val actual_name = Program::get_type_name(can_type)
 
@@ -1685,7 +1686,7 @@ fn type_check_interface_compatibility(
   can_type Type
   exp_inter_name string
   content_message string
-  error_list []string
+  mut error_list []string
 ) {
   match can_type {
     when Type::Struct(can_struct_name) {
@@ -1747,7 +1748,7 @@ fn type_check_interface_compatibility(
       return if is_compatible then exp_type else Type::Invalid
     }
     else {
-      return report_type_mismatch(exp_type, can_type, content_message, error_list)
+      return report_type_mismatch(exp_type, can_type, content_message, mut error_list)
     }
   }
 }
@@ -1758,7 +1759,7 @@ fn type_check_fn_type_compatibility(
   exp_param_list []Parameter
   exp_ret_type Type
   content_message string
-  error_list []string
+  mut error_list []string
 ) Type {
   if can_type is Type::Function(can_param_list, can_ret_type) {
     var is_compatible = true
@@ -1781,12 +1782,12 @@ fn type_check_fn_type_compatibility(
 
       val arg_type = can_param_list[index]:type
 
-      if type_check_type_compatibility(param_type, arg_type, "$content_message. Argument at position '$(index + 1)'", error_list) == Type::Invalid {
+      if type_check_type_compatibility(param_type, arg_type, "$content_message. Argument at position '$(index + 1)'", mut error_list) == Type::Invalid {
         is_compatible = false
       }
     }
 
-    if type_check_type_compatibility(exp_ret_type, can_ret_type, "of return type $content_message", error_list) == Type::Invalid {
+    if type_check_type_compatibility(exp_ret_type, can_ret_type, "of return type $content_message", mut error_list) == Type::Invalid {
       is_compatible = false
     }
 
@@ -1801,7 +1802,7 @@ fn type_check_type_compatibility(
   exp_type Type
   can_type Type
   content_message string
-  error_list []string
+  mut error_list []string
 ) Type {
   if exp_type == Type::Invalid or can_type == Type::Invalid {
     return Type::Invalid
@@ -1813,30 +1814,30 @@ fn type_check_type_compatibility(
 
   match exp_type {
     when Type::Interface(inter_name) {
-      return type_check_interface_compatibility(exp_type, can_type, inter_name, content_message, error_list)
+      return type_check_interface_compatibility(exp_type, can_type, inter_name, content_message, mut error_list)
     }
     when Type::Function(exp_param_list, exp_ret_type) {
-      return type_check_fn_type_compatibility(exp_type, can_type, exp_param_list, exp_ret_type, content_message, error_list)
+      return type_check_fn_type_compatibility(exp_type, can_type, exp_param_list, exp_ret_type, content_message, mut error_list)
     }
     when Type::List(exp_inner_type) {
       if can_type is Type::List(can_inner_type) {
-        return type_check_type_compatibility(exp_inner_type, can_inner_type, content_message, error_list)
+        return type_check_type_compatibility(exp_inner_type, can_inner_type, content_message, mut error_list)
       } else {
-        return report_type_mismatch(exp_type, can_type, content_message, error_list)
+        return report_type_mismatch(exp_type, can_type, content_message, mut error_list)
       }
     }
     when Type::Set(exp_set_type) {
       if can_type is Type::Set(can_set_type) {
-        return type_check_type_compatibility(exp_set_type, can_set_type, content_message, error_list)
+        return type_check_type_compatibility(exp_set_type, can_set_type, content_message, mut error_list)
       } else {
-        return report_type_mismatch(exp_type, can_type, content_message, error_list)
+        return report_type_mismatch(exp_type, can_type, content_message, mut error_list)
       }
     }
     when Type::Generic(id) {
       return can_type
     }
     else {
-      return report_type_mismatch(exp_type, can_type, content_message, error_list)
+      return report_type_mismatch(exp_type, can_type, content_message, mut error_list)
     }
   }
 }
@@ -1847,10 +1848,10 @@ fn infer_implicit_lambda_expr(
   can_ret_type Type
   can_block []AST
   is_from_implicit_it bool
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Expression {
-  val resolved_can_param_list = []Parameter
+  val mut resolved_can_param_list = []Parameter
 
   for index, can_param in can_param_list {
     if index >= exp_param_list:len {
@@ -1884,8 +1885,8 @@ fn type_check_call_arg_expr(
   expr Expression
   param_list []Parameter
   param_index int
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
   var resolved_expr = expr
 
@@ -1906,20 +1907,20 @@ fn type_check_call_arg_expr(
       can_ret_type,
       can_block,
       is_from_implicit_it,
-      symbol_table,
-      error_list
+      mut symbol_table,
+      mut error_list
     )
   }
 
-  return type_check_expr(resolved_expr, symbol_table, error_list)
+  return type_check_expr(resolved_expr, mut symbol_table, mut error_list)
 }
 
 fn type_check_call_signature(
   fn_type Type
   fn_name string
   arg_list []Argument
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
   val clean_fn_name = demangle_name(fn_name)
 
@@ -1929,7 +1930,7 @@ fn type_check_call_signature(
       var resolved_ret_type = ret_type
 
       if ret_type == Type::Implicit {
-        infer_implicit_return_type(fn_name, symbol_table, error_list)
+        infer_implicit_return_type(fn_name, mut symbol_table, mut error_list)
 
         val resolved_fn_decl = symbol_table[fn_name]
 
@@ -1951,18 +1952,18 @@ fn type_check_call_signature(
         error_list:push("Incorrect number of arguments passed to function '$clean_fn_name'. Expected '$(resolved_param_list:len)' but got '$(arg_list:len)'.")
       }
 
-      val arg_list_type = []Type
+      val mut arg_list_type = []Type
 
       for arg_index, arg in arg_list {
         match arg {
           when Argument::Expression(inner_expr) {
             arg_list_type:push(
-              type_check_call_arg_expr(inner_expr, resolved_param_list, arg_index, symbol_table, error_list)
+              type_check_call_arg_expr(inner_expr, resolved_param_list, arg_index, mut symbol_table, mut error_list)
             )
           }
           when Argument::Label(label_name, inner_expr) {
             arg_list_type:push(
-              type_check_call_arg_expr(inner_expr, resolved_param_list, arg_index, symbol_table, error_list)
+              type_check_call_arg_expr(inner_expr, resolved_param_list, arg_index, mut symbol_table, mut error_list)
             )
           }
         }
@@ -1978,7 +1979,7 @@ fn type_check_call_signature(
 
         val arg_type = arg_list_type[index]
 
-        type_check_type_compatibility(param:type, arg_type, "for parameter '$clean_param_name' of function '$clean_fn_name'", error_list)
+        type_check_type_compatibility(param:type, arg_type, "for parameter '$clean_param_name' of function '$clean_fn_name'", mut error_list)
       }
 
       return resolved_ret_type
@@ -1990,24 +1991,24 @@ fn type_check_call_signature(
   }
 }
 
-fn type_check_fn_call_expr(name string, arg_list []Argument, symbol_table map[string, Type], error_list []string) Type {
+fn type_check_fn_call_expr(name string, arg_list []Argument, mut symbol_table map[string, Type], mut error_list []string) Type {
   if name not in symbol_table {
     panic("Undeclared name '$name' should have been caught by Identifier Resolution Pass.")
   }
 
-  return type_check_call_signature(symbol_table[name], name, arg_list, symbol_table, error_list)
+  return type_check_call_signature(symbol_table[name], name, arg_list, mut symbol_table, mut error_list)
 }
 
 fn type_check_conditional_expr(
   condition_expr Expression
   then_expr Expression
   else_expr Expression
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
-  val cond_type = type_check_expr(condition_expr, symbol_table, error_list)
-  val then_type = type_check_expr(then_expr, symbol_table, error_list)
-  val else_type = type_check_expr(else_expr, symbol_table, error_list)
+  val cond_type = type_check_expr(condition_expr, mut symbol_table, mut error_list)
+  val then_type = type_check_expr(then_expr, mut symbol_table, mut error_list)
+  val else_type = type_check_expr(else_expr, mut symbol_table, mut error_list)
 
   if cond_type == Type::Invalid or then_type == Type::Invalid or else_type == Type::Invalid {
     return Type::Invalid
@@ -2024,7 +2025,7 @@ fn type_check_conditional_expr(
     then_type,
     else_type,
     "in conditional expression 'if <expr> then <expr> else <expr>'. Else branch is not compatible with then branch '$then_type_name'",
-    error_list
+    mut error_list
   ) == Type::Invalid {
     return Type::Invalid
   }
@@ -2035,20 +2036,20 @@ fn type_check_conditional_expr(
 fn type_check_assignment_expr(
   assignee Expression
   assigned Expression
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
-  val assignee_type = type_check_expr(assignee, symbol_table, error_list)
-  val assigned_type = type_check_expr(assigned, symbol_table, error_list)
+  val assignee_type = type_check_expr(assignee, mut symbol_table, mut error_list)
+  val assigned_type = type_check_expr(assigned, mut symbol_table, mut error_list)
 
-  return type_check_type_compatibility(assignee_type, assigned_type, "for assignment expression", error_list)
+  return type_check_type_compatibility(assignee_type, assigned_type, "for assignment expression", mut error_list)
 }
 
 fn type_check_enum_const(
   enum_name string
   enum_constant string
   symbol_table map[string, Type]
-  error_list []string
+  mut error_list []string
 ) Type {
   val clean_enum_name = demangle_name(enum_name)
 
@@ -2074,7 +2075,7 @@ fn type_check_union_pattern_expr(
   union_name string
   pattern_name string
   symbol_table map[string, Type]
-  error_list []string
+  mut error_list []string
 ) Type {
   val clean_union_name = demangle_name(union_name)
 
@@ -2102,10 +2103,10 @@ fn type_check_union_pattern_call_expr(
   union_name string
   pattern_name string
   arg_list []Expression
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
-  val union_type = type_check_union_pattern_expr(union_name, pattern_name, symbol_table, error_list)
+  val union_type = type_check_union_pattern_expr(union_name, pattern_name, symbol_table, mut error_list)
 
   if union_type is Type::Union(union_name) {
     val clean_union_name = demangle_name(union_name)
@@ -2123,11 +2124,11 @@ fn type_check_union_pattern_call_expr(
       error_list:push("Pattern '$clean_union_name::$pattern_name' has '$(pattern:field_list:len)' fields. Got '$(arg_list:len)'.")
     }
 
-    val arg_list_type = []Type
+    val mut arg_list_type = []Type
 
     for arg in arg_list {
       arg_list_type:push(
-        type_check_expr(arg, symbol_table, error_list)
+        type_check_expr(arg, mut symbol_table, mut error_list)
       )
     }
 
@@ -2141,7 +2142,7 @@ fn type_check_union_pattern_call_expr(
 
       val arg_type = arg_list_type[index]
 
-      type_check_type_compatibility(field:type, arg_type, "for field '$(field:name)' of pattern '$clean_union_name::$pattern_name'", error_list)
+      type_check_type_compatibility(field:type, arg_type, "for field '$(field:name)' of pattern '$clean_union_name::$pattern_name'", mut error_list)
     }
   }
 
@@ -2152,10 +2153,10 @@ fn type_check_union_pattern_matching_expr(
   union_name string
   pattern_name string
   binding_list []Binding
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
-  val union_type = type_check_union_pattern_expr(union_name, pattern_name, symbol_table, error_list)
+  val union_type = type_check_union_pattern_expr(union_name, pattern_name, symbol_table, mut error_list)
 
   if union_type is Type::Union(union_name) {
     val union_content = global_union_map[union_name]
@@ -2203,7 +2204,7 @@ fn type_check_var_member_access_expr(
   member_name string
   left_type Type
   symbol_table map[string, Type]
-  error_list []string
+  mut error_list []string
 ) Type {
   match left_type {
     when Type::Struct(struct_name) {
@@ -2227,7 +2228,7 @@ fn type_check_var_member_access_expr(
     }
     when Type::Interface(interface_name) {
       val clean_interface_name = demangle_name(interface_name)
-      val property_map = global_interface_map[interface_name]
+      val mut property_map = global_interface_map[interface_name]
 
       if member_name not in property_map {
         error_list:push("Property '$member_name' does not exist in interface '$clean_interface_name'.")
@@ -2261,7 +2262,7 @@ fn specialize_implicit_type(initial_type Type, concrete_type Type) {
   match initial_type {
     when Type::Function(param_list, ret_type) {
       val specialized_ret_type = specialize_implicit_type(ret_type, concrete_type)
-      val specialized_param_list = []Parameter
+      val mut specialized_param_list = []Parameter
 
       for param in param_list {
         if param:type == Type::Implicit {
@@ -2301,7 +2302,7 @@ fn specialize_built_in_method(
   method_signature Type
 ) {
   if method_signature is Type::Function(param_list, ret_type) {
-    val specialized_param_list = []Parameter
+    val mut specialized_param_list = []Parameter
 
     for param in param_list {
       specialized_param_list:push(Parameter {
@@ -2323,8 +2324,8 @@ fn type_check_instance_method_call_expr(
   method_name string
   left_type Type
   arg_list []Argument
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
   match left_type {
     when Type::Struct(struct_name) {
@@ -2336,7 +2337,7 @@ fn type_check_instance_method_call_expr(
       if method_name in method_map {
         val method = method_map[method_name]
         val method_signature = Type::Function(method:parameter_list, method:return_type)
-        return type_check_call_signature(method_signature, method:name, arg_list, symbol_table, error_list)
+        return type_check_call_signature(method_signature, method:name, arg_list, mut symbol_table, mut error_list)
       }
 
       if method_name not in prop_map {
@@ -2359,7 +2360,7 @@ fn type_check_instance_method_call_expr(
 
       val struct_fn_name = "$clean_struct_name:$method_name"
 
-      return type_check_call_signature(property:type, struct_fn_name, arg_list, symbol_table, error_list)
+      return type_check_call_signature(property:type, struct_fn_name, arg_list, mut symbol_table, mut error_list)
     }
     when Type::Interface(interface_name) {
       val clean_interface_name = demangle_name(interface_name)
@@ -2380,7 +2381,7 @@ fn type_check_instance_method_call_expr(
 
       val interface_fn_name = "$clean_interface_name:$method_name"
 
-      return type_check_call_signature(property:type, interface_fn_name, arg_list, symbol_table, error_list)
+      return type_check_call_signature(property:type, interface_fn_name, arg_list, mut symbol_table, mut error_list)
     }
     when Type::List(inner_type) {
       val type_identifier = get_type_identifier(left_type)
@@ -2397,7 +2398,7 @@ fn type_check_instance_method_call_expr(
         val method_signature = method_map[method_name]
         val specialized_signature = specialize_built_in_method(inner_type, arg_list, method_signature)
 
-        return type_check_call_signature(specialized_signature, method_name, arg_list, symbol_table, error_list)
+        return type_check_call_signature(specialized_signature, method_name, arg_list, mut symbol_table, mut error_list)
       }
 
       error_list:push("Instance method '$method_name' does not exist in '$concrete_type_name'.")
@@ -2419,7 +2420,7 @@ fn type_check_instance_method_call_expr(
         val method_signature = method_map[method_name]
         val specialized_signature = specialize_built_in_method(inner_type, arg_list, method_signature)
 
-        return type_check_call_signature(specialized_signature, method_name, arg_list, symbol_table, error_list)
+        return type_check_call_signature(specialized_signature, method_name, arg_list, mut symbol_table, mut error_list)
       }
 
       error_list:push("Instance method '$method_name' does not exist in '$concrete_type_name'.")
@@ -2445,7 +2446,7 @@ fn type_check_instance_method_call_expr(
         }
 
         val method_signature = method_map[method_name]
-        return type_check_call_signature(method_signature, method_name, arg_list, symbol_table, error_list)
+        return type_check_call_signature(method_signature, method_name, arg_list, mut symbol_table, mut error_list)
       }
 
       error_list:push("Instance method '$method_name' does not exist in '$concrete_type_name'.")
@@ -2464,19 +2465,19 @@ fn type_check_instance_method_call_expr(
 fn type_check_member_access_expr(
   left_type Type
   right_expr Expression
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
   if left_type == Type::Invalid {
     return left_type
   }
 
   if right_expr is Expression::Var(member_name) {
-    return type_check_var_member_access_expr(member_name, left_type, symbol_table, error_list)
+    return type_check_var_member_access_expr(member_name, left_type, symbol_table, mut error_list)
   }
 
   if right_expr is Expression::FunctionCall(method_name, arg_list) {
-    return type_check_instance_method_call_expr(method_name, left_type, arg_list, symbol_table, error_list)
+    return type_check_instance_method_call_expr(method_name, left_type, arg_list, mut symbol_table, mut error_list)
   }
 
   val left_type_name = Program::get_type_name(left_type)
@@ -2489,16 +2490,16 @@ fn type_check_binary_expr(
   bin_op BinaryOperator
   left_expr Expression
   right_expr Expression
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) Type {
-  val left_type = type_check_expr(left_expr, symbol_table, error_list)
+  val left_type = type_check_expr(left_expr, mut symbol_table, mut error_list)
 
   if bin_op == BinaryOperator::MemberAccess {
-    return type_check_member_access_expr(left_type, right_expr, symbol_table, error_list)
+    return type_check_member_access_expr(left_type, right_expr, mut symbol_table, mut error_list)
   }
 
-  val right_type = type_check_expr(right_expr, symbol_table, error_list)
+  val right_type = type_check_expr(right_expr, mut symbol_table, mut error_list)
 
   if left_type == Type::Invalid or right_type == Type::Invalid {
     return Type::Invalid
@@ -2511,17 +2512,17 @@ fn type_check_binary_expr(
     when BinaryOperator::In {
       match right_type {
         when Type::List(inner_list_type) {
-          if type_check_type_compatibility(inner_list_type, left_type, "for 'in' operator.", error_list) != Type::Invalid {
+          if type_check_type_compatibility(inner_list_type, left_type, "for 'in' operator.", mut error_list) != Type::Invalid {
             return Type::Primitive(Primitive::Bool)
           }
         }
         when Type::Set(inner_set_type) {
-          if type_check_type_compatibility(inner_set_type, left_type, "for 'in' operator.", error_list) != Type::Invalid {
+          if type_check_type_compatibility(inner_set_type, left_type, "for 'in' operator.", mut error_list) != Type::Invalid {
             return Type::Primitive(Primitive::Bool)
           }
         }
         when Type::Map(inner_key_type, inner_value_type) {
-          if type_check_type_compatibility(inner_key_type, left_type, "for 'in' operator.", error_list) != Type::Invalid {
+          if type_check_type_compatibility(inner_key_type, left_type, "for 'in' operator.", mut error_list) != Type::Invalid {
             return Type::Primitive(Primitive::Bool)
           }
         }
@@ -2567,11 +2568,11 @@ fn type_check_binary_expr(
       }
 
       val operator_name = match bin_op {
-        when BinaryOperator::LessThan => "<'"
-        when BinaryOperator::LessOrEqual => "<="
-        when BinaryOperator::GreaterThan => ">"
-        when BinaryOperator::GreaterOrEqual => ">="
-        else => panic("Invalid comparison operator")
+        when BinaryOperator::LessThan -> "<'"
+        when BinaryOperator::LessOrEqual -> "<="
+        when BinaryOperator::GreaterThan -> ">"
+        when BinaryOperator::GreaterOrEqual -> ">="
+        else -> panic("Invalid comparison operator")
       }
 
       error_list:push("Type mismatch for comparison operator '$operator_name'. Cannot perform comparison between '$left_type_name' and '$right_type_name'.")
@@ -2674,8 +2675,8 @@ fn type_check_binary_expr(
   return Type::Invalid
 }
 
-fn type_check_unary_expr(un_op UnaryOperator, expr Expression, symbol_table map[string, Type], error_list []string) Type {
-  val expr_type = type_check_expr(expr, symbol_table, error_list)
+fn type_check_unary_expr(un_op UnaryOperator, expr Expression, mut symbol_table map[string, Type], mut error_list []string) Type {
+  val expr_type = type_check_expr(expr, mut symbol_table, mut error_list)
 
   if expr_type == Type::Invalid {
     return Type::Invalid
@@ -2705,15 +2706,14 @@ fn type_check_unary_expr(un_op UnaryOperator, expr Expression, symbol_table map[
 
 fn type_check_const(constant Constant) Type {
   return match constant {
-    when Constant::Int(integer) => Type::Primitive(Primitive::Int)
-    when Constant::Float(f) => Type::Primitive(Primitive::Float)
-    when Constant::Bool(boolean) => Type::Primitive(Primitive::Bool)
-    when Constant::String(str_value) => Type::Primitive(Primitive::String)
-    else => panic("Invalid Constant")
+    when Constant::Int(integer) -> Type::Primitive(Primitive::Int)
+    when Constant::Float(f) -> Type::Primitive(Primitive::Float)
+    when Constant::Bool(boolean) -> Type::Primitive(Primitive::Bool)
+    when Constant::String(str_value) -> Type::Primitive(Primitive::String)
   }
 }
 
-fn type_check_expr(expr Expression, symbol_table map[string, Type], error_list []string) Type {
+fn type_check_expr(expr Expression, mut symbol_table map[string, Type], mut error_list []string) Type {
   match expr {
     when Expression::Constant(constant) {
       return type_check_const(constant)
@@ -2726,49 +2726,49 @@ fn type_check_expr(expr Expression, symbol_table map[string, Type], error_list [
       return symbol_table[name]
     }
     when Expression::Unary(un_op, expr) {
-      return type_check_unary_expr(un_op, expr, symbol_table, error_list)
+      return type_check_unary_expr(un_op, expr, mut symbol_table, mut error_list)
     }
     when Expression::Binary(bin_op, left_expr, right_expr) {
-      return type_check_binary_expr(bin_op, left_expr, right_expr, symbol_table, error_list)
+      return type_check_binary_expr(bin_op, left_expr, right_expr, mut symbol_table, mut error_list)
     }
     when Expression::Assignment(assignee, assigned) {
-      return type_check_assignment_expr(assignee, assigned, symbol_table, error_list)
+      return type_check_assignment_expr(assignee, assigned, mut symbol_table, mut error_list)
     }
     when Expression::Conditional(condition_expr, then_expr, else_expr) {
-      return type_check_conditional_expr(condition_expr, then_expr, else_expr, symbol_table, error_list)
+      return type_check_conditional_expr(condition_expr, then_expr, else_expr, mut symbol_table, mut error_list)
     }
     when Expression::FunctionCall(name, arg_list) {
-      return type_check_fn_call_expr(name, arg_list, symbol_table, error_list)
+      return type_check_fn_call_expr(name, arg_list, mut symbol_table, mut error_list)
     }
     when Expression::List(expr_list, list_type) {
-      return type_check_list_expr(expr_list, list_type, symbol_table, error_list)
+      return type_check_list_expr(expr_list, list_type, mut symbol_table, mut error_list)
     }
     when Expression::Set(expr_list, set_type) {
-      return type_check_set_expr(expr_list, set_type, symbol_table, error_list)
+      return type_check_set_expr(expr_list, set_type, mut symbol_table, mut error_list)
     }
     when Expression::Map(key_type, value_type, pair_list) {
-      return type_check_map_expr(key_type, value_type, pair_list, symbol_table, error_list)
+      return type_check_map_expr(key_type, value_type, pair_list, mut symbol_table, mut error_list)
     }
     when Expression::Index(target_expr, index_expr) {
-      return type_check_index_expr(target_expr, index_expr, symbol_table, error_list)
+      return type_check_index_expr(target_expr, index_expr, mut symbol_table, mut error_list)
     }
     when Expression::EnumConstant(enum_name, enum_constant) {
-      return type_check_enum_const(enum_name, enum_constant, symbol_table, error_list)
+      return type_check_enum_const(enum_name, enum_constant, symbol_table, mut error_list)
     }
     when Expression::UnionPattern(union_name, pattern_name) {
-      return type_check_union_pattern_expr(union_name, pattern_name, symbol_table, error_list)
+      return type_check_union_pattern_expr(union_name, pattern_name, symbol_table, mut error_list)
     }
     when Expression::UnionPatternCall(union_name, pattern_name, arg_list) {
-      return type_check_union_pattern_call_expr(union_name, pattern_name, arg_list, symbol_table, error_list)
+      return type_check_union_pattern_call_expr(union_name, pattern_name, arg_list, mut symbol_table, mut error_list)
     }
     when Expression::UnionPatternMatching(union_name, pattern_name, binding_list) {
-      return type_check_union_pattern_matching_expr(union_name, pattern_name, binding_list, symbol_table, error_list)
+      return type_check_union_pattern_matching_expr(union_name, pattern_name, binding_list, mut symbol_table, mut error_list)
     }
     when Expression::StructInstance(struct_name, property_map) {
-      return type_check_struct_instance(struct_name, property_map, symbol_table, error_list)
+      return type_check_struct_instance(struct_name, property_map, mut symbol_table, mut error_list)
     }
     when Expression::Lambda(param_list, ret_type, block, is_from_implicit_it) {
-      return type_check_lambda_expr(param_list, ret_type, block, symbol_table, error_list)
+      return type_check_lambda_expr(param_list, ret_type, block, mut symbol_table, mut error_list)
     }
   }
 
@@ -2780,17 +2780,17 @@ fn type_check_match_enum_stmt(
   constant_list []string
   when_case_list []When
   else_block_opt Option[[]AST]
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
   fn_name_context_opt Option[string]
 ) bool {
   val clean_enum_name = demangle_name(enum_name)
-  val covered_list = []string
+  val mut covered_list = []string
   var has_ret_stmt_list = []bool
 
   for when_case in when_case_list {
     for cond_expr in when_case:cond_list {
-      val expr_type = type_check_expr(cond_expr, symbol_table, error_list)
+      val expr_type = type_check_expr(cond_expr, mut symbol_table, mut error_list)
 
       if expr_type == Type::Invalid {
         continue
@@ -2810,10 +2810,10 @@ fn type_check_match_enum_stmt(
       error_list:push("Match statement type mismatch. The when case condition must be an enum constant of '$clean_enum_name', got '$type_name'.")
     }
 
-    has_ret_stmt_list:push(type_check_block(when_case:block, symbol_table, error_list, fn_name_context_opt))
+    has_ret_stmt_list:push(type_check_block(when_case:block, mut symbol_table, mut error_list, fn_name_context_opt))
   }
 
-  val uncovered_list = []string
+  val mut uncovered_list = []string
 
   for constant in constant_list {
     if constant not in covered_list {
@@ -2831,7 +2831,7 @@ fn type_check_match_enum_stmt(
   }
 
   if else_block_opt is Option::Some(else_block) {
-    has_ret_stmt_list:push(type_check_block(else_block, symbol_table, error_list, fn_name_context_opt))
+    has_ret_stmt_list:push(type_check_block(else_block, mut symbol_table, mut error_list, fn_name_context_opt))
     return has_ret_stmt_list:all(it)
   }
 
@@ -2844,20 +2844,20 @@ fn type_check_match_union_stmt(
   index_map map[string, int]
   when_case_list []When
   else_block_opt Option[[]AST]
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
   fn_name_context_opt Option[string]
 ) bool {
   val clean_union_name = demangle_name(union_name)
-  val covered_list = []string
-  val has_ret_stmt_list = []bool
+  val mut covered_list = []string
+  val mut has_ret_stmt_list = []bool
 
   for when_case in when_case_list {
     var using_union_pattern = false
     var using_union_pattern_matching = false
 
     for cond_expr in when_case:cond_list {
-      val expr_type = type_check_expr(cond_expr, symbol_table, error_list)
+      val expr_type = type_check_expr(cond_expr, mut symbol_table, mut error_list)
 
       if expr_type == Type::Invalid {
         continue
@@ -2909,10 +2909,10 @@ fn type_check_match_union_stmt(
 
     using_union_pattern = false
     using_union_pattern_matching = false
-    has_ret_stmt_list:push(type_check_block(when_case:block, symbol_table, error_list, fn_name_context_opt))
+    has_ret_stmt_list:push(type_check_block(when_case:block, mut symbol_table, mut error_list, fn_name_context_opt))
   }
 
-  val uncovered_list = []string
+  val mut uncovered_list = []string
 
   for pattern in pattern_list {
     if pattern:name not in covered_list {
@@ -2928,7 +2928,7 @@ fn type_check_match_union_stmt(
   }
 
   if else_block_opt is Option::Some(else_block) {
-    has_ret_stmt_list:push(type_check_block(else_block, symbol_table, error_list, fn_name_context_opt))
+    has_ret_stmt_list:push(type_check_block(else_block, mut symbol_table, mut error_list, fn_name_context_opt))
     return has_ret_stmt_list:all(it)
   }
 
@@ -2939,28 +2939,28 @@ fn type_check_match_stmt(
   condition_expr Expression
   when_case_list []When
   else_block_opt Option[[]AST]
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
   fn_name_context_opt Option[string]
 ) bool {
-  val cond_type = type_check_expr(condition_expr, symbol_table, error_list)
+  val cond_type = type_check_expr(condition_expr, mut symbol_table, mut error_list)
   val evaluated_cond = eval_const_expr(condition_expr, error_list)
   val invariant_str = get_invariant_str_value(evaluated_cond)
-  val has_ret_stmt_list = []bool
+  val mut has_ret_stmt_list = []bool
   var has_static_match = false
 
   if cond_type is Type::Enum(enum_name, constant_list) {
-    return type_check_match_enum_stmt(enum_name, constant_list, when_case_list, else_block_opt, symbol_table, error_list, fn_name_context_opt)
+    return type_check_match_enum_stmt(enum_name, constant_list, when_case_list, else_block_opt, mut symbol_table, mut error_list, fn_name_context_opt)
   }
 
   if cond_type is Type::Union(union_name) {
     val union_content = global_union_map[union_name]
-    return type_check_match_union_stmt(union_name, union_content:pattern_list, union_content:index_map, when_case_list, else_block_opt, symbol_table, error_list, fn_name_context_opt)
+    return type_check_match_union_stmt(union_name, union_content:pattern_list, union_content:index_map, when_case_list, else_block_opt, mut symbol_table, mut error_list, fn_name_context_opt)
   }
 
   for when_case in when_case_list {
     for cond_expr in when_case:cond_list {
-      val expr_type = type_check_expr(cond_expr, symbol_table, error_list)
+      val expr_type = type_check_expr(cond_expr, mut symbol_table, mut error_list)
       val evaluated_when_cond = eval_const_expr(cond_expr, error_list)
 
       if expr_type != cond_type {
@@ -2980,7 +2980,7 @@ fn type_check_match_stmt(
       has_static_match = evaluated_cond != Invariant::Variant and evaluated_cond == evaluated_when_cond
     }
 
-    has_ret_stmt_list:push(type_check_block(when_case:block, symbol_table, error_list, fn_name_context_opt))
+    has_ret_stmt_list:push(type_check_block(when_case:block, mut symbol_table, mut error_list, fn_name_context_opt))
   }
 
   if else_block_opt is Option::Some(else_block) {
@@ -2989,7 +2989,7 @@ fn type_check_match_stmt(
       error_list:push("Match statement has redundant else block for '$else_invariant_str' constant value.")
     }
 
-    has_ret_stmt_list:push(type_check_block(else_block, symbol_table, error_list, fn_name_context_opt))
+    has_ret_stmt_list:push(type_check_block(else_block, mut symbol_table, mut error_list, fn_name_context_opt))
     return (has_static_match and evaluated_cond != Invariant::Variant) and has_ret_stmt_list:all(it)
   }
 
@@ -2998,11 +2998,11 @@ fn type_check_match_stmt(
 
 fn type_check_ret_stmt(
   expr Expression
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
   fn_name_context_opt Option[string]
 ) {
-  val expr_type = type_check_expr(expr, symbol_table, error_list)
+  val expr_type = type_check_expr(expr, mut symbol_table, mut error_list)
 
   if fn_name_context_opt is Option::Some(fn_name) {
     if fn_name not in symbol_table {
@@ -3017,7 +3017,7 @@ fn type_check_ret_stmt(
       } else {
         val clean_fn_name = demangle_name(fn_name)
         val content_message = "for return statement in function '$clean_fn_name'"
-        type_check_type_compatibility(ret_type, expr_type, content_message, error_list)
+        type_check_type_compatibility(ret_type, expr_type, content_message, mut error_list)
       }
     } else {
       panic("Expected function type for '$fn_name' but got '$fn_type'.")
@@ -3029,11 +3029,10 @@ fn type_check_ret_stmt(
 
 fn eval_const(constant Constant) Invariant {
   return match constant {
-    when Constant::Bool(b) => Invariant::Bool(b)
-    when Constant::Float(f) => Invariant::Float(f)
-    when Constant::Int(n) => Invariant::Int(n)
-    when Constant::String(str_value) => Invariant::Variant
-    else => panic("Invalid Constant")
+    when Constant::Bool(b) -> Invariant::Bool(b)
+    when Constant::Float(f) -> Invariant::Float(f)
+    when Constant::Int(n) -> Invariant::Int(n)
+    when Constant::String(str_value) -> Invariant::Variant
   }
 }
 
@@ -3070,12 +3069,12 @@ fn eval_const_expr(expr Expression, error_list []string) Invariant {
         val float_right = coerce_to_float(evaluated_right)
 
         return match bin_op {
-          when BinaryOperator::Equal => Invariant::Bool(float_left == float_right)
-          when BinaryOperator::NotEqual => Invariant::Bool(float_left != float_right)
-          when BinaryOperator::LessThan => Invariant::Bool(float_left < float_right)
-          when BinaryOperator::LessOrEqual => Invariant::Bool(float_left <= float_right)
-          when BinaryOperator::GreaterThan => Invariant::Bool(float_left > float_right)
-          when BinaryOperator::GreaterOrEqual => Invariant::Bool(float_left >= float_right)
+          when BinaryOperator::Equal -> Invariant::Bool(float_left == float_right)
+          when BinaryOperator::NotEqual -> Invariant::Bool(float_left != float_right)
+          when BinaryOperator::LessThan -> Invariant::Bool(float_left < float_right)
+          when BinaryOperator::LessOrEqual -> Invariant::Bool(float_left <= float_right)
+          when BinaryOperator::GreaterThan -> Invariant::Bool(float_left > float_right)
+          when BinaryOperator::GreaterOrEqual -> Invariant::Bool(float_left >= float_right)
           when BinaryOperator::Add {
             if evaluated_left is Invariant::Int(left_int) and evaluated_right is Invariant::Int(right_int) {
               yield Invariant::Int(left_int + right_int)
@@ -3117,23 +3116,23 @@ fn eval_const_expr(expr Expression, error_list []string) Invariant {
               yield Invariant::Int(left_int % right_int)
             }
           }
-          else => Invariant::Variant
+          else -> Invariant::Variant
         }
       }
 
       if evaluated_left is Invariant::Bool(actual_left) and evaluated_right is Invariant::Bool(actual_right) {
         return match bin_op {
-          when BinaryOperator::And => Invariant::Bool(actual_left and actual_right)
-          when BinaryOperator::Or => Invariant::Bool(actual_left or actual_right)
-          else => Invariant::Variant
+          when BinaryOperator::And -> Invariant::Bool(actual_left and actual_right)
+          when BinaryOperator::Or -> Invariant::Bool(actual_left or actual_right)
+          else -> Invariant::Variant
         }
       }
 
       if evaluated_left is Invariant::List(left_list) and evaluated_right is Invariant::List(right_list) {
         return match bin_op {
-          when BinaryOperator::Equal => Invariant::Bool(left_list == right_list)
-          when BinaryOperator::NotEqual => Invariant::Bool(left_list != right_list)
-          else => Invariant::Variant
+          when BinaryOperator::Equal -> Invariant::Bool(left_list == right_list)
+          when BinaryOperator::NotEqual -> Invariant::Bool(left_list != right_list)
+          else -> Invariant::Variant
         }
       }
 
@@ -3147,7 +3146,7 @@ fn eval_const_expr(expr Expression, error_list []string) Invariant {
       }
     }
     when Expression::List(expr_list, list_type) {
-      val evaluated_list = []Invariant
+      val mut evaluated_list = []Invariant
 
       for expr in expr_list {
         val evaluated_expr = eval_const_expr(expr, error_list)
@@ -3169,17 +3168,17 @@ fn eval_const_expr(expr Expression, error_list []string) Invariant {
 
 fn type_check_loop_stmt(
   loop_variant Loop
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
   fn_name_context_opt Option[string]
 ) {
   match loop_variant {
     when Loop::Infinite(block) {
-      return type_check_block(block, symbol_table, error_list, fn_name_context_opt)
+      return type_check_block(block, mut symbol_table, mut error_list, fn_name_context_opt)
     }
     when Loop::While(condition_expr, block) {
-      val cond_type = type_check_expr(condition_expr, symbol_table, error_list)
-      val has_ret_in_block = type_check_block(block, symbol_table, error_list, fn_name_context_opt)
+      val cond_type = type_check_expr(condition_expr, mut symbol_table, mut error_list)
+      val has_ret_in_block = type_check_block(block, mut symbol_table, mut error_list, fn_name_context_opt)
       val evaluated_cond = eval_const_expr(condition_expr, error_list)
 
       match cond_type {
@@ -3209,15 +3208,15 @@ fn type_check_loop_stmt(
       }
 
       val is_true_invariant = match evaluated_cond {
-        when Invariant::Bool(is_true) => is_true
-        when Invariant::Int(num) => num > 0
-        else => false
+        when Invariant::Bool(is_true) -> is_true
+        when Invariant::Int(num) -> num > 0
+        else -> false
       }
 
       return is_true_invariant and has_ret_in_block
     }
     when Loop::ForIn(value_var, iterable_expr, block) {
-      val iterable_type = type_check_expr(iterable_expr, symbol_table, error_list)
+      val iterable_type = type_check_expr(iterable_expr, mut symbol_table, mut error_list)
 
       if iterable_type == Type::Invalid {
         return false
@@ -3237,22 +3236,22 @@ fn type_check_loop_stmt(
       }
 
       symbol_table[value_var] = match iterable_type {
-        when Type::List(list_type) => list_type
-        when Type::Set(set_type) => set_type
-        when Type::Map(key_type, value_type) => value_type
-        else => iterable_type
+        when Type::List(list_type) -> list_type
+        when Type::Set(set_type) -> set_type
+        when Type::Map(key_type, value_type) -> value_type
+        else -> iterable_type
       }
 
       val evaluated_iterable = eval_const_expr(iterable_expr, error_list)
       val is_true_invariant =
         evaluated_iterable is Invariant::List(list) and list:len > 0 or
         evaluated_iterable is Invariant::Int(n) and n > 0
-      val has_ret_in_block = type_check_block(block, symbol_table, error_list, fn_name_context_opt)
+      val has_ret_in_block = type_check_block(block, mut symbol_table, mut error_list, fn_name_context_opt)
 
       return is_true_invariant and has_ret_in_block
     }
     when Loop::PairForIn(key_var, value_var, iterable_expr, block) {
-      val iterable_type = type_check_expr(iterable_expr, symbol_table, error_list)
+      val iterable_type = type_check_expr(iterable_expr, mut symbol_table, mut error_list)
 
       if iterable_type is Type::List(infered_list_type) {
         symbol_table[key_var] = Type::Primitive(Primitive::Int)
@@ -3260,7 +3259,7 @@ fn type_check_loop_stmt(
 
         val evaluated_iterable = eval_const_expr(iterable_expr, error_list)
         val is_true_invariant = evaluated_iterable is Invariant::List(inner_list) and inner_list:len > 0
-        val has_ret_in_block = type_check_block(block, symbol_table, error_list, fn_name_context_opt)
+        val has_ret_in_block = type_check_block(block, mut symbol_table, mut error_list, fn_name_context_opt)
 
         return is_true_invariant and has_ret_in_block
       }
@@ -3269,7 +3268,7 @@ fn type_check_loop_stmt(
         symbol_table[key_var] = infered_key_type
         symbol_table[value_var] = infered_value_type
 
-        return type_check_block(block, symbol_table, error_list, fn_name_context_opt)
+        return type_check_block(block, mut symbol_table, mut error_list, fn_name_context_opt)
       }
 
       val type_name = Program::get_type_name(iterable_type)
@@ -3282,18 +3281,18 @@ fn type_check_loop_stmt(
 
 fn type_check_stmt(
   stmt Statement,
-  symbol_table map[string, Type],
-  error_list []string,
+  mut symbol_table map[string, Type],
+  mut error_list []string,
   fn_name_context_opt Option[string]
 ) {
   match stmt {
     when Statement::Return(expr) {
-      type_check_ret_stmt(expr, symbol_table, error_list, fn_name_context_opt)
+      type_check_ret_stmt(expr, mut symbol_table, mut error_list, fn_name_context_opt)
       return true
     }
     when Statement::If(condition_expr, then_stmt, else_stmt_opt) {
-      val cond_type = type_check_expr(condition_expr, symbol_table, error_list)
-      val has_ret_in_then_stmt = type_check_stmt(then_stmt, symbol_table, error_list, fn_name_context_opt)
+      val cond_type = type_check_expr(condition_expr, mut symbol_table, mut error_list)
+      val has_ret_in_then_stmt = type_check_stmt(then_stmt, mut symbol_table, mut error_list, fn_name_context_opt)
 
       if cond_type != Type::Invalid and cond_type != Type::Primitive(Primitive::Bool) {
         val type_name = Program::get_type_name(cond_type)
@@ -3303,7 +3302,7 @@ fn type_check_stmt(
       val is_true_invariant = eval_const_expr(condition_expr, error_list) == Invariant::Bool(true)
 
       if else_stmt_opt is Option::Some(else_stmt) {
-        val has_ret_in_else_stmt = type_check_stmt(else_stmt, symbol_table, error_list, fn_name_context_opt)
+        val has_ret_in_else_stmt = type_check_stmt(else_stmt, mut symbol_table, mut error_list, fn_name_context_opt)
 
         return is_true_invariant and has_ret_in_then_stmt or has_ret_in_then_stmt and has_ret_in_else_stmt
       }
@@ -3311,16 +3310,16 @@ fn type_check_stmt(
       return is_true_invariant and has_ret_in_then_stmt
     }
     when Statement::Compound(block) {
-      return type_check_block(block, symbol_table, error_list, fn_name_context_opt)
+      return type_check_block(block, mut symbol_table, mut error_list, fn_name_context_opt)
     }
     when Statement::Match(condition_expr, when_case_list, else_block_opt) {
-      return type_check_match_stmt(condition_expr, when_case_list, else_block_opt, symbol_table, error_list, fn_name_context_opt)
+      return type_check_match_stmt(condition_expr, when_case_list, else_block_opt, mut symbol_table, mut error_list, fn_name_context_opt)
     }
     when Statement::Expression(expr) {
-      type_check_expr(expr, symbol_table, error_list)
+      type_check_expr(expr, mut symbol_table, mut error_list)
     }
     when Statement::Loop(loop_variant) {
-      return type_check_loop_stmt(loop_variant, symbol_table, error_list, fn_name_context_opt)
+      return type_check_loop_stmt(loop_variant, mut symbol_table, mut error_list, fn_name_context_opt)
     }
     when Statement::Break {
       return false
@@ -3328,7 +3327,6 @@ fn type_check_stmt(
     when Statement::Continue {
       return false
     }
-    else {}
   }
 
   return false
@@ -3337,15 +3335,15 @@ fn type_check_stmt(
 fn type_check_fn_param_list(
   fn_name string
   param_list []Parameter
-  symbol_table map[string, Type]
-  error_list []string
+  mut symbol_table map[string, Type]
+  mut error_list []string
 ) []Parameter {
-  val resolved_param_list = []Parameter
+  val mut resolved_param_list = []Parameter
 
   for parameter in param_list {
     match parameter:default_expr {
       when Option::Some(default_expr) {
-        val infered_type = type_check_expr(default_expr, symbol_table, error_list)
+        val infered_type = type_check_expr(default_expr, mut symbol_table, mut error_list)
         val resolved_param = match infered_type {
           when Type::Void {
             val clean_name = demangle_name(parameter:name)
@@ -3389,10 +3387,10 @@ fn type_check_fn_param_list(
   return resolved_param_list
 }
 
-fn type_check_decl(decl Declaration, symbol_table map[string, Type], error_list []string, fn_name_context_opt Option[string]) {
+fn type_check_decl(decl Declaration, mut symbol_table map[string, Type], mut error_list []string, fn_name_context_opt Option[string]) {
   match decl {
     when Declaration::ConstantDeclaration(name, expr, initial_type) {
-      val infered_type = type_check_expr(expr, symbol_table, error_list)
+      val infered_type = type_check_expr(expr, mut symbol_table, mut error_list)
 
       global_const_invariant[name] = eval_const_expr(expr, error_list)
       symbol_table[name] = infered_type
@@ -3403,7 +3401,7 @@ fn type_check_decl(decl Declaration, symbol_table map[string, Type], error_list 
       }
     }
     when Declaration::VariableDeclaration(name, expr, initial_type) {
-      val resolved_type = type_check_expr(expr, symbol_table, error_list)
+      val resolved_type = type_check_expr(expr, mut symbol_table, mut error_list)
       symbol_table[name] = resolved_type
 
       if resolved_type is Type::Void {
@@ -3417,7 +3415,7 @@ fn type_check_decl(decl Declaration, symbol_table map[string, Type], error_list 
       var resolved_param_list = param_list
 
       if param_list:any(it:type is Type::Implicit) {
-        resolved_param_list = type_check_fn_param_list(name, param_list, symbol_table, error_list)
+        resolved_param_list = type_check_fn_param_list(name, param_list, mut symbol_table, mut error_list)
 
         for resolved_param in resolved_param_list {
           symbol_table[resolved_param:name] = resolved_param:type
@@ -3426,7 +3424,7 @@ fn type_check_decl(decl Declaration, symbol_table map[string, Type], error_list 
         symbol_table[name] = Type::Function(resolved_param_list, fn_decl:return_type)
       }
 
-      val has_ret_guaranteed = type_check_block(fn_decl:block, symbol_table, error_list, Option::Some(name))
+      val has_ret_guaranteed = type_check_block(fn_decl:block, mut symbol_table, mut error_list, Option::Some(name))
       var resolved_ret_type = get_fn_ret_type(name, symbol_table)
 
       if fn_decl:block:len == 0 or resolved_ret_type is Type::Implicit {
@@ -3452,7 +3450,7 @@ fn type_check_decl(decl Declaration, symbol_table map[string, Type], error_list 
             panic("Unexpected $(struct_decl:name):$(method:name) not found in global declaration map. Should have been hoisted during hoist_type_decl_map().")
           }
 
-          type_check_decl(global_decl_map[method:name], symbol_table, error_list, Option::None)
+          type_check_decl(global_decl_map[method:name], mut symbol_table, mut error_list, Option::None)
         }
 
         # Remove self from symbol table after checking all methods.
@@ -3463,19 +3461,19 @@ fn type_check_decl(decl Declaration, symbol_table map[string, Type], error_list 
   }
 }
 
-fn type_check_block_item(block_item AST, symbol_table map[string, Type], error_list []string, fn_name_context_opt Option[string]) {
+fn type_check_block_item(block_item AST, mut symbol_table map[string, Type], mut error_list []string, fn_name_context_opt Option[string]) {
   match block_item {
     when AST::Declaration(decl) {
-      type_check_decl(decl, symbol_table, error_list, fn_name_context_opt)
+      type_check_decl(decl, mut symbol_table, mut error_list, fn_name_context_opt)
       return false
     }
     when AST::Statement(stmt) {
-      return type_check_stmt(stmt, symbol_table, error_list, fn_name_context_opt)
+      return type_check_stmt(stmt, mut symbol_table, mut error_list, fn_name_context_opt)
     }
   }
 }
 
-fn hoist_fn_decl(decl Declaration, fn_decl FunctionDeclaration, symbol_table map[string, Type]) {
+fn hoist_fn_decl(decl Declaration, fn_decl FunctionDeclaration, mut symbol_table map[string, Type]) {
   val fn_name = fn_decl:name
 
   if fn_name in symbol_table {
@@ -3494,7 +3492,7 @@ fn hoist_fn_decl(decl Declaration, fn_decl FunctionDeclaration, symbol_table map
   global_decl_map[fn_name] = decl
 }
 
-fn hoist_struct_decl(struct_decl StructDeclaration, symbol_table map[string, Type]) {
+fn hoist_struct_decl(struct_decl StructDeclaration, mut symbol_table map[string, Type]) {
   if struct_decl:name in symbol_table {
     panic("Duplicate struct '$struct_decl:name' should have been caught by Identifier Resolution Pass.")
   }
@@ -3506,7 +3504,7 @@ fn hoist_struct_decl(struct_decl StructDeclaration, symbol_table map[string, Typ
   }
 
   for method_name, method_decl in struct_decl:method_map {
-    hoist_fn_decl(Declaration::FunctionDeclaration(method_decl), method_decl, symbol_table)
+    hoist_fn_decl(Declaration::FunctionDeclaration(method_decl), method_decl, mut symbol_table)
   }
 
   for prop_name, prop_decl in struct_decl:property_map {
@@ -3514,7 +3512,7 @@ fn hoist_struct_decl(struct_decl StructDeclaration, symbol_table map[string, Typ
   }
 }
 
-fn hoist_type_decl_map(block []AST, symbol_table map[string, Type]) map[string, Type] {
+fn hoist_type_decl_map(block []AST, mut symbol_table map[string, Type]) map[string, Type] {
   for block_item in block {
     if block_item is AST::Declaration(decl) {
       match decl {
@@ -3526,7 +3524,7 @@ fn hoist_type_decl_map(block []AST, symbol_table map[string, Type]) map[string, 
           symbol_table[enum_name] = Type::Enum(enum_name, constant_list)
         }
         when Declaration::FunctionDeclaration(fn_decl) {
-          hoist_fn_decl(decl, fn_decl, symbol_table)
+          hoist_fn_decl(decl, fn_decl, mut symbol_table)
         }
         when Declaration::UnionDeclaration(union_name, pattern_list, index_map) {
           if union_name in symbol_table {
@@ -3537,7 +3535,7 @@ fn hoist_type_decl_map(block []AST, symbol_table map[string, Type]) map[string, 
           global_union_map[union_name] = UnionContent { pattern_list: pattern_list, index_map: index_map }
         }
         when Declaration::StructDeclaration(struct_decl) {
-          hoist_struct_decl(struct_decl, symbol_table)
+          hoist_struct_decl(struct_decl, mut symbol_table)
         }
         when Declaration::InterfaceDeclaration(interface_name, property_map) {
           if interface_name in symbol_table {
@@ -3555,22 +3553,22 @@ fn hoist_type_decl_map(block []AST, symbol_table map[string, Type]) map[string, 
   return symbol_table
 }
 
-fn type_check_block(block []AST, symbol_table map[string, Type], error_list []string, fn_name_context_opt Option[string]) bool {
-  val hoisted_symbol_table = hoist_type_decl_map(block, symbol_table)
+fn type_check_block(block []AST, mut symbol_table map[string, Type], mut error_list []string, fn_name_context_opt Option[string]) bool {
+  val mut hoisted_symbol_table = hoist_type_decl_map(block, mut symbol_table)
   var has_ret_stmt = false
 
   for block_item in block {
-    has_ret_stmt = type_check_block_item(block_item, hoisted_symbol_table, error_list, fn_name_context_opt) or has_ret_stmt
+    has_ret_stmt = type_check_block_item(block_item, mut hoisted_symbol_table, mut error_list, fn_name_context_opt) or has_ret_stmt
   }
 
   return has_ret_stmt
 }
 
 pub fn type_check_program(program Program) {
-  val error_list = []string
-  val symbol_table = map[string, Type] {}
+  val mut error_list = []string
+  val mut symbol_table = map[string, Type] {}
 
-  type_check_block(program:content, symbol_table, error_list, Option::None)
+  type_check_block(program:content, mut symbol_table, mut error_list, Option::None)
 
   return error_list
 }

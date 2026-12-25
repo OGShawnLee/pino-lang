@@ -21,19 +21,19 @@ pub union TokenType {
 }
 
 pub struct Token {
-  type TokenType
-  value string
+  pub type TokenType
+  pub value string
 
   fn print {
     val type_str = match type {
-      when TokenType::Keyword => "Keyword"
-      when TokenType::Identifier => "Identifier"
-      when TokenType::Marker => "Marker"
-      when TokenType::Literal(literal) => str(literal)
-      when TokenType::Illegal => "Illegal"
-      when TokenType::UnaryOperator => "Unary Operator"
-      when TokenType::BinaryOperator => "Binary Operator"
-      when TokenType::EOF => "EOF"
+      when TokenType::Keyword -> "Keyword"
+      when TokenType::Identifier -> "Identifier"
+      when TokenType::Marker -> "Marker"
+      when TokenType::Literal(literal) -> str(literal)
+      when TokenType::Illegal -> "Illegal"
+      when TokenType::UnaryOperator -> "Unary Operator"
+      when TokenType::BinaryOperator -> "Binary Operator"
+      when TokenType::EOF -> "EOF"
     }
 
     println("Token { Type: $type_str, Value: $value }")
@@ -41,8 +41,8 @@ pub struct Token {
 }
 
 pub struct TokenStream {
-  list []Token
-  cursor int
+  pub list []Token
+  pub mut cursor int
 
   fn peek(offset int) {
     if cursor + offset >= list:len {
@@ -52,32 +52,32 @@ pub struct TokenStream {
     return list[cursor + offset]
   }
 
-  fn next {
+  mut fn next {
     cursor += 1
   }
 
-  fn consume {
-    val curr = this:peek(0)
-    this:next()
+  mut fn consume {
+    val curr = self:peek(0)
+    self:next()
     return curr
   }
 
-  fn expect_type(type TokenType) Result[Token, string] {
-    val curr = this:peek(0)
+  mut fn expect_type(type TokenType) Result[Token, string] {
+    val curr = peek(0)
 
     if curr:type == type {
-      this:next()
+      next()
       return Result::Success(curr)
     }
 
     return Result::Failure("Expected type $type, but got $(curr:type).")
   }
 
-  fn expect_content(content string) Result[Token, string] {
-    val curr = this:peek(0)
+  mut fn expect_content(content string) Result[Token, string] {
+    val curr = peek(0)
 
     if curr:value == content {
-      this:next()
+      next()
       return Result::Success(curr)
     }
 
@@ -125,8 +125,8 @@ pub union Constant {
 }
 
 pub struct Binding {
-  name string
-  unique_name string
+  pub name string
+  pub unique_name string
 }
 
 pub union Argument {
@@ -135,8 +135,8 @@ pub union Argument {
 }
 
 pub struct Pair {
-  key Expression
-  value Expression
+  pub key Expression
+  pub value Expression
 }
 
 pub union Expression {
@@ -160,8 +160,8 @@ pub union Expression {
 }
 
 pub struct When {
-  cond_list []Expression
-  block []AST
+  pub cond_list []Expression
+  pub block []AST
 }
 
 pub union Loop {
@@ -207,41 +207,41 @@ pub union Type {
 }
 
 pub struct Parameter {
-  name string
-  type Type
-  default_expr Option[Expression]
+  pub name string
+  pub type Type
+  pub default_expr Option[Expression]
 }
 
 pub struct Field {
-  name string
-  type Type
+  pub name string
+  pub type Type
 }
 
 pub struct Pattern {
-  name string
-  field_list []Field
+  pub name string
+  pub field_list []Field
 }
 
 pub struct Property {
-  name string
-  type Type
-  is_public bool
+  pub name string
+  pub type Type
+  pub is_public bool
 }
 
 pub struct FunctionDeclaration {
-  name string
-  parameter_list []Parameter
-  return_type Type
-  block []AST
-  is_public bool
+  pub name string
+  pub parameter_list []Parameter
+  pub return_type Type
+  pub block []AST
+  pub is_public bool
 }
 
 pub struct StructDeclaration {
-  name string
-  property_map map[string, Property]
-  method_map map[string, FunctionDeclaration]
-  generic_map map[string, Type]
-  is_public bool
+  pub name string
+  pub property_map map[string, Property]
+  pub method_map map[string, FunctionDeclaration]
+  pub generic_map map[string, Type]
+  pub is_public bool
 }
 
 pub union Declaration {
@@ -260,7 +260,7 @@ pub union AST {
 }
 
 pub struct Program {
-  content []AST
+  pub content []AST
 
   fn print {
     println("Program")
@@ -333,7 +333,7 @@ pub struct Program {
 
         println("Index Map: ")
         for name, index in index_map {
-          println("$name => $index")
+          println("$name -> $index")
         }
       }
       when Declaration::StructDeclaration(struct_decl) {
@@ -369,26 +369,25 @@ pub struct Program {
 
   static fn get_type_name(type Type) string {
     return match type {
-      when Type::Primitive(primitive) => match primitive {
-        when Primitive::Int => "int"
-        when Primitive::Float => "float"
-        when Primitive::Bool => "bool"
-        when Primitive::String => "string"
-        else => "Invalid Primitive"
+      when Type::Primitive(primitive) -> match primitive {
+        when Primitive::Int -> "int"
+        when Primitive::Float -> "float"
+        when Primitive::Bool -> "bool"
+        when Primitive::String -> "string"
       }
-      when Type::Function(param_list, ret_type) => "fn -> $(Program::get_type_name(ret_type))"
-      when Type::Enum(name, constant_list) => demangle_name(name)
-      when Type::Union(name) => demangle_name(name)
-      when Type::List(inner_type) => "[]$(Program::get_type_name(inner_type))"
-      when Type::Set(set_type) => "set[$(Program::get_type_name(set_type))]"
-      when Type::Struct(name) => demangle_name(name)
-      when Type::Interface(name) => demangle_name(name)
-      when Type::Pending(name) => demangle_name(name)
-      when Type::Generic(id) => demangle_name(id)
-      when Type::Map(key_type, value_type) => "map[$(Program::get_type_name(key_type))]$(Program::get_type_name(value_type))"
-      when Type::Implicit => "implicit"
-      when Type::Void => "void"
-      when Type::Invalid => "invalid"
+      when Type::Function(param_list, ret_type) -> "fn -> $(Program::get_type_name(ret_type))"
+      when Type::Enum(name, constant_list) -> demangle_name(name)
+      when Type::Union(name) -> demangle_name(name)
+      when Type::List(inner_type) -> "[]$(Program::get_type_name(inner_type))"
+      when Type::Set(set_type) -> "set[$(Program::get_type_name(set_type))]"
+      when Type::Struct(name) -> demangle_name(name)
+      when Type::Interface(name) -> demangle_name(name)
+      when Type::Pending(name) -> demangle_name(name)
+      when Type::Generic(id) -> demangle_name(id)
+      when Type::Map(key_type, value_type) -> "map[$(Program::get_type_name(key_type))]$(Program::get_type_name(value_type))"
+      when Type::Implicit -> "implicit"
+      when Type::Void -> "void"
+      when Type::Invalid -> "invalid"
     }
   }
 

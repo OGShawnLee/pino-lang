@@ -8,7 +8,6 @@ namespace Pino.Compiler.Tests.Lexing;
 public sealed class LexerCorpusTests {
   // D-020: compiler modules with unescaped regex backslashes (pending owner edits).
   private static readonly HashSet<string> s_expectedInvalidEscapeFiles = new(StringComparer.OrdinalIgnoreCase) {
-    "projects/pino-compiler/modules/Lexer.pino",
     "projects/c-compiler/modules/lexer.pino",
   };
 
@@ -185,7 +184,6 @@ public sealed class LexerCorpusTests {
 
   // D-020
   [Theory]
-  [InlineData("projects/pino-compiler/modules/Lexer.pino")]
   [InlineData("projects/c-compiler/modules/lexer.pino")]
   public void LegacyRegexModulesReportOnlyUnknownEscapeErrors(string relativePath) {
     (string text, LexResult result) = LexFile(relativePath);

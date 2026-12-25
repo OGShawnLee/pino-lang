@@ -7,11 +7,11 @@ test "Int Conversion: Negative Numeric String" {
 }
 
 test "Int Conversion: Positive Float String" {
-  assert int("12.12") is Result::Success(n) and n == 12
+  assert int("12.12") is Result::Failure
 }
 
 test "Int Conversion: Negative Float String" {
-  assert int("-12.12") is Result::Success(n) and n == -12
+  assert int("-12.12") is Result::Failure
 }
 
 test "Int Conversion: Empty String" {

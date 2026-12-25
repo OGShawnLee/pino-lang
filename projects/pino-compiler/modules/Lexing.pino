@@ -64,59 +64,59 @@ pub struct Particle {
 
 # val binary_operator_list = ['+', '-', '*', '/', '%', '<', '>', '=', ':']
 val binary_operator_map = map[rune, Atom] {
-  '+': Atom::BinaryOperator(BinaryOperator::Add)
-  '-': Atom::BinaryOperator(BinaryOperator::Subtract)
-  '*': Atom::BinaryOperator(BinaryOperator::Multiply)
-  '/': Atom::BinaryOperator(BinaryOperator::Divide)
-  '%': Atom::BinaryOperator(BinaryOperator::Remainder)
-  '<': Atom::BinaryOperator(BinaryOperator::LessThan)
-  '>': Atom::BinaryOperator(BinaryOperator::GreaterThan)
-  '=': Atom::BinaryOperator(BinaryOperator::Assign)
-  ':': Atom::BinaryOperator(BinaryOperator::MemberAccess)
+  '+' -> Atom::BinaryOperator(BinaryOperator::Add)
+  '-' -> Atom::BinaryOperator(BinaryOperator::Subtract)
+  '*' -> Atom::BinaryOperator(BinaryOperator::Multiply)
+  '/' -> Atom::BinaryOperator(BinaryOperator::Divide)
+  '%' -> Atom::BinaryOperator(BinaryOperator::Remainder)
+  '<' -> Atom::BinaryOperator(BinaryOperator::LessThan)
+  '>' -> Atom::BinaryOperator(BinaryOperator::GreaterThan)
+  '=' -> Atom::BinaryOperator(BinaryOperator::Assign)
+  ':' -> Atom::BinaryOperator(BinaryOperator::MemberAccess)
 }
 val binary_operator_string_map = map[string, Atom] {
-  "==": Atom::BinaryOperator(BinaryOperator::Equal)
-  "!=": Atom::BinaryOperator(BinaryOperator::NotEqual)
-  "<=": Atom::BinaryOperator(BinaryOperator::LessOrEqual)
-  ">=": Atom::BinaryOperator(BinaryOperator::GreaterOrEqual)
-  "::": Atom::BinaryOperator(BinaryOperator::StaticMemberAccess)
+  "==" -> Atom::BinaryOperator(BinaryOperator::Equal)
+  "!=" -> Atom::BinaryOperator(BinaryOperator::NotEqual)
+  "<=" -> Atom::BinaryOperator(BinaryOperator::LessOrEqual)
+  ">=" -> Atom::BinaryOperator(BinaryOperator::GreaterOrEqual)
+  "::" -> Atom::BinaryOperator(BinaryOperator::StaticMemberAccess)
 }
 val keyword_map = map[string, Atom] {
-  "val": Atom::Keyword(Keyword::VAL)
-  "var": Atom::Keyword(Keyword::VAR)
-  "fn": Atom::Keyword(Keyword::FN)
-  "return": Atom::Keyword(Keyword::RETURN)
-  "if": Atom::Keyword(Keyword::IF)
-  "then": Atom::Keyword(Keyword::THEN)
-  "else": Atom::Keyword(Keyword::ELSE)
-  "match": Atom::Keyword(Keyword::MATCH)
-  "when": Atom::Keyword(Keyword::WHEN)
-  "yield": Atom::Keyword(Keyword::YIELD)
-  "for": Atom::Keyword(Keyword::FOR)
-  "in": Atom::Keyword(Keyword::IN)
-  "break": Atom::Keyword(Keyword::BREAK)
-  "continue": Atom::Keyword(Keyword::CONTINUE)
-  "struct": Atom::Keyword(Keyword::STRUCT)
-  "enum": Atom::Keyword(Keyword::ENUM)
-  "union": Atom::Keyword(Keyword::UNION)
-  "interface": Atom::Keyword(Keyword::INTERFACE)
-  "pub": Atom::Keyword(Keyword::PUB)
-  "is": Atom::Keyword(Keyword::IS)
-  "static": Atom::Keyword(Keyword::STATIC)
-  "module": Atom::Keyword(Keyword::MODULE)
-  "from": Atom::Keyword(Keyword::FROM)
-  "import": Atom::Keyword(Keyword::IMPORT)
+  "val" -> Atom::Keyword(Keyword::VAL)
+  "var" -> Atom::Keyword(Keyword::VAR)
+  "fn" -> Atom::Keyword(Keyword::FN)
+  "return" -> Atom::Keyword(Keyword::RETURN)
+  "if" -> Atom::Keyword(Keyword::IF)
+  "then" -> Atom::Keyword(Keyword::THEN)
+  "else" -> Atom::Keyword(Keyword::ELSE)
+  "match" -> Atom::Keyword(Keyword::MATCH)
+  "when" -> Atom::Keyword(Keyword::WHEN)
+  "yield" -> Atom::Keyword(Keyword::YIELD)
+  "for" -> Atom::Keyword(Keyword::FOR)
+  "in" -> Atom::Keyword(Keyword::IN)
+  "break" -> Atom::Keyword(Keyword::BREAK)
+  "continue" -> Atom::Keyword(Keyword::CONTINUE)
+  "struct" -> Atom::Keyword(Keyword::STRUCT)
+  "enum" -> Atom::Keyword(Keyword::ENUM)
+  "union" -> Atom::Keyword(Keyword::UNION)
+  "interface" -> Atom::Keyword(Keyword::INTERFACE)
+  "pub" -> Atom::Keyword(Keyword::PUB)
+  "is" -> Atom::Keyword(Keyword::IS)
+  "static" -> Atom::Keyword(Keyword::STATIC)
+  "module" -> Atom::Keyword(Keyword::MODULE)
+  "from" -> Atom::Keyword(Keyword::FROM)
+  "import" -> Atom::Keyword(Keyword::IMPORT)
 }
 val marker_list = ['{', '}', '(', ')', '[', ']', ':', ',']
 val marker_map = map[rune, Atom] {
-  '(': Atom::Marker(Marker::LPAREN)
-  ')': Atom::Marker(Marker::RPAREN)
-  '[': Atom::Marker(Marker::LBRACKET)
-  ']': Atom::Marker(Marker::RBRACKET)
-  '{': Atom::Marker(Marker::LBRACE)
-  '}': Atom::Marker(Marker::RBRACE)
-  ':': Atom::Marker(Marker::COLON)
-  ',': Atom::Marker(Marker::COMMA)
+  '(' -> Atom::Marker(Marker::LPAREN)
+  ')' -> Atom::Marker(Marker::RPAREN)
+  '[' -> Atom::Marker(Marker::LBRACKET)
+  ']' -> Atom::Marker(Marker::RBRACKET)
+  '{' -> Atom::Marker(Marker::LBRACE)
+  '}' -> Atom::Marker(Marker::RBRACE)
+  ':' -> Atom::Marker(Marker::COLON)
+  ',' -> Atom::Marker(Marker::COMMA)
 }
 
 fn is_bool_literal(buffer string) bool {
@@ -129,8 +129,8 @@ fn is_numerical_char(character rune) bool {
 
 fn is_binary_operator_rune(character rune) bool {
   return match character {
-    when '+', '-', '*', '/', '%', '<', '>', '=', ':' => true
-    else => false
+    when '+', '-', '*', '/', '%', '<', '>', '=', ':' -> true
+    else -> false
   }
 }
 
@@ -147,7 +147,7 @@ fn is_marker(character rune) bool {
 }
 
 pub fn lex_program(program string) {
-  val atom_list = []Particle { cap: program:len / 6 }
+  val mut atom_list = []Particle { cap: program:len // 6 }
 
   var line_num = 1
   var column = 1
@@ -161,7 +161,7 @@ pub fn lex_program(program string) {
       column += 1
       continue
     } else if identifier_len > 0 {
-      push_identifier(i, identifier_len, program, line_num, column, atom_list)
+      push_identifier(i, identifier_len, program, line_num, column, mut atom_list)
       # scan_count += 1
       identifier_len = 0
     }
@@ -171,7 +171,7 @@ pub fn lex_program(program string) {
       column += 1
       continue
     } else if numerical_len > 0 {
-      push_numerical(i, numerical_len, program, line_num, column, atom_list)
+      push_numerical(i, numerical_len, program, line_num, column, mut atom_list)
       # scan_count += 1
       numerical_len = 0
     }
@@ -225,12 +225,12 @@ pub fn lex_program(program string) {
   }
 
   if identifier_len > 0 {
-    push_identifier(program:len, identifier_len, program, line_num, column, atom_list)
+    push_identifier(program:len, identifier_len, program, line_num, column, mut atom_list)
     # scan_count += 1
   }
 
   if numerical_len > 0 {
-    push_numerical(program:len, numerical_len, program, line_num, column, atom_list)
+    push_numerical(program:len, numerical_len, program, line_num, column, mut atom_list)
     # scan_count += 1
   }
 
@@ -246,7 +246,7 @@ pub fn lex_program(program string) {
   return atom_list
 }
 
-fn push_identifier(i int, identifier_len int, program string, line_num int, column int, atom_list []Particle) {
+fn push_identifier(i int, identifier_len int, program string, line_num int, column int, mut atom_list []Particle) {
   val begin = i - identifier_len
   val identifier = program:substring(begin, identifier_len)
   val atom = if is_keyword(identifier)
@@ -263,7 +263,7 @@ fn push_identifier(i int, identifier_len int, program string, line_num int, colu
   })
 }
 
-fn push_numerical(i int, numerical_len int, program string, line_num int, column int, atom_list []Particle) {
+fn push_numerical(i int, numerical_len int, program string, line_num int, column int, mut atom_list []Particle) {
   val begin = i - numerical_len
   val numerical = program:substring(begin, numerical_len)
 
@@ -272,8 +272,8 @@ fn push_numerical(i int, numerical_len int, program string, line_num int, column
     column: column - numerical_len
     len: numerical_len
     atom: match int(numerical) {
-      when Result::Success(n) => Atom::Literal(Literal::Int(n))
-      when Result::Failure(err) => Atom::Illegal
+      when Result::Success(n) -> Atom::Literal(Literal::Int(n))
+      when Result::Failure(err) -> Atom::Illegal
     }
   })
 }

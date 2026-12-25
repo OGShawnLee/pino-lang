@@ -1,5 +1,7 @@
 from Entities import 
   Program,
+  Constant,
+  FunctionDeclaration,
   AST,
   Declaration,
   Parameter,
@@ -17,27 +19,27 @@ from Parser import parse_line, parse_block, parse_decl, parse_fn_decl, parse_stm
 
 test "AST: Should parse a Program with multiple top-level declarations and expressions" {
   val program = parse_line("val a = 12 var b = 20 b = b + 10 fn add int { val double_n = a * 2 return double_n + b }")
-  assert program == Result::Success(
+  val expected Result[Program, string] = Result::Success(
     Program {
       content: [
-        AST::Declaration(Declaration::ConstantDeclaration("a", Expression::Constant(12), Type::Implicit)),
-        AST::Declaration(Declaration::VariableDeclaration("b", Expression::Constant(20), Type::Implicit)),
+        AST::Declaration(Declaration::ConstantDeclaration("a", Expression::Constant(Constant::Int(12)), Type::Implicit)),
+        AST::Declaration(Declaration::VariableDeclaration("b", Expression::Constant(Constant::Int(20)), Type::Implicit)),
         AST::Statement(Statement::Expression(Expression::Assignment(
           Expression::Var("b"),
-          Expression::Binary(BinaryOperator::Add, Expression::Var("b"), Expression::Constant(10))
+          Expression::Binary(BinaryOperator::Add, Expression::Var("b"), Expression::Constant(Constant::Int(10)))
         ))),
-        AST::Declaration(Declaration::FunctionDeclaration(
-          "add",
-          []Parameter,
-          Type::Primitive(Primitive::Int),
-          [
+        AST::Declaration(Declaration::FunctionDeclaration(FunctionDeclaration {
+          name: "add",
+          parameter_list: []Parameter,
+          return_type: Type::Primitive(Primitive::Int),
+          block: [
             AST::Declaration(
               Declaration::ConstantDeclaration(
                 "double_n",
                 Expression::Binary(
                   BinaryOperator::Multiply,
                   Expression::Var("a"),
-                  Expression::Constant(2)
+                  Expression::Constant(Constant::Int(2))
                 ),
                 Type::Implicit
               )
@@ -51,26 +53,28 @@ test "AST: Should parse a Program with multiple top-level declarations and expre
                 )
               )
             )
-          ]
-        ))
+          ],
+          is_public: false
+        }))
       ]
     }
   )
+  assert program == expected
 }
 
 test "AST: Should parse a block of multiple declarations and expressions" {
   val content = "{ val a = 10 var b = 20 b = b + 10 val c = a - b }"
   val list = lex(content)
-  val stream = TokenStream { list: list, cursor: 0 }
-  val block = parse_block(stream, true)
-  assert block == Result::Success([
-    AST::Declaration(Declaration::ConstantDeclaration("a", Expression::Constant(10), Type::Implicit)),
-    AST::Declaration(Declaration::VariableDeclaration("b", Expression::Constant(20), Type::Implicit)),
+  val mut stream = TokenStream { list: list, cursor: 0 }
+  val block = parse_block(mut stream, true)
+  val expected Result[[]AST, string] = Result::Success([
+    AST::Declaration(Declaration::ConstantDeclaration("a", Expression::Constant(Constant::Int(10)), Type::Implicit)),
+    AST::Declaration(Declaration::VariableDeclaration("b", Expression::Constant(Constant::Int(20)), Type::Implicit)),
     AST::Statement(
       Statement::Expression(
         Expression::Assignment(
           Expression::Var("b"),
-          Expression::Binary(BinaryOperator::Add, Expression::Var("b"), Expression::Constant(10))
+          Expression::Binary(BinaryOperator::Add, Expression::Var("b"), Expression::Constant(Constant::Int(10)))
         )
       )
     ),
@@ -84,630 +88,719 @@ test "AST: Should parse a block of multiple declarations and expressions" {
       Type::Implicit
     ))
   ])
+  assert block == expected
 }
 
 test "Declaration: Should parse a var declaration" {
-  val program = parse_decl(TokenStream { list: lex("var n = 2"), cursor: 0 })
-  assert program == Result::Success(
-    Declaration::VariableDeclaration("n", Expression::Constant(2), Type::Implicit)
+  val mut stream = TokenStream { list: lex("var n = 2"), cursor: 0 }
+  val program = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
+    Declaration::VariableDeclaration("n", Expression::Constant(Constant::Int(2)), Type::Implicit)
   )
+  assert program == expected
 }
 
 test "Declaration: Should parse a val declaration" {
-  val program = parse_decl(TokenStream { list: lex("val n = 2"), cursor: 0 })
-  assert program == Result::Success(
-    Declaration::ConstantDeclaration("n", Expression::Constant(2), Type::Implicit)
+  val mut stream = TokenStream { list: lex("val n = 2"), cursor: 0 }
+  val program = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
+    Declaration::ConstantDeclaration("n", Expression::Constant(Constant::Int(2)), Type::Implicit)
   )
+  assert program == expected
 }
 
 test "Declaration: Should parse a fn declaration (no parameter, implicit return type)" {
-  val function = parse_decl(
-    TokenStream { 
+  val mut stream = TokenStream { 
       list: lex("fn main { return 2 }"), 
       cursor: 0 
     }
+  val function = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
+    Declaration::FunctionDeclaration(FunctionDeclaration {
+      name: "main",
+      parameter_list: []Parameter,
+      return_type: Type::Implicit,
+      block: [AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))],
+      is_public: false
+    })
   )
-  assert function == Result::Success(
-    Declaration::FunctionDeclaration(
-      "main", 
-      []Parameter, 
-      Type::Implicit, 
-      [AST::Statement(Statement::Return(Expression::Constant(2)))]
-    )
-  )
+  assert function == expected
 }
 
 test "Declaration: Should parse a fn declaration (no parameter (with parenthesis), implicit return type)" {
-  val function = parse_decl(
-    TokenStream { 
+  val mut stream = TokenStream { 
       list: lex("fn main() { return 2 }" ), 
       cursor: 0 
     }
+  val function = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
+    Declaration::FunctionDeclaration(FunctionDeclaration {
+      name: "main",
+      parameter_list: []Parameter,
+      return_type: Type::Implicit,
+      block: [AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))],
+      is_public: false
+    })
   )
-  assert function == Result::Success(
-    Declaration::FunctionDeclaration(
-      "main", 
-      []Parameter, 
-      Type::Implicit, 
-      [AST::Statement(Statement::Return(Expression::Constant(2)))]
-    )
-  )
+  assert function == expected
 }
 
 test "Declaration: Should parse a fn declaration (no parameter, explicit return type)" {
-  val function = parse_decl(
-    TokenStream { 
+  val mut stream = TokenStream { 
       list: lex("fn main int { return 2 }"), 
       cursor: 0 
     }
+  val function = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
+    Declaration::FunctionDeclaration(FunctionDeclaration {
+      name: "main",
+      parameter_list: []Parameter,
+      return_type: Type::Primitive(Primitive::Int),
+      block: [AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))],
+      is_public: false
+    })
   )
-  assert function == Result::Success(
-    Declaration::FunctionDeclaration(
-      "main", 
-      []Parameter, 
-      Type::Primitive(Primitive::Int), 
-      [AST::Statement(Statement::Return(Expression::Constant(2)))]
-    )
-  )
+  assert function == expected
 }
 
 test "Declaration: Should parse a fn declaration (no parameter (with parenthesis), explicit return type)" {
-  val function = parse_decl(
-    TokenStream { 
+  val mut stream = TokenStream { 
       list: lex("fn main() int { return 2 }"), 
       cursor: 0 
     }
+  val function = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
+    Declaration::FunctionDeclaration(FunctionDeclaration {
+      name: "main",
+      parameter_list: []Parameter,
+      return_type: Type::Primitive(Primitive::Int),
+      block: [AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))],
+      is_public: false
+    })
   )
-  assert function == Result::Success(
-    Declaration::FunctionDeclaration(
-      "main", 
-      []Parameter, 
-      Type::Primitive(Primitive::Int), 
-      [AST::Statement(Statement::Return(Expression::Constant(2)))]
-    )
-  )
+  assert function == expected
 }
 
 test "Declaration: Should parse a fn declaration (one parameter, implicit return type)" {
-  val function = parse_decl(
-    TokenStream { 
+  val mut stream = TokenStream { 
       list: lex("fn main(a int) { return 2 }"), 
       cursor: 0 
     }
+  val function = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
+    Declaration::FunctionDeclaration(FunctionDeclaration {
+      name: "main",
+      parameter_list: [Parameter { name: "a", type: Type::Primitive(Primitive::Int), default_expr: Option::None }],
+      return_type: Type::Implicit,
+      block: [AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))],
+      is_public: false
+    })
   )
-  assert function == Result::Success(
-    Declaration::FunctionDeclaration(
-      "main", 
-      [Parameter { name: "a", type: Type::Primitive(Primitive::Int) }], 
-      Type::Implicit, 
-      [AST::Statement(Statement::Return(Expression::Constant(2)))]
-    )
-  )
+  assert function == expected
 }
 
 test "Declaration: Should parse a fn declaration (one parameter, explicit return type)" {
-  val function = parse_decl(
-    TokenStream { 
+  val mut stream = TokenStream { 
       list: lex("fn main(a int) int { return 2 }"), 
       cursor: 0 
     }
+  val function = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
+    Declaration::FunctionDeclaration(FunctionDeclaration {
+      name: "main",
+      parameter_list: [Parameter { name: "a", type: Type::Primitive(Primitive::Int), default_expr: Option::None }],
+      return_type: Type::Primitive(Primitive::Int),
+      block: [AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))],
+      is_public: false
+    })
   )
-  assert function == Result::Success(
-    Declaration::FunctionDeclaration(
-      "main", 
-      [Parameter { name: "a", type: Type::Primitive(Primitive::Int) }], 
-      Type::Primitive(Primitive::Int), 
-      [AST::Statement(Statement::Return(Expression::Constant(2)))]
-    )
-  )
+  assert function == expected
 }
 
 test "Declaration: Should parse a fn declaration (multiple parameter (commas), implicit return type)" {
-  val function = parse_decl(
-    TokenStream { 
+  val mut stream = TokenStream { 
       list: lex("fn main(a int, b int, c int) { return 2 }"), 
       cursor: 0 
     }
+  val function = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
+    Declaration::FunctionDeclaration(FunctionDeclaration {
+      name: "main",
+      parameter_list: [
+        Parameter { name: "a", type: Type::Primitive(Primitive::Int), default_expr: Option::None },
+        Parameter { name: "b", type: Type::Primitive(Primitive::Int), default_expr: Option::None },
+        Parameter { name: "c", type: Type::Primitive(Primitive::Int), default_expr: Option::None }
+      ],
+      return_type: Type::Implicit,
+      block: [AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))],
+      is_public: false
+    })
   )
-  assert function == Result::Success(
-    Declaration::FunctionDeclaration(
-      "main", 
-      [
-        Parameter { name: "a", type: Type::Primitive(Primitive::Int) },
-        Parameter { name: "b", type: Type::Primitive(Primitive::Int) },
-        Parameter { name: "c", type: Type::Primitive(Primitive::Int) }
-      ], 
-      Type::Implicit, 
-      [AST::Statement(Statement::Return(Expression::Constant(2)))]
-    )
-  )
+  assert function == expected
 }
 
 test "Declaration: Should parse a fn declaration (multiple parameter (no commas), implicit return type)" {
-  val function = parse_decl(
-    TokenStream { 
+  val mut stream = TokenStream { 
       list: lex("fn main(a int b int c int) { return 2 }"), 
       cursor: 0 
     }
+  val function = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
+    Declaration::FunctionDeclaration(FunctionDeclaration {
+      name: "main",
+      parameter_list: [
+        Parameter { name: "a", type: Type::Primitive(Primitive::Int), default_expr: Option::None },
+        Parameter { name: "b", type: Type::Primitive(Primitive::Int), default_expr: Option::None },
+        Parameter { name: "c", type: Type::Primitive(Primitive::Int), default_expr: Option::None }
+      ],
+      return_type: Type::Implicit,
+      block: [AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))],
+      is_public: false
+    })
   )
-  assert function == Result::Success(
-    Declaration::FunctionDeclaration(
-      "main", 
-      [
-        Parameter { name: "a", type: Type::Primitive(Primitive::Int) },
-        Parameter { name: "b", type: Type::Primitive(Primitive::Int) },
-        Parameter { name: "c", type: Type::Primitive(Primitive::Int) }
-      ], 
-      Type::Implicit, 
-      [AST::Statement(Statement::Return(Expression::Constant(2)))]
-    )
-  )
+  assert function == expected
 }
 
 test "Declaration: Should parse a fn declaration (multiple parameter (commas), explicit return type)" {
-  val function = parse_decl(
-    TokenStream { 
+  val mut stream = TokenStream { 
       list: lex("fn main(a int, b int, c int) int { return 2 }"), 
       cursor: 0 
     }
+  val function = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
+    Declaration::FunctionDeclaration(FunctionDeclaration {
+      name: "main",
+      parameter_list: [
+        Parameter { name: "a", type: Type::Primitive(Primitive::Int), default_expr: Option::None },
+        Parameter { name: "b", type: Type::Primitive(Primitive::Int), default_expr: Option::None },
+        Parameter { name: "c", type: Type::Primitive(Primitive::Int), default_expr: Option::None }
+      ],
+      return_type: Type::Primitive(Primitive::Int),
+      block: [AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))],
+      is_public: false
+    })
   )
-  assert function == Result::Success(
-    Declaration::FunctionDeclaration(
-      "main", 
-      [
-        Parameter { name: "a", type: Type::Primitive(Primitive::Int) },
-        Parameter { name: "b", type: Type::Primitive(Primitive::Int) },
-        Parameter { name: "c", type: Type::Primitive(Primitive::Int) }
-      ], 
-      Type::Primitive(Primitive::Int), 
-      [AST::Statement(Statement::Return(Expression::Constant(2)))]
-    )
-  )
+  assert function == expected
 }
 
 test "Declaration: Should parse a fn declaration (multiple parameter (no commas), explicit return type)" {
-  val function = parse_decl(
-    TokenStream { 
+  val mut stream = TokenStream { 
       list: lex("fn main(a int b int c int) int { return 2 }"), 
       cursor: 0 
     }
+  val function = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
+    Declaration::FunctionDeclaration(FunctionDeclaration {
+      name: "main",
+      parameter_list: [
+        Parameter { name: "a", type: Type::Primitive(Primitive::Int), default_expr: Option::None },
+        Parameter { name: "b", type: Type::Primitive(Primitive::Int), default_expr: Option::None },
+        Parameter { name: "c", type: Type::Primitive(Primitive::Int), default_expr: Option::None }
+      ],
+      return_type: Type::Primitive(Primitive::Int),
+      block: [AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))],
+      is_public: false
+    })
   )
-  assert function == Result::Success(
-    Declaration::FunctionDeclaration(
-      "main", 
-      [
-        Parameter { name: "a", type: Type::Primitive(Primitive::Int) },
-        Parameter { name: "b", type: Type::Primitive(Primitive::Int) },
-        Parameter { name: "c", type: Type::Primitive(Primitive::Int) }
-      ], 
-      Type::Primitive(Primitive::Int), 
-      [AST::Statement(Statement::Return(Expression::Constant(2)))]
-    )
-  )
+  assert function == expected
 }
 
 test "Declaration: Should parse an enum declaration (one constant)" {
-  val enum_declaration = parse_decl(TokenStream { list: lex("enum Color { Red }"), cursor: 0 })
-  assert enum_declaration == Result::Success(
+  val mut stream = TokenStream { list: lex("enum Color { Red }"), cursor: 0 }
+  val enum_declaration = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
     Declaration::EnumDeclaration("Color", ["Red"])
   )
+  assert enum_declaration == expected
 }
 
 test "Declaration: Should parse an enum declaration (multiple constants (commas))" {
-  val enum_declaration = parse_decl(TokenStream { list: lex("enum Color { Red, Green, Blue }"), cursor: 0 })
-  assert enum_declaration == Result::Success(
+  val mut stream = TokenStream { list: lex("enum Color { Red, Green, Blue }"), cursor: 0 }
+  val enum_declaration = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
     Declaration::EnumDeclaration("Color", ["Red", "Green", "Blue"])
   )
+  assert enum_declaration == expected
 }
 
 test "Declaration: Should parse an enum declaration (multiple constants (no commas))" {
-  val enum_declaration = parse_decl(TokenStream { list: lex("enum Color { Red Green Blue }"), cursor: 0 })
-  assert enum_declaration == Result::Success(
+  val mut stream = TokenStream { list: lex("enum Color { Red Green Blue }"), cursor: 0 }
+  val enum_declaration = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Success(
     Declaration::EnumDeclaration("Color", ["Red", "Green", "Blue"])
   )
+  assert enum_declaration == expected
 }
 
 test "Declaration: Should catch an enum declaration (no name)" {
-  val enum_declaration = parse_decl(TokenStream { list: lex("enum { Red Green Blue }"), cursor: 0 })
-  assert enum_declaration == Result::Failure("Expected enum name, instead got '{'. Tip: Add an enum name before '{'.")
+  val mut stream = TokenStream { list: lex("enum { Red Green Blue }"), cursor: 0 }
+  val enum_declaration = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Failure("Expected enum name, instead got '{'. Tip: Add an enum name before '{'.")
+  assert enum_declaration == expected
 }
 
 
 test "Declaration: Should catch an enum declaration (no capitalized name)" {
-  val enum_declaration = parse_decl(TokenStream { list: lex("enum color { Red Green Blue }"), cursor: 0 })
-  assert enum_declaration == Result::Failure("Expected capitalized name for enum 'color'. Tip: Capitalize enum names.")
+  val mut stream = TokenStream { list: lex("enum color { Red Green Blue }"), cursor: 0 }
+  val enum_declaration = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Failure("Expected capitalized name for enum 'color'. Tip: Capitalize enum names.")
+  assert enum_declaration == expected
 }
 
 test "Declaration: Should catch an enum declaration (no capitalized constant name)" {
-  val enum_declaration = parse_decl(TokenStream { list: lex("enum Color { red Green Blue }"), cursor: 0 })
-  assert enum_declaration == Result::Failure("Expected capitalized constant in enum 'Color'. Got 'red'. Tip: Capitalize enum constants.")
+  val mut stream = TokenStream { list: lex("enum Color { red Green Blue }"), cursor: 0 }
+  val enum_declaration = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Failure("Expected capitalized constant in enum 'Color'. Got 'red'. Tip: Capitalize enum constants.")
+  assert enum_declaration == expected
 }
 
 test "Declaration: Should catch an enum declaration (no opening brace)" {
-  val enum_declaration = parse_decl(TokenStream { list: lex("enum Color Red Green Blue }"), cursor: 0 })
-  assert enum_declaration == Result::Failure("Expected '{' after enum name 'Color', instead got 'Red'. Tip: Add '{' after enum name 'Color'.")
+  val mut stream = TokenStream { list: lex("enum Color Red Green Blue }"), cursor: 0 }
+  val enum_declaration = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Failure("Expected '{' after enum name 'Color', instead got 'Red'. Tip: Add '{' after enum name 'Color'.")
+  assert enum_declaration == expected
 }
 
 test "Declaration: Should catch an enum declaration (no closing brace)" {
-  val enum_declaration = parse_decl(TokenStream { list: lex("enum Color { Red Green Blue"), cursor: 0 })
-  assert enum_declaration == Result::Failure("Expected '}' after enum 'Color' constants. Got 'EOF'. Tip: Add '}' after the last enum constant in 'Color'.")
+  val mut stream = TokenStream { list: lex("enum Color { Red Green Blue"), cursor: 0 }
+  val enum_declaration = parse_decl(mut stream)
+  val expected Result[Declaration, string] = Result::Failure("Expected '}' after enum 'Color' constants. Got 'EOF'. Tip: Add '}' after the last enum constant in 'Color'.")
+  assert enum_declaration == expected
 }
 
 test "Statement: Should parse an if statement (no else)" {
-  val if_stmt = parse_stmt(TokenStream { list: lex("if 1 > 2 { return 2 }"), cursor: 0 }) 
-  assert if_stmt == Result::Success(
+  val mut stream = TokenStream { list: lex("if 1 > 2 { return 2 }"), cursor: 0 }
+  val if_stmt = parse_stmt(mut stream) 
+  val expected Result[Statement, string] = Result::Success(
     Statement::If(
       Expression::Binary(
         BinaryOperator::GreaterThan,
-        Expression::Constant(1),
-        Expression::Constant(2)
+        Expression::Constant(Constant::Int(1)),
+        Expression::Constant(Constant::Int(2))
       ),
       Statement::Compound([
-        AST::Statement(Statement::Return(Expression::Constant(2)))
+        AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))
       ]),
       Option::None
     )
   )
+  assert if_stmt == expected
 }
 
 test "Statement: Should parse an if statement (else)" {
-  val if_stmt = parse_stmt(TokenStream { list: lex("if 1 > 2 { return 2 } else { return 3 }"), cursor: 0 }) 
-  assert if_stmt == Result::Success(
+  val mut stream = TokenStream { list: lex("if 1 > 2 { return 2 } else { return 3 }"), cursor: 0 }
+  val if_stmt = parse_stmt(mut stream) 
+  val expected Result[Statement, string] = Result::Success(
     Statement::If(
       Expression::Binary(
         BinaryOperator::GreaterThan,
-        Expression::Constant(1),
-        Expression::Constant(2)
+        Expression::Constant(Constant::Int(1)),
+        Expression::Constant(Constant::Int(2))
       ),
       Statement::Compound([
-        AST::Statement(Statement::Return(Expression::Constant(2)))
+        AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))
       ]),
       Option::Some(
         Statement::Compound([
-          AST::Statement(Statement::Return(Expression::Constant(3)))
+          AST::Statement(Statement::Return(Expression::Constant(Constant::Int(3))))
         ])
       )
     )
   )
+  assert if_stmt == expected
 }
 
 test "Statement: Should parse an if statement (else-if)" {
-  val if_stmt = parse_stmt(TokenStream { list: lex("if 1 > 2 { return 2 } else if 1 < 3 { return 3 }"), cursor: 0 }) 
-  assert if_stmt == Result::Success(
+  val mut stream = TokenStream { list: lex("if 1 > 2 { return 2 } else if 1 < 3 { return 3 }"), cursor: 0 }
+  val if_stmt = parse_stmt(mut stream) 
+  val expected Result[Statement, string] = Result::Success(
     Statement::If(
       Expression::Binary(
         BinaryOperator::GreaterThan,
-        Expression::Constant(1),
-        Expression::Constant(2)
+        Expression::Constant(Constant::Int(1)),
+        Expression::Constant(Constant::Int(2))
       ),
       Statement::Compound([
-        AST::Statement(Statement::Return(Expression::Constant(2)))
+        AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))
       ]),
       Option::Some(
         Statement::If(
           Expression::Binary(
             BinaryOperator::LessThan,
-            Expression::Constant(1),
-            Expression::Constant(3)
+            Expression::Constant(Constant::Int(1)),
+            Expression::Constant(Constant::Int(3))
           ),
           Statement::Compound([
-            AST::Statement(Statement::Return(Expression::Constant(3)))
+            AST::Statement(Statement::Return(Expression::Constant(Constant::Int(3))))
           ]),
           Option::None
         )
       )
     )
   )
+  assert if_stmt == expected
 }
 
 test "Statement: Should parse an if statement (else-if-else)" {
-  val if_stmt = parse_stmt(TokenStream { list: lex("if 1 > 2 { return 2 } else if 1 < 3 { return 3 } else { return 4 }"), cursor: 0 }) 
-  assert if_stmt == Result::Success(
+  val mut stream = TokenStream { list: lex("if 1 > 2 { return 2 } else if 1 < 3 { return 3 } else { return 4 }"), cursor: 0 }
+  val if_stmt = parse_stmt(mut stream) 
+  val expected Result[Statement, string] = Result::Success(
     Statement::If(
       Expression::Binary(
         BinaryOperator::GreaterThan,
-        Expression::Constant(1),
-        Expression::Constant(2)
+        Expression::Constant(Constant::Int(1)),
+        Expression::Constant(Constant::Int(2))
       ),
       Statement::Compound([
-        AST::Statement(Statement::Return(Expression::Constant(2)))
+        AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))
       ]),
       Option::Some(
         Statement::If(
           Expression::Binary(
             BinaryOperator::LessThan,
-            Expression::Constant(1),
-            Expression::Constant(3)
+            Expression::Constant(Constant::Int(1)),
+            Expression::Constant(Constant::Int(3))
           ),
           Statement::Compound([
-            AST::Statement(Statement::Return(Expression::Constant(3)))
+            AST::Statement(Statement::Return(Expression::Constant(Constant::Int(3))))
           ]),
           Option::Some(
             Statement::Compound([
-              AST::Statement(Statement::Return(Expression::Constant(4)))
+              AST::Statement(Statement::Return(Expression::Constant(Constant::Int(4))))
             ])
           )
         )
       )
     )
   )
+  assert if_stmt == expected
 }
 
 test "Statement: Should parse a match statement (no case, no else)" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 {}"), cursor: 0 })
-  assert match_stmt == Result::Success(
+  val mut stream = TokenStream { list: lex("match 1 {}"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Success(
     Statement::Match(
-      Expression::Constant(1),
+      Expression::Constant(Constant::Int(1)),
       []When,
       Option::None
     )
   )
+  assert match_stmt == expected
 }
 
 test "Statement: Should parse a match statement (one case)" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { when 1 { return 2 } }"), cursor: 0 })
-  assert match_stmt == Result::Success(
+  val mut stream = TokenStream { list: lex("match 1 { when 1 { return 2 } }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Success(
     Statement::Match(
-      Expression::Constant(1),
+      Expression::Constant(Constant::Int(1)),
       [
         When { 
-          cond_list: [Expression::Constant(1)]
+          cond_list: [Expression::Constant(Constant::Int(1))]
           block: [
-            AST::Statement(Statement::Return(Expression::Constant(2)))
+            AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))
           ] 
         }
       ],
       Option::None
     )
   )
+  assert match_stmt == expected
 }
 
 test "Statement: Should parse a match statement (one case with multiple conditions (commas))" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { when 1, 2, 3 { return 2 } }"), cursor: 0 })
-  assert match_stmt == Result::Success(
+  val mut stream = TokenStream { list: lex("match 1 { when 1, 2, 3 { return 2 } }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Success(
     Statement::Match(
-      Expression::Constant(1),
+      Expression::Constant(Constant::Int(1)),
       [
         When { 
-          cond_list: [Expression::Constant(1), Expression::Constant(2), Expression::Constant(3)]
+          cond_list: [Expression::Constant(Constant::Int(1)), Expression::Constant(Constant::Int(2)), Expression::Constant(Constant::Int(3))]
           block: [
-            AST::Statement(Statement::Return(Expression::Constant(2)))
+            AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))
           ] 
         }
       ],
       Option::None
     )
   )
+  assert match_stmt == expected
 }
 
 test "Statement: Should parse a match statement (one case with multiple conditions (no commas))" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { when 1 2 3 { return 2 } }"), cursor: 0 })
-  assert match_stmt == Result::Success(
+  val mut stream = TokenStream { list: lex("match 1 { when 1 2 3 { return 2 } }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Success(
     Statement::Match(
-      Expression::Constant(1),
+      Expression::Constant(Constant::Int(1)),
       [
         When { 
-          cond_list: [Expression::Constant(1), Expression::Constant(2), Expression::Constant(3)]
+          cond_list: [Expression::Constant(Constant::Int(1)), Expression::Constant(Constant::Int(2)), Expression::Constant(Constant::Int(3))]
           block: [
-            AST::Statement(Statement::Return(Expression::Constant(2)))
+            AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))
           ] 
         }
       ],
       Option::None
     )
   )
+  assert match_stmt == expected
 }
 
 test "Statement: Should parse a match statement (one case, one else)" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { when 1 { return 2 } else { return 3 } }"), cursor: 0 })
-  assert match_stmt == Result::Success(
+  val mut stream = TokenStream { list: lex("match 1 { when 1 { return 2 } else { return 3 } }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Success(
     Statement::Match(
-      Expression::Constant(1),
+      Expression::Constant(Constant::Int(1)),
       [
         When { 
-          cond_list: [Expression::Constant(1)]
+          cond_list: [Expression::Constant(Constant::Int(1))]
           block: [
-            AST::Statement(Statement::Return(Expression::Constant(2)))
+            AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))
           ] 
         }
       ],
       Option::Some([
-        AST::Statement(Statement::Return(Expression::Constant(3)))
+        AST::Statement(Statement::Return(Expression::Constant(Constant::Int(3))))
       ])
     )
   )
+  assert match_stmt == expected
 }
 
 test "Statement: Should parse a match statement (multiple case)" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { when 1 { return 2 } when 2 { return 3 } }"), cursor: 0 })
-  assert match_stmt == Result::Success(
+  val mut stream = TokenStream { list: lex("match 1 { when 1 { return 2 } when 2 { return 3 } }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Success(
     Statement::Match(
-      Expression::Constant(1),
+      Expression::Constant(Constant::Int(1)),
       [
         When { 
-          cond_list: [Expression::Constant(1)]
+          cond_list: [Expression::Constant(Constant::Int(1))]
           block: [
-            AST::Statement(Statement::Return(Expression::Constant(2)))
+            AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))
           ] 
         }
         When { 
-          cond_list: [Expression::Constant(2)]
+          cond_list: [Expression::Constant(Constant::Int(2))]
           block: [
-            AST::Statement(Statement::Return(Expression::Constant(3)))
+            AST::Statement(Statement::Return(Expression::Constant(Constant::Int(3))))
           ] 
         }
       ],
       Option::None
     )
   )
+  assert match_stmt == expected
 }
 
 test "Statement: Should parse a match statement (multiple case, one else)" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { when 1 { return 2 } when 2 { return 3 } else { return 4 } }"), cursor: 0 })
-  assert match_stmt == Result::Success(
+  val mut stream = TokenStream { list: lex("match 1 { when 1 { return 2 } when 2 { return 3 } else { return 4 } }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Success(
     Statement::Match(
-      Expression::Constant(1),
+      Expression::Constant(Constant::Int(1)),
       [
         When { 
-          cond_list: [Expression::Constant(1)]
+          cond_list: [Expression::Constant(Constant::Int(1))]
           block: [
-            AST::Statement(Statement::Return(Expression::Constant(2)))
+            AST::Statement(Statement::Return(Expression::Constant(Constant::Int(2))))
           ] 
         }
         When { 
-          cond_list: [Expression::Constant(2)]
+          cond_list: [Expression::Constant(Constant::Int(2))]
           block: [
-            AST::Statement(Statement::Return(Expression::Constant(3)))
+            AST::Statement(Statement::Return(Expression::Constant(Constant::Int(3))))
           ] 
         }
       ],
       Option::Some([
-        AST::Statement(Statement::Return(Expression::Constant(4)))
+        AST::Statement(Statement::Return(Expression::Constant(Constant::Int(4))))
       ])
     )
   )
+  assert match_stmt == expected
 }
 
 test "Statement: Should catch match statement (no case, multiple else)" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { else { return 3 } else { return 4 } }"), cursor: 0 })
-  assert match_stmt == Result::Failure("Expected at most one else branch in match statement.")
+  val mut stream = TokenStream { list: lex("match 1 { else { return 3 } else { return 4 } }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Failure("Expected at most one else branch in match statement.")
+  assert match_stmt == expected
 }
 
 test "Statement: Should catch match statement (one case, multiple else)" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { when 1 { return 3 } else { return 4 } else { return 5 } }"), cursor: 0 })
-  assert match_stmt == Result::Failure("Expected at most one else branch in match statement.")
+  val mut stream = TokenStream { list: lex("match 1 { when 1 { return 3 } else { return 4 } else { return 5 } }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Failure("Expected at most one else branch in match statement.")
+  assert match_stmt == expected
 }
 
 test "Statement: Should catch match statement (multiple case, multiple else)" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { when 1 { return 3 } when 2 { return 4 } else { return 5 } else { return 6 } }"), cursor: 0 })
-  assert match_stmt == Result::Failure("Expected at most one else branch in match statement.")
+  val mut stream = TokenStream { list: lex("match 1 { when 1 { return 3 } when 2 { return 4 } else { return 5 } else { return 6 } }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Failure("Expected at most one else branch in match statement.")
+  assert match_stmt == expected
 }
 
 
 test "Statement: Should catch match statement (no when or else statement inside block (expression))" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { 1 }"), cursor: 0 })
-  assert match_stmt == Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got '1'.")
+  val mut stream = TokenStream { list: lex("match 1 { 1 }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got '1'.")
+  assert match_stmt == expected
 }
 
 test "Statement: Should catch match statement (no when or else statement inside block (var declaration))" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { var n = 1 }"), cursor: 0 })
-  assert match_stmt == Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got 'var'.")
+  val mut stream = TokenStream { list: lex("match 1 { var n = 1 }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got 'var'.")
+  assert match_stmt == expected
 }
 
 test "Statement: Should catch match statement (no when or else statement inside block (val declaration))" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { val n = 1 }"), cursor: 0 })
-  assert match_stmt == Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got 'val'.")
+  val mut stream = TokenStream { list: lex("match 1 { val n = 1 }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got 'val'.")
+  assert match_stmt == expected
 }
 
 
 test "Statement: Should catch match statement (no when or else statement inside block (function declaration))" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { fn main {} }"), cursor: 0 })
-  assert match_stmt == Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got 'fn'.")
+  val mut stream = TokenStream { list: lex("match 1 { fn main {} }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got 'fn'.")
+  assert match_stmt == expected
 }
 
 test "Statement: Should catch match statement (no when or else statement inside block (if statement))" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { if 1 > 2 { return 2 } }"), cursor: 0 })
-  assert match_stmt == Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got 'if'.")
+  val mut stream = TokenStream { list: lex("match 1 { if 1 > 2 { return 2 } }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got 'if'.")
+  assert match_stmt == expected
 }
 
 test "Statement: Should catch match statement (no when or else statement inside block (match statement))" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { match 1 { } }"), cursor: 0 })
-  assert match_stmt == Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got 'match'.")
+  val mut stream = TokenStream { list: lex("match 1 { match 1 { } }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got 'match'.")
+  assert match_stmt == expected
 }
 
 test "Statement: Should catch match statement (no when or else statement inside block (return statement))" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { return 2 }"), cursor: 0 })
-  assert match_stmt == Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got 'return'.")
+  val mut stream = TokenStream { list: lex("match 1 { return 2 }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Failure("Expected only multiple when branches or one else branch inside a match statement. Instead got 'return'.")
+  assert match_stmt == expected
 }
 
 test "Statement: Should catch match statement (no condition in when branch)" {
-  val match_stmt = parse_stmt(TokenStream { list: lex("match 1 { when { 1 } }"), cursor: 0 })
-  assert match_stmt == Result::Failure("Expected at least one condition in when branch.")
+  val mut stream = TokenStream { list: lex("match 1 { when { 1 } }"), cursor: 0 }
+  val match_stmt = parse_stmt(mut stream)
+  val expected Result[Statement, string] = Result::Failure("Expected at least one condition in when branch.")
+  assert match_stmt == expected
 }
 
 test "Expression: Should parse a constant expression" {
-  val expr = parse_expr(TokenStream { list: lex("1"), cursor: 0 }, 0)
-  assert expr == Result::Success(
-    Expression::Constant(1)
+  val mut stream = TokenStream { list: lex("1"), cursor: 0 }
+  val expr = parse_expr(mut stream, 0, true)
+  val expected Result[Expression, string] = Result::Success(
+    Expression::Constant(Constant::Int(1))
   )
+  assert expr == expected
 }
 
 test "Expression: Should parse an unary expression (negate)" {
-  val expr = parse_expr(TokenStream { list: lex("-1"), cursor: 0 }, 0)
-  assert expr == Result::Success(
+  val mut stream = TokenStream { list: lex("-1"), cursor: 0 }
+  val expr = parse_expr(mut stream, 0, true)
+  val expected Result[Expression, string] = Result::Success(
     Expression::Unary(
       UnaryOperator::Negate,
-      Expression::Constant(1)
+      Expression::Constant(Constant::Int(1))
     )
   )
+  assert expr == expected
 }
 
 test "Expression: Should parse an unary expression (not)" {
-  val expr = parse_expr(TokenStream { list: lex("not 1"), cursor: 0 }, 0)
-  assert expr == Result::Success(
+  val mut stream = TokenStream { list: lex("not 1"), cursor: 0 }
+  val expr = parse_expr(mut stream, 0, true)
+  val expected Result[Expression, string] = Result::Success(
     Expression::Unary(
       UnaryOperator::Not,
-      Expression::Constant(1)
+      Expression::Constant(Constant::Int(1))
     )
   )
+  assert expr == expected
 }
 
 test "Expression: Should parse a parse a higher precedence binary expression" {
   val input_expr = "12 + 2 * 2"
-  val expr = parse_expr(TokenStream { list: lex(input_expr), cursor: 0 }, 0)
-  assert expr == Result::Success(
+  val mut stream = TokenStream { list: lex(input_expr), cursor: 0 }
+  val expr = parse_expr(mut stream, 0, true)
+  val expected Result[Expression, string] = Result::Success(
     Expression::Binary(
       BinaryOperator::Add,
-      Expression::Constant(12),
+      Expression::Constant(Constant::Int(12)),
       Expression::Binary(
         BinaryOperator::Multiply,
-        Expression::Constant(2),
-        Expression::Constant(2)
+        Expression::Constant(Constant::Int(2)),
+        Expression::Constant(Constant::Int(2))
       )
     )
   )
+  assert expr == expected
 }
 
 test "Expression: Should parse a parse a parenthesized expression" {
   val input_expr = "(12 + 2)"
-  val expr = parse_expr(TokenStream { list: lex(input_expr), cursor: 0 }, 0)
-  assert expr == Result::Success(
+  val mut stream = TokenStream { list: lex(input_expr), cursor: 0 }
+  val expr = parse_expr(mut stream, 0, true)
+  val expected Result[Expression, string] = Result::Success(
     Expression::Binary(
       BinaryOperator::Add,
-      Expression::Constant(12),
-      Expression::Constant(2)
+      Expression::Constant(Constant::Int(12)),
+      Expression::Constant(Constant::Int(2))
     )
   )
+  assert expr == expected
 }
 
 test "Expression: Should parse a parse a higher precedence parenthesized expression" {
   val input_expr = "(12 + 2) * 2"
-  val expr = parse_expr(TokenStream { list: lex(input_expr), cursor: 0 }, 0)
-  assert expr == Result::Success(
+  val mut stream = TokenStream { list: lex(input_expr), cursor: 0 }
+  val expr = parse_expr(mut stream, 0, true)
+  val expected Result[Expression, string] = Result::Success(
     Expression::Binary(
       BinaryOperator::Multiply,
       Expression::Binary(
         BinaryOperator::Add,
-        Expression::Constant(12),
-        Expression::Constant(2)
+        Expression::Constant(Constant::Int(12)),
+        Expression::Constant(Constant::Int(2))
       ),
-      Expression::Constant(2)
+      Expression::Constant(Constant::Int(2))
     )
   )
+  assert expr == expected
 }
 
 test "Expression: Should parse a conditional expression" {
   val input_expr = "if 1 > 0 then 1 else 0"
-  val expr = parse_expr(TokenStream { list: lex(input_expr), cursor: 0 }, 0)
-  assert expr == Result::Success(
+  val mut stream = TokenStream { list: lex(input_expr), cursor: 0 }
+  val expr = parse_expr(mut stream, 0, true)
+  val expected Result[Expression, string] = Result::Success(
     Expression::Conditional(
       Expression::Binary(
         BinaryOperator::GreaterThan,
-        Expression::Constant(1),
-        Expression::Constant(0)
+        Expression::Constant(Constant::Int(1)),
+        Expression::Constant(Constant::Int(0))
       ),
-      Expression::Constant(1),
-      Expression::Constant(0)
+      Expression::Constant(Constant::Int(1)),
+      Expression::Constant(Constant::Int(0))
     )
   )
+  assert expr == expected
 }

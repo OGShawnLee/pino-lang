@@ -22,7 +22,8 @@ test "Union Equality: Should be equal when both are the same variant with same p
 
 test "Union Equality: Should not be equal when both are the same variant with different payload" {
   val race = Race::Orc("Thrall")
-  assert race != Race::Orc
+  assert race is Race::Orc
+  assert race != Race::Orc("Garrosh")
 }
 
 # TODO: Make this a Compiler error -> "Use is operator instead"
@@ -37,16 +38,16 @@ test "Union Equality: Should work with Result built-in union" {
       return Result::Failure("Cannot divide by zero")
     }
 
-    return Result::Success(a / b)
+    return Result::Success(a // b)
   }
 
-  assert divide(10, 2) == Result::Success(5)
-  # TODO: Make this a Compiler error -> "Use is operator instead"
-  assert divide(10, 0) != Result::Failure
-  assert divide(10, 0) != Result::Success(5)
+  val expected_ok Result[int, string] = Result::Success(5)
+  assert divide(10, 2) == expected_ok
+  assert divide(10, 0) is Result::Failure
+  assert divide(10, 0) != expected_ok
 }
 
-@generic[T]
+@@Generic[T]
 union Entity {
   Person(T)
 }

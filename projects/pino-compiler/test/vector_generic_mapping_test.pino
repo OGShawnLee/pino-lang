@@ -1,4 +1,4 @@
-@generic[Item]
+@@Generic[Item]
 pub fn reverse(list []Item) []Item {
   return []Item {
     len: list:len

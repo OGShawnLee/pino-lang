@@ -9,16 +9,16 @@ struct TokenRule {
 
 val SPECIAL_REGEX = regex("(->|@@)")
 val STRING_REGEX = regex("^\"([^\"\\\\]|\\\\.)*\"")
-val BINARY_OPERATOR_REGEX = regex("^(\+|\*|/|%|and|or|==|!=|<=|>=|<|>|=|::)")
+val BINARY_OPERATOR_REGEX = regex("^(\\+|\\*|/|%|and|or|==|!=|<=|>=|<|>|=|::)")
 val UNARY_OPERATOR_REGEX = regex("^(-|not)")
 val IDENTIFIER_REGEX = regex("^[a-zA-Z_][a-zA-Z0-9_]*")
-val KEYWORD_REGEX = regex("(val|var|fn|return|if|then|else|match|when|enum|for|break|continue|in|struct|pub)\b")
-val MARKER_REGEX = regex("^[{}()\[\]@:,]")
+val KEYWORD_REGEX = regex("(val|var|fn|return|if|then|else|match|when|enum|for|break|continue|in|struct|pub)\\b")
+val MARKER_REGEX = regex("^[{}()\\[\\]@:,]")
 val INTEGER_REGEX = regex("^[0-9]+")
 val FLOAT_SCI_REGEX = regex("^[0-9]+\\.[0-9]+[eE][+-]?[0-9]+")
 val FLOAT_REGEX = regex("^[0-9]+\\.[0-9]+")
 val BOOL_REGEX = regex("^(true|false)")
-val WHITE_SPACE_REGEX = regex("^\s+")
+val WHITE_SPACE_REGEX = regex("^\\s+")
 val TOKEN_RULE_LIST = [
   TokenRule { pattern: SPECIAL_REGEX, type: TokenType::Marker },
   TokenRule { pattern: BINARY_OPERATOR_REGEX, type: TokenType::BinaryOperator },
@@ -34,21 +34,22 @@ val TOKEN_RULE_LIST = [
 ]
 
 pub fn lex(line string) []Token {
-  val token_list = []Token
+  val mut token_list = []Token
+  var rest = line
 
-  for line:len > 0 {
-    val white_space = WHITE_SPACE_REGEX:match_prefix(line)
+  for rest:len > 0 {
+    val white_space = WHITE_SPACE_REGEX:match_prefix(rest)
     if white_space != "" {
-      line = line:substring(white_space:len)
+      rest = rest:substring(white_space:len, rest:len - white_space:len)
       continue
     }
 
     var match_found = false
 
     for rule in TOKEN_RULE_LIST {
-      val match_str = rule:pattern:match_prefix(line)
+      val match_str = rule:pattern:match_prefix(rest)
       if match_str != "" {
-        line = line:substring(match_str:len)
+        rest = rest:substring(match_str:len, rest:len - match_str:len)
         token_list:push(Token { type: rule:type, value: match_str })
         match_found = true
         break
@@ -56,8 +57,8 @@ pub fn lex(line string) []Token {
     }
 
     if not match_found {
-      token_list:push(Token { type: TokenType::Illegal, value: line:substring(0, 1) })
-      line = line:substring(1)
+      token_list:push(Token { type: TokenType::Illegal, value: rest:substring(0, 1) })
+      rest = rest:substring(1, rest:len - 1)
     }
   }
 

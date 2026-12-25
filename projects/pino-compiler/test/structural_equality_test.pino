@@ -130,12 +130,12 @@ test "Structural Equality (Vector): Should return false when Vector values are n
 
 test "Structural Equality (Map): Should return true when Map values are value equal" {
   val map_1 = map[string, int] {
-    "a": 1,
-    "b": 2
+    "a" -> 1,
+    "b" -> 2
   }
   val map_2 = map[string, int] {
-    "a": 1,
-    "b": 2
+    "a" -> 1,
+    "b" -> 2
   }
 
   assert map_1 == map_2
@@ -143,12 +143,12 @@ test "Structural Equality (Map): Should return true when Map values are value eq
 
 test "Structural Equality (Map): Should return false when Map values have different values" {
   val map_1 = map[string, int] {
-    "a": 1,
-    "b": 2
+    "a" -> 1,
+    "b" -> 2
   }
   val map_2 = map[string, int] {
-    "a": 1,
-    "b": 3
+    "a" -> 1,
+    "b" -> 3
   }
 
   assert map_1 != map_2
@@ -156,12 +156,12 @@ test "Structural Equality (Map): Should return false when Map values have differ
 
 test "Structural Equality (Map): Should return false when Map values have different keys" {
   val map_1 = map[string, int] {
-    "a": 1,
-    "b": 2
+    "a" -> 1,
+    "b" -> 2
   }
   val map_2 = map[string, int] {
-    "a": 1,
-    "c": 2
+    "a" -> 1,
+    "c" -> 2
   }
 
   assert map_1 != map_2
@@ -169,7 +169,7 @@ test "Structural Equality (Map): Should return false when Map values have differ
 
 test "Structural Equality (Map): Should return true when Map values are reference equal" {
   val map_1 = map[string, int] {
-    "a": 1
+    "a" -> 1
   }
   val map_2 = map_1
 
@@ -309,7 +309,7 @@ test "Structural Equality (Complex Deep Structure): Should return true when deep
     name: "RootNode",
     meta: NodeMeta {
       flags: ["admin", "active", "verified"],
-      counts: map[string, int] { "cpu": 50, "mem": 1024 },
+      counts: map[string, int] { "cpu" -> 50, "mem" -> 1024 },
       severity: Severity::High,
       payload: NodePayload::Text("System Log Payload")
     },
@@ -321,7 +321,7 @@ test "Structural Equality (Complex Deep Structure): Should return true when deep
     name: "RootNode",
     meta: NodeMeta {
       flags: ["admin", "active", "verified"],
-      counts: map[string, int] { "cpu": 50, "mem": 1024 },
+      counts: map[string, int] { "cpu" -> 50, "mem" -> 1024 },
       severity: Severity::High,
       payload: NodePayload::Text("System Log Payload")
     },
@@ -337,7 +337,7 @@ test "Structural Equality (Complex Deep Structure): Should return false when dee
     name: "RootNode",
     meta: NodeMeta {
       flags: ["admin", "active", "verified"],
-      counts: map[string, int] { "cpu": 50, "mem": 1024 },
+      counts: map[string, int] { "cpu" -> 50, "mem" -> 1024 },
       severity: Severity::High,
       payload: NodePayload::Text("System Log Payload")
     },
@@ -349,7 +349,7 @@ test "Structural Equality (Complex Deep Structure): Should return false when dee
     name: "RootNode",
     meta: NodeMeta {
       flags: ["admin", "active", "disabled"],
-      counts: map[string, int] { "cpu": 50, "mem": 1024 },
+      counts: map[string, int] { "cpu" -> 50, "mem" -> 1024 },
       severity: Severity::High,
       payload: NodePayload::Text("System Log Payload")
     },
@@ -365,7 +365,7 @@ test "Structural Equality (Complex Deep Structure): Should return false when dee
     name: "RootNode",
     meta: NodeMeta {
       flags: ["admin", "active"],
-      counts: map[string, int] { "cpu": 50, "mem": 1024 },
+      counts: map[string, int] { "cpu" -> 50, "mem" -> 1024 },
       severity: Severity::High,
       payload: NodePayload::Text("System Log Payload")
     },
@@ -377,7 +377,7 @@ test "Structural Equality (Complex Deep Structure): Should return false when dee
     name: "RootNode",
     meta: NodeMeta {
       flags: ["admin", "active"],
-      counts: map[string, int] { "cpu": 50, "mem": 2048 },
+      counts: map[string, int] { "cpu" -> 50, "mem" -> 2048 },
       severity: Severity::High,
       payload: NodePayload::Text("System Log Payload")
     },
@@ -393,7 +393,7 @@ test "Structural Equality (Complex Deep Structure): Should return false when dee
     name: "RootNode",
     meta: NodeMeta {
       flags: ["admin"],
-      counts: map[string, int] { "cpu": 50 },
+      counts: map[string, int] { "cpu" -> 50 },
       severity: Severity::High,
       payload: NodePayload::Text("System Log Payload")
     },
@@ -405,7 +405,7 @@ test "Structural Equality (Complex Deep Structure): Should return false when dee
     name: "RootNode",
     meta: NodeMeta {
       flags: ["admin"],
-      counts: map[string, int] { "cpu": 50 },
+      counts: map[string, int] { "cpu" -> 50 },
       severity: Severity::High,
       payload: NodePayload::Number(404)
     },
