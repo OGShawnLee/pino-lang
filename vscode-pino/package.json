@@ -1,15 +1,19 @@
 {
   "name": "pino-lang",
   "displayName": "Pino Language Support",
-  "description": "Syntax highlighting and language support for Pino Lang (.pino)",
-  "version": "0.3.3",
+  "description": "Syntax highlighting and LSP language support for Pino Lang (.pino)",
+  "version": "0.5.0",
   "publisher": "shawn-lee",
   "engines": {
-    "vscode": "^1.40.0"
+    "vscode": "^1.75.0"
   },
   "categories": [
     "Programming Languages"
   ],
+  "activationEvents": [
+    "onLanguage:pino"
+  ],
+  "main": "./out/extension.js",
   "contributes": {
     "languages": [
       {
@@ -30,6 +34,50 @@
         "scopeName": "source.pino",
         "path": "./syntaxes/pino.tmLanguage.json"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "pino.restartServer",
+        "title": "Pino: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "Pino",
+      "properties": {
+        "pino.lsp.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable/disable the built-in Pino Language Server."
+        },
+        "pino.lsp.path": {
+          "type": "string",
+          "default": "pino",
+          "description": "Path to the pino executable (defaults to pino on PATH)."
+        },
+        "pino.lsp.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "lsp"
+          ],
+          "description": "Arguments passed to pino to start the language server."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "vscode:prepublish": "npm run compile"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.75.0",
+    "typescript": "^5.0.0"
   }
 }

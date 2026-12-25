@@ -1,58 +1,81 @@
 # <img src="./logo.png" align="left" width="48" height="48" />&nbsp;Pino Language Support
 
-VS Code extension providing syntax highlighting, bracket matching, and code configuration for **Pino Lang** (`.pino`) files.
+VS Code extension providing Pino 0.5 syntax highlighting, language configuration, and built-in **Pino Language Server** (`pino lsp`) integration for **Pino Lang** (`.pino`) files.
 
-[![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-0.5.0-blue.svg)](#)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](#)
-[![VS Code](https://img.shields.io/badge/VS%20Code-%3E%3D%201.40.0-purple.svg)](#)
+[![VS Code](https://img.shields.io/badge/VS%20Code-%3E%3D%201.75.0-purple.svg)](#)
 
 ---
 
 ## Features
 
-* ✨ **Rich Syntax Highlighting**: Comprehensive coloring for keywords, built-in types, constants, operators, string interpolation, and comments.
-* 📦 **Module System Support**: Complete highlighting for module keywords (`module`, `import`, `from`) and visibility modifiers (`pub`).
-* 🔒 **Smart Enclosing & Auto-Closing**: Automatic insertion of matching pairs for quotes (`"`), parentheses (`()`), brackets (`[]`), and curly braces (`{}`).
-* 🧩 **Bracket Matching**: Instantly highlights matching structural braces and brackets for clean flow tracing.
-* 💬 **Comment Toggling**: Quick toggling of single-line comments using the `#` prefix.
+### IntelliSense (via built-in `pino lsp`)
+* **Live Diagnostics**: Real-time parse and type-check errors as you type.
+* **Hover Information**: Inferred types and symbol signatures on hover.
+* **Go to Definition**: Jump directly to declarations of functions, types, fields, and variables.
+* **Document Outline**: Symbol navigation for structs, enums, unions, interfaces, functions, and tests.
+* **Completions**: Context-aware completions after `:`, `::`, and within local scopes.
+* **Signature Help**: Parameter hints while calling functions and methods.
+* **Inlay Hints**: Inline inferred type hints.
+
+### Editing & Syntax (Pino 0.5)
+* **Syntax Highlighting**: Keywords (`do`, `match`, `when`, `yield`, `assert`), modifiers (`pub`, `static`, `mut`), built-in types (`int`, `float`, `string`, `bool`, `byte`, `rune`, `regex`, `map`, `set`, `any`, `void`, `never`, `Pool`, `Handle`, `Option`, `Result`), operators (`and`, `or`, `not`, `is`, `//`, `->`, `..`, `..=`, `::`, `:`), decorators (`@attr`, `@@Testable`, `@@Generic`), char literals (`'a'`), raw strings (`r"..."`), regex strings (`re"..."`), and string interpolation (`$name`, `$(expr)`).
+* **Smart Auto-Closing & Surrounding**: Automatic pairs for `{}`, `[]`, `()`, `""`, and `''`.
+* **Indentation Rules**: Clean auto-indent and dedent for blocks, arrays, and parenthesized expressions.
+* **Comment Toggling**: Single-line `#` comment toggling.
+
+---
+
+## Configuration
+
+| Setting | Default | Description |
+| :--- | :--- | :--- |
+| `pino.lsp.enable` | `true` | Enable or disable the built-in Pino Language Server. |
+| `pino.lsp.path` | `"pino"` | Path to the `pino` executable (defaults to `pino` on `PATH`). |
+| `pino.lsp.args` | `["lsp"]` | Arguments passed to `pino` to start the language server. |
+
+Use the Command Palette command **`Pino: Restart Language Server`** (`pino.restartServer`) after updating settings or rebuilding `pino`.
+
+If the `pino` executable cannot be found, the extension displays a warning instructing you to install `pino` or configure `pino.lsp.path` instead of failing activation.
 
 ---
 
 ## Language Snippet Preview
 
-Here is how a typical **Pino Lang** script looks with the syntax highlighting active:
-
 ```pino
 module Entities
 
+@@Testable
 pub struct Player {
   name string
   hp int
-  ram int
-  coffee int
+  mut stamina int
 
-  fn heal(amt int) {
-    var new_hp = hp + amt
+  fn heal(amt int) -> int {
+    val new_hp = hp + amt
     hp = if new_hp > 100 then 100 else new_hp
+    return hp
   }
 }
 ```
 
 ---
 
-## How to Install Locally
+## Build & Install Locally
 
-You can install this extension locally on your VS Code editor using either of the following methods:
+### 1. Build the Extension
 
-### Method 1: Install to Extensions Directory (Recommended)
+```sh
+cd vscode-pino
+npm install
+npm run compile
+```
 
-1. Copy or link the entire `vscode-pino` directory to your VS Code extensions folder:
-   * **Windows**: `%USERPROFILE%\.vscode\extensions\vscode-pino`
-   * **macOS / Linux**: `~/.vscode/extensions/vscode-pino`
-2. Restart VS Code. `.pino` files will now automatically have syntax highlighting and language configuration active.
+### 2. Install or Run
 
-### Method 2: Load via Extension Development Host (For testing)
-
-1. Open the `vscode-pino` folder as a root workspace in a new VS Code window.
-2. Press **F5** (or go to `Run and Debug` tab and click `Run Extension`).
-3. A new VS Code window (Extension Development Host) will open. Open any `.pino` file inside this new window to see the syntax highlighting in action.
+* **Local Extensions Directory**: Copy or symlink the `vscode-pino` folder to:
+  * **Windows**: `%USERPROFILE%\.vscode\extensions\vscode-pino`
+  * **macOS / Linux**: `~/.vscode/extensions/vscode-pino`
+  Then reload VS Code.
+* **Extension Development Host**: Open `vscode-pino` in VS Code and press **F5** to launch a new window with the extension active.

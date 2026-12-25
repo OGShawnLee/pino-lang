@@ -8,6 +8,9 @@
       "include": "#strings"
     },
     {
+      "include": "#chars"
+    },
+    {
       "include": "#decorators"
     },
     {
@@ -34,6 +37,10 @@
       "patterns": [
         {
           "name": "meta.annotation.pino",
+          "match": "@@[a-zA-Z_][a-zA-Z0-9_]*"
+        },
+        {
+          "name": "meta.annotation.pino",
           "match": "@[a-zA-Z_][a-zA-Z0-9_]*"
         }
       ]
@@ -48,6 +55,22 @@
     },
     "strings": {
       "patterns": [
+        {
+          "name": "string.regexp.pino",
+          "begin": "re\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.pino",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.raw.pino",
+          "begin": "r\"",
+          "end": "\""
+        },
         {
           "name": "string.quoted.double.pino",
           "begin": "\"",
@@ -86,11 +109,19 @@
         }
       ]
     },
+    "chars": {
+      "patterns": [
+        {
+          "name": "string.quoted.single.pino",
+          "match": "'([^'\\\\]|\\\\.)'"
+        }
+      ]
+    },
     "keywords": {
       "patterns": [
         {
           "name": "keyword.control.pino",
-          "match": "\\b(if|then|else|match|when|for|in|return|break|continue|module|import|from|yield|assert)\\b"
+          "match": "\\b(if|then|else|do|match|when|for|in|return|break|continue|module|import|from|yield|assert)\\b"
         },
         {
           "name": "storage.type.pino",
@@ -98,7 +129,7 @@
         },
         {
           "name": "storage.modifier.pino",
-          "match": "\\b(pub|static)\\b"
+          "match": "\\b(pub|static|mut)\\b"
         }
       ]
     },
@@ -106,7 +137,7 @@
       "patterns": [
         {
           "name": "support.type.pino",
-          "match": "\\b(int|float|string|bool|rune|regex|map|any)\\b"
+          "match": "\\b(int|float|string|bool|byte|rune|regex|map|set|any|void|never|Pool|Handle|Option|Result)\\b"
         }
       ]
     },
@@ -142,11 +173,19 @@
         },
         {
           "name": "keyword.operator.assignment.pino",
-          "match": "(\\+=|-=|\\*=|/=|%=|=)"
+          "match": "(\\+=|-=|\\*=|//=|/=|%=|=)"
+        },
+        {
+          "name": "keyword.operator.range.pino",
+          "match": "(\\.\\.=|\\.\\.)"
+        },
+        {
+          "name": "keyword.operator.arrow.pino",
+          "match": "->"
         },
         {
           "name": "keyword.operator.arithmetic.pino",
-          "match": "(\\+|-|\\*|/|%)"
+          "match": "(\\+|-|\\*|//|/|%)"
         },
         {
           "name": "keyword.operator.member.pino",
