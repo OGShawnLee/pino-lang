@@ -1,0 +1,6 @@
+rc-vec-init-and-or-assert.pino
+  [PASS] vec init with assert
+  [PASS] or assert false without yield
+  [PASS] or assert false with yield
+
+3 passed (<time>)

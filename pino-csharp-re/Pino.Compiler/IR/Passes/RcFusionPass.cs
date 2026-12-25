@@ -1359,6 +1359,11 @@ public static class RcFusionPass {
         continue;
       }
 
+      // Never split an atomic multi-instruction drop/overwrite idiom (Idioms A–E) across blocks.
+      if (UnionTagAnalysis.FindProtectedIdiomDecIndices(module, fn, block).Contains(lastIdx)) {
+        continue;
+      }
+
       int tIdx = brIf.TrueTarget.Index;
       int fIdx = brIf.FalseTarget.Index;
       if (tIdx == fIdx) {

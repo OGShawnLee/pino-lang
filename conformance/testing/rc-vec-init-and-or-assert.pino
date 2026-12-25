@@ -1,0 +1,31 @@
+# covers: TEST-5, TEST-6, TEST-9, TEST-12, ERR-10, ERR-14
+# test-args: --strict
+
+fn ok_or_fail(ok bool) Result[[]int, string] {
+  if ok {
+    return Result::Success([]int { len: 4, init: it + 1 })
+  }
+  return Result::Failure("failed")
+}
+
+test "vec init with assert" {
+  val xs = []int { len: 4, init: it + 1 }
+  assert xs:len == 4
+  assert xs[0] == 1
+  assert xs[3] == 4
+}
+
+test "or assert false without yield" {
+  val xs = ok_or_fail(true) or {
+    assert false
+  }
+  assert xs:len == 4
+}
+
+test "or assert false with yield" {
+  val xs = ok_or_fail(true) or {
+    assert false
+    yield []int
+  }
+  assert xs:len == 4
+}

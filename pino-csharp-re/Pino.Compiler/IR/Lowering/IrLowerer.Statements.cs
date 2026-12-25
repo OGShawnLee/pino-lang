@@ -244,6 +244,24 @@ public sealed partial class IrLowerer {
     string condSource = SourceSliceTrimmed(fb.Model, assertStmt.Condition.Span);
     ExpressionSyntax inner = UnwrapParens(assertStmt.Condition);
 
+    if (inner is LiteralExpressionSyntax { Token.Kind: TokenKind.FalseLiteral }) {
+      var failParts = ImmutableArray.CreateBuilder<IrOperand>();
+      if (assertStmt.Message is { } failMsgExpr) {
+        IrOperand? msgOpt = LowerExpression(fb, failMsgExpr);
+        if (fb.IsTerminated || msgOpt is not { } userMsg) {
+          return;
+        }
+
+        failParts.Add(userMsg);
+        failParts.Add(fb.EmitConstString("\n", assertStmt.Span));
+      }
+
+      failParts.Add(fb.EmitConstString($"`{condSource}` was false.", assertStmt.Span));
+      IrOperand failMsg = CombineAssertParts(fb, failParts, assertStmt.Span);
+      fb.Terminate(new Panic(failMsg, assertStmt.Span, IsAssert: true));
+      return;
+    }
+
     if (inner is BinaryExpressionSyntax binary && IsAssertComparisonOp(binary.OperatorToken.Kind)) {
       if (!TryLowerAssertOperand(fb, binary.Left, out IrOperand rawLeft, out IrOperand left)) {
         return;

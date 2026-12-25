@@ -642,8 +642,15 @@ public sealed partial class IrLowerer {
         LowerBlockItems(fb, blockBody.Items);
         fb.YieldStack.Pop();
         if (!fb.IsTerminated) {
-          fb.Terminate(new Br(mergeBlockId, blockBody.Span));
-          return true;
+          if (hasValue) {
+            IrTempId msg = fb.EmitConstString(
+                "Match expression arm ended without producing a value.",
+                blockBody.Span);
+            fb.Terminate(new Panic(msg, blockBody.Span));
+          } else {
+            fb.Terminate(new Br(mergeBlockId, blockBody.Span));
+            return true;
+          }
         }
 
         foreach (IrBasicBlock blk in fb.Function.Blocks) {

@@ -2262,6 +2262,7 @@ public static class IrVerifier {
     public required Dictionary<int, BorrowSource> BorrowedTemps { get; init; }
     public required HashSet<int> LiveResetTokens { get; init; }
     public required Dictionary<UnionTagAnalysis.OperandKey, int> KnownUnionTags { get; init; }
+    public required HashSet<UnionTagAnalysis.OperandKey> ZeroRcInlineUnions { get; init; }
 
     public PostRcBlockState Clone() => new() {
       ParamBalance = (int[]) ParamBalance.Clone(),
@@ -2270,6 +2271,7 @@ public static class IrVerifier {
       BorrowedTemps = new Dictionary<int, BorrowSource>(BorrowedTemps),
       LiveResetTokens = [.. LiveResetTokens],
       KnownUnionTags = new Dictionary<UnionTagAnalysis.OperandKey, int>(KnownUnionTags),
+      ZeroRcInlineUnions = [.. ZeroRcInlineUnions],
     };
   }
 
@@ -2465,6 +2467,7 @@ public static class IrVerifier {
       BorrowedTemps = [],
       LiveResetTokens = [],
       KnownUnionTags = [],
+      ZeroRcInlineUnions = [],
     };
 
     bool[] strictlyReadOnlyFns = IrPassHelpers.ComputeStrictlyReadOnlyFunctions(module);
@@ -2625,8 +2628,8 @@ public static class IrVerifier {
           ConsumeOperand(fn, types, state, moveUf.Union, b, i, "union.field (drop spec move)", ReportOnce);
           state.TempBalance[moveUf.Dest.Index] = 0;
           state.TempBalance[fieldMove.Dest.Index] = 1;
-          UnionTagAnalysis.UpdateKnownTagsForInstruction(fn, types, moveUf, state.KnownUnionTags);
-          UnionTagAnalysis.UpdateKnownTagsForInstruction(fn, types, fieldMove, state.KnownUnionTags);
+          UpdateUnionTagState(fn, types, moveUf, state);
+          UpdateUnionTagState(fn, types, fieldMove, state);
           i += 2;
           continue;
         }
@@ -2644,7 +2647,7 @@ public static class IrVerifier {
           for (int k = 0; k < specInstrCount; k += 2) {
             var ufStep = (UnionField) instrs[i + k];
             state.TempBalance[ufStep.Dest.Index] = 0;
-            UnionTagAnalysis.UpdateKnownTagsForInstruction(fn, types, ufStep, state.KnownUnionTags);
+            UpdateUnionTagState(fn, types, ufStep, state);
           }
 
           i += specInstrCount;
@@ -2773,7 +2776,7 @@ public static class IrVerifier {
           }
         }
 
-        UnionTagAnalysis.UpdateKnownTagsForInstruction(fn, types, instr, state.KnownUnionTags);
+        UpdateUnionTagState(fn, types, instr, state);
         i++;
       }
 
@@ -2843,6 +2846,16 @@ public static class IrVerifier {
 
         if (edgeUnionNarrow is not null && edgeUnionNarrow.TryGetValue(t, out var uNarrow)) {
           outState.KnownUnionTags[uNarrow.Key] = uNarrow.VariantIndex;
+          IrOperand narrowedOp = uNarrow.Key.IsParam
+              ? IrOperand.FromParam(uNarrow.Key.Index)
+              : IrOperand.FromTemp(new IrTempId(uNarrow.Key.Index));
+          if (TryGetOperandIrType(fn, types, narrowedOp, out IrType? nType)
+              && nType is IrUnionType { IsRecursiveUnion: false, IsRcManaged: true } nUt
+              && VariantHasNoRcFields(types, nUt.Variants[uNarrow.VariantIndex])) {
+            outState.ZeroRcInlineUnions.Add(uNarrow.Key);
+          } else {
+            outState.ZeroRcInlineUnions.Remove(uNarrow.Key);
+          }
         }
 
         if (entryStates[t] is null) {
@@ -3208,7 +3221,92 @@ public static class IrVerifier {
       }
     }
 
+    // Intersect zero-RC-field inline-union facts across incoming edges (preserves 0-RC safety
+    // when distinct zero-RC variants of the same inline union merge, e.g., Int and Float).
+    if (existing.ZeroRcInlineUnions.Count > 0) {
+      List<UnionTagAnalysis.OperandKey>? toRemove = null;
+      foreach (UnionTagAnalysis.OperandKey k in existing.ZeroRcInlineUnions) {
+        if (!incoming.ZeroRcInlineUnions.Contains(k)) {
+          toRemove ??= [];
+          toRemove.Add(k);
+        }
+      }
+
+      if (toRemove is not null) {
+        foreach (UnionTagAnalysis.OperandKey k in toRemove) {
+          existing.ZeroRcInlineUnions.Remove(k);
+        }
+
+        changed = true;
+      }
+    }
+
     return changed;
+  }
+
+  private static void UpdateUnionTagState(
+      IrFunction fn,
+      IrTypeTable types,
+      IrInstruction instr,
+      PostRcBlockState state) {
+    UnionTagAnalysis.UpdateKnownTagsForInstruction(fn, types, instr, state.KnownUnionTags);
+    switch (instr) {
+      case UnionNew un: {
+          var destKey = new UnionTagAnalysis.OperandKey(false, un.Dest.Index);
+          if (TryGetTempIrType(fn, types, un.Dest, out IrType? unType)
+              && unType is IrUnionType { IsRecursiveUnion: false, IsRcManaged: true } ut
+              && VariantHasNoRcFields(types, ut.Variants[un.VariantIndex])) {
+            state.ZeroRcInlineUnions.Add(destKey);
+          } else {
+            state.ZeroRcInlineUnions.Remove(destKey);
+          }
+
+          break;
+        }
+
+      case Reuse ru:
+        state.ZeroRcInlineUnions.Remove(new UnionTagAnalysis.OperandKey(false, ru.Dest.Index));
+        break;
+
+      case Copy cp: {
+          var destKey = new UnionTagAnalysis.OperandKey(false, cp.Dest.Index);
+          if (state.ZeroRcInlineUnions.Contains(UnionTagAnalysis.KeyOf(cp.Source))) {
+            state.ZeroRcInlineUnions.Add(destKey);
+          } else {
+            state.ZeroRcInlineUnions.Remove(destKey);
+          }
+
+          break;
+        }
+
+      case Move mv: {
+          var destKey = new UnionTagAnalysis.OperandKey(false, mv.Dest.Index);
+          if (state.ZeroRcInlineUnions.Contains(UnionTagAnalysis.KeyOf(mv.Source))) {
+            state.ZeroRcInlineUnions.Add(destKey);
+          } else {
+            state.ZeroRcInlineUnions.Remove(destKey);
+          }
+
+          break;
+        }
+
+      default:
+        if (instr.DefinedTemp is { } defId) {
+          state.ZeroRcInlineUnions.Remove(new UnionTagAnalysis.OperandKey(false, defId.Index));
+        }
+
+        break;
+    }
+  }
+
+  private static bool VariantHasNoRcFields(IrTypeTable types, IrUnionVariant variant) {
+    foreach (IrUnionVariantField f in variant.Fields) {
+      if (types.TryGetType(f.Type, out IrType? ft) && ft.IsRcManaged) {
+        return false;
+      }
+    }
+
+    return true;
   }
 
   private static bool IsKnownZeroRcInlineUnion(
@@ -3221,18 +3319,16 @@ public static class IrVerifier {
       return false;
     }
 
-    if (!state.KnownUnionTags.TryGetValue(UnionTagAnalysis.KeyOf(op), out int vIdx)) {
+    UnionTagAnalysis.OperandKey key = UnionTagAnalysis.KeyOf(op);
+    if (state.ZeroRcInlineUnions.Contains(key)) {
+      return true;
+    }
+
+    if (!state.KnownUnionTags.TryGetValue(key, out int vIdx)) {
       return false;
     }
 
-    IrUnionVariant variant = ut.Variants[vIdx];
-    foreach (IrUnionVariantField f in variant.Fields) {
-      if (types.TryGetType(f.Type, out IrType? ft) && ft.IsRcManaged) {
-        return false;
-      }
-    }
-
-    return true;
+    return VariantHasNoRcFields(types, ut.Variants[vIdx]);
   }
 
   private static bool HasSingleRcField(IrTypeTable types, IrUnionVariant variant, int expectedFieldIndex) {

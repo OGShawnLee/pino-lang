@@ -601,7 +601,14 @@ public sealed partial class IrLowerer {
         fb.InlineReturnStack.Pop();
 
         if (!fb.IsTerminated) {
-          fb.Terminate(new Br(bbAfter.Id, bodyBlock.Span));
+          if (hasVal) {
+            IrTempId msg = fb.EmitConstString(
+                "Lambda body ended without returning a value.",
+                bodyBlock.Span);
+            fb.Terminate(new Panic(msg, bodyBlock.Span));
+          } else {
+            fb.Terminate(new Br(bbAfter.Id, bodyBlock.Span));
+          }
         }
 
         fb.SwitchTo(bbAfter);

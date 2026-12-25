@@ -218,6 +218,53 @@ public sealed class CliTestCommandTests : IDisposable {
   }
 
   [Theory]
+  [InlineData("--vm")]
+  [InlineData("--c")]
+  public void StrictTest_VectorInitAndOrAssertFalse_PassAndFailWithZeroLeaks(string engineFlag) {
+    WriteFile("rc_assert_test.pino", """
+        fn make_val(ok bool) Result[string, string] {
+          if ok {
+            return Result::Success("string-exceeding-sso-threshold-for-rc-tracking")
+          }
+          return Result::Failure("bad")
+        }
+
+        test "vec init passes strict" {
+          val xs = []int { len: 4, init: it + 1 }
+          assert xs:len == 4
+          assert xs[3] == 4
+        }
+
+        test "or assert false passes strict" {
+          val a = make_val(true) or {
+            assert false
+          }
+          val b = make_val(true) or {
+            assert false
+            yield "fallback"
+          }
+          assert a == b
+        }
+
+        test "vec init failing assert" {
+          val xs = []int { len: 4, init: it + 1 }
+          assert xs:len == 9
+        }
+        """);
+
+    CliResult res = Run(["test", "--strict", engineFlag]);
+    Assert.Equal(1, res.ExitCode);
+    Assert.Equal(string.Empty, res.Stderr);
+    Assert.Contains("  [PASS] vec init passes strict\n", res.Stdout, StringComparison.Ordinal);
+    Assert.Contains("  [PASS] or assert false passes strict\n", res.Stdout, StringComparison.Ordinal);
+    Assert.Contains("  [FAIL] vec init failing assert", res.Stdout, StringComparison.Ordinal);
+    Assert.Contains("xs:len is 4", res.Stdout, StringComparison.Ordinal);
+    Assert.DoesNotContain("with leaks", res.Stdout, StringComparison.Ordinal);
+    Assert.DoesNotContain("IR verification failed", res.Stdout, StringComparison.Ordinal);
+    Assert.Contains("2 passed, 1 failed (<time>)\n", NormalizeTime(res.Stdout), StringComparison.Ordinal);
+  }
+
+  [Theory]
   [InlineData("--vm", "--c")]
   [InlineData("--bogus")]
   [InlineData("--filter")]

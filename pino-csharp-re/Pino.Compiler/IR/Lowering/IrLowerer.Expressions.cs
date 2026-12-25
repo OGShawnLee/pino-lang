@@ -1957,9 +1957,18 @@ public sealed partial class IrLowerer {
     }
 
     if (!fb.IsTerminated) {
-      fb.Terminate(new Br(bbMerge.Id, recovery.Block.Span));
-      mergeReachable = true;
-    } else {
+      if (hasValue) {
+        IrTempId msg = fb.EmitConstString(
+            "Recovery 'or' block ended without producing a value.",
+            recovery.Block.Span);
+        fb.Terminate(new Panic(msg, recovery.Block.Span));
+      } else {
+        fb.Terminate(new Br(bbMerge.Id, recovery.Block.Span));
+        mergeReachable = true;
+      }
+    }
+
+    if (!mergeReachable) {
       // Check whether any block inside recovery jumped to bbMerge via `yield`.
       foreach (IrBasicBlock blk in fb.Function.Blocks) {
         if (blk.Terminator is Br { Target: var t } && t == bbMerge.Id) {
