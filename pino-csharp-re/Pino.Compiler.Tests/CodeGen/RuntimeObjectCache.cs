@@ -42,15 +42,15 @@ public static class RuntimeObjectCache {
 
   /// <summary>
   /// Computes a deterministic SHA-256 cache key over compiler identity (path, file size,
-  /// UTC last-write ticks), compiler flags, every <c>runtime-re/*.{c,h}</c> filename + bytes
-  /// in sorted order, and any optional extra inputs.
+  /// UTC last-write ticks), compiler flags, selected runtime files, and optional extra inputs.
   /// </summary>
   public static string ComputeCacheKey(
       string compilerPath,
       IReadOnlyList<string> compilerFlags,
       string runtimeReDir,
-      IReadOnlyList<(string Name, byte[] Content)>? extraInputs = null) =>
-      CCompilerDriver.ComputeCacheKey(compilerPath, compilerFlags, runtimeReDir, extraInputs);
+      IReadOnlyList<(string Name, byte[] Content)>? extraInputs = null,
+      CBuildFeatures features = CBuildFeatures.None) =>
+      CCompilerDriver.ComputeCacheKey(compilerPath, compilerFlags, runtimeReDir, extraInputs, features);
 
   /// <summary>
   /// Returns cached <c>runtime-re/*.o</c> object paths compiled with TCC, building them once
@@ -58,7 +58,8 @@ public static class RuntimeObjectCache {
   /// (so callers using <see cref="CBuildOptions.PrecompiledRuntimeObjects"/> fall back cleanly
   /// to the system compiler).
   /// </summary>
-  public static IReadOnlyList<string> GetOrBuildTccObjects(string repoRoot, bool debugRc, bool stats = false) {
+  public static IReadOnlyList<string> GetOrBuildTccObjects(string repoRoot, bool debugRc, bool stats = false,
+      CBuildFeatures features = CBuildFeatures.None) {
     string? bundledTcc = CCompilerDriver.FindBundledTcc(repoRoot);
     string? tcc = bundledTcc ?? CCompilerDriver.FindOnPath("tcc");
     if (tcc is null) {
@@ -84,20 +85,22 @@ public static class RuntimeObjectCache {
       flags.Add("-DPINO_STATS");
     }
 
-    return CCompilerDriver.BuildRuntimeObjects(tcc, repoRoot, runtimeReDir, flags, CacheRootDirectory, "tcc-");
+    return CCompilerDriver.BuildRuntimeObjects(tcc, repoRoot, runtimeReDir, flags, CacheRootDirectory, "tcc-",
+        features: features);
   }
 
   /// <summary>
   /// Returns cached <c>runtime-re/*.o</c> object paths compiled with GCC/Clang under strict C99
   /// warning flags (<c>-std=c99 -pedantic-errors -Wall -Wextra -Werror</c>). On a cache miss,
-  /// compiles the 4 runtime sources in parallel inside <see cref="RunWithGccGate{T}"/>.
+  /// compiles the selected runtime sources in parallel inside <see cref="RunWithGccGate{T}"/>.
   /// </summary>
   public static IReadOnlyList<string> GetOrBuildGccObjects(
       string repoRoot,
       string ccPath,
       string optFlag,
       bool debugRc,
-      bool stats = false) {
+      bool stats = false,
+      CBuildFeatures features = CBuildFeatures.None) {
     ArgumentException.ThrowIfNullOrWhiteSpace(repoRoot);
     ArgumentException.ThrowIfNullOrWhiteSpace(ccPath);
 
@@ -116,7 +119,7 @@ public static class RuntimeObjectCache {
     }
 
     return CCompilerDriver.BuildRuntimeObjects(ccPath, repoRoot, runtimeReDir, flags, CacheRootDirectory, "gcc-",
-        (missing, compile) => RunWithGccGate(() => Parallel.ForEach(missing, compile)));
+        (missing, compile) => RunWithGccGate(() => Parallel.ForEach(missing, compile)), features);
   }
 
   /// <summary>

@@ -33,6 +33,7 @@ public sealed partial class CEmitter {
   private readonly SourceText? _rootSource;
 
   private bool _needsEprintln, _needsDecode, _needsNextPos;
+  private CBuildFeatures _requiredFeatures;
   private readonly HashSet<IrTypeId> _emptySingletons = [];
   private readonly HashSet<(IrTypeId, bool)> _formatterSet = [];
   private readonly List<(IrTypeId, bool)> _formatters = [];
@@ -84,7 +85,7 @@ public sealed partial class CEmitter {
   }
 
   private string EmitProgram() {
-    CollectClosureThunks();
+    CollectProgramDependencies();
 
     // Collect dependencies while emitting callers, then prepend their declarations.
     EmitVTableDefinitions();
@@ -123,6 +124,11 @@ public sealed partial class CEmitter {
     EmitConcreteTypeDefs();
     EmitImmortalSingletons();
     EmitHelperPrototypes();
+    // Helpers can also set _requiredFeatures during emission. Only prepend a line
+    // once all dependencies are known, leaving ordinary programs byte-identical.
+    if (_requiredFeatures != CBuildFeatures.None) {
+      _sb.Insert(0, CCompilerDriver.FormatFeatureManifest(_requiredFeatures) + "\n");
+    }
     return _sb.Append(bodies).ToString();
   }
 
@@ -263,10 +269,17 @@ public sealed partial class CEmitter {
     _sb.Append('\n');
   }
 
-  private void CollectClosureThunks() {
+  // Extend this switch as optional runtime operations enter PIR.
+  private static CBuildFeatures DetectRequiredFeatures(IrInstruction instruction) => instruction switch {
+    _ => CBuildFeatures.None,
+  };
+
+  private void CollectProgramDependencies() {
+    // Includes synthetic functions, module initializers and tests.
     foreach (IrFunction fn in _module.Functions) {
       foreach (IrBasicBlock bb in fn.Blocks) {
         foreach (IrInstruction instr in bb.Instructions) {
+          _requiredFeatures |= DetectRequiredFeatures(instr);
           if (instr is ClosureMake cm) {
             IrTypeId closTypeId = fn.Temps[cm.Dest.Index].Type;
             var key = (cm.Function, closTypeId);
