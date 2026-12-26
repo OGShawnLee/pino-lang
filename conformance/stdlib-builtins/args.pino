@@ -1,0 +1,2 @@
+# covers: BUILTIN-23
+println(args())

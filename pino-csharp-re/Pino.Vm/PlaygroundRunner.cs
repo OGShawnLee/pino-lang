@@ -113,14 +113,16 @@ public static class PlaygroundRunner {
   private sealed class PlaygroundVmFileSystem : IVmFileSystem {
     public static readonly PlaygroundVmFileSystem Instance = new();
 
+    public VmFileError AccessDenied(string path) => new(VmFileErrorKind.PermissionDenied, FileAccessDeniedMessage);
+
     public bool TryReadAllText(string path, out string content, out VmFileError error) {
       content = string.Empty;
-      error = new VmFileError(VmFileErrorKind.PermissionDenied, FileAccessDeniedMessage);
+      error = AccessDenied(path);
       return false;
     }
 
     public bool TryWriteAllText(string path, string content, out VmFileError error) {
-      error = new VmFileError(VmFileErrorKind.PermissionDenied, FileAccessDeniedMessage);
+      error = AccessDenied(path);
       return false;
     }
 

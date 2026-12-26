@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -67,7 +68,7 @@ public static partial class CliApp {
   internal static readonly ImmutableArray<CliCommandSpec> CommandSpecs = [
     new CliCommandSpec("pino", "Run main.pino in the current directory, or show this help.", []),
     new CliCommandSpec("pino init [name]", "Create a new Pino project (main.pino, modules/, test/, .gitignore).", []),
-    new CliCommandSpec("pino run [opts] [file]", "Run a .pino file (defaults to main.pino).", [
+    new CliCommandSpec("pino run [opts] [file]", "Run a .pino file (defaults to main.pino). Pass program arguments after --.", [
       new CliOptionSpec(OptInline, "<code>", "Run Pino source supplied on the command line instead of a file."),
       new CliOptionSpec(OptStats, null, "With --c, print memory operation counts to standard error."),
       new CliOptionSpec(OptVm, null, "Run with Pino's built-in runner (the default)."),
@@ -193,7 +194,7 @@ public static partial class CliApp {
           Voice = DiagnosticVoice.Pino,
           Notes = environment.Notes,
         };
-        return RunOnVm(defaultMain, "main.pino", verifyRc: false, defaultDiagOptions, stdin, stdout, stderr, CancellationToken.None);
+        return RunOnVm(defaultMain, "main.pino", verifyRc: false, defaultDiagOptions, stdin, stdout, stderr, CancellationToken.None, environment: environment);
       }
 
       stdout.Write(Usage);
@@ -205,9 +206,15 @@ public static partial class CliApp {
     bool noRcOpt = false;
     string? command = null;
     var commandArgs = new List<string>();
+    string[] programArgs = [];
 
     for (int i = 0; i < args.Length; i++) {
       string arg = args[i];
+      if (command == "run" && arg == "--") {
+        programArgs = args[(i + 1)..];
+        break;
+      }
+
       if (arg is OptHelp or OptHelpShort) {
         stdout.Write(Usage);
         return 0;
@@ -269,7 +276,7 @@ public static partial class CliApp {
         "mcp" => RunMcp(stdin, stdout, stderr, environment),
         "lsp" when commandArgs.Count > 0 => throw new CliUsageException($"unexpected argument '{commandArgs[0]}' for 'lsp'"),
         "lsp" => RunLspFromCli(stdin, stdout, stderr, environment),
-        "run" => RunProgram(commandArgs, options, stdin, stdout, stderr, environment),
+        "run" => RunProgram(commandArgs, programArgs, options, stdin, stdout, stderr, environment),
         "build" => RunBuild(commandArgs, options, stdout, stderr, environment),
         "compile" or "c" => RunCompile(commandArgs, options, stdout, stderr, environment),
         "watch" => RunWatch(commandArgs, options, stdin, stdout, stderr, environment),
@@ -347,6 +354,7 @@ public static partial class CliApp {
 
   private static int RunProgram(
       List<string> args,
+      string[] programArgs,
       DiagnosticRenderOptions diagOptions,
       TextReader stdin,
       TextWriter stdout,
@@ -358,8 +366,8 @@ public static partial class CliApp {
 
     // A flag that does not apply to the chosen engine is ignored: --verify-rc is VM-only, --debug-rc is C-only.
     return useC
-        ? RunWithCEngine(file, requestedFile, level, debugRc, diagOptions, stdout, stderr, environment, CancellationToken.None, inline, stats)
-        : RunOnVm(file, requestedFile, verifyRc, diagOptions, stdin, stdout, stderr, CancellationToken.None, inline);
+        ? RunWithCEngine(file, requestedFile, level, debugRc, diagOptions, stdout, stderr, environment, CancellationToken.None, inline, stats, programArgs: programArgs)
+        : RunOnVm(file, requestedFile, verifyRc, diagOptions, stdin, stdout, stderr, CancellationToken.None, inline, environment: environment, programArgs: programArgs);
   }
 
   private static COptLevel ReadLevel(List<string> args, ref int index) =>
@@ -516,7 +524,8 @@ public static partial class CliApp {
       Compilation? inline = null,
       bool stats = false,
       bool closeStdin = false,
-      TimeSpan? timeout = null) {
+      TimeSpan? timeout = null,
+      string[]? programArgs = null) {
     if (!TryCompilePinoFileToC(filePath, requestedDisplayPath, diagOptions, stderr, out string? cSource, inline)) {
       return 1;
     }
@@ -560,8 +569,8 @@ public static partial class CliApp {
             cancellationToken);
       }
 
-      CExecResult exec = CCompilerDriver.RunExecutable(
-          exePath,
+      CExecResult exec = CCompilerDriver.RunProcess(
+          exePath, programArgs ?? [],
           workingDirectory: environment.EffectiveWorkingDirectory,
           failOnLeak: failOnLeak,
           closeStdin: closeStdin,
@@ -937,7 +946,9 @@ public static partial class CliApp {
       TextWriter stderr,
       CancellationToken cancellationToken,
       Compilation? inline = null,
-      int maxSteps = 0) {
+      int maxSteps = 0,
+      CliEnvironment? environment = null,
+      string[]? programArgs = null) {
     Compilation compilation = inline ?? CompileFile(path, requestedDisplayPath);
     SourceText source = compilation.RootModel.Tree.Source;
 
@@ -971,7 +982,7 @@ public static partial class CliApp {
       return 1;
     }
 
-    var host = new ConsoleVmHost(stdout, stderr, stdin);
+    var host = new ConsoleVmHost(stdout, stderr, stdin, environment, programArgs);
     var vm = new PinoVm(
         module,
         host,
@@ -1132,14 +1143,20 @@ public static partial class CliApp {
     return 0;
   }
 
-  private sealed class ConsoleVmHost(TextWriter stdout, TextWriter stderr, TextReader? stdin = null) : IVmHost {
+  private sealed class ConsoleVmHost(TextWriter stdout, TextWriter stderr, TextReader? stdin = null,
+      CliEnvironment? environment = null, string[]? programArgs = null) : IVmHost {
+    public IReadOnlyList<string> Arguments { get; } = programArgs ?? [];
+
+    public string? GetEnvironmentVariable(string key) =>
+        environment is null ? Environment.GetEnvironmentVariable(key) : environment.GetEnvironmentVariable(key);
+
     public TextWriter Out { get; } = stdout;
 
     public TextWriter Err { get; } = stderr;
 
     public TextReader In { get; } = stdin ?? Console.In;
 
-    public IVmFileSystem Fs { get; } = new DiskVmFileSystem();
+    public IVmFileSystem Fs { get; } = new DiskVmFileSystem(environment?.WorkingDirectory);
 
     public Random Random { get; } = new();
 
@@ -1150,10 +1167,13 @@ public static partial class CliApp {
     public void Clear() => Out.Write("\u001b[2J\u001b[H");
   }
 
-  private sealed class DiskVmFileSystem : IVmFileSystem {
+  private sealed partial class DiskVmFileSystem(string? workingDirectory) : IVmFileSystem {
+    private string Resolve(string path) =>
+        string.IsNullOrEmpty(workingDirectory) || path.Length == 0 ? path : Path.Combine(workingDirectory, path);
+
     public bool TryReadAllText(string path, out string content, out VmFileError error) {
       try {
-        content = File.ReadAllText(path, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        content = File.ReadAllText(Resolve(path), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         error = default;
         return true;
       } catch (Exception ex) {
@@ -1165,7 +1185,7 @@ public static partial class CliApp {
 
     public bool TryWriteAllText(string path, string content, out VmFileError error) {
       try {
-        File.WriteAllText(path, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.WriteAllText(Resolve(path), content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         error = default;
         return true;
       } catch (Exception ex) {
@@ -1174,11 +1194,92 @@ public static partial class CliApp {
       }
     }
 
-    public bool Exists(string path) => File.Exists(path) || Directory.Exists(path);
+    public bool Exists(string path) => File.Exists(Resolve(path)) || IsDirectory(path);
+
+    public bool IsDirectory(string path) => Directory.Exists(Resolve(path));
+
+    public VmFileError? GetWorkingDirectory(out string path) {
+      try {
+        path = string.IsNullOrEmpty(workingDirectory) ? Directory.GetCurrentDirectory() : Path.GetFullPath(workingDirectory);
+        return null;
+      } catch (Exception ex) {
+        path = string.Empty;
+        return Describe(ex);
+      }
+    }
+
+    public VmFileError? ListDirectory(string path, out string[] entries) {
+      try {
+        entries = Directory.EnumerateFileSystemEntries(Resolve(path)).Select(static entry => Path.GetFileName(entry)).ToArray();
+        return null;
+      } catch (Exception ex) {
+        entries = [];
+        return Describe(ex);
+      }
+    }
+
+    public VmFileError? AppendFile(string path, string content) {
+      try {
+        File.AppendAllText(Resolve(path), content);
+        return null;
+      } catch (Exception ex) {
+        return Describe(ex);
+      }
+    }
+
+    // Directory.CreateDirectory creates missing parents and File.Delete ignores absent files.
+    // A single OS operation preserves the required errors even when another process races us.
+    public VmFileError? MakeDirectory(string path) => ChangeEntry(path, create: true);
+
+    public VmFileError? RemoveFile(string path) => ChangeEntry(path, create: false);
+
+    private VmFileError? ChangeEntry(string path, bool create) {
+      if (path.Contains('\0')) {
+        return new VmFileError(VmFileErrorKind.Other, "A path cannot contain a null character.");
+      }
+
+      string full = Resolve(path);
+      bool ok = OperatingSystem.IsWindows()
+          ? (create ? CreateDirectoryW(full, 0) : DeleteFileW(full))
+          : (create ? Mkdir(full, 0x1ff) : Unlink(full)) == 0;
+      if (ok) {
+        return null;
+      }
+
+      int code = Marshal.GetLastPInvokeError();
+      VmFileErrorKind kind = OperatingSystem.IsWindows()
+          ? code switch {
+            2 or 3 => VmFileErrorKind.NotFound,
+            5 => VmFileErrorKind.PermissionDenied,
+            80 or 183 => VmFileErrorKind.AlreadyExists,
+            _ => VmFileErrorKind.Other,
+          }
+          : code switch {
+            2 => VmFileErrorKind.NotFound,
+            1 or 13 => VmFileErrorKind.PermissionDenied,
+            17 => VmFileErrorKind.AlreadyExists,
+            _ => VmFileErrorKind.Other,
+          };
+      return new VmFileError(kind, kind == VmFileErrorKind.Other ? Marshal.GetPInvokeErrorMessage(code) : path);
+    }
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CreateDirectoryW(string path, nint securityAttributes);
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DeleteFileW(string path);
+
+    [LibraryImport("libc", EntryPoint = "mkdir", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
+    private static partial int Mkdir(string path, int mode);
+
+    [LibraryImport("libc", EntryPoint = "unlink", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
+    private static partial int Unlink(string path);
 
     private static VmFileError Describe(Exception ex) => ex switch {
       FileNotFoundException or DirectoryNotFoundException => new VmFileError(VmFileErrorKind.NotFound, ex.Message),
-      UnauthorizedAccessException => new VmFileError(VmFileErrorKind.PermissionDenied, ex.Message),
+      UnauthorizedAccessException => new VmFileError(VmFileErrorKind.PermissionDenied, string.Empty),
       _ => new VmFileError(VmFileErrorKind.Other, OneLine(ex.Message)),
     };
   }

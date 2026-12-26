@@ -16,7 +16,7 @@ A Pino file runs in one of two modes. In **script mode** the file has no functio
 - MAIN-E1: In program mode, an explicit top-level call `main()` is rejected with a message containing "not allowed at the top level when a 'main' function is defined". [src: LANGUAGE_REFERENCE.md §5 "Program Entry Point (`main()`) & Program Mode"]
 - MAIN-E2: In program mode, a top-level statement with side effects (a loop, a conditional, an assignment or a loose expression such as a call) is rejected with a message containing "not allowed at the top level when a 'main' function is defined". [src: LANGUAGE_REFERENCE.md §5 "Program Entry Point (`main()`) & Program Mode"; CheckerTests.TestProgramModeTopLevelRestrictions]
 - MAIN-E3: In program mode, a top-level `var` or `val mut` declaration in the root file is rejected with a message containing "must be declared with 'val'". [src: LANGUAGE_REFERENCE.md §5 "Program Entry Point (`main()`) & Program Mode"; CheckerTests.TestProgramModeTopLevelRestrictions; spec/decisions/D-182-union-payload-and-loop-variable-immutability.md; spec/decisions/D-183-val-mut-and-module-state.md]
-- MAIN-E4: A `fn main` that declares parameters is rejected by the checker with a message containing "cannot take parameters", until the design of `main` arguments (D-036) is decided. [src: spec/decisions/D-036-main-with-parameters.md (interim rule, ticket 031 OQ-18)]
+- MAIN-E4: A `fn main` that declares parameters is rejected by the checker with a message containing "cannot take parameters". Programs read command-line arguments with `args()` (BUILTIN-23). [src: spec/decisions/D-036-main-with-parameters.md]
 
 ## Examples
 Conformance cases: `conformance/entry-point/`.
@@ -24,4 +24,4 @@ Conformance cases: `conformance/entry-point/`.
 The reference says `main()` "is automatically called at the end of compilation/loading". The runner and the CLI do exactly that: `Program.RunFile` (`pino-csharp/Program.cs:391`) executes the whole file and then calls `main` when it exists and takes no parameters. They also skip the automatic call when a top-level `main()` call is present, but the checker already rejects that program (MAIN-E1). How a `Failure` or `None` returned from `main` ends the process belongs to `features/errors.md`.
 
 ## Open questions
-- D-036: The design of `main` arguments (for example command-line arguments) is still open; until then MAIN-E4 rejects a `main` with parameters.
+None.

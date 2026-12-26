@@ -1486,6 +1486,24 @@ public static class IrVerifier {
         VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.Void, errors);
         break;
 
+      case IrRuntimeOp.Args:
+        ExpectRuntimeArgs(fn, types, bb, idx, call, label, [], errors);
+        ExpectVectorOf(fn, types, bb, idx, call.Dest ?? IrTempId.Invalid, types.String, label, errors);
+        break;
+
+      case IrRuntimeOp.Env:
+        ExpectRuntimeArgs(fn, types, bb, idx, call, label, [types.String], errors);
+        ExpectOptionOf(fn, types, bb, idx, call.Dest ?? IrTempId.Invalid, types.String, label, errors);
+        break;
+
+      case IrRuntimeOp.Cwd:
+        ExpectRuntimeArgs(fn, types, bb, idx, call, label, [], errors);
+        ExpectUnionDest(fn, types, bb, idx, call.Dest, label, errors);
+        break;
+
+      case IrRuntimeOp.ListDir:
+      case IrRuntimeOp.MakeDir:
+      case IrRuntimeOp.RemoveFile:
       case IrRuntimeOp.Readline:
       case IrRuntimeOp.ParseInt:
       case IrRuntimeOp.ParseFloat:
@@ -1494,11 +1512,13 @@ public static class IrVerifier {
         ExpectUnionDest(fn, types, bb, idx, call.Dest, label, errors);
         break;
 
+      case IrRuntimeOp.AppendFile:
       case IrRuntimeOp.WriteFile:
         ExpectRuntimeArgs(fn, types, bb, idx, call, label, [types.String, types.String], errors);
         ExpectUnionDest(fn, types, bb, idx, call.Dest, label, errors);
         break;
 
+      case IrRuntimeOp.IsDir:
       case IrRuntimeOp.FileExists:
         ExpectRuntimeArgs(fn, types, bb, idx, call, label, [types.String], errors);
         VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.Bool, errors);

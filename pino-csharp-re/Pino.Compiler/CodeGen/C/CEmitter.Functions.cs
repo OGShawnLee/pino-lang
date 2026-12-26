@@ -2493,7 +2493,7 @@ public sealed partial class CEmitter {
         break;
 
       case IrRuntimeOp.Exit:
-        _sb.Append("  exit((int)(").Append(OperandExpr(fn, crt.Arguments[0])).Append("));\n");
+        _sb.Append("  pino_exit(").Append(OperandExpr(fn, crt.Arguments[0])).Append(");\n");
         break;
 
       case IrRuntimeOp.Readline: {
@@ -2614,6 +2614,39 @@ public sealed partial class CEmitter {
       case IrRuntimeOp.RegexCompile:
         _sb.Append("  ").Append(TempCName(crt.Dest!.Value)).Append(" = pino_regex_compile(")
             .Append(OperandExpr(fn, crt.Arguments[0])).Append(", ").Append(loc).Append(");\n");
+        break;
+
+      case IrRuntimeOp.Args:
+        _sb.Append("  ").Append(TempCName(crt.Dest!.Value)).Append(" = pino_args();\n");
+        break;
+
+      case IrRuntimeOp.Env:
+        EmitOptionOutCall(fn, crt.Dest!.Value, _types.String, $"pino_env({OperandExpr(fn, crt.Arguments[0])}, &_opt_val)");
+        break;
+
+      case IrRuntimeOp.Cwd:
+        EmitFileResultCall(fn, crt.Dest!.Value, "pino_cwd()");
+        break;
+
+      case IrRuntimeOp.ListDir:
+        EmitFileResultCall(fn, crt.Dest!.Value, $"pino_list_dir({OperandExpr(fn, crt.Arguments[0])}, &_entries)", listDir: true);
+        break;
+
+      case IrRuntimeOp.MakeDir:
+        EmitFileResultCall(fn, crt.Dest!.Value, $"pino_make_dir({OperandExpr(fn, crt.Arguments[0])})");
+        break;
+
+      case IrRuntimeOp.RemoveFile:
+        EmitFileResultCall(fn, crt.Dest!.Value, $"pino_remove_file({OperandExpr(fn, crt.Arguments[0])})");
+        break;
+
+      case IrRuntimeOp.IsDir:
+        EmitUnaryRtCall(fn, crt, "pino_is_dir");
+        break;
+
+      case IrRuntimeOp.AppendFile:
+        EmitFileResultCall(fn, crt.Dest!.Value,
+            $"pino_append_file({OperandExpr(fn, crt.Arguments[0])}, {OperandExpr(fn, crt.Arguments[1])})");
         break;
 
       case IrRuntimeOp.ReadFile:
@@ -2746,7 +2779,7 @@ public sealed partial class CEmitter {
         .Append(OperandExpr(fn, crt.Arguments[1])).Append(");\n");
   }
 
-  private void EmitFileResultCall(IrFunction fn, IrTempId dest, string callExpr) {
+  private void EmitFileResultCall(IrFunction fn, IrTempId dest, string callExpr, bool listDir = false) {
     IrTypeId resTypeId = fn.Temps[dest.Index].Type;
     var resUnion = (IrUnionType) _types.GetType(resTypeId);
     IrTypeId errTypeId = resUnion.Variants[1].Fields[0].Type;
@@ -2754,11 +2787,15 @@ public sealed partial class CEmitter {
     string errCType = CType(errTypeId);
 
     _sb.Append("  {\n");
+    if (listDir) {
+      _sb.Append("    PinoVec_string* _entries = NULL;\n");
+    }
+
     _sb.Append("    PinoFileResult _fr = ").Append(callExpr).Append(";\n");
     _sb.Append("    ").Append(resCType).Append(" _res = {0};\n");
     _sb.Append("    if (_fr.ok) {\n");
     _sb.Append("      _res.tag = 0;\n");
-    _sb.Append("      _res.u.v0.f0 = _fr.value;\n");
+    _sb.Append("      _res.u.v0.f0 = ").Append(listDir ? "_entries" : "_fr.value").Append(";\n");
     _sb.Append("    } else {\n");
     _sb.Append("      ").Append(errCType).Append(" _ioe = {0};\n");
     _sb.Append("      _ioe.tag = _fr.err_tag;\n");
@@ -2843,9 +2880,12 @@ public sealed partial class CEmitter {
 
     if (isCustomEntry) {
       _sb.Append("int ").Append(entryName).Append("(void);\n");
+      _sb.Append("int ").Append(entryName).Append("(void) {\n");
+    } else {
+      _sb.Append("int main(int argc, char** argv) {\n");
+      _sb.Append("  pino_set_args(argc, argv);\n");
     }
 
-    _sb.Append("int ").Append(entryName).Append("(void) {\n");
     if (_module.EntryFuncId is { } entryId) {
       _sb.Append("  ").Append(FuncCName(entryId)).Append("();\n");
     } else {

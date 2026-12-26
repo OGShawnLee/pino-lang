@@ -749,9 +749,8 @@ enum {
   PINO_IOERR_GREMLIN = 3
 };
 
-/* Result of read_file / write_file. On success `ok` is true and `value` is the
- * file content (read) or the written path (write). On failure `err_tag` is an
- * IOError tag and `value` is a plain-English message. `value` is owned. */
+/* File operations return owned content or a path on success, or an IOError
+ * tag with an owned path or message on failure. list_dir uses an out vector. */
 typedef struct PinoFileResult {
   bool ok;
   int32_t err_tag;
@@ -763,6 +762,18 @@ void pino_println_n(const PinoString* parts, int64_t n);
  * line in *out (CR and LF removed). At end of input or on a read error returns
  * false and *out is the static message "There is no more input to read." (D-030, BUILTIN-9). */
 bool pino_readline(PinoString prompt, PinoString* out);
+/* argv remains valid for the program lifetime. args() copies argv[1..]. */
+void pino_set_args(int argc, char** argv);
+PinoVec_string* pino_args(void);
+bool pino_env(PinoString key, PinoString* out);
+PINO_NORETURN void pino_exit(int64_t code);
+PinoFileResult pino_cwd(void);
+/* On success *out owns the sorted names and the result's value is empty. */
+PinoFileResult pino_list_dir(PinoString path, PinoVec_string** out);
+PinoFileResult pino_make_dir(PinoString path);
+PinoFileResult pino_remove_file(PinoString path);
+bool pino_is_dir(PinoString path);
+PinoFileResult pino_append_file(PinoString path, PinoString content);
 PinoFileResult pino_read_file(PinoString path);
 PinoFileResult pino_write_file(PinoString path, PinoString content);
 bool pino_file_exists(PinoString path);

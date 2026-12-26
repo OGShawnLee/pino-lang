@@ -1,6 +1,7 @@
 # D-036: `fn main` with parameters
 
-Status: open
+Status: accepted
+Owner approval: 2026-12-25
 Raised by: 006
 Feature: spec/features/entry-point.md
 
@@ -30,6 +31,4 @@ fn main(a int) {
 3. Keep today's behavior and document that `main` is only called without parameters.
 
 ## Decision
-_Pending: owner decides._
-
-Note (2026-11-20, ticket 031, OQ-18): the design of `main` arguments is still wanted, so this decision stays **open**. Interim rule decided by the owner: a `fn main` with parameters is a checker error until D-036 is designed (MAIN-E4). Option 1 above is therefore in force as a stopgap, and relaxing it is part of the future design.
+Option 1. The checker rejects parameters on the root `fn main` (MAIN-E4). Both `fn main` and `fn main()` take zero parameters. A program reads its user arguments with the global `args()` function (D-193, BUILTIN-23). This keeps the entry point the same for programs with and without arguments.

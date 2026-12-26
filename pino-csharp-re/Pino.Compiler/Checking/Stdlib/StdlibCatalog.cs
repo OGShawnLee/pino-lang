@@ -445,6 +445,51 @@ public static class StdlibCatalog {
               [Sig(IntrinsicId.FileExists, [Fixed("path", s_string)], s_bool)],
               "Returns true when a file or directory exists at path.",
               ["BUILTIN-14"]),
+          Global(
+              "args",
+              [Sig(IntrinsicId.Args, [], new StdlibTypeSpec.Vector(s_string))],
+              "Returns the program arguments without the executable or script path.",
+              ["BUILTIN-23"]),
+          Global(
+              "env",
+              [Sig(IntrinsicId.Env, [Fixed("key", s_string)], new StdlibTypeSpec.Option(s_string))],
+              "Returns the environment variable value if set.",
+              ["BUILTIN-24"]),
+          Global(
+              "exit",
+              [Sig(IntrinsicId.Exit, [Fixed("code", s_int)], s_never)],
+              "Flushes output and terminates the program with the given status.",
+              ["BUILTIN-25"]),
+          Global(
+              "cwd",
+              [Sig(IntrinsicId.Cwd, [], new StdlibTypeSpec.Result(s_string, s_ioError))],
+              "Returns the current working directory.",
+              ["BUILTIN-26"]),
+          Global(
+              "list_dir",
+              [Sig(IntrinsicId.ListDir, [Fixed("path", s_string)], new StdlibTypeSpec.Result(new StdlibTypeSpec.Vector(s_string), s_ioError))],
+              "Lists directory entry names in lexicographic order.",
+              ["BUILTIN-27"]),
+          Global(
+              "make_dir",
+              [Sig(IntrinsicId.MakeDir, [Fixed("path", s_string)], new StdlibTypeSpec.Result(s_string, s_ioError))],
+              "Creates a single directory and returns its path.",
+              ["BUILTIN-28"]),
+          Global(
+              "remove_file",
+              [Sig(IntrinsicId.RemoveFile, [Fixed("path", s_string)], new StdlibTypeSpec.Result(s_string, s_ioError))],
+              "Deletes a file and returns its path.",
+              ["BUILTIN-29"]),
+          Global(
+              "is_dir",
+              [Sig(IntrinsicId.IsDir, [Fixed("path", s_string)], s_bool)],
+              "Returns true if path is a directory.",
+              ["BUILTIN-30"]),
+          Global(
+              "append_file",
+              [Sig(IntrinsicId.AppendFile, [Fixed("path", s_string), Fixed("content", s_string)], new StdlibTypeSpec.Result(s_string, s_ioError))],
+              "Appends text to a file, creating the file if absent, and returns its path.",
+              ["BUILTIN-31"]),
         ]);
 
     StringMembers = BuildTable(

@@ -1,0 +1,4 @@
+# covers: BUILTIN-27, BUILTIN-30
+val missing = "__pino_missing_directory_129__"
+println(is_dir(missing))
+println(list_dir(missing))

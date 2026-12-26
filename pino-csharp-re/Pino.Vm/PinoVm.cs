@@ -265,7 +265,8 @@ public sealed partial class PinoVm {
 
   private PinoVmResult Finish(int exitCode, PinoVmStopReason reason) {
     _host.Out.Flush();
-    VmRcLeakReport? report = _options.VerifyRc ? _rc.ReportLeaks() : null;
+    // Immediate exit abandons active frames. Only a normal return runs their RC drops.
+    VmRcLeakReport? report = _options.VerifyRc && reason == PinoVmStopReason.Completed ? _rc.ReportLeaks() : null;
     return new PinoVmResult { ExitCode = exitCode, Reason = reason, LeakReport = report, Steps = _steps };
   }
 

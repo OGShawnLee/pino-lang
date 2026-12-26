@@ -15,7 +15,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <direct.h>
+#include <process.h>
+#else
+#include <unistd.h>
 #include <sys/wait.h>
 #endif
 
@@ -104,6 +108,10 @@ static void outer_fn(void) {
 /* Child entry points. Each one is expected to terminate the process. */
 static int child_main(const char* name) {
   PinoLoc loc = PINO_HERE;
+  if (strcmp(name, "exit") == 0) {
+    fputs("before exit", stderr);
+    pino_exit(42);
+  }
   if (strcmp(name, "div_zero") == 0) {
     volatile int64_t z = 0;
     return (int)pino_floordiv_i64(5, z, loc);
@@ -1300,6 +1308,79 @@ static void test_system(void) {
   pino_sleep(1);
 }
 
+static void test_os(void) {
+  char* argv[] = {"program", "first", "a long argument that requires heap storage", NULL};
+  pino_set_args(3, argv);
+  PinoVec_string* args = pino_args();
+  CHECK(args->len == 2 && str_is(args->data[0], argv[1]) && str_is(args->data[1], argv[2]));
+  pino_vec_string_release(args);
+  pino_set_args(0, NULL);
+  args = pino_args();
+  CHECK(args->len == 0);
+  pino_vec_string_release(args);
+
+  PinoString value = PINO_STR_EMPTY;
+  CHECK(!pino_env(LIT("__PINO_UNSET_TEST_VARIABLE__"), &value));
+  if (getenv("PATH") != NULL) {
+    CHECK(pino_env(LIT("PATH"), &value) && str_is(value, getenv("PATH")));
+    pino_str_release(value);
+  }
+  char err[256];
+  CHECK(run_child("exit", err, sizeof err) == 42);
+  CHECK(strcmp(err, "before exit") == 0);
+
+  PinoFileResult cwd = pino_cwd();
+  CHECK(cwd.ok && pino_is_dir(cwd.value));
+  pino_str_release(cwd.value);
+}
+
+static void test_directory(void) {
+#ifdef _WIN32
+  int pid = _getpid();
+#else
+  int pid = (int)getpid();
+#endif
+  char name[80];
+  snprintf(name, sizeof name, "pino_rt_directory_test_%d", pid);
+  PinoString dir = pino_str_from_bytes(name, (int64_t)strlen(name));
+  PinoFileResult made = pino_make_dir(dir);
+  CHECK(made.ok && pino_str_eq(made.value, dir) && pino_is_dir(dir));
+  pino_str_release(made.value);
+  if (made.ok) {
+    PinoFileResult dup = pino_make_dir(dir);
+    CHECK(!dup.ok && dup.err_tag == PINO_IOERR_ALREADY_EXISTS && pino_str_eq(dup.value, dir));
+    pino_str_release(dup.value);
+    PinoString paths[2];
+    paths[0] = pino_str_concat(dir, LIT("/z"));
+    paths[1] = pino_str_concat(dir, LIT("/A"));
+    for (int i = 0; i < 2; i++) {
+      PinoFileResult appended = pino_append_file(paths[i], LIT("abc"));
+      CHECK(appended.ok && pino_str_eq(appended.value, paths[i]) && !pino_is_dir(paths[i]));
+      pino_str_release(appended.value);
+    }
+    PinoVec_string* entries = NULL;
+    PinoFileResult list = pino_list_dir(dir, &entries);
+    CHECK(list.ok && entries->len == 2 && str_is(entries->data[0], "A") && str_is(entries->data[1], "z"));
+    pino_vec_string_release(entries);
+    pino_str_release(list.value);
+    for (int i = 0; i < 2; i++) {
+      PinoFileResult removed = pino_remove_file(paths[i]);
+      CHECK(removed.ok && pino_str_eq(removed.value, paths[i]));
+      pino_str_release(removed.value);
+      pino_str_release(paths[i]);
+    }
+#ifdef _WIN32
+    CHECK(_rmdir(name) == 0);
+#else
+    CHECK(rmdir(name) == 0);
+#endif
+    PinoFileResult missing = pino_list_dir(dir, &entries);
+    CHECK(!missing.ok && missing.err_tag == PINO_IOERR_NOT_FOUND && pino_str_eq(missing.value, dir));
+    pino_str_release(missing.value);
+  }
+  pino_str_release(dir);
+}
+
 static void test_files(void) {
   const char* tmp = getenv("TEMP");
   if (tmp == NULL) tmp = getenv("TMPDIR");
@@ -1471,6 +1552,8 @@ int main(int argc, char** argv) {
   test_regex();
   test_math();
   test_system();
+  test_os();
+  test_directory();
   test_files();
   test_panics();
 #ifdef PINO_DEBUG_RC

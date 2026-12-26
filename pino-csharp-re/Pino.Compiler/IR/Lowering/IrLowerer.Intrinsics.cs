@@ -244,6 +244,35 @@ public sealed partial class IrLowerer {
           return d;
         }
 
+      case IntrinsicId.Args:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.Args, [], AllocRegion.Heap, span);
+
+      case IntrinsicId.Env:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.Env, [evaluatedArgs[0]], AllocRegion.Heap, span);
+
+      case IntrinsicId.Exit:
+        fb.Emit(new CallRuntime(null, IrRuntimeOp.Exit, [evaluatedArgs[0]], AllocRegion.Stack, span));
+        fb.Terminate(new Unreachable(span));
+        return null;
+
+      case IntrinsicId.Cwd:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.Cwd, [], AllocRegion.Heap, span);
+
+      case IntrinsicId.ListDir:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.ListDir, [evaluatedArgs[0]], AllocRegion.Heap, span);
+
+      case IntrinsicId.MakeDir:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.MakeDir, [evaluatedArgs[0]], AllocRegion.Heap, span);
+
+      case IntrinsicId.RemoveFile:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.RemoveFile, [evaluatedArgs[0]], AllocRegion.Heap, span);
+
+      case IntrinsicId.IsDir:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.IsDir, [evaluatedArgs[0]], AllocRegion.Stack, span);
+
+      case IntrinsicId.AppendFile:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.AppendFile, [evaluatedArgs[0], evaluatedArgs[1]], AllocRegion.Heap, span);
+
       case IntrinsicId.ReadFile:
         return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.ReadFile, [evaluatedArgs[0]], AllocRegion.Heap, span);
 

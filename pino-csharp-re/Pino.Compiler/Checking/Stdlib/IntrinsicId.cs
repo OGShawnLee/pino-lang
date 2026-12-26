@@ -31,6 +31,15 @@ public enum IntrinsicId : byte {
   ReadFile,
   WriteFile,
   FileExists,
+  Args,
+  Env,
+  Exit,
+  Cwd,
+  ListDir,
+  MakeDir,
+  RemoveFile,
+  IsDir,
+  AppendFile,
 
   // string properties & methods (STRLIB-1..17, STRLIB-20..22)
   StrByteLen,

@@ -36,6 +36,15 @@ Global built-ins are available in every Pino source file without an import. Ther
 | `read_file` | `read_file(path string)` | `Result[string, IOError]` |
 | `write_file` | `write_file(path string, content string)` | `Result[string, IOError]` |
 | `file_exists` | `file_exists(path string)` | `bool` |
+| `args` | `args()` | `[]string` |
+| `env` | `env(key string)` | `Option[string]` |
+| `exit` | `exit(code int)` | `never` |
+| `cwd` | `cwd()` | `Result[string, IOError]` |
+| `list_dir` | `list_dir(path string)` | `Result[[]string, IOError]` |
+| `make_dir` | `make_dir(path string)` | `Result[string, IOError]` |
+| `remove_file` | `remove_file(path string)` | `Result[string, IOError]` |
+| `is_dir` | `is_dir(path string)` | `bool` |
+| `append_file` | `append_file(path string, content string)` | `Result[string, IOError]` |
 
 Semantics of `panic` are in [`features/errors.md`](../features/errors.md). Semantics of the conversions and inspectors `int`, `float`, `rune`, `str` and `type` are in [`features/types.md`](../features/types.md). See BUILTIN-22 for byte conversions.
 
@@ -57,6 +66,15 @@ Semantics of `panic` are in [`features/errors.md`](../features/errors.md). Seman
 - BUILTIN-20: `abs(x)` preserves the numeric type and returns the magnitude. The minimum signed int wraps to itself. [src: spec/decisions/D-191-math-builtins.md]
 - BUILTIN-21: `min(a, b)` and `max(a, b)` return the lesser and greater numeric value respectively. Two ints produce int. Otherwise int operands widen to float and the result is float. [src: spec/decisions/D-191-math-builtins.md]
 - BUILTIN-22: `byte(x)` keeps the low eight bits of an `int` or `rune`, and for a byte `b`, `int(b)` and `rune(b)` preserve its unsigned value, `str(b)` formats it in decimal and `type(b)` is `"byte"`. [src: spec/decisions/D-192-byte-type.md]
+- BUILTIN-23: `args()` returns the program arguments in order, excluding the executable or script path. With `pino run file.pino -- arg1 arg2` and `./prog arg1 arg2`, the first element is `"arg1"`. [src: spec/decisions/D-193-os-and-fs-builtins.md]
+- BUILTIN-24: `env(key)` returns `Option::Some(value)` if the environment variable is set (including an empty value) and `Option::None` otherwise. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: depends on the host environment]
+- BUILTIN-25: `exit(code)` flushes standard output and standard error, then immediately stops the program with status `code`. It never returns and emits no panic. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: terminates the process hosting a batch of cases]
+- BUILTIN-26: `cwd()` returns the current working directory path on success or an `IOError` on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: the working directory depends on the host and is unavailable in the sandbox]
+- BUILTIN-27: `list_dir(path)` returns the immediate entry names of a directory, excluding `.` and `..`, sorted lexicographically by UTF-8 bytes. It returns an `IOError` on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md]
+- BUILTIN-28: `make_dir(path)` creates one directory without creating missing parents. An existing entry gives `IOError::AlreadyExists(path)`. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: creates a directory]
+- BUILTIN-29: `remove_file(path)` removes a file. It fails for directories and returns `IOError::NotFound(path)` for a missing file. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: removes a file]
+- BUILTIN-30: `is_dir(path)` returns `true` if the path exists and names a directory and `false` otherwise. [src: spec/decisions/D-193-os-and-fs-builtins.md]
+- BUILTIN-31: `append_file(path, content)` appends the text to the file, creating the file if absent. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: writes to the file system]
 
 ## Errors
 None documented.

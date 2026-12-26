@@ -35,6 +35,8 @@ public sealed partial class PinoVm {
         return default;
 
       case IrRuntimeOp.Exit:
+        _host.Out.Flush();
+        _host.Err.Flush();
         throw new PinoVmExit((int) Arg(0).Raw);
 
       case IrRuntimeOp.Readline: {
@@ -146,6 +148,43 @@ public sealed partial class PinoVm {
           Alloc(rx, destType);
           return PinoValue.FromObject(rx);
         }
+
+      case IrRuntimeOp.Args:
+        return StringVector(_host.Arguments, destType);
+
+      case IrRuntimeOp.Env: {
+          string key = StrArg(0).ToString();
+          string? value = key.Contains('\0') ? null : _host.GetEnvironmentVariable(key);
+          return value is null ? MakeNone(destType) : MakeSome(destType, NewStringValue(value));
+        }
+
+      case IrRuntimeOp.Cwd:
+        return PathResult(destType, _host.Fs.GetWorkingDirectory(out string cwd), cwd);
+
+      case IrRuntimeOp.ListDir: {
+          string path = StrArg(0).ToString();
+          if (_host.Fs.ListDirectory(path, out string[] entries) is { } error) {
+            return MakeIoError(destType, error, path);
+          }
+
+          IrTypeId vectorType = VariantFieldType(destType, "Success", 0);
+          return MakeUnion(destType, "Success", StringVector(entries, vectorType, sort: true));
+        }
+
+      case IrRuntimeOp.MakeDir:
+      case IrRuntimeOp.RemoveFile:
+      case IrRuntimeOp.AppendFile: {
+          string path = StrArg(0).ToString();
+          VmFileError? error = call.Op switch {
+            IrRuntimeOp.MakeDir => _host.Fs.MakeDirectory(path),
+            IrRuntimeOp.RemoveFile => _host.Fs.RemoveFile(path),
+            _ => _host.Fs.AppendFile(path, StrArg(1).ToString()),
+          };
+          return PathResult(destType, error, path);
+        }
+
+      case IrRuntimeOp.IsDir:
+        return PinoValue.FromBool(_host.Fs.IsDirectory(StrArg(0).ToString()));
 
       case IrRuntimeOp.ReadFile:
         return ExecReadFile(StrArg(0).ToString(), destType);
@@ -364,6 +403,24 @@ public sealed partial class PinoVm {
 
     throw new PinoVmInternalException($"Union '{union.Name}' has no variant '{variantName}'.");
   }
+
+  private PinoValue StringVector(IReadOnlyList<string> values, IrTypeId type, bool sort = false) {
+    var vec = new PinoVmVec(values.Count);
+    foreach (string value in values) {
+      vec.Add(NewStringValue(value));
+    }
+
+    if (sort) {
+      // Compare the same UTF-8 bytes as pino_str_cmp, including supplementary characters.
+      Array.Sort(vec.Items, 0, values.Count, Comparer<PinoValue>.Create(static (a, b) =>
+          ((PinoVmString) a.Obj!).Span.SequenceCompareTo(((PinoVmString) b.Obj!).Span)));
+    }
+
+    return PinoValue.FromObject(Alloc(vec, type));
+  }
+
+  private PinoValue PathResult(IrTypeId type, VmFileError? error, string path) =>
+      error is { } failure ? MakeIoError(type, failure, path) : MakeUnion(type, "Success", NewStringValue(path));
 
   private PinoValue MakeIoError(IrTypeId resultType, VmFileError error, string path) {
     IrTypeId ioErrorType = VariantFieldType(resultType, "Failure", 0);

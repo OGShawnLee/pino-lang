@@ -12,13 +12,33 @@ public enum VmFileErrorKind {
 
 public readonly record struct VmFileError(VmFileErrorKind Kind, string Message);
 
-/// <summary>File-system access for <c>read_file</c>, <c>write_file</c> and <c>file_exists</c>.</summary>
+/// <summary>Host file access. Additional operations default to denied for sandboxed hosts.</summary>
 public interface IVmFileSystem {
   bool TryReadAllText(string path, out string content, out VmFileError error);
 
   bool TryWriteAllText(string path, string content, out VmFileError error);
 
   bool Exists(string path);
+
+  bool IsDirectory(string path) => false;
+
+  VmFileError AccessDenied(string path) => new(VmFileErrorKind.PermissionDenied, path);
+
+  VmFileError? GetWorkingDirectory(out string path) {
+    path = string.Empty;
+    return AccessDenied(".");
+  }
+
+  VmFileError? ListDirectory(string path, out string[] entries) {
+    entries = [];
+    return AccessDenied(path);
+  }
+
+  VmFileError? MakeDirectory(string path) => AccessDenied(path);
+
+  VmFileError? RemoveFile(string path) => AccessDenied(path);
+
+  VmFileError? AppendFile(string path, string content) => AccessDenied(path);
 }
 
 /// <summary>
@@ -33,6 +53,10 @@ public interface IVmHost {
   TextReader In { get; }
 
   IVmFileSystem Fs { get; }
+
+  IReadOnlyList<string> Arguments => [];
+
+  string? GetEnvironmentVariable(string key) => null;
 
   /// <summary>Milliseconds since the Unix epoch on every platform (<c>BUILTIN-7</c>).</summary>
   double ClockMs();
@@ -61,6 +85,11 @@ public sealed class NullVmFileSystem : IVmFileSystem {
   public bool TryWriteAllText(string path, string content, out VmFileError error) {
     error = new VmFileError(VmFileErrorKind.PermissionDenied, path);
     return false;
+  }
+
+  public VmFileError? ListDirectory(string path, out string[] entries) {
+    entries = [];
+    return new VmFileError(VmFileErrorKind.NotFound, path);
   }
 
   public bool Exists(string path) => false;
@@ -114,6 +143,10 @@ public sealed class BufferedVmHost : IVmHost {
   public TextReader In { get; }
 
   public IVmFileSystem Fs { get; }
+
+  public Func<string, string?>? EnvironmentLookup { get; init; }
+
+  public string? GetEnvironmentVariable(string key) => EnvironmentLookup?.Invoke(key);
 
   public Random Random { get; }
 

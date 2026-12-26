@@ -20,6 +20,7 @@
 #include <process.h>
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -206,6 +207,44 @@ void pino_clear(void) {
 /* Files                                                                      */
 /* ------------------------------------------------------------------------- */
 
+static int program_argc;
+static char** program_argv;
+
+void pino_set_args(int argc, char** argv) {
+  program_argc = argc;
+  program_argv = argv;
+}
+
+PinoVec_string* pino_args(void) {
+  if (program_argc <= 1) return &pino_vec_string_empty;
+  PinoVec_string* args = pino_vec_string_new(program_argc - 1);
+  for (int i = 1; i < program_argc; i++) {
+    const char* arg = program_argv[i];
+    pino_vec_string_push(&args, pino_str_from_bytes(arg, (int64_t)strlen(arg)));
+  }
+  return args;
+}
+
+static bool contains_nul(PinoString s) {
+  return memchr(pino_str_data(&s), '\0', (size_t)pino_str_len(&s)) != NULL;
+}
+
+bool pino_env(PinoString key, PinoString* out) {
+  if (contains_nul(key)) return false;
+  PinoString name = pino_str_to_cstring(key);
+  const char* value = getenv(pino_str_data(&name));
+  if (value != NULL) *out = pino_str_from_bytes(value, (int64_t)strlen(value));
+  pino_str_release(name);
+  return value != NULL;
+}
+
+void pino_exit(int64_t code) {
+  fflush(stdout);
+  fflush(stderr);
+  /* Immediate exit leaves frames live, so skip atexit leak checks. */
+  _exit((int)code);
+}
+
 int32_t pino_errno_to_ioerror_tag(int err) {
   switch (err) {
     case ENOENT:
@@ -283,9 +322,10 @@ PinoFileResult pino_read_file(PinoString path) {
   return r;
 }
 
-PinoFileResult pino_write_file(PinoString path, PinoString content) {
+static PinoFileResult write_text(PinoString path, PinoString content, const char* mode) {
+  if (contains_nul(path)) return file_failure(EINVAL, path);
   PinoString cpath = pino_str_to_cstring(path);
-  FILE* f = fopen(pino_str_data(&cpath), "wb");
+  FILE* f = fopen(pino_str_data(&cpath), mode);
   if (f == NULL) {
     int err = errno;
     pino_str_release(cpath);
@@ -310,19 +350,150 @@ PinoFileResult pino_write_file(PinoString path, PinoString content) {
   return r;
 }
 
-bool pino_file_exists(PinoString path) {
+PinoFileResult pino_write_file(PinoString path, PinoString content) {
+  return write_text(path, content, "wb");
+}
+
+PinoFileResult pino_append_file(PinoString path, PinoString content) {
+  return write_text(path, content, "ab");
+}
+
+#ifdef _WIN32
+static int windows_file_error(DWORD code) {
+  switch (code) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND: return ENOENT;
+    case ERROR_ACCESS_DENIED: return EACCES;
+    case ERROR_ALREADY_EXISTS:
+    case ERROR_FILE_EXISTS: return EEXIST;
+    default: return EIO;
+  }
+}
+#endif
+
+PinoFileResult pino_cwd(void) {
+  size_t cap = 256;
+  for (;;) {
+    char* buf = (char*)PINO_ALLOC(pino_cur_alloc, cap, "working directory");
+#ifdef _WIN32
+    DWORD len = GetCurrentDirectoryA((DWORD)cap, buf);
+    int err = len == 0 ? windows_file_error(GetLastError()) : len >= cap ? ERANGE : 0;
+#else
+    int err = getcwd(buf, cap) == NULL ? errno : 0;
+#endif
+    if (err == 0) {
+      PinoFileResult result = {true, 0, pino_str_from_bytes(buf, (int64_t)strlen(buf))};
+      pino_dealloc(pino_cur_alloc, buf, cap);
+      return result;
+    }
+    pino_dealloc(pino_cur_alloc, buf, cap);
+    if (err != ERANGE) return file_failure(err, PINO_STR_LIT("."));
+    cap *= 2;
+  }
+}
+
+static PinoFileResult change_entry(PinoString path, bool create) {
+  if (contains_nul(path)) return file_failure(EINVAL, path);
+  PinoString cpath = pino_str_to_cstring(path);
+  const char* cp = pino_str_data(&cpath);
+#ifdef _WIN32
+  BOOL ok = create ? CreateDirectoryA(cp, NULL) : DeleteFileA(cp);
+  int err = ok ? 0 : windows_file_error(GetLastError());
+#else
+  int err = (create ? mkdir(cp, 0777) : unlink(cp)) == 0 ? 0 : errno;
+#endif
+  pino_str_release(cpath);
+  if (err != 0) return file_failure(err, path);
+  PinoFileResult result = {true, 0, pino_str_retain(path)};
+  return result;
+}
+
+PinoFileResult pino_make_dir(PinoString path) { return change_entry(path, true); }
+PinoFileResult pino_remove_file(PinoString path) { return change_entry(path, false); }
+
+static int compare_names(const void* a, const void* b) {
+  return pino_str_cmp(*(const PinoString*)a, *(const PinoString*)b);
+}
+
+static void add_entry(PinoVec_string** entries, const char* name) {
+  if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
+    pino_vec_string_push(entries, pino_str_from_bytes(name, (int64_t)strlen(name)));
+  }
+}
+
+PinoFileResult pino_list_dir(PinoString path, PinoVec_string** out) {
+  if (pino_str_len(&path) == 0 || contains_nul(path)) return file_failure(EINVAL, path);
+  PinoVec_string* names = &pino_vec_string_empty;
+  int err = 0;
+#ifdef _WIN32
+  size_t len = (size_t)pino_str_len(&path);
+  char* pattern = (char*)PINO_ALLOC(pino_cur_alloc, len + 3, "directory pattern");
+  memcpy(pattern, pino_str_data(&path), len);
+  size_t end = len;
+  if (pattern[end - 1] != '\\' && pattern[end - 1] != '/') pattern[end++] = '\\';
+  pattern[end++] = '*';
+  pattern[end] = '\0';
+  WIN32_FIND_DATAA entry;
+  HANDLE dir = FindFirstFileA(pattern, &entry);
+  if (dir == INVALID_HANDLE_VALUE) {
+    DWORD code = GetLastError();
+    if (code != ERROR_FILE_NOT_FOUND || !pino_is_dir(path)) err = windows_file_error(code);
+  } else {
+    do {
+      add_entry(&names, entry.cFileName);
+    } while (FindNextFileA(dir, &entry));
+    DWORD code = GetLastError();
+    if (code != ERROR_NO_MORE_FILES) err = windows_file_error(code);
+    FindClose(dir);
+  }
+  pino_dealloc(pino_cur_alloc, pattern, len + 3);
+#else
+  PinoString cpath = pino_str_to_cstring(path);
+  DIR* dir = opendir(pino_str_data(&cpath));
+  if (dir == NULL) {
+    err = errno;
+  } else {
+    for (;;) {
+      errno = 0;
+      struct dirent* entry = readdir(dir);
+      if (entry == NULL) {
+        err = errno;
+        break;
+      }
+      add_entry(&names, entry->d_name);
+    }
+    closedir(dir);
+  }
+  pino_str_release(cpath);
+#endif
+  if (err != 0) {
+    pino_vec_string_release(names);
+    return file_failure(err, path);
+  }
+  if (names->len > 1) qsort(names->data, (size_t)names->len, sizeof(PinoString), compare_names);
+  *out = names;
+  PinoFileResult result = {true, 0, PINO_STR_EMPTY};
+  return result;
+}
+
+static bool entry_exists(PinoString path, bool directory_only) {
+  if (contains_nul(path)) return false;
   PinoString cpath = pino_str_to_cstring(path);
   const char* cp = pino_str_data(&cpath);
   bool exists;
 #ifdef _WIN32
-  exists = GetFileAttributesA(cp) != INVALID_FILE_ATTRIBUTES;
+  DWORD attrs = GetFileAttributesA(cp);
+  exists = attrs != INVALID_FILE_ATTRIBUTES && (!directory_only || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
 #else
   struct stat st;
-  exists = stat(cp, &st) == 0;
+  exists = stat(cp, &st) == 0 && (!directory_only || S_ISDIR(st.st_mode));
 #endif
   pino_str_release(cpath);
   return exists;
 }
+
+bool pino_file_exists(PinoString path) { return entry_exists(path, false); }
+bool pino_is_dir(PinoString path) { return entry_exists(path, true); }
 
 /* ------------------------------------------------------------------------- */
 /* Time, random numbers, sleep                                                */

@@ -1,0 +1,2 @@
+false
+Result::Failure(IOError::NotFound("__pino_missing_directory_129__"))

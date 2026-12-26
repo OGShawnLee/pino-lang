@@ -329,7 +329,9 @@ public static partial class CliApp {
       ref int totalWithLeaks) {
     foreach ((_, IrTestEntry entry) in selectedTests) {
       long started = Stopwatch.GetTimestamp();
-      var host = new BufferedVmHost();
+      var host = new BufferedVmHost(fs: new DiskVmFileSystem(environment.WorkingDirectory)) {
+        EnvironmentLookup = environment.GetEnvironmentVariable,
+      };
       var vm = new PinoVm(
           ir,
           host,

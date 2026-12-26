@@ -1,5 +1,5 @@
 {
-  "ruleCount": 602,
+  "ruleCount": 611,
   "rules": [
     {
       "id": "IF-1",
@@ -139,7 +139,7 @@
       "file": "spec/features/entry-point.md",
       "line": 19,
       "section": "Errors",
-      "summary": "A `fn main` that declares parameters is rejected by the checker with a message containing \"cannot take parameters\", until the design of `main` arguments (D-036) is decided. [src: spec/decisions/D-036-main-with-parameters.md (interim rule, ticket 031 OQ-18)]"
+      "summary": "A `fn main` that declares parameters is rejected by the checker with a message containing \"cannot take parameters\". Programs read command-line arguments with `args()` (BUILTIN-23). [src: spec/decisions/D-036-main-with-parameters.md]"
     },
     {
       "id": "ENUM-1",
@@ -3455,121 +3455,184 @@
     {
       "id": "BUILTIN-1",
       "file": "spec/stdlib/builtins.md",
-      "line": 43,
+      "line": 52,
       "section": "Rules",
       "summary": "Every built-in function is globally available in any Pino source file without an import. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"]"
     },
     {
       "id": "BUILTIN-2",
       "file": "spec/stdlib/builtins.md",
-      "line": 44,
+      "line": 53,
       "section": "Rules",
       "summary": "`println(args...)` prints its arguments separated by single spaces and followed by a newline. `println()` with no arguments prints only a newline. `println` returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-013-null-primitive-versus-option.md]"
     },
     {
       "id": "BUILTIN-5",
       "file": "spec/stdlib/builtins.md",
-      "line": 45,
+      "line": 54,
       "section": "Rules",
       "summary": "`rand()` with no argument returns a `float` in the range `[0.0, 1.0)`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestRandFunction]"
     },
     {
       "id": "BUILTIN-6",
       "file": "spec/stdlib/builtins.md",
-      "line": 46,
+      "line": 55,
       "section": "Rules",
       "summary": "`rand(limit)` with an integer `limit` returns an `int` in the range `[0, limit)`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestRandFunction]"
     },
     {
       "id": "BUILTIN-7",
       "file": "spec/stdlib/builtins.md",
-      "line": 47,
+      "line": 56,
       "section": "Rules",
       "summary": "`time()` returns a `float`: the number of milliseconds since the Unix epoch, 1970-01-01 00:00:00 UTC, on every platform (including Windows; it is wall-clock time, not a monotonic boot timer). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestTimeFunction; spec/decisions/D-186-print-forms-and-ir-prereqs.md]"
     },
     {
       "id": "BUILTIN-9",
       "file": "spec/stdlib/builtins.md",
-      "line": 48,
+      "line": 57,
       "section": "Rules",
       "summary": "`readline(prompt)` optionally prints `prompt`, then blocks reading one line from standard input and returns `Result[string, string]`, yielding `Result::Failure(\"There is no more input to read.\")` at end of input or on read errors. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-030-readline-end-of-input.md; spec/decisions/D-189-runtime-texts.md] [no-case: reads standard input, which the conformance runner leaves empty]"
     },
     {
       "id": "BUILTIN-10",
       "file": "spec/stdlib/builtins.md",
-      "line": 49,
+      "line": 58,
       "section": "Rules",
       "summary": "`sleep(ms)` pauses the current thread for `ms` milliseconds and returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestSleepFunction; spec/decisions/D-013-null-primitive-versus-option.md] [no-case: the observable effect is elapsed wall-clock time, which is not deterministic]"
     },
     {
       "id": "BUILTIN-11",
       "file": "spec/stdlib/builtins.md",
-      "line": 50,
+      "line": 59,
       "section": "Rules",
       "summary": "`clear()` clears the terminal and returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-013-null-primitive-versus-option.md] [no-case: the effect is on the terminal, not on captured standard output]"
     },
     {
       "id": "BUILTIN-12",
       "file": "spec/stdlib/builtins.md",
-      "line": 51,
+      "line": 60,
       "section": "Rules",
       "summary": "`read_file(path)` returns the whole text content of the file at `path` as a `Result[string, IOError]`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"] [no-case: depends on file-system state outside the case]"
     },
     {
       "id": "BUILTIN-13",
       "file": "spec/stdlib/builtins.md",
-      "line": 52,
+      "line": 61,
       "section": "Rules",
       "summary": "`write_file(path, content)` writes `content` to the file at `path` and returns `Result[string, IOError]`, yielding `Result::Success(path)` on success. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-189-runtime-texts.md] [no-case: writes to the file system]"
     },
     {
       "id": "BUILTIN-14",
       "file": "spec/stdlib/builtins.md",
-      "line": 53,
+      "line": 62,
       "section": "Rules",
       "summary": "`file_exists(path)` returns `true` when a file or directory exists at `path` and `false` otherwise. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"] [no-case: depends on file-system state outside the case]"
     },
     {
       "id": "BUILTIN-17",
       "file": "spec/stdlib/builtins.md",
-      "line": 54,
+      "line": 63,
       "section": "Rules",
       "summary": "On failure, `read_file(path)` and `write_file(path, content)` return `Result::Failure(err)` where `err` is `IOError::NotFound(path)`, `IOError::PermissionDenied(path)` (or a host-supplied message when file access is disabled by the host), `IOError::AlreadyExists(path)`, or `IOError::Gremlin(message)` carrying the host's OS error message. [src: spec/decisions/D-189-runtime-texts.md]"
     },
     {
       "id": "BUILTIN-18",
       "file": "spec/stdlib/builtins.md",
-      "line": 55,
+      "line": 64,
       "section": "Rules",
       "summary": "`sqrt` computes the square root, `floor` and `ceil` round down and up, `pow(x, y)` raises x to y, `sin` and `cos` take radians and `log` is the natural logarithm. Each accepts float operands with int widening and returns float. These pure operations use platform floating-point math without panicking. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-19",
       "file": "spec/stdlib/builtins.md",
-      "line": 56,
+      "line": 65,
       "section": "Rules",
       "summary": "`round(x)` accepts float with int widening and returns the nearest integral float, rounding halfway cases away from zero. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-20",
       "file": "spec/stdlib/builtins.md",
-      "line": 57,
+      "line": 66,
       "section": "Rules",
       "summary": "`abs(x)` preserves the numeric type and returns the magnitude. The minimum signed int wraps to itself. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-21",
       "file": "spec/stdlib/builtins.md",
-      "line": 58,
+      "line": 67,
       "section": "Rules",
       "summary": "`min(a, b)` and `max(a, b)` return the lesser and greater numeric value respectively. Two ints produce int. Otherwise int operands widen to float and the result is float. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-22",
       "file": "spec/stdlib/builtins.md",
-      "line": 59,
+      "line": 68,
       "section": "Rules",
       "summary": "`byte(x)` keeps the low eight bits of an `int` or `rune`, and for a byte `b`, `int(b)` and `rune(b)` preserve its unsigned value, `str(b)` formats it in decimal and `type(b)` is `\"byte\"`. [src: spec/decisions/D-192-byte-type.md]"
+    },
+    {
+      "id": "BUILTIN-23",
+      "file": "spec/stdlib/builtins.md",
+      "line": 69,
+      "section": "Rules",
+      "summary": "`args()` returns the program arguments in order, excluding the executable or script path. With `pino run file.pino -- arg1 arg2` and `./prog arg1 arg2`, the first element is `\"arg1\"`. [src: spec/decisions/D-193-os-and-fs-builtins.md]"
+    },
+    {
+      "id": "BUILTIN-24",
+      "file": "spec/stdlib/builtins.md",
+      "line": 70,
+      "section": "Rules",
+      "summary": "`env(key)` returns `Option::Some(value)` if the environment variable is set (including an empty value) and `Option::None` otherwise. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: depends on the host environment]"
+    },
+    {
+      "id": "BUILTIN-25",
+      "file": "spec/stdlib/builtins.md",
+      "line": 71,
+      "section": "Rules",
+      "summary": "`exit(code)` flushes standard output and standard error, then immediately stops the program with status `code`. It never returns and emits no panic. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: terminates the process hosting a batch of cases]"
+    },
+    {
+      "id": "BUILTIN-26",
+      "file": "spec/stdlib/builtins.md",
+      "line": 72,
+      "section": "Rules",
+      "summary": "`cwd()` returns the current working directory path on success or an `IOError` on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: the working directory depends on the host and is unavailable in the sandbox]"
+    },
+    {
+      "id": "BUILTIN-27",
+      "file": "spec/stdlib/builtins.md",
+      "line": 73,
+      "section": "Rules",
+      "summary": "`list_dir(path)` returns the immediate entry names of a directory, excluding `.` and `..`, sorted lexicographically by UTF-8 bytes. It returns an `IOError` on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md]"
+    },
+    {
+      "id": "BUILTIN-28",
+      "file": "spec/stdlib/builtins.md",
+      "line": 74,
+      "section": "Rules",
+      "summary": "`make_dir(path)` creates one directory without creating missing parents. An existing entry gives `IOError::AlreadyExists(path)`. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: creates a directory]"
+    },
+    {
+      "id": "BUILTIN-29",
+      "file": "spec/stdlib/builtins.md",
+      "line": 75,
+      "section": "Rules",
+      "summary": "`remove_file(path)` removes a file. It fails for directories and returns `IOError::NotFound(path)` for a missing file. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: removes a file]"
+    },
+    {
+      "id": "BUILTIN-30",
+      "file": "spec/stdlib/builtins.md",
+      "line": 76,
+      "section": "Rules",
+      "summary": "`is_dir(path)` returns `true` if the path exists and names a directory and `false` otherwise. [src: spec/decisions/D-193-os-and-fs-builtins.md]"
+    },
+    {
+      "id": "BUILTIN-31",
+      "file": "spec/stdlib/builtins.md",
+      "line": 77,
+      "section": "Rules",
+      "summary": "`append_file(path, content)` appends the text to the file, creating the file if absent. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: writes to the file system]"
     },
     {
       "id": "MAPLIB-1",
