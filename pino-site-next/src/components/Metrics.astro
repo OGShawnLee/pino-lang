@@ -1,0 +1,34 @@
+---
+import { rss, size, balanced, names } from "../lib/benchmarks";
+---
+
+<dl>
+  <div><dt>Peak RSS</dt><dd>{rss} <small>MB</small></dd></div>
+  <div><dt>Binary size</dt><dd>{size} <small>KB</small></dd></div>
+  <div><dt>Observed RC leaks</dt><dd>{balanced === names.length ? "0" : "See report"}</dd></div>
+</dl>
+<p class="note">
+  Across {names.length} high builds (<code>pino-gcc</code>), including <code>hello</code>. Separate
+  instrumented runs recorded matching allocations and frees in {balanced} of {names.length} programs.
+</p>
+<style>
+  dl {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1.3rem 2.6rem;
+    padding-block: 1.3rem;
+    border-block: 1px solid var(--line);
+  }
+  dt {
+    font-size: 0.95rem;
+  }
+  dd {
+    font: 400 clamp(1.5rem, 2.6vw, 2.05rem) var(--font-display);
+    color: var(--pine);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.04em;
+  }
+  small {
+    font: 400 0.88rem var(--font-code);
+  }
+</style>

@@ -12,29 +12,31 @@ export async function getStaticPaths() {
     params: { slug: page.slug },
     props: {
       page,
+      index,
+      total: pages.length,
       prev: index > 0 ? { slug: pages[index - 1].slug, title: pages[index - 1].title } : undefined,
-      next: index + 1 < pages.length ? { slug: pages[index + 1].slug, title: pages[index + 1].title } : undefined,
+      next:
+        index + 1 < pages.length ? { slug: pages[index + 1].slug, title: pages[index + 1].title } : undefined,
     },
   }));
 }
 
 interface Props {
   page: GuidePage;
+  index: number;
+  total: number;
   prev?: { slug: string; title: string };
   next?: { slug: string; title: string };
 }
 
-const { page, prev, next } = Astro.props;
+const { page, prev, next, index, total } = Astro.props;
 const { Content, headings } = await render(page.entry);
 const toc = headings.filter((h) => h.depth === 2);
 const sourceUrl = `https://github.com/OGShawnLee/pino-lang/blob/main/docs/guide/${page.slug}.md`;
 ---
 
 <BaseLayout title={page.title} description={page.description}>
-  <Hero>
-    <Fragment slot="title">{page.title}</Fragment>
-    <!-- No lead: the page opens with this paragraph itself. -->
-  </Hero>
+  <Hero title={page.title} label={`Guide · v0.5.0 · Chapter ${index + 1} of ${total}`} />
 
   <div class="wrap guide-layout">
     <div class="guide-content">
@@ -60,7 +62,9 @@ const sourceUrl = `https://github.com/OGShawnLee/pino-lang/blob/main/docs/guide/
       <GuideNav prev={prev} next={next} />
 
       <p class="note">
-        This page is written in the repository: <a href={sourceUrl}><code>docs/guide/{page.slug}.md</code></a>.
+        <a href="/learn/">All chapters</a> · Source <a href={sourceUrl}
+          ><code>docs/guide/{page.slug}.md</code></a
+        >.
       </p>
     </div>
 
@@ -86,7 +90,7 @@ const sourceUrl = `https://github.com/OGShawnLee/pino-lang/blob/main/docs/guide/
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 2rem;
-    padding-top: 1rem;
+    padding-block: 1rem var(--space);
   }
   .guide-content {
     min-width: 0;
@@ -148,6 +152,8 @@ const sourceUrl = `https://github.com/OGShawnLee/pino-lang/blob/main/docs/guide/
       display: block;
       position: sticky;
       top: 1.5rem;
+      max-height: calc(100vh - 3rem);
+      overflow: auto;
       padding-top: 1.25rem;
       border-top: 1px solid var(--line);
     }

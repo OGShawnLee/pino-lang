@@ -47,7 +47,21 @@ export function remarkGuideLinks() {
   };
 
   return {
-    name: "pino-guide-links",
+    name: "pino-guide-navigation",
+    // Hero, GuideNav and the contents list render these parts of the GitHub guide.
+    // Leave the chapter body and all examples untouched.
+    heading(node, ctx) {
+      if (isGuideFile(ctx.fileURL) && node.depth === 1) ctx.removeNode(node);
+    },
+    paragraph(node, ctx) {
+      if (!isGuideFile(ctx.fileURL)) return;
+      const first = node.children[0];
+      const navigation = first?.type === "text" && /^(Prev|Next): $/.test(first.value);
+      const contents = first?.type === "strong" && first.children[0]?.value === "On this page:";
+      if ((navigation || contents) && node.children.some((child) => child.type === "link")) {
+        ctx.removeNode(node);
+      }
+    },
     link: visitLink,
     definition: visitLink,
   };

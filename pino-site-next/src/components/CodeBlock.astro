@@ -1,79 +1,101 @@
 ---
-// A checked Pino snippet from src/snippets/, with its real output beside it (or below it on phones).
 import { highlight } from "../lib/highlight";
 import { snippet } from "../lib/snippets";
-
+import Copy from "./Copy.astro";
+import Icon from "./Icon.astro";
 interface Props {
-  /** File name in src/snippets/ without `.pino`. */
   name: string;
-  /** Show the output next to the code (default: when a `.out.txt` exists). */
-  showOutput?: boolean;
 }
-
-const { name, showOutput = true } = Astro.props;
-const s = snippet(name);
-const html = await highlight(s.code);
-const output = showOutput ? s.output?.trimEnd() : undefined;
+const { name } = Astro.props;
+const { code, output } = snippet(name);
+const html = await highlight(code);
 ---
 
-<figure class:list={["code", { "with-output": output }]}>
-  <div class="source">
-    <span class="visually-hidden">Pino code</span>
-    <Fragment set:html={html} />
-  </div>
+<figure>
+  <figcaption>
+    <span><Icon name="file" size={16} />{name}.pino</span>
+    <Copy />
+  </figcaption>
+  <div class="source" set:html={html} />
   {
     output && (
       <div class="output">
-        <p class="label" aria-hidden="true">Output</p>
-        <span class="visually-hidden">Output</span>
-        <pre>{output}</pre>
+        <>
+          <span class="label">Output</span>
+          <pre>{output.trimEnd()}</pre>
+        </>
       </div>
     )
   }
 </figure>
-
 <style>
-  .code {
-    margin: 0;
-    border: 1px solid var(--line);
-    display: grid;
+  figure {
+    --shiki-foreground: #f2f3e6;
+    --shiki-token-keyword: #ffab8a;
+    --shiki-token-string: #f9d891;
+    --shiki-token-string-expression: #f9d891;
+    --shiki-token-comment: #a0b8ab;
+    --shiki-token-constant: #a6e0c0;
+    --shiki-token-function: #9bdbeb;
+    --shiki-token-parameter: #f2f3e6;
+    --shiki-token-punctuation: #c4d6cc;
+    color: #eeefe7;
+    background: #162b24;
+    border: 1px solid #3d5146;
+    border-radius: 0.75rem;
+    overflow: hidden;
   }
-  .with-output {
-    grid-template-columns: minmax(0, 1fr) minmax(10rem, 14rem);
+  figcaption,
+  figcaption span {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
   }
-  .source {
-    background: var(--code-bg);
-    min-width: 0;
+  figcaption {
+    min-height: 3.25rem;
+    padding: 0 1.35rem;
+    justify-content: space-between;
+    background: #20372e;
+    font: 400 0.86rem var(--font-code);
+    color: #d6e5d9;
+    border-bottom: 1px solid #3c5348;
   }
-  .source :global(pre),
-  .output pre {
-    margin: 0;
-    padding: 1.1rem 1.2rem;
-    font-size: 0.82rem;
-    line-height: 1.65;
-    overflow-x: auto;
-    tab-size: 2;
+  .source :global(pre) {
+    counter-reset: n;
+    padding: 1.45rem 1rem 1.45rem 0;
+    line-height: 1.72;
+  }
+  .source :global(.line)::before {
+    counter-increment: n;
+    content: counter(n);
+    display: inline-block;
+    width: 3rem;
+    margin-right: 1.4rem;
+    text-align: right;
+    color: #8eaa9a;
+    user-select: none;
   }
   .output {
-    border-left: 1px solid var(--line);
-    color: var(--soft);
-    min-width: 0;
+    display: flex;
+    gap: 1.5rem;
+    align-items: baseline;
+    padding: 1rem 1.35rem;
+    border-top: 1px solid #3c5348;
   }
-  .output .label {
-    padding: 1rem 1.2rem 0;
+  .output span {
+    color: #b6d5ba;
   }
-  .output pre {
-    padding-top: 0.4rem;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  @media (max-width: 40rem) {
-    .with-output {
-      grid-template-columns: minmax(0, 1fr);
-    }
+  @media (max-width: 38rem) {
+    figcaption,
     .output {
-      border-left: 0;
-      border-top: 1px solid var(--line);
+      padding-inline: 1rem;
+    }
+    .source :global(.line)::before {
+      display: none;
+    }
+    .source :global(pre) {
+      padding: 1rem;
+      font-size: 0.77rem;
     }
   }
 </style>

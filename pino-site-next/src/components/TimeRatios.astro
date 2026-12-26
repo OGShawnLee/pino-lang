@@ -1,0 +1,148 @@
+---
+import { compute, work } from "../lib/benchmarks";
+const builds = [
+  ["pino-medium", "Medium"],
+  ["pino-gcc", "High"],
+];
+// Keep workload order and the axis fixed while switching builds.
+const rows = compute
+  .map((name) => ({
+    name,
+    ratios: builds.map(([engine]) => work(name, engine) / work(name, "rust")),
+  }))
+  .sort((a, b) => a.ratios[0] - b.ratios[0]);
+const scale = Math.ceil(Math.max(...rows.flatMap((row) => row.ratios)) * 2) / 2;
+---
+
+<figure style={`--reference:${100 / scale}%`}>
+  <figcaption>In-process time relative to Rust</figcaption>
+  <fieldset>
+    <legend class="visually-hidden">Pino optimization level</legend>
+    {
+      builds.map(([engine, label], i) => (
+        <label>
+          <input type="radio" name="level" value={engine} checked={i === 0} />
+          {label}
+        </label>
+      ))
+    }
+  </fieldset>
+  <div class="row axis" aria-hidden="true">
+    <span></span><div><span>Rust 1×</span></div>
+  </div>
+  {
+    rows.map(({ name, ratios }) => (
+      <div class="row">
+        <span>{name}</span>
+        {ratios.map((ratio, i) => (
+          <div class={builds[i][0]}>
+            <span class="bar" aria-hidden="true">
+              <span class:list={{ longer: ratio > 1 }} style={`width:${(100 * ratio) / scale}%`} />
+            </span>
+            <span>{ratio.toFixed(2)}×</span>
+          </div>
+        ))}
+      </div>
+    ))
+  }
+  <p class="note">
+    Pino time divided by Rust time. A shorter bar means less time. The line marks equal times.
+  </p>
+</figure>
+<style>
+  figure {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  figcaption {
+    font-size: 1.08rem;
+    font-weight: 500;
+    color: var(--ink);
+  }
+  fieldset {
+    display: flex;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    gap: 1rem;
+    font-size: 0.95rem;
+  }
+  label {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    cursor: pointer;
+    min-height: 2.75rem;
+  }
+  input {
+    margin: 0;
+    accent-color: var(--pine);
+  }
+  .row {
+    grid-column: 1/-1;
+    display: grid;
+    grid-template-columns: 8.2rem 1fr;
+    font: 400 0.82rem/2.25 var(--font-code);
+    color: var(--ink);
+  }
+  .row > div {
+    display: grid;
+    grid-template-columns: 1fr 4.1rem;
+    text-align: right;
+  }
+  .bar {
+    display: flex;
+    align-items: center;
+    position: relative;
+  }
+  .bar > span {
+    background: var(--pine);
+    height: 0.58rem;
+    border-radius: 0 2px 2px 0;
+  }
+  .bar .longer {
+    background: var(--accent);
+  }
+  .bar::after {
+    content: "";
+    position: absolute;
+    left: var(--reference);
+    height: 100%;
+    border-left: 1px dashed var(--soft);
+  }
+  .axis {
+    color: var(--soft);
+    margin-top: 0.7rem;
+    font-size: 0.76rem;
+  }
+  .axis div span {
+    position: relative;
+    left: var(--reference);
+    transform: translateX(-50%);
+    text-align: center;
+  }
+  .note {
+    grid-column: 1/-1;
+    margin-top: 1rem;
+  }
+  figure:has(input[value="pino-medium"]:checked) .pino-gcc,
+  figure:has(input[value="pino-gcc"]:checked) .pino-medium {
+    display: none;
+  }
+  @media (max-width: 60rem) {
+    figure {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .row {
+      font-size: 0.77rem;
+      grid-template-columns: 7rem 1fr;
+    }
+    .row > div {
+      grid-template-columns: 1fr 3.45rem;
+    }
+    .axis {
+      margin: 0;
+    }
+  }
+</style>

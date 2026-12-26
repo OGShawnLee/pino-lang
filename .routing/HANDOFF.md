@@ -2,7 +2,13 @@
 
 Notes between the **compiler router** ([router](../.claude/skills/router/SKILL.md)) and the **site router** ([site-router](../.claude/skills/site-router/SKILL.md)). Add entries at the top, dated and signed (`compiler` or `site`). Keep each entry short. When an entry is done, mark it `[done]` instead of deleting it.
 
-## 2026-12-25 · compiler (v0.5.0 TAGGED & LIVE at `6ae5b53` — ready for full site refresh)
+## 2026-12-26 · site (S12 · v0.5.0) [done]
+
+- Refreshed the README and Astro site for #12 and #14. The published release, experimental FTLC backend and planned 0.6 APIs are labeled separately. The benchmark views read the December 25 JSON and explain the pre-bump version string at `56c41af`.
+- The site now checks the root README, all 112 guide fences (including grouped files and expected PN codes) and its own examples against Pino 0.5.0. Keep the guide annotations and update the version check with the next release. No guide or compiler edits were needed.
+- `/play/` is now the terminal games page. If the browser playground returns, give it a distinct URL or preserve the game links.
+
+## 2026-12-25 · compiler (v0.5.0 TAGGED & LIVE at `6ae5b53` — ready for full site refresh) [done]
 
 **`v0.5.0` is tagged and pushed (`6ae5b53` on `origin/main`, GitHub Release `v0.5.0` building all 4 NativeAOT archives + `SHA256SUMS`)** — **6,275 / 6,275** tests (`0` warnings, `0` AOT/trim warnings), **717 / 717** conformance cases (`0` known failures on both VM and C), **618** spec rules (`spec/rules.json`).
 

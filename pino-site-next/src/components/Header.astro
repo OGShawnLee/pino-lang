@@ -1,84 +1,170 @@
 ---
-const links = [
-  { href: "/learn/", label: "Learn" },
-  // Playground (/play/) returns in S07.
-  { href: "/install/", label: "Install" },
-  { href: "/status/", label: "Status" },
-  { href: "/about/", label: "About" },
-];
+import Icon from "./Icon.astro";
+import { repo } from "../lib/release";
 
-const current = Astro.url.pathname;
+const links = ["Learn", "Install", "Performance", "Status", "Games", "About"].map((label) => ({
+  label,
+  href: label === "Games" ? "/play/" : `/${label.toLowerCase()}/`,
+}));
 ---
 
-<header class="wrap">
-  <div class="bar">
+<header>
+  <div class="wrap bar">
     <a class="wordmark" href="/" aria-label="Pino, home">Pino</a>
-    <nav aria-label="Main">
-      <ul>
-        {
-          links.map((l) => (
-            <li>
-              <a class="label" href={l.href} aria-current={current.startsWith(l.href) ? "page" : undefined}>
-                {l.label}
-              </a>
-            </li>
-          ))
-        }
-        <li>
-          <a class="label" href="https://github.com/OGShawnLee/pino-lang">GitHub</a>
-        </li>
-      </ul>
+    <nav aria-label="Main" id="nav">
+      {
+        links.map(({ href, label }) => (
+          <a href={href} aria-current={Astro.url.pathname.startsWith(href) ? "page" : undefined}>
+            {label}
+          </a>
+        ))
+      }
     </nav>
+    <div class="tools">
+      <a class="github" aria-label="GitHub" href={repo}
+        ><Icon name="github" size={21} /> GitHub <Icon name="external" size={13} /></a
+      >
+      <button type="button" id="theme" aria-label="Toggle dark mode" hidden>
+        <span class="moon"><Icon name="moon" size={21} /></span>
+        <span class="sun"><Icon name="sun" size={21} /></span>
+      </button>
+      <button type="button" id="menu" aria-label="Menu" aria-controls="nav" aria-expanded="false" hidden>
+        <Icon name="menu" size={21} /><Icon name="close" size={21} />
+      </button>
+    </div>
   </div>
 </header>
+<script>
+  const root = document.documentElement;
+  const theme = document.querySelector<HTMLButtonElement>("#theme")!;
+  const menu = document.querySelector<HTMLButtonElement>("#menu")!;
+  const nav = document.querySelector("nav")!;
+  const system = matchMedia("(prefers-color-scheme: dark)");
+  function syncTheme() {
+    const dark = getComputedStyle(root).colorScheme === "dark";
+    theme.setAttribute("aria-pressed", String(dark));
+    theme.title = dark ? "Switch to light mode" : "Switch to dark mode";
+  }
+  syncTheme();
+  system.addEventListener("change", syncTheme);
+  theme.hidden = menu.hidden = false;
+  theme.addEventListener("click", () => {
+    const next = theme.getAttribute("aria-pressed") === "true" ? "light" : "dark";
+    root.dataset.theme = next;
+    try {
+      localStorage.setItem("pino-theme", next);
+    } catch {}
+    syncTheme();
+  });
 
+  function toggleMenu(open: boolean) {
+    menu.setAttribute("aria-expanded", String(open));
+    nav.classList.toggle("open", open);
+  }
+  menu.addEventListener("click", () => {
+    const open = !nav.classList.contains("open");
+    toggleMenu(open);
+    if (open) nav.querySelector("a")?.focus();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && nav.classList.contains("open")) {
+      toggleMenu(false);
+      menu.focus();
+    }
+  });
+  document.addEventListener("click", (event) => {
+    if (!(event.target as Element).closest("header")) toggleMenu(false);
+  });
+</script>
 <style>
   header {
+    border-bottom: 1px solid var(--line);
     position: relative;
     z-index: 2;
   }
+  .bar,
+  nav,
+  .tools,
+  .github,
+  button,
+  button span {
+    display: flex;
+    align-items: center;
+  }
   .bar {
-    display: flex;
-    align-items: baseline;
+    min-height: 5rem;
     justify-content: space-between;
-    gap: 1rem 2rem;
-    flex-wrap: wrap;
-    padding-block: 1.5rem 1rem;
-    border-bottom: 1px solid var(--line);
-  }
-  .wordmark {
-    font-family: var(--font-poem);
-    font-style: italic;
+    gap: 1rem;
     font-weight: 500;
-    font-size: 1.75rem;
-    line-height: 1;
+    font-size: 0.965rem;
+  }
+  nav {
+    gap: clamp(1rem, 2.5vw, 2.3rem);
+  }
+  a {
     text-decoration: none;
+    padding-block: 0.5rem;
   }
-  ul {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem 1.5rem;
-    list-style: none;
-    margin: 0;
-    padding: 0;
+  nav a[aria-current],
+  nav a:hover {
+    color: var(--pine);
+    text-decoration: underline;
+    text-underline-offset: 0.48rem;
   }
-  nav a {
-    text-decoration: none;
-    padding-block: 0.25rem;
-    border-bottom: 1px solid transparent;
+  .github {
+    gap: 0.45rem;
   }
-  nav a:hover,
-  nav a[aria-current="page"] {
-    color: var(--ink);
-    border-bottom-color: currentColor;
+  .github::after {
+    content: "";
+    height: 1.3rem;
+    border-right: 1px solid var(--line);
+    margin-inline: 0.8rem 0.55rem;
   }
-  @media (max-width: 40rem) {
+  button {
+    width: 2.6rem;
+    height: 2.6rem;
+    justify-content: center;
+    border-radius: 50%;
+  }
+  button:hover {
+    color: var(--pine);
+    background: var(--wash);
+  }
+  button[aria-pressed="true"] .moon,
+  button[aria-pressed="false"] .sun,
+  #menu[aria-expanded="true"] :global(svg:first-child),
+  #menu[aria-expanded="false"] :global(svg:last-child),
+  #menu {
+    display: none;
+  }
+  @media (max-width: 55rem) {
     .bar {
-      flex-direction: column;
-      align-items: flex-start;
+      min-height: 4.35rem;
+      flex-wrap: wrap;
+      gap: 0;
     }
-    ul {
-      gap: 0.5rem 1.1rem;
+    nav {
+      order: 3;
+      width: 100%;
+      flex-wrap: wrap;
+      padding-block: 0.7rem;
+      gap: 0 1.35rem;
+    }
+    #menu {
+      display: flex;
+    }
+    .bar:has(#menu:not([hidden])) nav:not(.open) {
+      display: none;
+    }
+    .github {
+      font-size: 0;
+      gap: 0;
+    }
+    .github :global(svg:last-child) {
+      display: none;
+    }
+    .github::after {
+      margin-inline: 0.9rem 0.35rem;
     }
   }
 </style>

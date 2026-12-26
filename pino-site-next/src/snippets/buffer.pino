@@ -1,0 +1,10 @@
+var queue = []int
+queue:reserve(32)
+
+for i in 4 {
+  queue:push(i * i)
+}
+println(queue)
+
+queue:clear()
+println(queue)

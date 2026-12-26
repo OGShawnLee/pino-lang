@@ -1,5 +1,61 @@
 ---
-import Placeholder from "../components/Placeholder.astro";
+import BaseLayout from "../layouts/BaseLayout.astro";
+import Hero from "../components/Hero.astro";
+import Section from "../components/Section.astro";
+import Commands from "../components/Commands.astro";
+import Icon from "../components/Icon.astro";
+import { blob } from "../lib/release";
+const games = [
+  {
+    title: "StarPino Odyssey",
+    label: "Space trading",
+    slug: "star_pino",
+    story: "Trade cargo, mine asteroids and fend off pirates. Save 2,000 credits for a Hyper-Warp Core.",
+  },
+  {
+    title: "Jade Temple",
+    label: "Turn-based RPG",
+    slug: "jade_temple",
+    story:
+      "Investigate a murder, choose between Open Palm and Closed Fist, and fight your way through a martial arts adventure.",
+  },
+  {
+    title: "Sable: Protocolo Semilla",
+    label: "Strategy · Spanish",
+    slug: "sable",
+    story:
+      "You have seven cycles to evacuate civilians and preserve archives. Divide limited CPU time and memory between sectors as your systems degrade.",
+  },
+];
 ---
 
-<Placeholder title="Playground" />
+<BaseLayout
+  title="Games"
+  description="Download and play three terminal games written in Pino, then explore their source."
+>
+  <Hero title="Terminal games">
+    Three complete games, refactored for 0.5. <a href="/install/">Install Pino</a>, then run <code
+      >pino play update</code
+    > to download them. Each game fits in one source file.
+  </Hero>
+  {
+    games.map(({ title, label, slug, story }) => (
+      <Section id={slug} label={label} title={title}>
+        <p>{story}</p>
+        <Commands items={[{ label: "Terminal", lang: "bash", code: `pino play ${slug}` }]} />
+        <a class="more" href={`${blob}/games/${slug}.pino`}>
+          Read {slug}.pino <Icon name="external" />
+        </a>
+      </Section>
+    ))
+  }
+  <Section label="Testing" id="replay" title="Repeat a session">
+    <p>
+      Pass <code>--headless</code> to skip delays and screen clears. Use the same
+      <code>--seed</code> and the same input to replay a sequence of choices.
+    </p>
+    <Commands
+      items={[{ label: "Terminal", lang: "bash", code: "pino play --headless --seed 42 jade_temple" }]}
+    />
+  </Section>
+</BaseLayout>

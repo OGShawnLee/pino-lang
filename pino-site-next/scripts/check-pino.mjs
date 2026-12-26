@@ -22,9 +22,8 @@ function toPosixRel(absPath) {
 }
 
 function resolvePinoBin() {
-  if (process.env.PINO_BIN) {
-    return process.env.PINO_BIN;
-  }
+  const override = process.env.PINO_BIN;
+  if (override) return /[\\/]/.test(override) ? path.resolve(override) : override;
 
   const build = spawnSync(
     'dotnet',
@@ -43,7 +42,7 @@ function resolvePinoBin() {
   }
 
   const exeName = process.platform === 'win32' ? 'pino.exe' : 'pino';
-  return path.resolve(siteDir, '../pino-csharp-re/Pino.Cli/bin/Debug/net10.0', exeName);
+  return path.resolve(siteDir, '../pino-csharp-re/Pino.Cli/bin/Debug/net11.0', exeName);
 }
 
 function walkSorted(dir) {
@@ -60,10 +59,16 @@ function walkSorted(dir) {
   return results.sort((a, b) => toPosixRel(a).localeCompare(toPosixRel(b)));
 }
 
-function withTempMain(content, fn) {
+function withTempProject(blocks, fn) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pino-check-'));
   try {
-    fs.writeFileSync(path.join(tmpDir, 'main.pino'), content, 'utf8');
+    for (const { file, code } of blocks) {
+      // Only ordinary relative Pino paths from the guide's group/file directives.
+      if (!/^(?:[\w-]+\/)*[\w-]+\.pino$/.test(file)) throw new Error(`Invalid snippet path: ${file}`);
+      const target = path.join(tmpDir, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, code, { flag: 'wx' });
+    }
     return fn(tmpDir);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -121,7 +126,7 @@ function checkPassSnippet(pinoBin, absPath) {
 function checkFailSnippet(pinoBin, absPath) {
   const rel = toPosixRel(absPath);
   const content = fs.readFileSync(absPath, 'utf8');
-  const res = withTempMain(content, (tmpDir) =>
+  const res = withTempProject([{ file: 'main.pino', code: content }], (tmpDir) =>
     spawnSync(pinoBin, ['check', 'main.pino'], {
       cwd: tmpDir,
       encoding: 'utf8',
@@ -162,33 +167,48 @@ function checkFailSnippet(pinoBin, absPath) {
   return true;
 }
 
-function extractPinoBlocks(markdown) {
-  const lines = normalizeNewlines(markdown).split('\n');
-  const blocks = [];
-  let inBlock = false;
-  let startLine = 0;
-  let buffer = [];
-
+function markdownProjects(docFile) {
+  const lines = normalizeNewlines(fs.readFileSync(docFile, 'utf8')).split('\n');
+  const projects = new Map();
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (!inBlock) {
-      if (/^```pino\s*$/.test(line)) {
-        inBlock = true;
-        startLine = i + 1;
-        buffer = [];
-      }
-    } else if (/^```\s*$/.test(line)) {
-      blocks.push({ startLine, code: buffer.join('\n') + '\n' });
-      inBlock = false;
-    } else {
-      buffer.push(line);
-    }
+    if (lines[i].trim() !== '```pino') continue;
+    const label = `${toPosixRel(docFile)}:${i + 1}`;
+    const prev = lines[i - 1]?.trim() ?? '';
+    const directive = prev.match(/^<!-- check: (ok|PN\d+)(?: (test|no-run)| group=([\w-]+) file=(\S+))? -->$/);
+    if (prev.startsWith('<!-- check:') && !directive) throw new Error(`${label}: invalid check directive`);
+    const [, expected = 'ok', mode, group = i, filename] = directive ?? [];
+    const file = filename ?? (mode === 'test' ? 'main_test.pino' : 'main.pino');
+    const start = ++i;
+    while (i < lines.length && lines[i].trim() !== '```') i++;
+    if (i === lines.length) throw new Error(`${label}: unclosed Pino fence`);
+    if (!projects.has(group)) projects.set(group, []);
+    projects.get(group).push({ label, expected, file, code: lines.slice(start, i).join('\n') + '\n' });
   }
-  return blocks;
+  return projects.values();
+}
+
+function checkMarkdownBlock(pinoBin, cwd, { label, expected, file }) {
+  const res = spawnSync(pinoBin, ['check', '--json', file], { cwd, encoding: 'utf8' });
+  // Match actual error codes only. Many negative examples repeat the code in a comment.
+  let passed = expected === 'ok' && res.status === 0;
+  if (expected !== 'ok' && res.status === 1) {
+    const { diagnostics } = JSON.parse(res.stdout);
+    passed = diagnostics.some((d) => d.severity === 'error' && d.code === expected);
+  }
+  if (passed) console.log(`ok   ${label} (${expected})`);
+  else fail(label, expected, res.error?.message || res.stderr || res.stdout || `exit ${res.status}`);
+  return passed;
 }
 
 function main() {
   const pinoBin = resolvePinoBin();
+  const version = spawnSync(pinoBin, ['version'], { encoding: 'utf8' });
+  const expectedVersion = 'pino 0.5.0';
+  if (version.status !== 0 || version.stdout.trim() !== expectedVersion) {
+    fail(pinoBin, expectedVersion, version.error?.message || version.stderr || version.stdout);
+    process.exit(1);
+  }
+  console.log(`Checking examples with ${expectedVersion}`);
   let total = 0;
   let failures = 0;
 
@@ -204,29 +224,20 @@ function main() {
     if (!passed) failures++;
   }
 
-  const docFiles = walkSorted(path.join(siteDir, 'src')).filter(
-    (f) => f.endsWith('.md') || f.endsWith('.mdx')
-  );
+  const docFiles = [
+    path.resolve(siteDir, '../README.md'),
+    ...walkSorted(path.resolve(siteDir, '../docs/guide')),
+    ...walkSorted(path.join(siteDir, 'src')),
+  ].filter((f) => f.endsWith('.md') || f.endsWith('.mdx'));
 
   for (const docFile of docFiles) {
-    const rel = toPosixRel(docFile);
-    const blocks = extractPinoBlocks(fs.readFileSync(docFile, 'utf8'));
-    for (const block of blocks) {
-      total++;
-      const label = `${rel}:${block.startLine}`;
-      const res = withTempMain(block.code, (tmpDir) =>
-        spawnSync(pinoBin, ['check', 'main.pino'], {
-          cwd: tmpDir,
-          encoding: 'utf8',
-        })
-      );
-      if (res.error || res.status !== 0) {
-        failures++;
-        const actual = normalizeNewlines((res.stdout ?? '') + (res.stderr ?? '')).trimEnd();
-        fail(label, 'exit 0', actual || `exit ${res.status}`);
-      } else {
-        console.log(`ok   ${label}`);
-      }
+    for (const project of markdownProjects(docFile)) {
+      withTempProject(project, (cwd) => {
+        for (const block of project) {
+          total++;
+          if (!checkMarkdownBlock(pinoBin, cwd, block)) failures++;
+        }
+      });
     }
   }
 

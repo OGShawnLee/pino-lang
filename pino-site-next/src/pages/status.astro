@@ -2,189 +2,96 @@
 import BaseLayout from "../layouts/BaseLayout.astro";
 import Hero from "../components/Hero.astro";
 import Section from "../components/Section.astro";
-import StatusLists from "../components/StatusLists.astro";
-import PineTexture from "../components/PineTexture.astro";
-import FactTable from "../components/FactTable.astro";
-
-const tree = "https://github.com/OGShawnLee/pino-lang/tree/main";
+import Modes from "../components/Modes.astro";
+import Icon from "../components/Icon.astro";
+import { tree, blob, release } from "../lib/release";
 ---
 
 <BaseLayout
   title="Status"
-  description="0.4 ships the new compiler as pino; the older compiler is retired."
+  description="What shipped in Pino v0.5.0, what is in development, and what is planned for 0.6."
 >
-  <Hero>
-    <Fragment slot="title">Status and roadmap</Fragment>
-    <p slot="lead">
-      Pino is a one-person project. 0.4 ships the new compiler as <code>pino</code>; the older compiler is retired.
-    </p>
+  <Hero title="Status and roadmap" label="Released · v0.5.0">
+    Today you can write command-line tools, compilers and terminal games. The standard library is small,
+    programs run on one thread and there’s no package ecosystem yet.
   </Hero>
-
-  <section class="status" id="pine" aria-labelledby="pine-title">
-    <PineTexture place="section" />
-    <div class="wrap inner">
-      <p class="label">Status</p>
-      <h2 id="pine-title">Growing slowly,<br /><span class="poem">as a pine tree does.</span></h2>
-      <StatusLists
-        worksLabel="Strengths"
-        notYetLabel="Weaknesses"
-        works={[
-          "Small, readable syntax, with one obvious way to do most things.",
-          "Data can't change behind your back, which makes code easy to reason about and review.",
-          "No <code>null</code>; failures are values the checker makes you handle.",
-          "Error messages written for people.",
-          "Native code through C compilers in the same range as Go and Rust, with no GC, no pauses, and low memory use.",
-          "A complete written spec with a conformance test for every rule.",
-        ]}
-        notYet={[
-          "Young, and a one-person project.",
-          "Small standard library and no package ecosystem yet.",
-          "No concurrency yet.",
-          "Structures that point at each other need <code>Pool</code> and handles instead of pointers, which takes some getting used to.",
-          "AI models know very little Pino yet.",
-        ]}
-      />
-    </div>
-  </section>
-
-  <Section label="Parts" id="parts">
-    <Fragment slot="title">Where each part stands</Fragment>
-    <FactTable
-      caption="Where each part of Pino stands"
-      head={["Part", "State"]}
-      rows={[
-        [
-          "VM",
-          "The default for <code>pino run</code> and the REPL (and the upcoming browser playground). Runs the whole language.",
-        ],
-        [
-          "C backend",
-          "<code>pino build</code>, <code>pino run --c</code>: C99 with its own reference-counting runtime. TinyCC is bundled on Windows only; Linux and macOS use the system C compiler. <code>--release</code> uses GCC or Clang.",
-        ],
-        [
-          "Tests",
-          "<code>pino test</code>, with <code>test</code> blocks and asserts that show values.",
-        ],
-        [
-          "Conformance",
-          "Every rule in the spec has tests; both engines pass all 657 cases with the same output.",
-        ],
-        [
-          `Self-hosted compiler (<a href="${tree}/projects/pino-compiler/"><code>projects/pino-compiler</code></a>)`,
-          "In progress, written by hand in Pino.",
-        ],
-        [
-          "Editor support",
-          `Syntax highlighting for <a href="${tree}/vscode-pino/">VS Code</a> and <a href="${tree}/zed-pino/">Zed</a>.`,
-        ],
-      ]}
-    />
-  </Section>
-
-  <Section label="Next" id="roadmap">
-    <Fragment slot="title">Roadmap</Fragment>
-    <ol>
-      <li>
-        <strong>0.4.1:</strong> VM lexer fast path and performance observability (RSS, binary sizes,
-        <code>-DPINO_STATS</code>).
-      </li>
-      <li>
-        <strong>0.5:</strong> Perceus reference counting (moves, borrow inference, in-place <code>reset</code>/<code>reuse</code>,
-        drop specialization), reclaimed small-object slab allocator, small-string optimization, bounds-check
-        elimination, and inlining; plus <code>sqrt</code>/math, program arguments and environment variables, and tests
-        that expect a panic.
-      </li>
-      <li>
-        <strong>Later:</strong> Concurrency, calling C libraries, explicit opt-in <code>@@Arena</code>, the browser
-        playground, and a "Pino for LLMs" page.
-      </li>
-    </ol>
-  </Section>
-
-  <Section label="Decisions" id="decisions">
-    <Fragment slot="title">Recently decided</Fragment>
-    <ul>
-      <li>
-        Structs and collections are values, copied on write, with <code>mut</code> parameters to change the caller's
-        value.
-      </li>
-      <li><code>Option[T]</code> replaces <code>null</code>.</li>
-      <li>Type annotations go after the name: <code>val n int = 12</code>.</li>
-    </ul>
-    <p class="note">
-      The details are in <a href={`${tree}/spec/decisions/`}><code>spec/decisions/</code></a>.
+  <Section label="Available now" title="Pino v0.5.0" id="released">
+    <a class="more" slot="aside" href={release}>Release files <Icon name="external" /></a>
+    <p>
+      Both engines pass all 717 <a href={`${blob}/conformance/STATUS.md`}>conformance cases</a>. The <a
+        href={`${blob}/spec/SPEC.md`}>language specification</a
+      > has 618 indexed rules.
     </p>
-    <p class="more"><a href="/performance/">How fast it is</a></p>
+    <Modes compact />
+    <p>
+      The NativeAOT CLI includes a test runner, REPL, <code>pino fmt</code>,
+      <code>pino lsp</code> for VS Code and Zed, and <code>pino mcp</code> for agents. The checker and test runner
+      can return JSON diagnostics via <code>--json</code>.
+    </p>
+    <a class="more" href="/install/#tools">Editor and agent setup <Icon name="arrow" /></a>
+  </Section>
+  <Section label="Standard library" title="New in 0.5" id="library">
+    <h3>Bytes and math</h3>
+    <p>
+      Use <code>byte</code> and <code>[]byte</code> for binary data. Read UTF-8 with
+      <code>s:byte_len</code>, <code>s:byte_at(i)</code> and <code>s:bytes()</code>. The eleven math functions
+      include <code>sqrt</code>, <code>pow</code>, <code>sin</code>, <code>cos</code> and <code>log</code>.
+    </p>
+    <h3>Operating system and files</h3>
+    <p>
+      Read arguments and environment variables with <code>args</code> and <code>env</code>. Work with paths
+      using <code>cwd</code>, <code>list_dir</code>, <code>make_dir</code> and
+      <code>is_dir</code>. Append to or remove files with <code>append_file</code> and <code>remove_file</code
+      >.
+    </p>
+    <h3>Collections and repeatable games</h3>
+    <p>
+      Vectors, maps and sets support <code>:reserve(n)</code> and <code>:clear()</code>. A collection with a
+      single owner keeps its capacity when cleared.
+      <code>rand_seed(seed)</code> makes random sequences reproducible.
+    </p>
+    <a class="more" href="/play/">Explore three refactored games <Icon name="arrow" /></a>
+  </Section>
+  <Section label="Native runtime" title="How memory works" id="memory">
+    <p>
+      Structs and collections have value semantics. Copies can share storage until a write requires them to
+      diverge. For linked records, <code>Pool[T]</code> owns the values and
+      <code>Handle[T]</code> identifies each one.
+    </p>
+    <p>
+      Perceus reference counting lets the compiler move values at their last use, infer borrows and reuse
+      storage. On 64-bit targets, strings up to 22 bytes fit inline. The slab allocator reuses small blocks
+      and releases excess empty slabs.
+    </p>
+    <p>
+      The native runtime has no tracing garbage collector. Allocations, copies and releasing the last
+      reference to a large structure can still introduce latency.
+    </p>
+    <p>
+      Use <code>--check-memory</code> to diagnose leaks, <code>pino test --strict</code> to fail tests on leaks
+      and <code>pino run --c --stats</code> to inspect allocation and reference-count operations.
+    </p>
+    <a class="more" href="/performance/#memory">Measured memory use <Icon name="arrow" /></a>
+  </Section>
+  <Section label="In development" title="Separate experiments" id="experiments">
+    <p>
+      The <a href={`${tree}/projects/pino-compiler`}>compiler written in Pino</a> is still in progress. The release
+      uses the C# compiler.
+    </p>
+    <p>
+      The <a href={`${blob}/.github/workflows/ftlc-experiment.yml`}>FTLC experiment</a> evaluates another C compiler
+      on Linux x64. FTLC is not a shipping build option.
+    </p>
+  </Section>
+  <Section label="Planned · 0.6" title="Networking and concurrency" id="roadmap">
+    <p>The 0.6 design covers three additions. None of these APIs ships in v0.5.0.</p>
+    <ul>
+      <li>JSON parsing and serialization with <code>json_parse</code> and <code>json_stringify</code>.</li>
+      <li>Blocking TCP listeners and streams, plus sequential HTTP/1.1 requests and responses.</li>
+      <li>
+        Isolated tasks created with <code>spawn</code>, results via <code>Task[T]</code> and bounded, first-in-first-out
+        <code>Channel[T]</code> queues.
+      </li>
+    </ul>
   </Section>
 </BaseLayout>
-
-<style>
-  .text {
-    max-width: 40rem;
-    color: var(--soft);
-  }
-  .note {
-    max-width: 36rem;
-    font-size: 0.92rem;
-    color: var(--soft);
-  }
-  .more a {
-    font-size: 0.8rem;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    text-decoration: none;
-    border-bottom: 1px solid currentColor;
-    padding-bottom: 0.15rem;
-  }
-  .more a::after {
-    content: " →";
-  }
-  .more a:hover {
-    color: var(--pine);
-  }
-  code {
-    font-size: 0.9em;
-  }
-
-  .status {
-    position: relative;
-    overflow: hidden;
-    margin-top: clamp(4rem, 9vw, 7rem);
-    border-top: 1px solid var(--line);
-  }
-  .status .inner {
-    position: relative;
-    padding-block: 1.25rem 3rem;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 1rem;
-  }
-  .status h2 {
-    font-size: clamp(2.2rem, 5.5vw, 3.2rem);
-    line-height: 1.05;
-    margin: 0.4rem 0 1.4rem;
-  }
-
-  ol {
-    margin: 0;
-    padding: 0 0 0 1.4rem;
-    font-size: 0.95rem;
-  }
-  ol li {
-    padding: 0.2rem 0;
-  }
-  ul {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    font-size: 0.95rem;
-  }
-  ul li {
-    padding: 0.2rem 0 0.2rem 1.4rem;
-    text-indent: -1.4rem;
-  }
-  ul li::before {
-    content: "— ";
-    color: var(--pine);
-  }
-</style>

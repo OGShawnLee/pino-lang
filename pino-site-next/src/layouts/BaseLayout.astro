@@ -10,7 +10,7 @@ interface Props {
 
 const {
   title = "Pino",
-  description = "Pino is a small, fast programming language for people and AI: no hidden sharing, no null, no garbage collector, and error messages written as plain sentences.",
+  description = "Pino is a small, statically typed language for tools and terminal games. Explore the native compiler, VM, editor support and built-in MCP server in v0.5.0.",
 } = Astro.props;
 
 const fullTitle = title === "Pino" ? "Pino: a small, fast language for people and AI" : `${title} · Pino`;
@@ -23,6 +23,12 @@ const ogImageUrl = new URL("/og.png", Astro.site);
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script is:inline>
+      try {
+        const theme = localStorage.getItem("pino-theme");
+        if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
     <title>{fullTitle}</title>
     <meta name="description" content={description} />
     <link rel="canonical" href={canonicalUrl} />
@@ -39,13 +45,18 @@ const ogImageUrl = new URL("/og.png", Astro.site);
     <meta name="twitter:title" content={fullTitle} />
     <meta name="twitter:description" content={description} />
     <meta name="twitter:image" content={ogImageUrl} />
-    <meta name="theme-color" content="#fbfaf7" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#0f0f0e" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#faf8f0" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#101c18" media="(prefers-color-scheme: dark)" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="preconnect" href="https://api.fontshare.com" />
     <link rel="preconnect" href="https://cdn.fontshare.com" crossorigin />
     <!-- Satoshi from Fontshare (its license allows this; it forbids redistributing the files). -->
-    <link rel="stylesheet" href="https://api.fontshare.com/v2/css?f[]=satoshi@300,400,500,401&display=swap" />
+    <link
+      rel="stylesheet"
+      href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,700,401&display=swap"
+      media="print"
+      onload="this.media='all'"
+    />
     <slot name="head" />
   </head>
   <body>

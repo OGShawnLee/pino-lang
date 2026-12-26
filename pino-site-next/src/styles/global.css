@@ -30,159 +30,242 @@
   font-display: swap;
 }
 
-/* ---------- Tokens ---------- */
-
+/* System preference until the reader selects a theme. */
 :root {
-  color-scheme: light dark;
-
-  --font-text: "Satoshi", system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-code: "Nordwand Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+  color-scheme: light;
+  --font-text: "Satoshi", "Segoe UI", system-ui, sans-serif;
+  --font-code: "Nordwand Mono", "Cascadia Mono", monospace;
+  --font-display: Georgia, "Times New Roman", serif;
   --font-poem: "Cormorant Garamond", Georgia, serif;
-
-  /* light */
-  --bg: #fbfaf7;
-  --ink: #141414;
-  --soft: #55554f;
-  --line: #e4e2dc;
-  --pine: #2d5a43;
-  --accent: #b23f54;
-  --code-bg: #f3f2ee;
+  --bg: light-dark(#faf8f0, #101c18);
+  --ink: light-dark(#192e26, #f3f1e3);
+  --soft: light-dark(#4c5b53, #b7c6bd);
+  --line: light-dark(#d7d9cc, #34473e);
+  --wash: light-dark(#eeefe4, #192b24);
+  --pine: light-dark(#225c44, #a4d5ac);
+  --accent: light-dark(#a34724, #f1a377);
+  --code-bg: light-dark(#f1f1e8, #172821);
   --needle: 45 90 67;
-  --texture-opacity: 0.16;
-  --texture-filter: none;
-  --texture-blend: multiply;
-
-  /* code colors (Shiki css-variables theme) */
   --shiki-foreground: var(--ink);
   --shiki-background: transparent;
-  --shiki-token-keyword: #b23f54;
-  --shiki-token-string: #8a5524;
-  --shiki-token-string-expression: #8a5524;
-  --shiki-token-comment: #77756d;
-  --shiki-token-constant: #2d5a43;
-  --shiki-token-function: #1f3f70;
+  --shiki-token-keyword: light-dark(#9b3540, #ffa892);
+  --shiki-token-string: light-dark(#875020, #f8c383);
+  --shiki-token-string-expression: var(--shiki-token-string);
+  --shiki-token-comment: light-dark(#58685c, #9eb8aa);
+  --shiki-token-constant: var(--pine);
+  --shiki-token-function: light-dark(#235986, #90caef);
   --shiki-token-parameter: var(--ink);
   --shiki-token-punctuation: var(--soft);
   --shiki-token-link: var(--pine);
-
-  /* sizes */
-  --page: 72rem;
-  --text: 1.0625rem;
-  --gutter: clamp(1rem, 4vw, 2.5rem);
+  --page: 76rem;
+  --gutter: clamp(1.3rem, 5vw, 3.5rem);
+  --space: clamp(3rem, 6.3vw, 5.5rem);
 }
-
 @media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0f0f0e;
-    --ink: #eeece6;
-    --soft: #a5a39c;
-    --line: #2a2926;
-    --pine: #8cc4a4;
-    --accent: #f0899b;
-    --code-bg: #171715;
-    --needle: 140 196 164;
-    --texture-opacity: 0.1;
-    --texture-filter: invert(1);
-    --texture-blend: screen;
-
-    --shiki-token-keyword: #f0899b;
-    --shiki-token-string: #e3b27a;
-    --shiki-token-string-expression: #e3b27a;
-    --shiki-token-comment: #8e8c85;
-    --shiki-token-constant: #8cc4a4;
-    --shiki-token-function: #9fbde8;
+  :root:not([data-theme]) {
+    color-scheme: dark;
   }
 }
-
-/* ---------- Base ---------- */
-
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
 *,
 *::before,
 *::after {
   box-sizing: border-box;
 }
-
+[hidden] {
+  display: none !important;
+}
 html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
+  scroll-padding-top: 1.5rem;
 }
-
 body {
   margin: 0;
-  background: var(--bg);
+  font: 400 1.0625rem/1.62 var(--font-text);
   color: var(--ink);
-  font-family: var(--font-text);
-  font-size: var(--text);
-  line-height: 1.7;
+  background: var(--bg);
   -webkit-font-smoothing: antialiased;
 }
-
+p,
+h1,
+h2,
+h3,
+figure,
+pre,
+dl,
+dd {
+  margin: 0;
+}
 h1,
 h2,
 h3 {
-  font-weight: 300;
-  letter-spacing: -0.02em;
-  line-height: 1.1;
-  margin: 0;
+  font-family: var(--font-display);
+  font-weight: 400;
+  line-height: 1.08;
+  letter-spacing: -0.04em;
+  text-wrap: balance;
 }
-
-p {
-  margin: 0;
+h1 {
+  font-size: clamp(2.7rem, 6vw, 5rem);
 }
-
+h2 {
+  font-size: clamp(2.1rem, 3.7vw, 3.15rem);
+}
+h3 {
+  font-size: clamp(1.45rem, 2.3vw, 1.8rem);
+  letter-spacing: -0.025em;
+}
 a {
+  text-underline-offset: 0.22em;
+  text-decoration-thickness: 1px;
   color: inherit;
 }
-
+a:hover {
+  color: var(--pine);
+}
+button {
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+}
 img {
   max-width: 100%;
   height: auto;
+  display: block;
 }
-
+svg {
+  flex: none;
+}
 code,
 pre,
 kbd {
   font-family: var(--font-code);
   font-variant-ligatures: none;
-  font-feature-settings: "calt" 0, "liga" 0;
 }
-
+:not(pre) > code {
+  font-size: 0.89em;
+  overflow-wrap: anywhere;
+  color: var(--pine);
+}
+pre {
+  font-size: 0.875rem;
+  line-height: 1.7;
+  overflow: auto;
+  tab-size: 2;
+}
 :focus-visible {
-  outline: 2px solid var(--pine);
+  outline: 2px solid var(--accent);
   outline-offset: 3px;
-  border-radius: 2px;
 }
-
 ::selection {
   background: var(--pine);
   color: var(--bg);
 }
-
-/* The one green italic line per section. */
-.poem {
-  font-family: var(--font-poem);
-  font-style: italic;
-  font-weight: 500;
-  color: var(--pine);
-  letter-spacing: -0.01em;
-  font-size: 1.12em;
-}
-
-/* A small uppercase label: navigation, buttons and section names only. */
-.label {
-  font-size: 0.75rem;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--soft);
-  font-weight: 400;
-}
-
 .wrap {
+  width: 100%;
   max-width: var(--page);
   margin-inline: auto;
   padding-inline: var(--gutter);
 }
-
+.wordmark {
+  display: inline-flex;
+  gap: 0.35rem;
+  align-items: center;
+  text-decoration: none;
+  font: 500 2.1rem/1 var(--font-display);
+  letter-spacing: -0.06em;
+}
+.wordmark::before {
+  content: "";
+  width: 1.6rem;
+  height: 2rem;
+  background: var(--pine);
+  mask: url(/favicon.svg) center / contain no-repeat;
+}
+.poem {
+  font: italic 500 1.12em/0.95 var(--font-poem);
+  color: var(--pine);
+  letter-spacing: -0.035em;
+}
+.label {
+  font: 500 0.74rem/1.5 var(--font-code);
+  letter-spacing: 0.095em;
+  text-transform: uppercase;
+  color: var(--pine);
+}
+.kicker {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  margin-bottom: 1rem;
+}
+.kicker::before {
+  content: "";
+  width: 1.9rem;
+  height: 1px;
+  background: var(--accent);
+}
+.flow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.2rem;
+  align-content: start;
+  color: var(--soft);
+}
+.flow :is(h2, h3, strong) {
+  color: var(--ink);
+}
+.flow h3:not(:first-child) {
+  margin-top: 1rem;
+}
+.flow :is(ul, ol) {
+  margin: 0;
+  padding-left: 1.3rem;
+}
+.flow li + li {
+  margin-top: 0.6rem;
+}
+.note {
+  color: var(--soft);
+  font-size: 0.94rem;
+}
+.actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1rem 1.8rem;
+}
+.button,
+.more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.65rem;
+  font: 500 1rem/1.4 var(--font-text);
+  text-decoration: none;
+  color: var(--pine);
+  width: fit-content;
+  min-height: 2.75rem;
+}
+.more:hover {
+  text-decoration: underline;
+}
+.button {
+  border-radius: 0.4rem;
+  padding: 0.82rem 1.35rem;
+  background: var(--pine);
+  color: var(--bg);
+}
+.button:hover {
+  background: var(--ink);
+  color: var(--bg);
+}
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -190,4 +273,23 @@ kbd {
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
+}
+@media (max-width: 40rem) {
+  body {
+    font-size: 1rem;
+  }
+  .actions {
+    gap: 0.55rem 1.25rem;
+  }
+  .button {
+    padding: 0.78rem 1.05rem;
+  }
+  .more,
+  .button {
+    font-size: 0.95rem;
+    gap: 0.48rem;
+  }
+  pre {
+    font-size: 0.8rem;
+  }
 }

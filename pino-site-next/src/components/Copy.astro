@@ -1,0 +1,44 @@
+---
+import Icon from "./Icon.astro";
+---
+
+<button type="button" aria-label="Copy code" title="Copy code" hidden>
+  <Icon name="copy" size={17} />
+  <span aria-live="polite">Copy</span>
+</button>
+<script>
+  document.querySelectorAll<HTMLButtonElement>("figure button[aria-label='Copy code']").forEach((button) => {
+    if (!navigator.clipboard) return;
+    button.hidden = false;
+    const label = button.querySelector("span")!;
+    let timer: number;
+    button.addEventListener("click", async () => {
+      const code = button.closest("figure")!.querySelector("pre")!;
+      try {
+        await navigator.clipboard.writeText(code.textContent ?? "");
+        label.textContent = "Copied";
+      } catch {
+        label.textContent = "Select to copy";
+      }
+      clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        label.textContent = "Copy";
+      }, 2200);
+    });
+  });
+</script>
+<style>
+  button {
+    text-transform: none;
+    letter-spacing: normal;
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    font: 400 0.83rem var(--font-text);
+    min-height: 2.65rem;
+    color: inherit;
+  }
+  button:hover {
+    text-decoration: underline;
+  }
+</style>

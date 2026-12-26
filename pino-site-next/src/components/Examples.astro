@@ -1,0 +1,159 @@
+---
+import CodeBlock from "./CodeBlock.astro";
+import ErrorBlock from "./ErrorBlock.astro";
+import Icon from "./Icon.astro";
+const examples = [
+  {
+    id: "values",
+    title: "Values and mutation",
+    detail:
+      "Changing the copy leaves the original scores intact. Both the function and its caller mark the change with `mut`.",
+  },
+  {
+    id: "divide",
+    title: "Handling errors",
+    detail:
+      "A `Result` carries a value or an error. If division fails, the `or` block prints the reason and yields a fallback.",
+  },
+  {
+    id: "buffer",
+    title: "Reusable collections",
+    detail:
+      "Reserve space before a loop. Clearing a vector with a single owner keeps the buffer for the next batch.",
+  },
+  {
+    id: "immutable",
+    title: "Compiler messages",
+    detail:
+      "Try to push a name into an immutable vector. The checker points to its declaration and shows two ways to fix it.",
+  },
+];
+---
+
+<section class="wrap" id="examples" aria-labelledby="example-title">
+  <div class="samples">
+    <div>
+      <p class="label kicker">The language</p>
+      <h2 id="example-title">Pino by example</h2>
+      <div class="choices">
+        {
+          examples.map(({ id, title, detail }) => (
+            <div class="choice">
+              <a href={`#sample-${id}`}>
+                {title}
+                <Icon name="arrow" />
+              </a>
+              <p>
+                {detail.split("`").map((part, i) => (i % 2 ? <code>{part}</code> : part))}
+              </p>
+            </div>
+          ))
+        }
+      </div>
+    </div>
+    <div class="panels">
+      {
+        examples.map(({ id, title }) => (
+          <div id={`sample-${id}`} role="region" aria-label={title}>
+            {id === "immutable" ? <ErrorBlock name={id} /> : <CodeBlock name={id} />}
+          </div>
+        ))
+      }
+    </div>
+  </div>
+</section>
+<script>
+  const links = document.querySelectorAll<HTMLAnchorElement>(".choice a");
+  function select(index: number) {
+    links.forEach((link, i) => {
+      link.setAttribute("aria-current", String(i === index));
+      document.getElementById(link.hash.slice(1))!.hidden = i !== index;
+    });
+  }
+  const initial = Array.from(links).findIndex((link) => link.hash === location.hash);
+  select(Math.max(0, initial));
+  links.forEach((link, i) =>
+    link.addEventListener("click", (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      select(i);
+    }),
+  );
+</script>
+<style>
+  .samples {
+    display: grid;
+    grid-template-columns: minmax(0, 0.79fr) minmax(0, 1.21fr);
+    gap: clamp(2rem, 6vw, 6rem);
+    padding-block: var(--space);
+  }
+  .choices {
+    margin-top: 1.7rem;
+  }
+  .choice {
+    border-top: 1px solid var(--line);
+  }
+  .choice a {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 1.14rem;
+    text-decoration: none;
+    font-weight: 500;
+    padding-block: 0.85rem;
+  }
+  .choice a[aria-current="true"] {
+    color: var(--pine);
+  }
+  .choice p {
+    font-size: 1rem;
+    margin: -0.35rem 1rem 1.2rem 0;
+    color: var(--soft);
+  }
+  .choice a[aria-current="false"] + p {
+    display: none;
+  }
+  .choice a[aria-current="false"]:not(:hover) :global(svg) {
+    opacity: 0;
+  }
+  .panels {
+    display: grid;
+    gap: 1rem;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+  }
+  @media (max-width: 53rem) {
+    .samples {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 1.45rem;
+    }
+    .choices {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.35rem;
+      margin-top: 1.35rem;
+    }
+    .choice {
+      display: contents;
+    }
+    .choice a {
+      font-size: 0.92rem;
+      padding: 0.55rem 0.25rem;
+      border-bottom: 2px solid var(--line);
+      justify-content: center;
+      text-align: center;
+    }
+    .choice a[aria-current="true"] {
+      border-color: var(--pine);
+    }
+    .choice a :global(svg) {
+      display: none;
+    }
+    .choice p {
+      grid-column: span 2;
+      order: 2;
+      margin: 0.65rem 0 0;
+      font-size: 0.95rem;
+    }
+  }
+</style>

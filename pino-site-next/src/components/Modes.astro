@@ -1,0 +1,41 @@
+---
+import FactTable from "./FactTable.astro";
+interface Props {
+  compact?: boolean;
+}
+const { compact } = Astro.props;
+---
+
+<p>
+  <code>pino run</code> defaults to <code>--vm</code> and needs no C compiler.
+  <code>pino build</code> produces a native executable through C99.
+  <code>pino run --c</code> compiles and runs it in one step.
+</p>
+{
+  compact ? (
+    <p>
+      The default native level, <code>--opt low</code>, uses bundled TinyCC on Windows and the system C
+      compiler on Linux and macOS. <code>--opt medium</code> and
+      <code>--opt high</code> use GCC or Clang. <a href="/install/#modes">Compare build options</a>.
+    </p>
+  ) : (
+    <FactTable
+      caption="Native compiler settings"
+      head={["Native level", "Compiler and flags"]}
+      rows={[
+        [
+          "<code>--opt low</code> (default)",
+          "Only Windows bundles TinyCC. Linux and macOS use the system C compiler with <code>-O0</code>.",
+        ],
+        [
+          "<code>--opt medium</code>",
+          "GCC or Clang with <code>-O2</code>. Pino caches runtime object files for later builds.",
+        ],
+        [
+          "<code>--opt high</code>",
+          "GCC or Clang with <code>-O3 -flto</code> for link-time optimization. <code>pino build --release</code> selects this level.",
+        ],
+      ]}
+    />
+  )
+}

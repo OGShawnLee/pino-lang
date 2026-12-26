@@ -1,226 +1,206 @@
 ---
-import { Image } from "astro:assets";
 import BaseLayout from "../layouts/BaseLayout.astro";
-import Hero from "../components/Hero.astro";
 import Section from "../components/Section.astro";
-import CodeBlock from "../components/CodeBlock.astro";
-import ErrorBlock from "../components/ErrorBlock.astro";
-import BenchTable from "../components/BenchTable.astro";
-import StatusLists from "../components/StatusLists.astro";
-import PineTexture from "../components/PineTexture.astro";
-import Commands from "../components/Commands.astro";
-import doodle from "../assets/images/pino_manga_doodle.png";
-
-const raw = "https://raw.githubusercontent.com/OGShawnLee/pino-lang/main";
+import Examples from "../components/Examples.astro";
+import PineNeedles from "../components/PineNeedles.astro";
+import Icon from "../components/Icon.astro";
+import Modes from "../components/Modes.astro";
+import TimeRatios from "../components/TimeRatios.astro";
+import { tree, version } from "../lib/release";
+import { run, machine, compute, wins, rss, size, balanced, names } from "../lib/benchmarks";
+import valley from "../assets/images/valley.webp";
+import night from "../assets/images/valley-night.webp";
 ---
 
 <BaseLayout>
-  <Hero needles>
-    <Fragment slot="title">A small, fast language for people <span class="poem">and for AI.</span></Fragment>
-    <p slot="lead">
-      No hidden sharing, no <code>null</code>, no garbage collector, and error messages written as plain sentences.
-      Light enough to feel at home on a modest laptop.
-    </p>
-    <Fragment slot="links">
-      <a href="/install/">Install Pino 0.4</a>
-      <a class="quiet" href="/learn/">Read the guide</a>
-    </Fragment>
-  </Hero>
-
-  <Section label="01 — Errors are values" id="errors">
-    <Fragment slot="title">Handle the failure <span class="poem">right where it happens.</span></Fragment>
-    <p class="text">
-      A function that can fail returns a <code>Result</code>. <code>?</code> passes the failure up, and
-      <code>or {"{ … }"}</code> handles it in place, with the error in <code>err</code> and <code>yield</code> giving
-      the fallback value.
-    </p>
-    <CodeBlock name="divide" />
-  </Section>
-
-  <Section label="02 — Errors that read like sentences" id="messages">
-    <Fragment slot="title">Errors that <span class="poem">help instead of scold.</span></Fragment>
-    <ErrorBlock name="immutable" />
-    <p class="note">
-      There are no semicolons to forget. Nobody should fail a class over a missing semicolon. The checker saves its
-      strictness for real mistakes, like changing data you said wouldn't change.
-    </p>
-  </Section>
-
-  <Section label="03 — Values" id="values">
-    <Fragment slot="title">Your data never changes <span class="poem">behind your back.</span></Fragment>
-    <p class="text">
-      In Python, JavaScript, Java or C#, giving a list to another variable or function hands over the
-      <em>same</em> list, so a change on one side shows up on the other. In Pino, each side gets its own value. A function
-      can change yours only if its parameter says <code>mut</code> and the call says <code>mut</code> too. It stays fast,
-      because Pino only really copies when one side changes something.
-    </p>
-    <CodeBlock name="values" />
-  </Section>
-
-  <Section label="04 — Performance" id="performance">
-    <Fragment slot="title">Compiled with <code>--release</code>, Pino runs in the same range as Go and Rust.</Fragment>
-    <p class="text">
-      The same algorithm in six languages, with checked output. <code>pino build --release</code> compiles through GCC
-      or Clang with <code>-O3</code> and link-time optimization (<code>-flto</code>); <code>pino run</code> uses the VM
-      and needs no C compiler. The programs are small on purpose, so the fastest ones finish close to their startup
-      time: the table shows they're in the same league, not which one wins.
-    </p>
-    <BenchTable
-      caption="Benchmark times in milliseconds"
-      rows={["fib", "binary-trees", "mandelbrot", "sort", "lexer", "string-build"]}
-      columns={[
-        { key: "pino-gcc", label: "Pino", pino: true },
-        { key: "go", label: "Go" },
-        { key: "rust", label: "Rust" },
-        { key: "csharp", label: "C#" },
-        { key: "bun", label: "Bun" },
-        { key: "python", label: "Python" },
-      ]}
-    />
-    <p class="more"><a href="/performance/">All results, with the VM and TinyCC builds</a></p>
-  </Section>
-
-  <section class="status" aria-labelledby="status-title">
-    <PineTexture place="section" />
-    <div class="wrap inner">
-      <p class="label">Status</p>
-      <h2 id="status-title">Growing slowly,<br /><span class="poem">as a pine tree does.</span></h2>
-      <StatusLists
-        works={[
-          "Pino 0.4 runs the whole language on a VM and as native C, with every conformance test passing on both.",
-          "A complete written spec; every rule has tests.",
-          "Plain-sentence errors, <code>pino test</code> and a REPL.",
-        ]}
-        notYet={[
-          "Young, and a one-person project.",
-          "A small standard library and no package ecosystem yet.",
-          "No concurrency yet, and AI models know very little Pino.",
-        ]}
-      />
-      <p class="more"><a href="/status/">Status and roadmap</a></p>
-    </div>
-  </section>
-
-  <Section label="Why it exists" id="why">
-    <Fragment slot="title"><span class="visually-hidden">Why Pino exists</span></Fragment>
-    <div class="why">
-      <div>
-        <blockquote>
-          “A language can be imperfect and still be kind, and I think that's what makes it beautiful.”
-        </blockquote>
-        <p class="note">
-          Pino didn't start as a serious project. It started with a girl, a humble laptop and a C++ course.
-        </p>
-        <p class="more"><a href="/about/">Read the story</a></p>
+  <div class="cover" style={`--day:url('${valley.src}'); --night:url('${night.src}')`}>
+    <div class="landscape" aria-hidden="true"><PineNeedles /></div>
+    <div class="wrap">
+      <a class="release" href="/status/">v{version} released <Icon name="arrow" size={16} /></a>
+      <h1>A small, fast language<br /><span class="poem">for people and for AI.</span></h1>
+      <p>
+        Pino is a statically typed programming language for tools and games. Run a script on the built-in VM
+        or compile it to a native executable.
+      </p>
+      <div class="actions">
+        <a class="button" href="/install/"><Icon name="download" />Install Pino</a>
+        <a class="more" href="/learn/">Read the guide <Icon name="arrow" /></a>
       </div>
-      <figure>
-        <Image src={doodle} alt="Vincent, Re-l and Pino, drawn as small chibi figures." width={380} format="webp" quality={70} />
-        <figcaption>Vincent, Re-l and Pino.</figcaption>
-      </figure>
     </div>
+  </div>
+
+  <Examples />
+
+  <Section id="tools" label="Editor & AI tools" title="One compiler for your editor and your agent">
+    <h3>Code with live feedback</h3>
+    <p>
+      The <a href={`${tree}/vscode-pino`}>VS Code</a> and <a href={`${tree}/zed-pino`}>Zed</a> extensions start
+      <code>pino lsp</code> for diagnostics, completions, type hints and go-to-definition. Run <code
+        >pino fmt</code
+      > locally and <code>pino fmt --check</code> in CI.
+    </p>
+    <h3>Give an agent a checker</h3>
+    <p>
+      <code>pino mcp</code> exposes five tools in the NativeAOT CLI. An agent can check a patch, run a trusted example,
+      inspect compiler passes, explain a diagnostic or look up a rule. Median round trips for the five sample requests
+      were 0.06–0.34 ms on Windows x64.
+    </p>
+    <a class="more" href="/install/#tools">Set up editors and MCP <Icon name="arrow" /></a>
   </Section>
 
-  <Section label="Install" id="install">
-    <Fragment slot="title">Install Pino 0.4</Fragment>
-    <Commands
-      items={[
-        { label: "Windows (PowerShell)", lang: "powershell", code: `irm ${raw}/install.ps1 | iex` },
-        { label: "macOS and Linux", lang: "bash", code: `curl -fsSL ${raw}/install.sh | bash` },
-      ]}
-    />
-    <p class="note">Then <code>pino init my-app</code> creates a project. <a href="/install/">Requirements and upgrading from 0.3</a></p>
+  <Section id="performance" label="Performance" title="Ten workloads and a startup test">
+    <div slot="aside" class="flow context">
+      <p class="note">{machine}<br />{run.date} · Median of {run.runs} runs</p>
+      <p>
+        The medium and high builds each had a lower median in-process time than Rust on <strong
+          >{wins} of {compute.length} workloads</strong
+        >. Rust was faster on sort, regex and lexer. These timings exclude startup and file I/O. Wall-clock
+        results include both.
+      </p>
+      <a class="more" href="/performance/">Explore memory, size and timing <Icon name="arrow" /></a>
+    </div>
+    <TimeRatios />
+  </Section>
+
+  <Section id="runtime" label="Execution" title="From a script to a native build">
+    <Modes compact />
+    <p>
+      The native runtime uses Perceus reference counting and a slab allocator for small objects. It runs
+      without a tracing garbage collector. Copying or releasing a large value can still take time.
+    </p>
+    <p>
+      Across {names.length} high builds in the <a href="/performance/#memory">December 25 suite</a>, peak RSS
+      was <strong>{rss} MB</strong> and binaries were <strong>{size} KB</strong>.
+      {balanced === names.length && "No RC leaks were observed in the instrumented runs."}
+    </p>
+    <a class="more" href="/status/#memory">How memory works <Icon name="arrow" /></a>
+  </Section>
+
+  <Section id="release" label={`In v${version}`} title="What you can build today">
+    <p>
+      Work with UTF-8 bytes, math functions and files. Reuse buffers with <code>:reserve(n)</code>
+      and <code>:clear()</code>, or seed a repeatable game with <code>rand_seed</code>. The three refactored
+      terminal games are complete programs you can play and read.
+    </p>
+    <p>JSON, TCP, HTTP and concurrency are planned for 0.6.</p>
+    <div class="actions">
+      <a class="more" href="/play/">Try a game <Icon name="arrow" /></a>
+      <a class="more" href="/status/">Status and roadmap <Icon name="arrow" /></a>
+    </div>
   </Section>
 </BaseLayout>
 
 <style>
-  .text {
-    max-width: 40rem;
-    color: var(--soft);
-  }
-  .note {
-    max-width: 36rem;
-    font-size: 0.92rem;
-    color: var(--soft);
-  }
-  .more a {
-    font-size: 0.8rem;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    text-decoration: none;
-    border-bottom: 1px solid currentColor;
-    padding-bottom: 0.15rem;
-  }
-  .more a::after {
-    content: " →";
-  }
-  .more a:hover {
-    color: var(--pine);
-  }
-  code {
-    font-size: 0.9em;
-  }
-
-  .status {
+  .cover {
     position: relative;
+    isolation: isolate;
     overflow: hidden;
-    margin-top: clamp(4rem, 9vw, 7rem);
-    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    --scene: var(--day);
   }
-  .status .inner {
-    position: relative;
-    padding-block: 1.25rem 3rem;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 1rem;
+  .landscape {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 61%;
+    height: 100%;
+    max-height: 40.67vw;
+    z-index: -1;
+    background: var(--scene) right bottom / 100% auto no-repeat;
+    mask-image:
+      linear-gradient(90deg, transparent 1%, #000 35%), linear-gradient(0deg, #000 89%, transparent);
+    mask-composite: intersect;
+    filter: saturate(0.82) brightness(1.045);
   }
-  .status h2 {
-    font-size: clamp(2.2rem, 5.5vw, 3.2rem);
-    line-height: 1.05;
-    margin: 0.4rem 0 1.4rem;
-  }
-
-  .why {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 15rem);
-    gap: 2rem 3rem;
-    align-items: end;
-  }
-  blockquote {
-    margin: 0 0 1rem;
-    font-size: clamp(1.4rem, 3.4vw, 1.9rem);
-    line-height: 1.3;
-    font-weight: 300;
-    font-style: italic;
-    letter-spacing: -0.01em;
-    max-width: 34rem;
-  }
-  .why .note {
-    margin-bottom: 1rem;
-  }
-  figure {
-    margin: 0;
-  }
-  figure img {
-    display: block;
-    border-radius: 4px;
+  :global([data-theme="dark"]) .cover {
+    --scene: var(--night);
   }
   @media (prefers-color-scheme: dark) {
-    figure img {
-      filter: brightness(0.9);
+    :global(:root:not([data-theme])) .cover {
+      --scene: var(--night);
     }
   }
-  figcaption {
-    margin-top: 0.5rem;
-    font-size: 0.8rem;
-    font-style: italic;
+  .cover .wrap {
+    padding-block: clamp(4rem, 6.35vw, 6rem) clamp(4.5rem, 7.5vw, 7rem);
+  }
+  .release {
+    display: inline-flex;
+    gap: 0.62rem;
+    align-items: center;
+    color: var(--pine);
+    font: 500 0.85rem var(--font-code);
+    text-decoration: none;
+  }
+  .release::before {
+    content: "";
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .release:hover {
+    text-decoration: underline;
+  }
+  h1 {
+    margin: 1.4rem 0 1.55rem;
+    font-size: clamp(2.6rem, 5.23vw, 4.5rem);
+    line-height: 1.04;
+    letter-spacing: -0.046em;
+    text-wrap: initial;
+  }
+  .cover p {
     color: var(--soft);
+    max-width: min(44%, 30rem);
+    font-size: clamp(1.08rem, 1.58vw, 1.24rem);
+    line-height: 1.55;
   }
-  @media (max-width: 40rem) {
-    .why {
-      grid-template-columns: minmax(0, 1fr);
+  .actions {
+    margin-top: 1.95rem;
+  }
+  .context {
+    margin-top: 1.5rem;
+  }
+  @media (min-width: 90rem) {
+    .landscape {
+      background-size: cover;
+      background-position: 30% 28%;
+      width: 59%;
+      max-height: none;
     }
-    .why figure {
-      max-width: 15rem;
+  }
+  @media (max-width: 62rem) {
+    .cover p {
+      max-width: 49%;
+    }
+    .landscape {
+      width: 59%;
+      max-height: 90%;
+      background-size: auto 100%;
+      background-position: left bottom;
+    }
+  }
+  @media (max-width: 48rem) {
+    .cover .wrap {
+      padding-block: 2.7rem clamp(15.3rem, 62vw, 23rem);
+    }
+    .cover p {
+      max-width: 32rem;
+      font-size: 1.065rem;
+    }
+    .landscape {
+      width: 100%;
+      max-height: none;
+      height: clamp(15rem, 62vw, 23rem);
+      background-size: cover;
+      background-position: center 44%;
+      mask-image: linear-gradient(0deg, #000 87%, transparent);
+    }
+    h1 {
+      font-size: clamp(1.7rem, 9.25vw, 4rem);
+      margin: 1.15rem 0;
+    }
+    .actions {
+      margin-top: 1.45rem;
     }
   }
 </style>

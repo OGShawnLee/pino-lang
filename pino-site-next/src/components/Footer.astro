@@ -1,72 +1,41 @@
 ---
-const repo = "https://github.com/OGShawnLee/pino-lang";
-const links = [
-  { href: "/learn/", label: "Guide" },
-  { href: `${repo}/blob/main/spec/SPEC.md`, label: "Specification" },
-  { href: "/performance/", label: "Benchmarks" },
-  { href: repo, label: "GitHub" },
-];
+import { repo, blob, release, version } from "../lib/release";
 ---
 
 <footer class="wrap">
-  <div class="grid">
-    <div>
-      <p class="wordmark">Pino</p>
-      <p class="soft">
-        Free and open source under the <a href={`${repo}/blob/main/LICENSE`}>MIT License</a>.
-      </p>
-      <p class="soft">Made by Edgar Vázquez García (OGShawnLee) · Universidad Veracruzana.</p>
-    </div>
+  <div>
+    <a class="wordmark" href="/">Pino</a>
     <nav aria-label="Footer">
-      <ul>
-        {
-          links.map((l) => (
-            <li>
-              <a class="label" href={l.href}>
-                {l.label}
-              </a>
-            </li>
-          ))
-        }
-      </ul>
+      <a href="/learn/">Guide</a>
+      <a href={`${blob}/spec/SPEC.md`}>Specification</a>
+      <a href={release}>v{version}</a>
+      <a href={repo}>GitHub</a>
+      <a href={`${blob}/LICENSE`}>MIT License</a>
     </nav>
   </div>
+  <p class="note">Edgar Vázquez García (OGShawnLee) · Universidad Veracruzana</p>
 </footer>
-
 <style>
   footer {
-    margin-top: 6rem;
+    padding-bottom: 2.5rem;
   }
-  .grid {
+  div,
+  nav {
     display: flex;
+    align-items: center;
     flex-wrap: wrap;
-    justify-content: space-between;
-    gap: 2rem;
-    padding-block: 2rem 3rem;
+    gap: 0.6rem 1.4rem;
+  }
+  div {
     border-top: 1px solid var(--line);
-  }
-  .wordmark {
-    font-family: var(--font-poem);
-    font-style: italic;
-    font-weight: 500;
-    font-size: 1.5rem;
-    margin-bottom: 0.5rem;
-  }
-  .soft {
-    color: var(--soft);
-    font-size: 0.9rem;
-  }
-  ul {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: grid;
-    gap: 0.4rem;
+    justify-content: space-between;
+    padding: 2.3rem 0 0.8rem;
   }
   nav a {
+    font-size: 0.92rem;
     text-decoration: none;
   }
   nav a:hover {
-    color: var(--ink);
+    text-decoration: underline;
   }
 </style>

@@ -3,129 +3,82 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 import Hero from "../components/Hero.astro";
 import Section from "../components/Section.astro";
 import BenchTable from "../components/BenchTable.astro";
-
-const repo = "https://github.com/OGShawnLee/pino-lang";
+import Modes from "../components/Modes.astro";
+import TimeRatios from "../components/TimeRatios.astro";
+import Metrics from "../components/Metrics.astro";
+import { blob, repo } from "../lib/release";
+import { run, machine, compute, work, raw, report, wins } from "../lib/benchmarks";
+const fib = run.results.fib["pino-medium"];
+const zero = compute.filter((name) => run.pino_stats[name].rc_inc === 0).length;
 ---
 
 <BaseLayout
   title="Performance"
-  description="Compiled with --release, Pino runs in the same range as Go and Rust, and faster than C#, Bun and Python on every benchmark."
+  description="Compare v0.5.0 in-process and wall-clock medians, peak RSS and binary sizes from the Windows x64 benchmark suite."
 >
-  <Hero>
-    <Fragment slot="title">Performance</Fragment>
-    <p slot="lead">
-      Ten benchmarks plus <code>hello</code>, using the same algorithm in Pino, Go, Rust, C#, Bun and Python, with
-      checked output.
-    </p>
+  <Hero title="Performance" label={`Pino v0.5.0 · ${run.date}`}>
+    <code>pino-medium</code> took less time than Rust on {wins} of {compute.length} in-process workloads. Rust took
+    less time on sort, regex and lexer. These results describe one suite on one machine.
   </Hero>
-
-  <Section label="Three ways to run" id="modes">
-    <Fragment slot="title">How Pino runs your code</Fragment>
-    <ul>
-      <li><code>pino run</code> runs on the VM, with no C compiler needed.</li>
-      <li><code>pino build</code> compiles native code through TinyCC, which compiles instantly with no optimizer.</li>
-      <li>
-        <code>pino build --release</code> compiles native code through GCC or Clang with <code>-O3</code> and link-time
-        optimization (<code>-flto</code>), which is the speed number.
-      </li>
-    </ul>
-  </Section>
-
-  <Section label="Benchmarks" id="results">
-    <Fragment slot="title">Results</Fragment>
-    <BenchTable
-      caption="Benchmark times in milliseconds"
-      rows={[
-        "hello",
-        "fib",
-        "binary-trees",
-        "nbody",
-        "spectral-norm",
-        "mandelbrot",
-        "sort",
-        "word-count",
-        "string-build",
-        "regex",
-        "lexer",
-      ]}
-      columns={[
-        { key: "pino-vm", label: "Pino VM", pino: true },
-        { key: "pino-c", label: "Pino (TinyCC)", pino: true },
-        { key: "pino-gcc", label: "Pino (gcc)", pino: true },
-        { key: "go", label: "Go" },
-        { key: "rust", label: "Rust" },
-        { key: "csharp", label: "C#" },
-        { key: "bun", label: "Bun" },
-        { key: "python", label: "Python" },
-      ]}
-    />
-    <p class="text">
-      Compiled with <code>--release</code>, Pino runs in the same range as Go and Rust, and faster than C#, Bun and
-      Python on every benchmark (0.55–1.90× Rust in-process on 8 of 10 compute benchmarks). The sizes are small on
-      purpose so the suite runs in a few minutes on any machine, which puts Go, Rust and Pino with gcc close to their
-      startup time: the table shows they're in the same league, not which one wins. Peak RSS is 4.17–6.69 MB (matching
-      Rust's 4.29–5.71 MB) and native binaries are 139–220 KB.
+  <Section label={machine} id="results" title="Compare the measurements" wide>
+    <p>
+      Median of {run.runs} timed runs after one warm-up. Each program uses the same inputs and algorithm as its
+      counterparts. The harness checks their output byte for byte. Lower numbers mean less time, memory or space.
     </p>
-    <p class="text">
-      <strong>What remains:</strong> VM startup is now 53 ms with NativeAOT (faster than Bun, Python, and C#), and
-      <code>pino-vm</code> runs at 2.0–3.2× Python on core compute benchmarks (and faster than Python on
-      <code>regex</code>). The two remaining native outliers (<code>nbody</code> and <code>lexer</code>) are
-      reference-count-bound and are the main targets of 0.5's Perceus optimizations.
+    <BenchTable />
+    <p class="note">
+      On this Windows run, Pino low is <code>pino-c</code> (TinyCC), medium is <code>pino-medium</code>
+      (GCC with <code>-O2</code>) and high is <code>pino-gcc</code> (GCC with <code>-O3 -flto</code>).
+    </p>
+    <div class="actions">
+      <a href={raw}>Raw JSON</a><a href={report}>Full report</a><a href={`${blob}/benchmarks/README.md`}
+        >Reproduce the run</a
+      >
+    </div>
+  </Section>
+  <Section label="Timing" id="timing" title="What the clock includes">
+    <p class="note" slot="aside">
+      One machine, small single-threaded programs. These measurements help estimate the effect of startup on
+      short tasks.
+    </p>
+    <TimeRatios />
+    <p>
+      On <code>fib</code>, the medium build took <strong>{fib.work_median_ms} ms</strong> inside the program and
+      <strong>{fib.median_ms} ms</strong> from launch to exit. For small inputs, startup can dominate the result.
+    </p>
+    <p>
+      The <code>hello</code> program prints one line. Its wall-clock median was
+      {run.results.hello["pino-c"].median_ms.toFixed(1)} ms with TinyCC and
+      {run.results.hello["pino-vm"].median_ms.toFixed(1)} ms on the VM. Neither timing includes a native build.
+    </p>
+    <p>
+      On <code>binary-trees</code>, the medium build took {work("binary-trees", "pino-medium")} ms of in-process
+      time against Rust’s {work("binary-trees", "rust")} ms. On <code>sort</code>, it took
+      {work("sort", "pino-medium").toFixed(3)} ms against Rust’s {work("sort", "rust")} ms.
     </p>
   </Section>
-
-  <Section label="Goals, not measurements" id="goals">
-    <Fragment slot="title">Goals</Fragment>
-    <ul>
-      <li>The VM within 1.5–3× of Python's time across the suite.</li>
-      <li>In 0.5, native Pino within about 1–2× of Rust on every benchmark.</li>
-    </ul>
-    <p class="text">
-      Reference counting has a cost, so Pino isn't expected to beat hand-tuned C or Rust in general.
+  <Section label="Native runtime" id="memory" title="Memory and executable size">
+    <Metrics />
+    <p>
+      That’s zero observed RC leaks in these runs. The <code>-DPINO_STATS</code> counters also recorded zero reference-count
+      increments on {zero} of {compute.length} compute workloads. Run <code>pino run --c --stats</code> to inspect
+      a program of your own.
     </p>
-    <p class="more"><a href={`${repo}/blob/main/benchmarks/README.md`}>How it was measured</a></p>
+  </Section>
+  <Section label="Reproduction" id="modes" title="Run and build modes">
+    <Modes />
+    <p class="note">
+      The {run.date} suite was captured at <a href={`${repo}/commit/${run.pino_commit}`}
+        ><code>{run.pino_commit}</code></a
+      >. The raw version field reads <code>{run.tool_versions.pino}</code>. The version string changed at
+      <a href={`${repo}/compare/${run.pino_commit}...v0.5.0`}><code>6ae5b53</code></a>. The measured compiler
+      and runtime match v0.5.0.
+    </p>
   </Section>
 </BaseLayout>
-
 <style>
-  .text {
-    max-width: 40rem;
-    color: var(--soft);
-  }
-  .note {
-    max-width: 36rem;
-    font-size: 0.92rem;
-    color: var(--soft);
-  }
-  .more a {
-    font-size: 0.8rem;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    text-decoration: none;
-    border-bottom: 1px solid currentColor;
-    padding-bottom: 0.15rem;
-  }
-  .more a::after {
-    content: " →";
-  }
-  .more a:hover {
-    color: var(--pine);
-  }
-  code {
-    font-size: 0.9em;
-  }
-  ul {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    font-size: 0.95rem;
-  }
-  li {
-    padding: 0.2rem 0 0.2rem 1.4rem;
-    text-indent: -1.4rem;
-  }
-  li::before {
-    content: "— ";
-    color: var(--pine);
+  #timing .note {
+    margin-top: 1.3rem;
+    max-width: 35ch;
   }
 </style>

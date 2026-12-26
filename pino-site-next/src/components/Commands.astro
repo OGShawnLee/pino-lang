@@ -1,5 +1,6 @@
 ---
 // Shell commands, one block per platform. Long lines wrap instead of being cut off.
+import Copy from "./Copy.astro";
 import { highlight } from "../lib/highlight";
 
 interface Props {
@@ -14,7 +15,10 @@ const blocks = await Promise.all(items.map(async (i) => ({ ...i, html: await hig
   {
     blocks.map((b) => (
       <figure>
-        <figcaption class="label">{b.label}</figcaption>
+        <figcaption class="label">
+          {b.label}
+          <Copy />
+        </figcaption>
         <Fragment set:html={b.html} />
       </figure>
     ))
@@ -30,12 +34,18 @@ const blocks = await Promise.all(items.map(async (i) => ({ ...i, html: await hig
     margin: 0;
   }
   figcaption {
-    margin-bottom: 0.4rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    letter-spacing: 0.055em;
   }
   figure :global(pre) {
     margin: 0;
     padding: 0.9rem 1.1rem;
     background: var(--code-bg);
+    color: var(--ink);
+    border-radius: 0.42rem;
     border: 1px solid var(--line);
     font-size: 0.82rem;
     line-height: 1.6;

@@ -1,4 +1,4 @@
-// Every Pino snippet on the site lives in src/snippets/ and is checked by `pnpm check:pino`.
+// Every Pino snippet on the site lives in src/snippets/ and is checked by `bun run check:pino`.
 // A `name.pino` has its exact output in `name.out.txt`; a `name.fail.pino` has its exact error in `name.fail.txt`.
 
 const files = import.meta.glob("../snippets/*", { query: "?raw", import: "default", eager: true }) as Record<

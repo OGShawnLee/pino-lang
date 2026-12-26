@@ -1,6 +1,15 @@
 # SITE
 
-The tracker for the site router ([skill](../.claude/skills/site-router/SKILL.md)). It covers `pino-site-next/` only. Keep it short: one bullet of 3–5 lines per finished ticket.
+The tracker for the [site router](../.claude/skills/site-router/SKILL.md) covers `pino-site-next/` and the root README. Keep one short entry per finished ticket.
+
+## v0.5.0 · 2026-12-26
+
+- **S12 · One release pass for #12 and #14.** GPT-6.3 Astra (XHigh) directed the design, implemented the Astro site and verified the integrated result. Two native Astra (XHigh) workers covered the README and the snippet checker. No Gemini model was used. The owner authorized the redesign and limited writes to the site, README and these two routing files, so this entry replaces a separate ticket folder.
+  - Retain the tagline and editorial pines. Pair new day/night valley engravings (ImageGen, WebP) with the existing watercolor branches. Serif headlines, Cormorant italic, Satoshi via Fontshare, Nordwand Mono for code. Theme follows the OS until explicitly changed. The home examples come from checked fixtures. `/play/` now covers terminal games. A browser playground remains deferred.
+  - Pin the December 25 Windows sweep, include medium, distinguish work from process time, and show measured memory, sizes and balanced allocations. Share the native build instructions across pages. Separate released capabilities, experiments and 0.6 plans. Keep the concise project history in About and README.
+  - Verified `bun run build` (12 pages, 0 warnings, 5 ordered guide routes), `bun run check:pino` (119/119 with NativeAOT v0.5.0 via `PINO_BIN`), 343 benchmark cells, 290 internal references, interactive controls and 48 screenshots (1280/390, light/dark). The site reads the guide and VS Code grammar directly. The build preserves logical paths through a Windows junction so Astro links its CSS.
+
+The November decisions below document the 0.4 release. S12 supersedes conflicting design, staffing and launch notes.
 
 ## Goals (owner, 2026-11-23)
 
@@ -89,5 +98,5 @@ The tracker for the site router ([skill](../.claude/skills/site-router/SKILL.md)
 
 - **Playground:** `Pino.Wasm` landed (070); its API is in HANDOFF.md (2026-11-24).
 - **Install pages:** 075 landed; corrections in the 088/090 entry (TinyCC bundled on Windows only).
-- **Benchmarks:** `benchmarks/results/*.json` (088/090); the site reads them at build time. 089 (string building) adds a before/after.
-- **Guide pages:** `testing.md` landed (080); 079 adds `patterns.md`.
+- **Benchmarks:** update the pinned sweep in `src/lib/benchmarks.ts` together with the release copy. The measured commit `56c41af` predates the v0.5.0 version string.
+- **Guide pages:** five chapters ordered by `docs/guide/README.md`. Sätteri rewrites links and omits redundant Markdown navigation in the HTML output.

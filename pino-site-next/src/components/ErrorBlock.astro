@@ -23,7 +23,7 @@ const html = escape(message)
 
 <style>
   .error {
-    margin: 0;
+    border-radius: 0.45rem;
     background: var(--code-bg);
     border-left: 2px solid var(--accent);
   }
@@ -32,7 +32,8 @@ const html = escape(message)
     padding: 1.1rem 1.2rem;
     font-size: 0.82rem;
     line-height: 1.65;
-    overflow-x: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   pre :global(.sev) {
     color: var(--accent);
