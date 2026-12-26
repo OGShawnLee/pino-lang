@@ -234,6 +234,10 @@ public static partial class CliApp {
           HandleInlayHint(id, parameters);
           break;
 
+        case "textDocument/formatting":
+          HandleFormatting(id, parameters);
+          break;
+
         default:
           send(w => WriteError(w, id, -32601, $"Method not found: {method}"));
           break;
@@ -321,6 +325,7 @@ public static partial class CliApp {
         result.WriteEndArray();
         result.WriteEndObject();
         result.WriteBoolean("inlayHintProvider", true);
+        result.WriteBoolean("documentFormattingProvider", true);
         result.WriteEndObject();
 
         result.WriteStartObject("serverInfo");
@@ -588,6 +593,34 @@ public static partial class CliApp {
           w.WriteNumber("kind", hint.Kind);
           w.WriteBoolean("paddingLeft", hint.PaddingLeft);
           w.WriteBoolean("paddingRight", hint.PaddingRight);
+          w.WriteEndObject();
+        }
+
+        w.WriteEndArray();
+      });
+    }
+
+    private void HandleFormatting(JsonElement id, JsonElement parameters) {
+      if (parameters.ValueKind != JsonValueKind.Object
+          || !parameters.TryGetProperty("textDocument", out JsonElement doc)
+          || doc.ValueKind != JsonValueKind.Object
+          || !doc.TryGetProperty("uri", out JsonElement uriEl)
+          || uriEl.ValueKind != JsonValueKind.String) {
+        send(w => WriteError(w, id, -32602, "Invalid params"));
+        return;
+      }
+
+      string uri = uriEl.GetString()!;
+      LspTextEdit? edit = LspFeatures.GetFormattingEdit(_workspace, uri);
+
+      send(w => {
+        WriteEnvelopeHeader(w, id);
+        w.WriteStartArray("result");
+        if (edit is { Range: { } range } formattingEdit) {
+          w.WriteStartObject();
+          w.WritePropertyName("range");
+          WriteRange(w, range);
+          w.WriteString("newText", formattingEdit.Text);
           w.WriteEndObject();
         }
 

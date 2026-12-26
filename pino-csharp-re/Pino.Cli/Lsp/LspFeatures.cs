@@ -3,6 +3,7 @@ using System.Text;
 
 using Pino.Compiler.Checking;
 using Pino.Compiler.Diagnostics;
+using Pino.Compiler.Formatting;
 using Pino.Compiler.Lexing;
 using Pino.Compiler.Syntax;
 using Pino.Compiler.Text;
@@ -49,6 +50,22 @@ internal static class LspFeatures {
   // ---------------------------------------------------------------------------
   // 1. Live Diagnostics
   // ---------------------------------------------------------------------------
+
+  public static LspTextEdit? GetFormattingEdit(LspWorkspace workspace, string uri) {
+    LspDocumentSnapshot? snapshot = workspace.GetSnapshot(uri);
+    if (snapshot is null) {
+      return null;
+    }
+
+    string original = snapshot.Source.Text;
+    string formatted = PinoFormatter.Format(snapshot.Source);
+    if (string.Equals(original, formatted, StringComparison.Ordinal)) {
+      return null;
+    }
+
+    LspRange fullRange = LspTextPositions.SpanToRange(snapshot.Source, new SourceSpan(0, original.Length));
+    return new LspTextEdit(fullRange, formatted);
+  }
 
   public static ImmutableArray<LspDiagnostic> GetDiagnostics(LspDocumentSnapshot snapshot) {
     // SemanticModel.Diagnostics already merges lexer, parser, and checker diagnostics

@@ -10,6 +10,7 @@ using System.Text.Json;
 using Pino.Compiler.Checking;
 using Pino.Compiler.CodeGen.C;
 using Pino.Compiler.Diagnostics;
+using Pino.Compiler.Formatting;
 using Pino.Compiler.IR;
 using Pino.Compiler.IR.Passes;
 using Pino.Compiler.Text;
@@ -220,6 +221,78 @@ public static partial class CliApp {
     }
 
     return 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // `fmt [opts] [path]...`
+  // ---------------------------------------------------------------------------
+
+  private static int RunFmt(
+      List<string> args,
+      TextReader stdin,
+      TextWriter stdout,
+      CliEnvironment environment) {
+    bool checkOnly = false;
+    bool fromStdin = false;
+    var paths = new List<string>();
+
+    foreach (string arg in args) {
+      if (arg == OptCheck) {
+        checkOnly = true;
+      } else if (arg == OptStdin) {
+        fromStdin = true;
+      } else if (arg.StartsWith('-')) {
+        throw new CliUsageException($"unknown option '{arg}'");
+      } else {
+        paths.Add(arg);
+      }
+    }
+
+    if (fromStdin && paths.Count > 0) {
+      throw new CliUsageException("cannot combine '--stdin' with paths");
+    }
+
+    if (fromStdin) {
+      string input = stdin.ReadToEnd();
+      string formatted = PinoFormatter.Format(new SourceText(input, "<stdin>"));
+      if (checkOnly) {
+        if (!string.Equals(input, formatted, StringComparison.Ordinal)) {
+          stdout.Write("<stdin>\n");
+          return 1;
+        }
+
+        return 0;
+      }
+
+      stdout.Write(formatted);
+      return 0;
+    }
+
+    if (paths.Count == 0) {
+      paths.Add(".");
+    }
+
+    List<InputFile> files = CollectFiles(paths, environment);
+    int unformattedCount = 0;
+
+    foreach (InputFile file in files) {
+      string original = ReadFile(file.FullPath, file.DisplayPath);
+      string formatted = PinoFormatter.Format(new SourceText(original, file.DisplayPath));
+      if (!string.Equals(original, formatted, StringComparison.Ordinal)) {
+        if (checkOnly) {
+          stdout.Write(file.DisplayPath + "\n");
+          unformattedCount++;
+        } else {
+          try {
+            File.WriteAllText(file.FullPath, formatted, CEmitter.Utf8NoBom);
+          } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+            throw new CliUsageException($"cannot write '{file.DisplayPath}': {OneLine(ex.Message)}");
+          }
+        }
+      }
+    }
+
+    return checkOnly && unformattedCount > 0 ? 1 : 0;
   }
 
   // ---------------------------------------------------------------------------

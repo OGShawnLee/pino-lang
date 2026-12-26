@@ -517,6 +517,59 @@ public sealed class CliAppTests : IDisposable {
     AssertUsageError(["check", "--stdin", "ok.pino"]);
   }
 
+  [Fact]
+  public void FmtHandlesStdinCheckInPlaceDirectoryAndUsageErrors() {
+    const string Messy = "fn   main{\r\nval   x=1+2\r\nprintln(x)\r\n}\r\n";
+    const string Clean = "fn main {\n  val x = 1 + 2\n  println(x)\n}\n";
+
+    // --stdin formats source to stdout
+    RunResult stdinFmt = Run(["fmt", "--stdin"], input: Messy);
+    Assert.Equal(0, stdinFmt.ExitCode);
+    Assert.Equal(Clean, stdinFmt.Stdout);
+    Assert.Equal("", stdinFmt.Stderr);
+
+    // --stdin --check reports unformatted (exit 1) vs clean (exit 0)
+    RunResult stdinCheckMessy = Run(["fmt", "--stdin", "--check"], input: Messy);
+    Assert.Equal(1, stdinCheckMessy.ExitCode);
+    Assert.Equal("<stdin>\n", stdinCheckMessy.Stdout);
+
+    RunResult stdinCheckClean = Run(["fmt", "--stdin", "--check"], input: Clean);
+    Assert.Equal(0, stdinCheckClean.ExitCode);
+    Assert.Equal("", stdinCheckClean.Stdout);
+
+    // --check on files does not modify them and exits 1 with unformatted file paths
+    string file1 = WriteFile("a.pino", Messy);
+    string file2 = WriteFile(Path.Combine("sub", "b.pino"), Clean);
+    RunResult checkBefore = Run(["fmt", "--check", "."]);
+    Assert.Equal(1, checkBefore.ExitCode);
+    Assert.Contains("a.pino", checkBefore.Stdout, StringComparison.Ordinal);
+    Assert.DoesNotContain("b.pino", checkBefore.Stdout, StringComparison.Ordinal);
+    Assert.Equal(Messy, File.ReadAllText(file1));
+
+    // default path (`.`) formats recursively in place
+    RunResult fmtInPlace = Run(["fmt"]);
+    Assert.Equal(0, fmtInPlace.ExitCode);
+    Assert.Equal("", fmtInPlace.Stderr);
+    Assert.Equal(Clean, File.ReadAllText(file1));
+    Assert.Equal(Clean, File.ReadAllText(file2));
+
+    // --check after formatting exits 0
+    RunResult checkAfter = Run(["fmt", "--check", "."]);
+    Assert.Equal(0, checkAfter.ExitCode);
+    Assert.Equal("", checkAfter.Stdout);
+
+    // --help exits 0 and documents pino fmt
+    RunResult help = Run(["fmt", "--help"]);
+    Assert.Equal(0, help.ExitCode);
+    Assert.Contains("pino fmt", help.Stdout, StringComparison.Ordinal);
+    Assert.Contains("--check", help.Stdout, StringComparison.Ordinal);
+
+    // Invalid flags / combinations exit 2
+    AssertUsageError(["fmt", "--bogus"]);
+    AssertUsageError(["fmt", "--stdin", "a.pino"]);
+    AssertUsageError(["fmt", "does_not_exist.pino"]);
+  }
+
   private static void AssertUsage(RunResult result) {
     Assert.Equal(0, result.ExitCode);
     Assert.Equal("", result.Stderr);

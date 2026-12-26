@@ -893,4 +893,70 @@ public sealed class CliLspTests : IDisposable {
     Assert.Equal(JsonValueKind.Null, messages[2].GetProperty("result").ValueKind);
     Assert.Equal(-32600, messages[3].GetProperty("error").GetProperty("code").GetInt32());
   }
+
+  [Fact]
+  public void DocumentFormattingAdvertisesCapabilityAndFormatsMessyCleanAndBrokenFiles() {
+    string messyUri = FileUri("messy.pino");
+    string cleanUri = FileUri("clean.pino");
+    string brokenUri = FileUri("broken.pino");
+
+    const string MessySource = "fn   main{\nval   x=1+2\nprintln(x)\n}";
+    const string CleanSource = "fn main {\n  val x = 1 + 2\n  println(x)\n}\n";
+    const string BrokenSource = "fn   broken(a int{\nval x=1\n";
+
+    static string FormatReq(int id, string uri) =>
+        Req(id, "textDocument/formatting", p => {
+          p.WriteStartObject("textDocument");
+          p.WriteString("uri", uri);
+          p.WriteEndObject();
+          p.WriteStartObject("options");
+          p.WriteNumber("tabSize", 2);
+          p.WriteBoolean("insertSpaces", true);
+          p.WriteEndObject();
+        });
+
+    var (exitCode, messages, _, stderr) = RunSession(
+        Req(1, "initialize", p => p.WriteString("rootUri", LspUri.FilePathToUri(_root))),
+        Notif("initialized", _ => { }),
+        DidOpen(messyUri, MessySource),
+        DidOpen(cleanUri, CleanSource),
+        DidOpen(brokenUri, BrokenSource),
+        FormatReq(10, messyUri),
+        FormatReq(11, cleanUri),
+        FormatReq(12, brokenUri),
+        Req(13, "textDocument/formatting", _ => { }),
+        Req(99, "shutdown"),
+        Notif("exit"));
+
+    Assert.Equal(0, exitCode);
+    Assert.Empty(stderr);
+
+    // Verify documentFormattingProvider is advertised.
+    JsonElement caps = FindResponse(messages, 1).GetProperty("result").GetProperty("capabilities");
+    Assert.True(caps.GetProperty("documentFormattingProvider").GetBoolean());
+
+    // Messy file returns 1 full-document TextEdit.
+    JsonElement messyEdits = FindResponse(messages, 10).GetProperty("result");
+    Assert.Equal(JsonValueKind.Array, messyEdits.ValueKind);
+    Assert.Equal(1, messyEdits.GetArrayLength());
+    JsonElement edit = messyEdits[0];
+    Assert.Equal(0, edit.GetProperty("range").GetProperty("start").GetProperty("line").GetInt32());
+    Assert.Equal(0, edit.GetProperty("range").GetProperty("start").GetProperty("character").GetInt32());
+    Assert.Equal(3, edit.GetProperty("range").GetProperty("end").GetProperty("line").GetInt32());
+    Assert.Equal(1, edit.GetProperty("range").GetProperty("end").GetProperty("character").GetInt32());
+    Assert.Equal(CleanSource, edit.GetProperty("newText").GetString());
+
+    // Already formatted file returns [].
+    JsonElement cleanEdits = FindResponse(messages, 11).GetProperty("result");
+    Assert.Equal(JsonValueKind.Array, cleanEdits.ValueKind);
+    Assert.Equal(0, cleanEdits.GetArrayLength());
+
+    // Syntax error file returns [] (never mangled).
+    JsonElement brokenEdits = FindResponse(messages, 12).GetProperty("result");
+    Assert.Equal(JsonValueKind.Array, brokenEdits.ValueKind);
+    Assert.Equal(0, brokenEdits.GetArrayLength());
+
+    // Invalid params returns -32602.
+    Assert.Equal(-32602, FindResponse(messages, 13).GetProperty("error").GetProperty("code").GetInt32());
+  }
 }

@@ -43,6 +43,7 @@ public static partial class CliApp {
   private const string OptEmitC = "--emit-c";
   private const string OptStrict = "--strict";
   private const string OptFilter = "--filter";
+  private const string OptCheck = "--check";
   private const string OptNoRcOpt = "--no-rc-opt";
 
   private static readonly AsyncLocal<bool> s_noRcOpt = new();
@@ -98,6 +99,10 @@ public static partial class CliApp {
       new CliOptionSpec(OptJson, null, "Write diagnostics as a single JSON object."),
       new CliOptionSpec(OptColor, "auto|always|never", "Color error and warning output."),
       new CliOptionSpec(OptVoice, "pino|plain", "Show or hide Pino's friendly notes under errors."),
+    ]),
+    new CliCommandSpec("pino fmt [opts] [path]...", "Format .pino files or folders in place (defaults to the current folder).", [
+      new CliOptionSpec(OptCheck, null, "Check whether files are formatted without modifying them (exits 1 if any differ)."),
+      new CliOptionSpec(OptStdin, null, "Read source from standard input and write formatted source to standard output."),
     ]),
     new CliCommandSpec("pino repl [opts]", "Start an interactive Pino session.", [
       new CliOptionSpec(OptCheckMemory, null, "Report memory that is never freed on :quit (slower; for finding bugs)."),
@@ -231,7 +236,7 @@ public static partial class CliApp {
 
     if (command is null) {
       throw new CliUsageException(
-          "missing command (expected 'init', 'run', 'build', 'compile', 'ir', 'watch', 'check', 'repl', 'play', 'test', 'tree', 'explain', 'mcp', 'lsp', 'version', 'update', or 'help')");
+          "missing command (expected 'init', 'run', 'build', 'compile', 'ir', 'watch', 'check', 'fmt', 'repl', 'play', 'test', 'tree', 'explain', 'mcp', 'lsp', 'version', 'update', or 'help')");
     }
 
     var options = new DiagnosticRenderOptions {
@@ -257,6 +262,7 @@ public static partial class CliApp {
         "init" => RunInit(commandArgs, stdout, stderr, environment),
         "ir" => RunIr(commandArgs, options, stdin, stdout, stderr, environment),
         "check" => RunCheck(commandArgs, options, stdin, stdout, environment),
+        "fmt" => RunFmt(commandArgs, stdin, stdout, environment),
         "tree" => RunTree(commandArgs, options, stdout, environment),
         "explain" => RunExplain(commandArgs, stdout, stderr),
         "mcp" when commandArgs.Count > 0 => throw new CliUsageException($"unexpected argument '{commandArgs[0]}' for 'mcp'"),
