@@ -1,0 +1,11 @@
+# covers: SETLIB-10, SETLIB-11
+var s = set[int] { 3, 1, 2 }
+s:remove(1)
+s:reserve(64)
+s:reserve(-1)
+for x in s { println(x) }
+val alias = s
+s:clear()
+println(s:len, 3 in alias)
+s:add(1)
+println(1 in s, 3 in s)

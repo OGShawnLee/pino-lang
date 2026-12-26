@@ -50,7 +50,8 @@ public sealed partial class IrLowerer {
     }
 
     if (isMutatingReceiver && call.Callee is MemberAccessExpressionSyntax mutMember) {
-      receiver = ResolvePlaceAddr(fb, mutMember.Target, ensureUniqueLeaf: true);
+      // Clear can detach without copying, and a nonpositive reserve must leave capacity alone.
+      receiver = ResolvePlaceAddr(fb, mutMember.Target, ensureUniqueLeaf: !HandlesCollectionCow(intrinsic));
       if (fb.IsTerminated || receiver is null) {
         return null;
       }
@@ -184,6 +185,10 @@ public sealed partial class IrLowerer {
           fb.Emit(new CallRuntime(d, IrRuntimeOp.RandFloat, [], AllocRegion.Stack, span));
           return d;
         }
+
+      case IntrinsicId.RandSeed:
+        fb.Emit(new CallRuntime(null, IrRuntimeOp.RandSeed, [evaluatedArgs[0]], AllocRegion.Stack, span));
+        return null;
 
       case IntrinsicId.RandInt: {
           IrTempId d = fb.AddTemp(_types.Int);
@@ -391,6 +396,18 @@ public sealed partial class IrLowerer {
           fb.Emit(new VecCap(d, receiver!.Value, span));
           return d;
         }
+
+      case IntrinsicId.VecClear:
+      case IntrinsicId.MapClear:
+      case IntrinsicId.SetClear:
+        fb.Emit(new CollectionClear(receiver!.Value, span));
+        return null;
+
+      case IntrinsicId.VecReserve:
+      case IntrinsicId.MapReserve:
+      case IntrinsicId.SetReserve:
+        fb.Emit(new CollectionReserve(receiver!.Value, evaluatedArgs[0], span));
+        return null;
 
       case IntrinsicId.VecPush:
         fb.Emit(new VecPush(receiver!.Value, evaluatedArgs[0], span));
@@ -657,7 +674,11 @@ public sealed partial class IrLowerer {
       or IntrinsicId.VecCount1 or IntrinsicId.VecCount2
       or IntrinsicId.SetAny or IntrinsicId.SetAll or IntrinsicId.SetEach;
 
-  private static bool IsMutatingReceiverIntrinsic(IntrinsicId id) => id is
+  private static bool HandlesCollectionCow(IntrinsicId id) => id is
+      IntrinsicId.VecClear or IntrinsicId.MapClear or IntrinsicId.SetClear
+      or IntrinsicId.VecReserve or IntrinsicId.MapReserve or IntrinsicId.SetReserve;
+
+  private static bool IsMutatingReceiverIntrinsic(IntrinsicId id) => HandlesCollectionCow(id) || id is
       IntrinsicId.VecPush or IntrinsicId.VecPop or IntrinsicId.VecSwap
       or IntrinsicId.MapRemove
       or IntrinsicId.SetAdd or IntrinsicId.SetRemove

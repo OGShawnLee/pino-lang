@@ -7,6 +7,13 @@ public sealed partial class CEmitter {
   // Monomorphized collection helper names
   // ---------------------------------------------------------------------------
 
+  // Record uses while emitting callers. Programs that do not call these methods
+  // need no extra C helpers for their collection types.
+  private readonly HashSet<IrTypeId> _clearTypes = [];
+  private readonly HashSet<IrTypeId> _reserveTypes = [];
+
+  private static string CollectionClearFnName(IrTypeId id) => $"pino_collection_t{id.Index}_clear";
+  private static string CollectionReserveFnName(IrTypeId id) => $"pino_collection_t{id.Index}_reserve";
   private static string VecNewFnName(IrTypeId id) => $"pino_vec_t{id.Index}_new";
   private static string VecEnsureUniqueFnName(IrTypeId id) => $"pino_vec_t{id.Index}_ensure_unique";
   private static string VecPushFnName(IrTypeId id) => $"pino_vec_t{id.Index}_push";
@@ -56,6 +63,13 @@ public sealed partial class CEmitter {
     _sb.Append("/* Monomorphized collection helper prototypes */\n");
     for (int i = 0; i < _types.Count; i++) {
       IrType t = _types.Types[i];
+      if (_clearTypes.Contains(t.Id)) {
+        _sb.Append("static void ").Append(CollectionClearFnName(t.Id)).Append('(').Append(CType(t.Id)).Append("* p);\n");
+      }
+      if (_reserveTypes.Contains(t.Id)) {
+        _sb.Append("static void ").Append(CollectionReserveFnName(t.Id)).Append('(').Append(CType(t.Id)).Append("* p, int64_t cap, PinoLoc loc);\n");
+      }
+
       switch (t) {
         case IrVectorType vt: {
             string vecPtr = CType(vt.Id);
@@ -158,6 +172,81 @@ public sealed partial class CEmitter {
           break;
       }
     }
+  }
+
+  private void EmitCollectionClear(IrType type) {
+    IrTypeId id = type.Id;
+    string ptr = CType(id);
+    _sb.Append("static void ").Append(CollectionClearFnName(id)).Append('(').Append(ptr).Append("* p) {\n");
+    _sb.Append("  ").Append(ptr).Append(" x = *p;\n");
+    _sb.Append("  if (x->hdr.rc != 1) {\n");
+    _sb.Append("    ").Append(DropFnName(id)).Append("(x);\n");
+    _sb.Append("    *p = &").Append(EmptySingletonCName(id)).Append(";\n");
+    _sb.Append("    return;\n  }\n");
+    if (type is IrVectorType vt) {
+      if (_types.GetType(vt.ElementType).IsRcManaged) {
+        _sb.Append("  for (int64_t i = 0; i < x->len; i++) ").Append(DropFnName(vt.ElementType)).Append("(x->data[i]);\n");
+      }
+      _sb.Append("  x->len = 0;\n");
+    } else {
+      var map = type as IrMapType;
+      IrTypeId key = map?.KeyType ?? ((IrSetType) type).ElementType;
+      bool dropKey = _types.GetType(key).IsRcManaged;
+      bool dropValue = map is not null && _types.GetType(map.ValueType).IsRcManaged;
+      if (dropKey || dropValue) {
+        _sb.Append("  for (int64_t i = 0; i < x->entry_len; i++) {\n");
+        _sb.Append("    if (x->entries[i].state != 1) continue;\n");
+        if (dropKey) {
+          _sb.Append("    ").Append(DropFnName(key)).Append("(x->entries[i].").Append(map is null ? "elem" : "key").Append(");\n");
+        }
+        if (dropValue) {
+          _sb.Append("    ").Append(DropFnName(map!.ValueType)).Append("(x->entries[i].value);\n");
+        }
+        _sb.Append("  }\n");
+      }
+      _sb.Append("  for (int64_t i = 0; i < x->index_cap; i++) x->indices[i] = -1;\n");
+      _sb.Append("  x->count = x->entry_len = 0;\n");
+    }
+    _sb.Append("}\n\n");
+  }
+
+  private void EmitCollectionReserve(IrType type) {
+    IrTypeId id = type.Id;
+    string ptr = CType(id);
+    _sb.Append("static void ").Append(CollectionReserveFnName(id)).Append('(').Append(ptr).Append("* p, int64_t cap, PinoLoc loc) {\n");
+    _sb.Append("  if (cap <= 0) return;\n");
+    _sb.Append("  if (cap > INT32_MAX) pino_panic_cstr_at(\"The requested collection capacity is too large.\", loc);\n");
+    if (type is IrVectorType vector) {
+      string elem = CType(vector.ElementType);
+      // The ordinary CoW clone may have less slack than its source.
+      _sb.Append("  if (cap < (*p)->cap) cap = (*p)->cap;\n");
+      _sb.Append("  if ((uint64_t)cap > SIZE_MAX / sizeof(").Append(elem).Append(")) pino_panic_cstr_at(\"The requested collection capacity is too large.\", loc);\n");
+      _sb.Append("  if ((*p)->len == 0 && (*p)->hdr.rc != 1) {\n");
+      _sb.Append("    ").Append(DropFnName(id)).Append("(*p);\n");
+      _sb.Append("    *p = ").Append(VecNewFnName(id)).Append("(cap);\n");
+      _sb.Append("    return;\n  }\n");
+      _sb.Append("  ").Append(VecEnsureUniqueFnName(id)).Append("(p);\n");
+      _sb.Append("  ").Append(ptr).Append(" x = *p;\n");
+      _sb.Append("  if (cap <= x->cap) return;\n");
+      _sb.Append("  x->data = (").Append(elem).Append("*)PINO_REALLOC(pino_cur_alloc, x->data, (size_t)x->cap * sizeof(")
+          .Append(elem).Append("), (size_t)cap * sizeof(").Append(elem).Append("), \"vector elements\");\n");
+      _sb.Append("  x->cap = cap;\n");
+    } else {
+      bool map = type is IrMapType;
+      string ensure = map ? MapEnsureUniqueFnName(id) : SetEnsureUniqueFnName(id);
+      string rehash = map ? MapRehashFnName(id) : SetRehashFnName(id);
+      // Insert grows at >= 75% occupied slots, including tombstones. Rehash at
+      // the same size if compacting tombstones alone will make enough room.
+      _sb.Append("  int64_t target = (*p)->index_cap;\n");
+      _sb.Append("  if (target < 8) target = 8;\n");
+      _sb.Append("  while (cap * 4 >= target * 3) target *= 2;\n");
+      _sb.Append("  if ((uint64_t)target > SIZE_MAX / sizeof(*(*p)->entries)) pino_panic_cstr_at(\"The requested collection capacity is too large.\", loc);\n");
+      _sb.Append("  ").Append(ensure).Append("(p);\n");
+      _sb.Append("  ").Append(ptr).Append(" x = *p;\n");
+      _sb.Append("  if (target > x->index_cap || (cap + x->entry_len - x->count) * 4 >= x->index_cap * 3)\n");
+      _sb.Append("    ").Append(rehash).Append("(x, target);\n");
+    }
+    _sb.Append("}\n\n");
   }
 
   // ---------------------------------------------------------------------------

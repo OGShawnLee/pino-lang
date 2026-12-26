@@ -406,6 +406,11 @@ public static class StdlibCatalog {
               "Returns a random float in [0.0, 1.0) or int in [0, limit).",
               ["BUILTIN-5", "BUILTIN-6"]),
           Global(
+              "rand_seed",
+              [Sig(IntrinsicId.RandSeed, [Fixed("seed", s_int)], s_void)],
+              "Restarts the random sequence from the given seed.",
+              ["BUILTIN-32"]),
+          Global(
               "time",
               [Sig(IntrinsicId.Time, [], s_float)],
               "Returns milliseconds since the Unix epoch.",
@@ -526,6 +531,8 @@ public static class StdlibCatalog {
           Prop(StdlibReceiverKind.Vector, "length", IntrinsicId.VecLen, s_int, "Alias of vec:len.", ["VECLIB-2"]),
           Prop(StdlibReceiverKind.Vector, "cap", IntrinsicId.VecCap, s_int, "Allocated element capacity.", ["VECLIB-3"]),
           Prop(StdlibReceiverKind.Vector, "capacity", IntrinsicId.VecCap, s_int, "Alias of vec:cap.", ["VECLIB-4"]),
+          Method(StdlibReceiverKind.Vector, "clear", [Sig(IntrinsicId.VecClear, [], s_void)], "Removes all entries, retaining unique storage.", ["VECLIB-28"], mutatesReceiver: true),
+          Method(StdlibReceiverKind.Vector, "reserve", [Sig(IntrinsicId.VecReserve, [Fixed("cap", s_int)], s_void)], "Reserves room for at least cap entries without shrinking.", ["VECLIB-29"], mutatesReceiver: true),
           Method(StdlibReceiverKind.Vector, "push", [Sig(IntrinsicId.VecPush, [Fixed("item", s_t0)], s_void)], "Appends item in place.", ["VECLIB-5", "VECLIB-6"], mutatesReceiver: true),
           Method(StdlibReceiverKind.Vector, "add", [Sig(IntrinsicId.VecPush, [Fixed("item", s_t0)], s_void)], "Alias of vec:push(item).", ["VECLIB-7"], mutatesReceiver: true),
           Method(StdlibReceiverKind.Vector, "pop", [Sig(IntrinsicId.VecPop, [], new StdlibTypeSpec.Option(s_t0))], "Removes and returns the last element as Option[T].", ["VECLIB-8", "VECLIB-9"], mutatesReceiver: true),
@@ -617,6 +624,8 @@ public static class StdlibCatalog {
           Prop(StdlibReceiverKind.Map, "length", IntrinsicId.MapLen, s_int, "Alias of map:len.", ["MAPLIB-2"]),
           Method(StdlibReceiverKind.Map, "keys", [Sig(IntrinsicId.MapKeys, [], new StdlibTypeSpec.Vector(s_t0))], "Returns a vector of all keys.", ["MAPLIB-3"]),
           Method(StdlibReceiverKind.Map, "values", [Sig(IntrinsicId.MapValues, [], new StdlibTypeSpec.Vector(s_t1))], "Returns a vector of all values in key order.", ["MAPLIB-4", "MAPLIB-5"]),
+          Method(StdlibReceiverKind.Map, "clear", [Sig(IntrinsicId.MapClear, [], s_void)], "Removes all entries, retaining unique storage.", ["MAPLIB-8"], mutatesReceiver: true),
+          Method(StdlibReceiverKind.Map, "reserve", [Sig(IntrinsicId.MapReserve, [Fixed("cap", s_int)], s_void)], "Reserves room for at least cap entries without shrinking.", ["MAPLIB-9"], mutatesReceiver: true),
           Method(StdlibReceiverKind.Map, "remove", [Sig(IntrinsicId.MapRemove, [Fixed("key", s_t0)], new StdlibTypeSpec.Option(s_t1))], "Removes key and returns its previous value as Option[V].", ["MAPLIB-6", "MAPLIB-7"], mutatesReceiver: true),
         ]);
 
@@ -625,6 +634,8 @@ public static class StdlibCatalog {
         [
           Prop(StdlibReceiverKind.Set, "len", IntrinsicId.SetLen, s_int, "Number of elements.", ["SETLIB-1"]),
           Prop(StdlibReceiverKind.Set, "length", IntrinsicId.SetLen, s_int, "Alias of set:len.", ["SETLIB-2"]),
+          Method(StdlibReceiverKind.Set, "clear", [Sig(IntrinsicId.SetClear, [], s_void)], "Removes all entries, retaining unique storage.", ["SETLIB-10"], mutatesReceiver: true),
+          Method(StdlibReceiverKind.Set, "reserve", [Sig(IntrinsicId.SetReserve, [Fixed("cap", s_int)], s_void)], "Reserves room for at least cap entries without shrinking.", ["SETLIB-11"], mutatesReceiver: true),
           Method(StdlibReceiverKind.Set, "add", [Sig(IntrinsicId.SetAdd, [Fixed("element", s_t0)], s_void)], "Adds element to the set.", ["SETLIB-3", "D-175"], mutatesReceiver: true),
           Method(StdlibReceiverKind.Set, "remove", [Sig(IntrinsicId.SetRemove, [Fixed("element", s_t0)], s_void)], "Removes element from the set.", ["SETLIB-4", "D-175"], mutatesReceiver: true),
           Method(StdlibReceiverKind.Set, "any", [Sig(IntrinsicId.SetAny, [Fixed("fn", new StdlibTypeSpec.Function([s_t0], s_bool))], s_bool)], "Returns true if predicate returns true for any element.", ["SETLIB-5", "D-175"]),

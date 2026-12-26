@@ -1,0 +1,8 @@
+# covers: BUILTIN-32
+rand_seed(42)
+println(int(rand() * 9007199254740992.0), rand(100))
+println(int(rand() * 9007199254740992.0), rand(100))
+rand_seed(42)
+println(int(rand() * 9007199254740992.0), rand(100))
+rand_seed(-1)
+println(rand(100))

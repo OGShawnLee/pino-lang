@@ -44,6 +44,52 @@ public sealed partial class PinoVm {
 
   private bool ExecCollectionOp(CompiledFunc func, PinoValue[] regs, VmOp op) {
     switch (op.Kind) {
+      case OpKind.CollectionClear: {
+          var i = (CollectionClear) op.Instr!;
+          PlaceRef place = PlaceRef.FromValue(Val(func, regs, i.PlacePtr));
+          var collection = UseObject((PinoVmHeapObject) LoadPlace(place).Obj!, "collection clear");
+          if (!collection.IsArena && collection.ShadowRc != 1) {
+            PinoVmHeapObject empty = collection switch {
+              PinoVmVec => new PinoVmVec(),
+              PinoVmMap => new PinoVmMap(),
+              PinoVmSet => new PinoVmSet(),
+              _ => throw new PinoVmInternalException("Cannot clear this value."),
+            };
+            StorePlace(place, PinoValue.FromObject(Alloc(empty, collection.TypeId)));
+            DecObject(collection);
+          } else {
+            DropChildren(collection);
+            if (collection is PinoVmVec vec) {
+              vec.Clear();
+            } else {
+              ((PinoVmOrderedTable) collection).Clear();
+            }
+          }
+          return true;
+        }
+
+      case OpKind.CollectionReserve: {
+          var i = (CollectionReserve) op.Instr!;
+          long capacity = Val(func, regs, i.Capacity).Raw;
+          if (capacity <= 0) {
+            return true;
+          }
+
+          if (capacity > Array.MaxLength) {
+            throw new PinoVmPanic("The requested collection capacity is too large.");
+          }
+
+          PlaceRef place = PlaceRef.FromValue(Val(func, regs, i.PlacePtr));
+          EnsureUniquePlace(place);
+          object collection = LoadPlace(place).Obj!;
+          if (collection is PinoVmVec vec) {
+            vec.Reserve((int) capacity);
+          } else {
+            ((PinoVmOrderedTable) collection).Reserve((int) capacity);
+          }
+          return true;
+        }
+
       // ----- vectors
       case OpKind.VecNew: {
           var i = (VecNew) op.Instr!;

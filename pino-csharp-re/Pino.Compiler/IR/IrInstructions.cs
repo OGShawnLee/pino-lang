@@ -52,6 +52,7 @@ public enum IrRuntimeOp : byte {
   IfaceTypeName,
   RandFloat,
   RandInt,
+  RandSeed,
   Time,
   Sleep,
   Clear,
@@ -581,6 +582,21 @@ public sealed record VecElemAddr(
   public override void CollectReadOperands(List<IrOperand> operands) {
     operands.Add(VecPtr);
     operands.Add(Index);
+  }
+}
+
+/// <summary>These mutations handle CoW at the leaf so a shared clear can discard the reference without cloning.</summary>
+public abstract record CollectionMutation(IrOperand PlacePtr, SourceSpan Span) : IrInstruction(Span) {
+  public override void CollectReadOperands(List<IrOperand> operands) => operands.Add(PlacePtr);
+}
+
+public sealed record CollectionClear(IrOperand PlacePtr, SourceSpan Span = default) : CollectionMutation(PlacePtr, Span);
+
+public sealed record CollectionReserve(IrOperand PlacePtr, IrOperand Capacity, SourceSpan Span = default)
+    : CollectionMutation(PlacePtr, Span) {
+  public override void CollectReadOperands(List<IrOperand> operands) {
+    operands.Add(PlacePtr);
+    operands.Add(Capacity);
   }
 }
 

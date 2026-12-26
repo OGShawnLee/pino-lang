@@ -800,6 +800,19 @@ public static class IrVerifier {
         }
         break;
 
+      case CollectionMutation mutation: {
+          string label = mutation is CollectionClear ? "collection.clear" : "collection.reserve";
+          if (TryGetPtrTarget(fn, types, bb, idx, mutation.PlacePtr, label, errors, out IrType? target)
+              && target is not (IrVectorType or IrMapType or IrSetType)) {
+            errors.Add(new IrVerificationError("IR-TYPE-03", fnName, bb, idx, $"{label} requires a pointer to a vector, map or set."));
+          }
+
+          if (mutation is CollectionReserve reserve) {
+            ExpectOperandType(fn, types, bb, idx, reserve.Capacity, types.Int, label, errors);
+          }
+          break;
+        }
+
       case VecPush v:
         if (TryGetPtrTarget(fn, types, bb, idx, v.VecPtr, "vec.push", errors, out IrType? vpTarget)) {
           if (vpTarget is not IrVectorType vt) {
@@ -1590,6 +1603,7 @@ public static class IrVerifier {
         VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.Int, errors);
         break;
 
+      case IrRuntimeOp.RandSeed:
       case IrRuntimeOp.Sleep:
         ExpectRuntimeArgs(fn, types, bb, idx, call, label, [types.Int], errors);
         VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.Void, errors);

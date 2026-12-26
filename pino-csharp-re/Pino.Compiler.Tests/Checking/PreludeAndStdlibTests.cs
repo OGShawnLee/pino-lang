@@ -66,7 +66,7 @@ public sealed class PreludeAndStdlibTests {
     string[] expectedGlobals = [
       "sqrt", "floor", "ceil", "round", "pow", "sin", "cos", "log", "abs", "min", "max",
       "println", "readline", "int", "float", "rune", "byte", "str", "type",
-      "rand", "time", "sleep", "clear", "panic", "regex",
+      "rand", "rand_seed", "time", "sleep", "clear", "panic", "regex",
       "read_file", "write_file", "file_exists",
       "args", "env", "exit", "cwd", "list_dir", "make_dir", "remove_file", "is_dir", "append_file",
     ];
@@ -156,7 +156,7 @@ public sealed class PreludeAndStdlibTests {
     // []T members
     VectorType intVec = types.GetVector(types.Int);
     string[] expectedVec = [
-      "len", "length", "cap", "capacity", "push", "add", "pop", "swap",
+      "len", "length", "cap", "capacity", "push", "add", "pop", "swap", "clear", "reserve",
       "each", "map", "filter", "find", "find_index", "any", "all", "count", "join",
     ];
     Assert.Equal(expectedVec.Length, StdlibCatalog.VectorMembers.Count);
@@ -194,7 +194,7 @@ public sealed class PreludeAndStdlibTests {
 
     // map[K, V] members
     MapType mapType = types.GetMap(types.String, types.Int);
-    string[] expectedMap = ["len", "length", "keys", "values", "remove"];
+    string[] expectedMap = ["len", "length", "keys", "values", "remove", "clear", "reserve"];
     Assert.Equal(expectedMap.Length, StdlibCatalog.MapMembers.Count);
     foreach (string name in expectedMap) {
       Assert.True(StdlibCatalog.TryGetMember(mapType, name, out _), $"Missing map:{name}");
@@ -206,7 +206,7 @@ public sealed class PreludeAndStdlibTests {
 
     // set[T] members (D-175 / SETLIB-1..8)
     SetType setType = types.GetSet(types.Int);
-    string[] expectedSet = ["len", "length", "add", "remove", "any", "all", "each"];
+    string[] expectedSet = ["len", "length", "add", "remove", "clear", "reserve", "any", "all", "each"];
     Assert.Equal(expectedSet.Length, StdlibCatalog.SetMembers.Count);
     foreach (string name in expectedSet) {
       Assert.True(StdlibCatalog.TryGetMember(setType, name, out _), $"Missing set:{name}");
@@ -291,6 +291,12 @@ public sealed class PreludeAndStdlibTests {
     }
 
     IntrinsicId[] expectedMutatingIds = [
+      IntrinsicId.VecClear,
+      IntrinsicId.VecReserve,
+      IntrinsicId.MapClear,
+      IntrinsicId.MapReserve,
+      IntrinsicId.SetClear,
+      IntrinsicId.SetReserve,
       IntrinsicId.VecPush,
       IntrinsicId.VecPop,
       IntrinsicId.VecSwap,

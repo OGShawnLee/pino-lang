@@ -86,6 +86,7 @@ internal enum OpKind : byte {
   StructNew, TupleNew, TupleField, UnionNew, UnionTag, UnionField,
   IfaceBox, IfaceFieldGet, IfaceFieldAddr,
   CellNew, CellGet, CellSet, CellAddr, EnvNew, EnvFieldGet, ClosureMake,
+  CollectionClear, CollectionReserve,
   VecNew, VecWithCap, VecLen, VecCap, VecGet, VecElemAddr, VecPush, VecPop, VecSwap, VecContains,
   MapNew, MapLen, MapGet, MapElemAddr, MapSet, MapRemove, MapContains, MapKeys, MapValues,
   MapSlotLen, MapSlotIsLive, MapSlotKey, MapSlotValue,
@@ -567,6 +568,8 @@ public sealed partial class PinoVm {
         EnvNew => OpKind.EnvNew,
         EnvFieldGet => OpKind.EnvFieldGet,
         ClosureMake => OpKind.ClosureMake,
+        CollectionClear => OpKind.CollectionClear,
+        CollectionReserve => OpKind.CollectionReserve,
         VecNew => OpKind.VecNew,
         VecWithCap => OpKind.VecWithCap,
         VecLen => OpKind.VecLen,
@@ -1771,7 +1774,7 @@ public sealed partial class PinoVm {
     }
   }
 
-  /// <summary>Drops the children of an object whose shadow count just reached <c>0</c> (the per-type <c>drop_T</c>).</summary>
+  /// <summary>Drops owned children on final release or when clearing a unique collection.</summary>
   private void DropChildren(PinoVmHeapObject obj) {
     switch (obj) {
       case PinoVmRegex rx:

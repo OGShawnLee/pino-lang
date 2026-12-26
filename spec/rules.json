@@ -1,5 +1,5 @@
 {
-  "ruleCount": 611,
+  "ruleCount": 618,
   "rules": [
     {
       "id": "IF-1",
@@ -3455,212 +3455,233 @@
     {
       "id": "BUILTIN-1",
       "file": "spec/stdlib/builtins.md",
-      "line": 52,
+      "line": 53,
       "section": "Rules",
       "summary": "Every built-in function is globally available in any Pino source file without an import. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"]"
     },
     {
       "id": "BUILTIN-2",
       "file": "spec/stdlib/builtins.md",
-      "line": 53,
+      "line": 54,
       "section": "Rules",
       "summary": "`println(args...)` prints its arguments separated by single spaces and followed by a newline. `println()` with no arguments prints only a newline. `println` returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-013-null-primitive-versus-option.md]"
     },
     {
       "id": "BUILTIN-5",
       "file": "spec/stdlib/builtins.md",
-      "line": 54,
+      "line": 55,
       "section": "Rules",
       "summary": "`rand()` with no argument returns a `float` in the range `[0.0, 1.0)`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestRandFunction]"
     },
     {
       "id": "BUILTIN-6",
       "file": "spec/stdlib/builtins.md",
-      "line": 55,
+      "line": 56,
       "section": "Rules",
       "summary": "`rand(limit)` with an integer `limit` returns an `int` in the range `[0, limit)`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestRandFunction]"
     },
     {
       "id": "BUILTIN-7",
       "file": "spec/stdlib/builtins.md",
-      "line": 56,
+      "line": 57,
       "section": "Rules",
       "summary": "`time()` returns a `float`: the number of milliseconds since the Unix epoch, 1970-01-01 00:00:00 UTC, on every platform (including Windows; it is wall-clock time, not a monotonic boot timer). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestTimeFunction; spec/decisions/D-186-print-forms-and-ir-prereqs.md]"
     },
     {
       "id": "BUILTIN-9",
       "file": "spec/stdlib/builtins.md",
-      "line": 57,
+      "line": 58,
       "section": "Rules",
       "summary": "`readline(prompt)` optionally prints `prompt`, then blocks reading one line from standard input and returns `Result[string, string]`, yielding `Result::Failure(\"There is no more input to read.\")` at end of input or on read errors. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-030-readline-end-of-input.md; spec/decisions/D-189-runtime-texts.md] [no-case: reads standard input, which the conformance runner leaves empty]"
     },
     {
       "id": "BUILTIN-10",
       "file": "spec/stdlib/builtins.md",
-      "line": 58,
+      "line": 59,
       "section": "Rules",
       "summary": "`sleep(ms)` pauses the current thread for `ms` milliseconds and returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestSleepFunction; spec/decisions/D-013-null-primitive-versus-option.md] [no-case: the observable effect is elapsed wall-clock time, which is not deterministic]"
     },
     {
       "id": "BUILTIN-11",
       "file": "spec/stdlib/builtins.md",
-      "line": 59,
+      "line": 60,
       "section": "Rules",
       "summary": "`clear()` clears the terminal and returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-013-null-primitive-versus-option.md] [no-case: the effect is on the terminal, not on captured standard output]"
     },
     {
       "id": "BUILTIN-12",
       "file": "spec/stdlib/builtins.md",
-      "line": 60,
+      "line": 61,
       "section": "Rules",
       "summary": "`read_file(path)` returns the whole text content of the file at `path` as a `Result[string, IOError]`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"] [no-case: depends on file-system state outside the case]"
     },
     {
       "id": "BUILTIN-13",
       "file": "spec/stdlib/builtins.md",
-      "line": 61,
+      "line": 62,
       "section": "Rules",
       "summary": "`write_file(path, content)` writes `content` to the file at `path` and returns `Result[string, IOError]`, yielding `Result::Success(path)` on success. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-189-runtime-texts.md] [no-case: writes to the file system]"
     },
     {
       "id": "BUILTIN-14",
       "file": "spec/stdlib/builtins.md",
-      "line": 62,
+      "line": 63,
       "section": "Rules",
       "summary": "`file_exists(path)` returns `true` when a file or directory exists at `path` and `false` otherwise. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"] [no-case: depends on file-system state outside the case]"
     },
     {
       "id": "BUILTIN-17",
       "file": "spec/stdlib/builtins.md",
-      "line": 63,
+      "line": 64,
       "section": "Rules",
       "summary": "On failure, `read_file(path)` and `write_file(path, content)` return `Result::Failure(err)` where `err` is `IOError::NotFound(path)`, `IOError::PermissionDenied(path)` (or a host-supplied message when file access is disabled by the host), `IOError::AlreadyExists(path)`, or `IOError::Gremlin(message)` carrying the host's OS error message. [src: spec/decisions/D-189-runtime-texts.md]"
     },
     {
       "id": "BUILTIN-18",
       "file": "spec/stdlib/builtins.md",
-      "line": 64,
+      "line": 65,
       "section": "Rules",
       "summary": "`sqrt` computes the square root, `floor` and `ceil` round down and up, `pow(x, y)` raises x to y, `sin` and `cos` take radians and `log` is the natural logarithm. Each accepts float operands with int widening and returns float. These pure operations use platform floating-point math without panicking. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-19",
       "file": "spec/stdlib/builtins.md",
-      "line": 65,
+      "line": 66,
       "section": "Rules",
       "summary": "`round(x)` accepts float with int widening and returns the nearest integral float, rounding halfway cases away from zero. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-20",
       "file": "spec/stdlib/builtins.md",
-      "line": 66,
+      "line": 67,
       "section": "Rules",
       "summary": "`abs(x)` preserves the numeric type and returns the magnitude. The minimum signed int wraps to itself. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-21",
       "file": "spec/stdlib/builtins.md",
-      "line": 67,
+      "line": 68,
       "section": "Rules",
       "summary": "`min(a, b)` and `max(a, b)` return the lesser and greater numeric value respectively. Two ints produce int. Otherwise int operands widen to float and the result is float. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-22",
       "file": "spec/stdlib/builtins.md",
-      "line": 68,
+      "line": 69,
       "section": "Rules",
       "summary": "`byte(x)` keeps the low eight bits of an `int` or `rune`, and for a byte `b`, `int(b)` and `rune(b)` preserve its unsigned value, `str(b)` formats it in decimal and `type(b)` is `\"byte\"`. [src: spec/decisions/D-192-byte-type.md]"
     },
     {
       "id": "BUILTIN-23",
       "file": "spec/stdlib/builtins.md",
-      "line": 69,
+      "line": 70,
       "section": "Rules",
       "summary": "`args()` returns the program arguments in order, excluding the executable or script path. With `pino run file.pino -- arg1 arg2` and `./prog arg1 arg2`, the first element is `\"arg1\"`. [src: spec/decisions/D-193-os-and-fs-builtins.md]"
     },
     {
       "id": "BUILTIN-24",
       "file": "spec/stdlib/builtins.md",
-      "line": 70,
+      "line": 71,
       "section": "Rules",
       "summary": "`env(key)` returns `Option::Some(value)` if the environment variable is set (including an empty value) and `Option::None` otherwise. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: depends on the host environment]"
     },
     {
       "id": "BUILTIN-25",
       "file": "spec/stdlib/builtins.md",
-      "line": 71,
+      "line": 72,
       "section": "Rules",
       "summary": "`exit(code)` flushes standard output and standard error, then immediately stops the program with status `code`. It never returns and emits no panic. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: terminates the process hosting a batch of cases]"
     },
     {
       "id": "BUILTIN-26",
       "file": "spec/stdlib/builtins.md",
-      "line": 72,
+      "line": 73,
       "section": "Rules",
       "summary": "`cwd()` returns the current working directory path on success or an `IOError` on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: the working directory depends on the host and is unavailable in the sandbox]"
     },
     {
       "id": "BUILTIN-27",
       "file": "spec/stdlib/builtins.md",
-      "line": 73,
+      "line": 74,
       "section": "Rules",
       "summary": "`list_dir(path)` returns the immediate entry names of a directory, excluding `.` and `..`, sorted lexicographically by UTF-8 bytes. It returns an `IOError` on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md]"
     },
     {
       "id": "BUILTIN-28",
       "file": "spec/stdlib/builtins.md",
-      "line": 74,
+      "line": 75,
       "section": "Rules",
       "summary": "`make_dir(path)` creates one directory without creating missing parents. An existing entry gives `IOError::AlreadyExists(path)`. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: creates a directory]"
     },
     {
       "id": "BUILTIN-29",
       "file": "spec/stdlib/builtins.md",
-      "line": 75,
+      "line": 76,
       "section": "Rules",
       "summary": "`remove_file(path)` removes a file. It fails for directories and returns `IOError::NotFound(path)` for a missing file. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: removes a file]"
     },
     {
       "id": "BUILTIN-30",
       "file": "spec/stdlib/builtins.md",
-      "line": 76,
+      "line": 77,
       "section": "Rules",
       "summary": "`is_dir(path)` returns `true` if the path exists and names a directory and `false` otherwise. [src: spec/decisions/D-193-os-and-fs-builtins.md]"
     },
     {
       "id": "BUILTIN-31",
       "file": "spec/stdlib/builtins.md",
-      "line": 77,
+      "line": 78,
       "section": "Rules",
       "summary": "`append_file(path, content)` appends the text to the file, creating the file if absent. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: writes to the file system]"
     },
     {
+      "id": "BUILTIN-32",
+      "file": "spec/stdlib/builtins.md",
+      "line": 79,
+      "section": "Rules",
+      "summary": "`rand_seed(seed)` returns `void` and resets the shared sequence for `rand()` and `rand(limit)`. The same integer seed and sequence of calls produce identical results on both engines using SplitMix64 and xoshiro256** as specified in D-194. [src: spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md]"
+    },
+    {
       "id": "MAPLIB-1",
       "file": "spec/stdlib/map.md",
-      "line": 17,
+      "line": 19,
       "section": "Rules",
       "summary": "`m:len` returns the number of entries of `m`. `m:length` is an alias of `m:len`. [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"; StdlibTests.TestMapLength]"
     },
     {
       "id": "MAPLIB-3",
       "file": "spec/stdlib/map.md",
-      "line": 18,
+      "line": 20,
       "section": "Rules",
       "summary": "`m:keys()` returns a new vector containing every key of `m` in insertion order (assigning to an existing key keeps its position; removing a key and inserting it again puts it at the end). [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"; StdlibTests.TestMapKeys; spec/decisions/D-004-map-iteration.md]"
     },
     {
       "id": "MAPLIB-4",
       "file": "spec/stdlib/map.md",
-      "line": 19,
+      "line": 21,
       "section": "Rules",
       "summary": "`m:values()` returns a new vector containing every value of `m` in insertion order. The vector returned by `m:values()` is in the order of the keys returned by `m:keys()`, so element `i` of one belongs to element `i` of the other. [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"; DataStructureTests.TestMapEvaluatorRuntimeBehavior; spec/decisions/D-004-map-iteration.md]"
     },
     {
       "id": "MAPLIB-6",
       "file": "spec/stdlib/map.md",
-      "line": 20,
+      "line": 22,
       "section": "Rules",
       "summary": "`m:remove(k)` requires `m` to be a mutable place, removes the entry for `k` from `m` and returns `Option::Some(v)` with the value `v` it had. `m:remove(k)` returns `Option::None` and leaves `m` unchanged when `k` is not in `m`. [src: LANGUAGE_REFERENCE.md §10 \"Map Methods\"; StdlibTests.TestMapRemove; spec/decisions/D-013-null-primitive-versus-option.md; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
+    },
+    {
+      "id": "MAPLIB-8",
+      "file": "spec/stdlib/map.md",
+      "line": 23,
+      "section": "Rules",
+      "summary": "`m:clear()` requires a mutable place, drops all live keys and values, sets the length to zero and returns `void`. A unique map retains its entry and hash buffers. A shared map detaches without changing other aliases. [src: spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md]"
+    },
+    {
+      "id": "MAPLIB-9",
+      "file": "spec/stdlib/map.md",
+      "line": 24,
+      "section": "Rules",
+      "summary": "`m:reserve(cap)` requires a mutable place and ensures capacity for at least `cap` total entries without shrinking or changing contents, order, length or other aliases. It returns `void`. A nonpositive `cap` does nothing. [src: spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md]"
     },
     {
       "id": "POOLLIB-1",
@@ -3952,51 +3973,65 @@
     {
       "id": "SETLIB-1",
       "file": "spec/stdlib/set.md",
-      "line": 20,
+      "line": 22,
       "section": "Rules",
       "summary": "`s:len` returns the number of elements of `s`. `s:length` is an alias of `s:len`. [src: spec/decisions/D-175-set-library-api.md]"
     },
     {
       "id": "SETLIB-3",
       "file": "spec/stdlib/set.md",
-      "line": 21,
+      "line": 23,
       "section": "Rules",
       "summary": "`s:add(x)` requires `s` to be a mutable place, adds the element `x` of type `T` to `s` and returns `void`; adding an element that is already in `s` leaves `s` unchanged, because a set holds unique elements (SET-1). [src: spec/decisions/D-175-set-library-api.md; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
     },
     {
       "id": "SETLIB-4",
       "file": "spec/stdlib/set.md",
-      "line": 22,
+      "line": 24,
       "section": "Rules",
       "summary": "`s:remove(x)` requires `s` to be a mutable place, removes the element `x` from `s` and returns `void`. `s:remove(x)` for an element `x` that is not in `s` silently does nothing and returns `void`, leaving `s` unchanged. [src: spec/decisions/D-175-set-library-api.md; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
     },
     {
       "id": "SETLIB-5",
       "file": "spec/stdlib/set.md",
-      "line": 23,
+      "line": 25,
       "section": "Rules",
       "summary": "`s:any(f)` visits the elements of `s` in insertion order, returning true when `f` returns true for at least one element and false otherwise, where `f` takes one parameter of the element type. [src: spec/decisions/D-175-set-library-api.md]"
     },
     {
       "id": "SETLIB-6",
       "file": "spec/stdlib/set.md",
-      "line": 24,
+      "line": 26,
       "section": "Rules",
       "summary": "`s:all(f)` visits the elements of `s` in insertion order, returning true when `f` returns true for every element and false otherwise, where `f` takes one parameter of the element type. [src: spec/decisions/D-175-set-library-api.md]"
     },
     {
       "id": "SETLIB-7",
       "file": "spec/stdlib/set.md",
-      "line": 25,
+      "line": 27,
       "section": "Rules",
       "summary": "`s:each(f)` calls `f`, which takes one parameter of the element type, once with every element of `s` in insertion order (removing an element and inserting it again puts it at the end) and returns `void`. [src: spec/decisions/D-175-set-library-api.md]"
     },
     {
       "id": "SETLIB-8",
       "file": "spec/stdlib/set.md",
-      "line": 26,
+      "line": 28,
       "section": "Rules",
       "summary": "`x in s` is true exactly when `x` is an element of `s`, and `x not in s` is its negation. [src: spec/decisions/D-175-set-library-api.md; spec/decisions/D-141-assignment-and-relational-precedence.md]"
+    },
+    {
+      "id": "SETLIB-10",
+      "file": "spec/stdlib/set.md",
+      "line": 29,
+      "section": "Rules",
+      "summary": "`s:clear()` requires a mutable place, drops all live elements, sets the length to zero and returns `void`. A unique set retains its entry and hash buffers. A shared set detaches without changing other aliases. [src: spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md]"
+    },
+    {
+      "id": "SETLIB-11",
+      "file": "spec/stdlib/set.md",
+      "line": 30,
+      "section": "Rules",
+      "summary": "`s:reserve(cap)` requires a mutable place and ensures capacity for at least `cap` total entries without shrinking or changing contents, order, length or other aliases. It returns `void`. A nonpositive `cap` does nothing. [src: spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md]"
     },
     {
       "id": "STRLIB-1",
@@ -4162,119 +4197,133 @@
     {
       "id": "VECLIB-1",
       "file": "spec/stdlib/vector.md",
-      "line": 27,
+      "line": 29,
       "section": "Rules",
       "summary": "`v:len` returns the number of elements of `v`. `v:length` is an alias of `v:len`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-3",
       "file": "spec/stdlib/vector.md",
-      "line": 28,
+      "line": 30,
       "section": "Rules",
       "summary": "`v:cap` returns the allocated capacity of `v`. `v:capacity` is an alias of `v:cap`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; DataStructureTests.TestVectorCapacityInitialization]"
     },
     {
       "id": "VECLIB-5",
       "file": "spec/stdlib/vector.md",
-      "line": 29,
+      "line": 31,
       "section": "Rules",
       "summary": "`v:push(x)` and its alias `v:add(x)` require `v` to be a mutable place and append `x` to the end of `v` in place. Both return `void` (like `set:add`), so chaining calls such as `v:push(a):push(b)` is rejected (VECLIB-E1). [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
     },
     {
       "id": "VECLIB-8",
       "file": "spec/stdlib/vector.md",
-      "line": 30,
+      "line": 32,
       "section": "Rules",
       "summary": "`v:pop()` requires `v` to be a mutable place, removes the last element `x` of `v` and returns `Option::Some(x)`. `v:pop()` on an empty vector returns `Option::None`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; spec/decisions/D-013-null-primitive-versus-option.md; spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
     },
     {
       "id": "VECLIB-10",
       "file": "spec/stdlib/vector.md",
-      "line": 31,
+      "line": 33,
       "section": "Rules",
       "summary": "`v:each(fn)` calls `fn` with each element in index order. A callback of `each` may take the index as a second parameter, `fn(item, index)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; StdlibTests.TestStringSplit]"
     },
     {
       "id": "VECLIB-12",
       "file": "spec/stdlib/vector.md",
-      "line": 32,
+      "line": 34,
       "section": "Rules",
       "summary": "`v:map(fn)` returns a new vector of the results of `fn` applied to each element in index order, and leaves `v` unchanged. A callback of `map` may take the index as a second parameter, `fn(item, index)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-14",
       "file": "spec/stdlib/vector.md",
-      "line": 33,
+      "line": 35,
       "section": "Rules",
       "summary": "`v:filter(fn)` returns a new vector of the elements for which `fn` is true, in their original order, and leaves `v` unchanged. A callback of `filter` may take the index as a second parameter, `fn(item, index)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; StdlibTests.TestShorthandLambdaItResolution]"
     },
     {
       "id": "VECLIB-16",
       "file": "spec/stdlib/vector.md",
-      "line": 34,
+      "line": 36,
       "section": "Rules",
       "summary": "`v:find(fn)` returns `Option::Some(x)` for the first element `x` for which `fn` is true. `v:find(fn)` returns `Option::None` when no element satisfies `fn`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"; spec/decisions/D-013-null-primitive-versus-option.md]"
     },
     {
       "id": "VECLIB-18",
       "file": "spec/stdlib/vector.md",
-      "line": 35,
+      "line": 37,
       "section": "Rules",
       "summary": "`v:find_index(fn)` returns the zero-based index of the first element for which `fn` is true. `v:find_index(fn)` returns `-1` when no element satisfies `fn`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-20",
       "file": "spec/stdlib/vector.md",
-      "line": 36,
+      "line": 38,
       "section": "Rules",
       "summary": "`v:any(fn)` is true when at least one element satisfies `fn`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-21",
       "file": "spec/stdlib/vector.md",
-      "line": 37,
+      "line": 39,
       "section": "Rules",
       "summary": "`v:all(fn)` is true when every element satisfies `fn`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-22",
       "file": "spec/stdlib/vector.md",
-      "line": 38,
+      "line": 40,
       "section": "Rules",
       "summary": "`v:count(fn)` returns the number of elements that satisfy `fn`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-23",
       "file": "spec/stdlib/vector.md",
-      "line": 39,
+      "line": 41,
       "section": "Rules",
       "summary": "The callbacks of `find`, `find_index`, `any`, `all` and `count` may take the index as a second parameter, `fn(item, index)`. The callback of `count` may be written with the implicit `it`, as in `v:count(it % 2 == 0)`. [src: LANGUAGE_REFERENCE.md §10 \"Vector Methods\"]"
     },
     {
       "id": "VECLIB-25",
       "file": "spec/stdlib/vector.md",
-      "line": 40,
+      "line": 42,
       "section": "Rules",
       "summary": "`v:join(sep)` returns the elements converted to strings and joined with `sep`, and returns the empty string for an empty vector. [src: DataStructureTests.TestVectorJoinMethod]"
     },
     {
       "id": "VECLIB-26",
       "file": "spec/stdlib/vector.md",
-      "line": 41,
+      "line": 43,
       "section": "Rules",
       "summary": "`v:swap(i, j)` requires `v` to be a mutable place, exchanges the elements at zero-based indexes `i` and `j`, and returns `void`. `v:swap(i, i)` is a no-op when `i` is in range (`0 <= i < v:len`). [src: spec/decisions/D-184-disjoint-mut-slots.md]"
     },
     {
-      "id": "VECLIB-E1",
+      "id": "VECLIB-28",
       "file": "spec/stdlib/vector.md",
       "line": 44,
+      "section": "Rules",
+      "summary": "`v:clear()` requires a mutable place, drops all live elements, sets the length to zero and returns `void`. A unique vector retains its backing capacity. A shared vector detaches without changing other aliases. [src: spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md]"
+    },
+    {
+      "id": "VECLIB-29",
+      "file": "spec/stdlib/vector.md",
+      "line": 45,
+      "section": "Rules",
+      "summary": "`v:reserve(cap)` requires a mutable place and ensures capacity for at least `cap` total entries without shrinking or changing contents, order, length or other aliases. It returns `void`. A nonpositive `cap` does nothing. [src: spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md]"
+    },
+    {
+      "id": "VECLIB-E1",
+      "file": "spec/stdlib/vector.md",
+      "line": 48,
       "section": "Errors",
       "summary": "Chaining `v:push(a):push(b)` or using the result of `v:push(x)` or `v:add(x)` as a value is rejected by the checker because both return `void`. [src: spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]"
     },
     {
       "id": "VECLIB-E2",
       "file": "spec/stdlib/vector.md",
-      "line": 45,
+      "line": 49,
       "section": "Errors",
       "summary": "`v:swap(i, j)` bounds-checks both `i` and `j` first and panics at run time per VEC-E4 if either index is out of range, even when `i == j` (such as `v:swap(99, 99)`). [src: spec/decisions/D-184-disjoint-mut-slots.md]"
     }

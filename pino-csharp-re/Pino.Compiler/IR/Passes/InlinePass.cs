@@ -807,6 +807,7 @@ public static class InlinePass {
                 break;
               }
 
+            case CollectionReserve:
             case VecGet vg when !vg.Unchecked:
             case VecElemAddr vea when !vea.Unchecked:
             case VecSwap vs when !vs.Unchecked:
@@ -1032,6 +1033,8 @@ public static class InlinePass {
       VecCap v => v with { Dest = T(v.Dest), Vec = O(v.Vec) },
       VecGet v => v with { Dest = T(v.Dest), Vec = O(v.Vec), Index = O(v.Index) },
       VecElemAddr v => v with { Dest = T(v.Dest), VecPtr = O(v.VecPtr), Index = O(v.Index) },
+      CollectionClear c => c with { PlacePtr = O(c.PlacePtr) },
+      CollectionReserve r => r with { PlacePtr = O(r.PlacePtr), Capacity = O(r.Capacity) },
       VecPush v => v with { VecPtr = O(v.VecPtr), Value = O(v.Value) },
       VecPop v => v with { Dest = T(v.Dest), VecPtr = O(v.VecPtr) },
       VecSwap v => v with { VecPtr = O(v.VecPtr), IndexA = O(v.IndexA), IndexB = O(v.IndexB) },

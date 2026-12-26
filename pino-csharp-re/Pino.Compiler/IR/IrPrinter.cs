@@ -488,6 +488,14 @@ public static class IrPrinter {
         }
         break;
 
+      case CollectionClear clear:
+        sb.Append("collection.clear ").Append(FormatOperand(fn, clear.PlacePtr));
+        break;
+
+      case CollectionReserve reserve:
+        sb.Append("collection.reserve ").Append(FormatOperand(fn, reserve.PlacePtr)).Append(", ").Append(FormatOperand(fn, reserve.Capacity));
+        break;
+
       case VecPush v:
         sb.Append("vec.push ").Append(FormatOperand(fn, v.VecPtr)).Append(", ").Append(FormatOperand(fn, v.Value));
         break;
@@ -1085,6 +1093,7 @@ public static class IrPrinter {
     IrRuntimeOp.ToStr => "pino_to_str",
     IrRuntimeOp.IfaceTypeName => "pino_iface_type_name",
     IrRuntimeOp.RandFloat => "pino_rand_float",
+    IrRuntimeOp.RandSeed => "pino_rand_seed",
     IrRuntimeOp.RandInt => "pino_rand_int",
     IrRuntimeOp.Sqrt => "sqrt",
     IrRuntimeOp.Floor => "floor",

@@ -1,0 +1,14 @@
+# covers: VECLIB-28, VECLIB-29
+var v = []int
+v:reserve(32)
+v:push(7)
+val cap = v:cap
+v:reserve(-1)
+v:reserve(1)
+println(v:cap == cap, cap >= 32, v)
+v:clear()
+println(v:len, v:cap == cap)
+v:push(9)
+val alias = v
+v:clear()
+println(v, alias)

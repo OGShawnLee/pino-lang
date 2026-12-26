@@ -22,6 +22,8 @@ Members are called on a vector with `:`, for example `v:len` for a property and 
 | `all(fn)` | `fn (fn (T) -> bool)` or `fn (fn (T, int) -> bool)` | `bool` |
 | `count(fn)` | `fn (fn (T) -> bool)` or `fn (fn (T, int) -> bool)` | `int` |
 | `join(separator)` | `fn (string)` | `string` |
+| `clear()` | `mut fn ()` | `void` |
+| `reserve(cap)` | `mut fn (int)` | `void` |
 
 ## Rules
 - VECLIB-1: `v:len` returns the number of elements of `v`. `v:length` is an alias of `v:len`. [src: LANGUAGE_REFERENCE.md §10 "Vector Methods"]
@@ -39,6 +41,8 @@ Members are called on a vector with `:`, for example `v:len` for a property and 
 - VECLIB-23: The callbacks of `find`, `find_index`, `any`, `all` and `count` may take the index as a second parameter, `fn(item, index)`. The callback of `count` may be written with the implicit `it`, as in `v:count(it % 2 == 0)`. [src: LANGUAGE_REFERENCE.md §10 "Vector Methods"]
 - VECLIB-25: `v:join(sep)` returns the elements converted to strings and joined with `sep`, and returns the empty string for an empty vector. [src: DataStructureTests.TestVectorJoinMethod]
 - VECLIB-26: `v:swap(i, j)` requires `v` to be a mutable place, exchanges the elements at zero-based indexes `i` and `j`, and returns `void`. `v:swap(i, i)` is a no-op when `i` is in range (`0 <= i < v:len`). [src: spec/decisions/D-184-disjoint-mut-slots.md]
+- VECLIB-28: `v:clear()` requires a mutable place, drops all live elements, sets the length to zero and returns `void`. A unique vector retains its backing capacity. A shared vector detaches without changing other aliases. [src: spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md]
+- VECLIB-29: `v:reserve(cap)` requires a mutable place and ensures capacity for at least `cap` total entries without shrinking or changing contents, order, length or other aliases. It returns `void`. A nonpositive `cap` does nothing. [src: spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md]
 
 ## Errors
 - VECLIB-E1: Chaining `v:push(a):push(b)` or using the result of `v:push(x)` or `v:add(x)` as a value is rejected by the checker because both return `void`. [src: spec/decisions/D-181-vector-push-void-and-stdlib-mutation.md]

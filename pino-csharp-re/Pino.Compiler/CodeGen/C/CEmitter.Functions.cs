@@ -309,6 +309,13 @@ public sealed partial class CEmitter {
     foreach (IrFunction fn in _module.Functions) {
       EmitFunctionBody(fn);
     }
+
+    foreach (IrTypeId id in _clearTypes) {
+      EmitCollectionClear(_types.GetType(id));
+    }
+    foreach (IrTypeId id in _reserveTypes) {
+      EmitCollectionReserve(_types.GetType(id));
+    }
   }
 
   private enum MapOriginKind : byte {
@@ -1008,6 +1015,9 @@ public sealed partial class CEmitter {
 
         case MapElemAddr ma:
           return PtrMayAliasMap(ma.MapPtr, mapOrigin);
+
+        case CollectionMutation mutation:
+          return PtrMayAliasMap(mutation.PlacePtr, mapOrigin);
 
         case VecPush vp:
           return PtrMayAliasMap(vp.VecPtr, mapOrigin);
@@ -1759,6 +1769,20 @@ public sealed partial class CEmitter {
             _sb.Append("  ").Append(TempCName(vea.Dest)).Append(" = ").Append(VecElemAddrFnName(ptrT.TargetType)).Append('(')
                 .Append(OperandExpr(fn, vea.VecPtr)).Append(", ").Append(OperandExpr(fn, vea.Index))
                 .Append(", ").Append(FormatPinoLoc(source, vea.Span)).Append(");\n");
+          }
+          break;
+        }
+
+      case CollectionMutation mutation: {
+          var ptr = (IrPtrType) _types.GetType(GetOperandType(fn, mutation.PlacePtr));
+          string place = OperandExpr(fn, mutation.PlacePtr);
+          if (mutation is CollectionReserve reserve) {
+            _reserveTypes.Add(ptr.TargetType);
+            _sb.Append("  ").Append(CollectionReserveFnName(ptr.TargetType)).Append('(').Append(place)
+                .Append(", ").Append(OperandExpr(fn, reserve.Capacity)).Append(", ").Append(FormatPinoLoc(source, reserve.Span)).Append(");\n");
+          } else {
+            _clearTypes.Add(ptr.TargetType);
+            _sb.Append("  ").Append(CollectionClearFnName(ptr.TargetType)).Append('(').Append(place).Append(");\n");
           }
           break;
         }
@@ -2566,6 +2590,10 @@ public sealed partial class CEmitter {
           _sb.Append("  }\n");
           break;
         }
+
+      case IrRuntimeOp.RandSeed:
+        _sb.Append("  pino_rand_seed((uint64_t)").Append(OperandExpr(fn, crt.Arguments[0])).Append(");\n");
+        break;
 
       case IrRuntimeOp.RandFloat:
         _sb.Append("  ").Append(TempCName(crt.Dest!.Value)).Append(" = pino_rand_float();\n");

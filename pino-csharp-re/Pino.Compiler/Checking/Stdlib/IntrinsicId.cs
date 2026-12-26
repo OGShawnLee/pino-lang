@@ -23,6 +23,7 @@ public enum IntrinsicId : byte {
   Type,
   RandFloat,
   RandInt,
+  RandSeed,
   Time,
   Sleep,
   Clear,
@@ -62,11 +63,13 @@ public enum IntrinsicId : byte {
   StrReplace,
   StrSubstring,
 
-  // []T properties & methods (VECLIB-1..27)
+  // []T properties & methods (VECLIB-1..29)
   VecLen,
   VecCap,
   VecPush,
   VecPop,
+  VecClear,
+  VecReserve,
   VecSwap,
   VecEach1,
   VecEach2,
@@ -86,16 +89,20 @@ public enum IntrinsicId : byte {
   VecCount2,
   VecJoin,
 
-  // map[K, V] properties & methods (MAPLIB-1..7)
+  // map[K, V] properties & methods (MAPLIB-1..9)
   MapLen,
   MapKeys,
   MapValues,
   MapRemove,
+  MapClear,
+  MapReserve,
 
-  // set[T] properties & methods (SETLIB-1..8, D-175)
+  // set[T] properties & methods (SETLIB-1..11, D-175)
   SetLen,
   SetAdd,
   SetRemove,
+  SetClear,
+  SetReserve,
   SetAny,
   SetAll,
   SetEach,

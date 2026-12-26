@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Numerics;
 using System.Text;
 
 using Pino.Compiler.IR;
@@ -8,6 +9,59 @@ namespace Pino.Vm;
 
 /// <summary>The <c>call.rt</c> runtime operations: I/O, parsing, strings, regex, files, time and random numbers.</summary>
 public sealed partial class PinoVm {
+  // Keep the host's default generator until the program explicitly seeds this VM.
+  private SeededRandom? _seededRandom;
+
+  // SplitMix64 initialization and xoshiro256** must match runtime-re/pino_io.c (D-194).
+  private sealed class SeededRandom {
+    private ulong _a;
+    private ulong _b;
+    private ulong _c;
+    private ulong _d;
+
+    public SeededRandom(long seed) {
+      ulong state = unchecked((ulong) seed);
+      _a = SplitMix64(ref state);
+      _b = SplitMix64(ref state);
+      _c = SplitMix64(ref state);
+      _d = SplitMix64(ref state);
+    }
+
+    private static ulong SplitMix64(ref ulong state) {
+      unchecked {
+        ulong z = state += 0x9E3779B97F4A7C15UL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+        return z ^ (z >> 31);
+      }
+    }
+
+    private ulong Next() {
+      ulong result = unchecked(BitOperations.RotateLeft(_b * 5, 7) * 9);
+      ulong t = _b << 17;
+      _c ^= _a;
+      _d ^= _b;
+      _b ^= _c;
+      _a ^= _d;
+      _c ^= t;
+      _d = BitOperations.RotateLeft(_d, 45);
+      return result;
+    }
+
+    public double NextDouble() => (Next() >> 11) * (1.0 / 9007199254740992.0);
+
+    public long NextInt64(long limit) {
+      ulong bound = (ulong) limit;
+      ulong threshold = unchecked(0UL - bound) % bound;
+      ulong sample;
+      do {
+        sample = Next();
+      } while (sample < threshold);
+
+      return (long) (sample % bound);
+    }
+  }
+
   private PinoValue ExecRuntime(CompiledFunc func, PinoValue[] regs, CallRuntime call) {
     PinoValue Arg(int index) => Val(func, regs, call.Arguments[index]);
     PinoVmString StrArg(int index) => UseObject((PinoVmString) Arg(index).Obj!, "string access");
@@ -76,12 +130,16 @@ public sealed partial class PinoVm {
           return NewStringValue(vtable.TypeName ?? _types.GetType(vtable.ConcreteStructType).Name);
         }
 
+      case IrRuntimeOp.RandSeed:
+        _seededRandom = new SeededRandom(Arg(0).Raw);
+        return default;
+
       case IrRuntimeOp.RandFloat:
-        return PinoValue.FromFloat(_host.Random.NextDouble());
+        return PinoValue.FromFloat(_seededRandom?.NextDouble() ?? _host.Random.NextDouble());
 
       case IrRuntimeOp.RandInt: {
           long limit = Arg(0).Raw;
-          return PinoValue.FromInt(limit <= 0 ? 0 : _host.Random.NextInt64(limit));
+          return PinoValue.FromInt(limit <= 0 ? 0 : _seededRandom?.NextInt64(limit) ?? _host.Random.NextInt64(limit));
         }
 
       case IrRuntimeOp.Sqrt:

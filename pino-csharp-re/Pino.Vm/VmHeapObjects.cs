@@ -311,6 +311,19 @@ public sealed class PinoVmVec : PinoVmHeapObject {
     return value;
   }
 
+  internal void Reserve(int capacity) {
+    if (capacity > _items.Length) {
+      Array.Resize(ref _items, capacity);
+    }
+
+    Capacity = Math.Max(Capacity, capacity);
+  }
+
+  internal void Clear() {
+    Array.Clear(_items, 0, Count);
+    Count = 0;
+  }
+
   public PinoVmVec ShallowClone() {
     var clone = new PinoVmVec(0) { Capacity = Capacity };
     clone._items = new PinoValue[Math.Max(Count, Math.Min(Capacity, 1024))];
@@ -379,6 +392,25 @@ public abstract class PinoVmOrderedTable : PinoVmHeapObject {
     _entries[slot] = default;
     _index.Remove(key);
     return true;
+  }
+
+  internal void Reserve(int capacity) {
+    // Removed entries still occupy slots until clear. Leave room beyond those tombstones.
+    long slots = (long) capacity + (SlotLength - Count);
+    if (slots > Array.MaxLength) {
+      throw new PinoVmPanic("The requested collection capacity is too large.");
+    }
+
+    _index.EnsureCapacity(capacity);
+    if (slots > _entries.Length) {
+      Array.Resize(ref _entries, (int) slots);
+    }
+  }
+
+  internal void Clear() {
+    _index.Clear();
+    Array.Clear(_entries, 0, SlotLength);
+    SlotLength = 0;
   }
 
   protected void CopyInto(PinoVmOrderedTable clone) {

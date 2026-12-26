@@ -1,0 +1,10 @@
+# covers: MAPLIB-8, MAPLIB-9
+var m = map[string, int] { "b" -> 1, "a" -> 2 }
+val alias = m
+m:reserve(64)
+m:reserve(0)
+println(m:keys(), m:values())
+m:clear()
+println(m:len, alias:keys())
+m["c"] = 3
+println(m:keys(), m["c"])

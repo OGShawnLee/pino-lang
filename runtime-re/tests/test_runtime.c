@@ -1289,6 +1289,18 @@ static void test_system(void) {
   CHECK(t > 1700000000000.0);
   CHECK(t < 4000000000000.0);
 
+  /* D-194: verify all 53 bits and mixed integer draws, including rejection. */
+  pino_rand_seed(42);
+  CHECK(pino_rand_float() * 9007199254740992.0 == 755370490430936.0);
+  CHECK(pino_rand_int(100) == 2);
+  CHECK(pino_rand_float() * 9007199254740992.0 == 6125286505004179.0);
+  CHECK(pino_rand_int(100) == 93);
+  pino_rand_seed(42);
+  CHECK(pino_rand_int(0) == 0);
+  CHECK(pino_rand_int(4611686018427387905LL) == 2379265674537155197LL);
+  pino_rand_seed((uint64_t)-1);
+  CHECK(pino_rand_int(100) == 92);
+
   pino_rand_seed(12345);
   int in_range = 1;
   int saw_low = 0;

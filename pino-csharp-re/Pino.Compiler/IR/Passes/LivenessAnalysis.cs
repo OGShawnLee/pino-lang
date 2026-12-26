@@ -724,7 +724,7 @@ internal static class IrPassHelpers {
       foreach (IrBasicBlock block in fn.Blocks) {
         foreach (IrInstruction instr in block.Instructions) {
           if (instr is StorePtr or CellSet or StrAppendPtr or EnsureUnique
-              or VecPush or VecPop or VecSwap
+              or CollectionMutation or VecPush or VecPop or VecSwap
               or MapSet or MapRemove
               or SetAdd or SetRemove
               or PoolAdd or PoolRemove or PoolClear
@@ -786,7 +786,7 @@ internal static class IrPassHelpers {
         CellSet => true,
         StrAppendSlot => true,
         StrAppendPtr => true,
-        VecPush or VecPop or VecSwap => true,
+        CollectionMutation or VecPush or VecPop or VecSwap => true,
         MapSet or MapRemove => true,
         SetAdd or SetRemove => true,
         PoolAdd or PoolRemove or PoolClear => true,
@@ -1082,6 +1082,8 @@ internal static class IrPassHelpers {
       VecCap v => v.Vec == oldOp ? v with { Vec = newOp } : v,
       VecGet v => v.Vec == oldOp || v.Index == oldOp ? v with { Vec = Sub(v.Vec), Index = Sub(v.Index) } : v,
       VecElemAddr v => v.VecPtr == oldOp || v.Index == oldOp ? v with { VecPtr = Sub(v.VecPtr), Index = Sub(v.Index) } : v,
+      CollectionClear c => c.PlacePtr == oldOp ? c with { PlacePtr = newOp } : c,
+      CollectionReserve r => r with { PlacePtr = Sub(r.PlacePtr), Capacity = Sub(r.Capacity) },
       VecPush v => v.VecPtr == oldOp || v.Value == oldOp ? v with { VecPtr = Sub(v.VecPtr), Value = Sub(v.Value) } : v,
       VecPop v => v.VecPtr == oldOp ? v with { VecPtr = newOp } : v,
       VecSwap v => v.VecPtr == oldOp || v.IndexA == oldOp || v.IndexB == oldOp

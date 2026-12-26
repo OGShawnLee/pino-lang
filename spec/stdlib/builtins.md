@@ -26,6 +26,7 @@ Global built-ins are available in every Pino source file without an import. Ther
 | `int` | `int(val)` | `int` for numeric or `byte` arguments, `Result[int, string]` for `string` arguments |
 | `float` | `float(val)` | `float` for numeric arguments, `Result[float, string]` for `string` arguments |
 | `rand` | `rand(limit int?)` | `float` without `limit`, `int` with `limit` |
+| `rand_seed` | `rand_seed(seed int)` | `void` |
 | `time` | `time()` | `float` |
 | `sleep` | `sleep(ms int)` | `void` |
 | `type` | `type(val)` | `string` |
@@ -75,6 +76,7 @@ Semantics of `panic` are in [`features/errors.md`](../features/errors.md). Seman
 - BUILTIN-29: `remove_file(path)` removes a file. It fails for directories and returns `IOError::NotFound(path)` for a missing file. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: removes a file]
 - BUILTIN-30: `is_dir(path)` returns `true` if the path exists and names a directory and `false` otherwise. [src: spec/decisions/D-193-os-and-fs-builtins.md]
 - BUILTIN-31: `append_file(path, content)` appends the text to the file, creating the file if absent. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: writes to the file system]
+- BUILTIN-32: `rand_seed(seed)` returns `void` and resets the shared sequence for `rand()` and `rand(limit)`. The same integer seed and sequence of calls produce identical results on both engines using SplitMix64 and xoshiro256** as specified in D-194. [src: spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md]
 
 ## Errors
 None documented.

@@ -772,6 +772,10 @@ public static class BoundsCheckElimPass {
       foreach (IrBasicBlock block in fn.Blocks) {
         foreach (IrInstruction instr in block.Instructions) {
           switch (instr) {
+            case CollectionMutation mutation:
+              MarkDirectMutParam(mutation.PlacePtr, aliases, mayResize[f]);
+              break;
+
             case VecPush vp:
               MarkDirectMutParam(vp.VecPtr, aliases, mayResize[f]);
               break;
@@ -1332,6 +1336,10 @@ public static class BoundsCheckElimPass {
             }
             break;
           }
+
+        case CollectionMutation mutation:
+          InvalidateVecPtrTarget(fn, mutation.PlacePtr, state, aliases, isDerivedSubobjectPtr, fieldPtrOrigin);
+          break;
 
         case VecPush vp:
           HandleVecPush(fn, vp.VecPtr, state, aliases, isDerivedSubobjectPtr, fieldPtrOrigin);
