@@ -1,0 +1,280 @@
+from Source import SourceFile, Severity
+from Tokens import TokenKind
+from Lexer import lex, LexResult
+
+fn scan(text string) LexResult {
+  return lex(SourceFile::new("test", text))
+}
+
+test "empty input" {
+  val result = scan("")
+  assert result:tokens:len == 1
+  assert result:tokens[0]:kind == TokenKind::Eof
+}
+
+fn expect(text string, kinds []TokenKind) {
+  val result = scan(text)
+  if result:diagnostics:len != 0 or result:tokens:len != kinds:len + 1 { panic("Unexpected result for $text: $result") }
+  for i in kinds:len {
+    if result:tokens[i]:kind != kinds[i] { panic("Unexpected token $i in $text") }
+  }
+  if result:tokens[kinds:len]:kind != TokenKind::Eof { panic("Missing EOF") }
+}
+
+fn problem(text string, code string) {
+  val result = scan(text)
+  if result:diagnostics:len == 0 or result:diagnostics[0]:code != code { panic("Expected $code for $text") }
+  if result:tokens[result:tokens:len - 1]:kind != TokenKind::Eof { panic("Missing EOF") }
+}
+
+test "keywords and contextual identifiers" {
+  expect("as break val continue else enum from fn if import in interface is for match module mut pub return static struct then var when union yield test assert and or not true false", [
+    TokenKind::AsKeyword,
+    TokenKind::BreakKeyword,
+    TokenKind::ValKeyword,
+    TokenKind::ContinueKeyword,
+    TokenKind::ElseKeyword,
+    TokenKind::EnumKeyword,
+    TokenKind::FromKeyword,
+    TokenKind::FnKeyword,
+    TokenKind::IfKeyword,
+    TokenKind::ImportKeyword,
+    TokenKind::InKeyword,
+    TokenKind::InterfaceKeyword,
+    TokenKind::IsKeyword,
+    TokenKind::ForKeyword,
+    TokenKind::MatchKeyword,
+    TokenKind::ModuleKeyword,
+    TokenKind::MutKeyword,
+    TokenKind::PubKeyword,
+    TokenKind::ReturnKeyword,
+    TokenKind::StaticKeyword,
+    TokenKind::StructKeyword,
+    TokenKind::ThenKeyword,
+    TokenKind::VarKeyword,
+    TokenKind::WhenKeyword,
+    TokenKind::UnionKeyword,
+    TokenKind::YieldKeyword,
+    TokenKind::TestKeyword,
+    TokenKind::AssertKeyword,
+    TokenKind::And,
+    TokenKind::Or,
+    TokenKind::Not,
+    TokenKind::BoolTrue,
+    TokenKind::BoolFalse
+  ])
+  for word in "do set map void never byte int float bool rune string Pool Handle Option Result x_1 _2":split(" ") {
+    expect(word, [TokenKind::Ident])
+  }
+}
+
+test "punctuation and maximal munch" {
+  expect("@ @@ { } [ ] ( ) , ? + - * / // % = == != < <= > >= : :: -> . .. ..= += -= *= /= //= %=", [
+    TokenKind::At,
+    TokenKind::AtAt,
+    TokenKind::OpenBrace,
+    TokenKind::CloseBrace,
+    TokenKind::OpenBracket,
+    TokenKind::CloseBracket,
+    TokenKind::OpenParen,
+    TokenKind::CloseParen,
+    TokenKind::Comma,
+    TokenKind::Question,
+    TokenKind::Plus,
+    TokenKind::Minus,
+    TokenKind::Star,
+    TokenKind::Slash,
+    TokenKind::SlashSlash,
+    TokenKind::Percent,
+    TokenKind::Assign,
+    TokenKind::EqualEqual,
+    TokenKind::BangEqual,
+    TokenKind::Less,
+    TokenKind::LessEqual,
+    TokenKind::Greater,
+    TokenKind::GreaterEqual,
+    TokenKind::Colon,
+    TokenKind::ColonColon,
+    TokenKind::Arrow,
+    TokenKind::Dot,
+    TokenKind::Range,
+    TokenKind::RangeInclusive,
+    TokenKind::PlusAssign,
+    TokenKind::MinusAssign,
+    TokenKind::StarAssign,
+    TokenKind::SlashAssign,
+    TokenKind::SlashSlashAssign,
+    TokenKind::PercentAssign
+  ])
+  expect("=== !== =>", [TokenKind::EqualEqual, TokenKind::Assign, TokenKind::BangEqual, TokenKind::Assign, TokenKind::Assign, TokenKind::Greater])
+}
+
+test "numbers and ranges" {
+  expect("1..5 2..=3 1_000.01_2 4.", [TokenKind::IntLit, TokenKind::Range, TokenKind::IntLit, TokenKind::IntLit, TokenKind::RangeInclusive, TokenKind::IntLit, TokenKind::FloatLit, TokenKind::IntLit, TokenKind::Dot])
+  for bad in ["1_" "1__0" "1_.0" "1._0" "2._"] { problem(bad, "PN1002") }
+  problem("2e3", "PN1003")
+}
+
+test "comments, hints and byte positions" {
+  val file = SourceFile::new("demo", "# ;\r\n'🌲';\r\nx\ry\n")
+  val result = lex(file)
+  assert file:line_starts == [0 5 14 16 18]
+  assert result:tokens[0]:len == 2
+  assert result:tokens[1]:len == 6
+  assert result:tokens[3]:line == 3 and result:tokens[3]:col == 1
+  assert result:diagnostics:len == 1
+  val d = result:diagnostics[0]
+  assert d:code == "PN1018" and d:severity == Severity::Hint
+  assert d:span == file:span(11, 1)
+  assert file:format_diagnostic(d) == "hint[PN1018]: Pino doesn't use semicolons, so this one was ignored.\ndemo:2:7\n'🌲';\n   ^"
+  expect("# no newline", []TokenKind)
+  expect("﻿val", [TokenKind::ValKeyword])
+}
+
+test "runes and escapes" {
+  expect("'🌲' '\\'' '\\\\' '\\n' '\\t' '\\r'", [TokenKind::RuneLit, TokenKind::RuneLit, TokenKind::RuneLit, TokenKind::RuneLit, TokenKind::RuneLit, TokenKind::RuneLit])
+  problem("''", "PN1004")
+  problem("'\\q'", "PN1005")
+  problem("'ab'", "PN1006")
+  problem("'a", "PN1007")
+  problem("'\\", "PN1007")
+  problem("🌲", "PN1001")
+}
+
+test "plain, raw, regex and triple quoted strings" {
+  expect("\"\\n\\t\\r\\\"\\\\\\\$\" r\"\\q\$x\" re\"\\d+\"", [TokenKind::StringLit, TokenKind::RawStringLit, TokenKind::RegexLit])
+  expect("\"\"\"a\nb\"\"\"\"\" val", [TokenKind::StringLit, TokenKind::ValKeyword])
+  problem("\"bad", "PN1009")
+  problem("\"\"\"bad", "PN1010")
+  for escape in ["\\q" "\\0" "\\u{20}" "\\'"] { problem("\"$escape\"", "PN1011") }
+  problem("\"\\", "PN1012")
+}
+
+test "adjacent names and nested expression modes" {
+  val text = "\"hi \$a\$b\$(f(\"\$x\"))!\""
+  expect(text, [
+    TokenKind::InterpStart, TokenKind::InterpText,
+    TokenKind::InterpExprStart, TokenKind::Ident, TokenKind::InterpExprEnd,
+    TokenKind::InterpExprStart, TokenKind::Ident, TokenKind::InterpExprEnd,
+    TokenKind::InterpExprStart, TokenKind::Ident, TokenKind::OpenParen,
+    TokenKind::InterpStart, TokenKind::InterpExprStart, TokenKind::Ident, TokenKind::InterpExprEnd, TokenKind::InterpEnd,
+    TokenKind::CloseParen, TokenKind::InterpExprEnd, TokenKind::InterpText, TokenKind::InterpEnd
+  ])
+  val result = scan(text)
+  assert result:tokens[4]:len == 0
+  assert result:tokens[8]:len == 2
+  problem("\"\$if\"", "PN1017")
+  problem("\"\$(\"\"\"x\"\"\")\"", "PN1015")
+}
+
+test "recovery balances missing closers and resumes on the next line" {
+  val result = scan("\"\$(x\nval")
+  assert result:diagnostics:len == 2
+  assert result:diagnostics[0]:code == "PN1013"
+  assert result:diagnostics[1]:code == "PN1009"
+  assert result:tokens[3]:kind == TokenKind::InterpExprEnd and result:tokens[3]:len == 0
+  assert result:tokens[4]:kind == TokenKind::InterpEnd and result:tokens[4]:len == 0
+  assert result:tokens[5]:kind == TokenKind::Newline
+  assert result:tokens[6]:kind == TokenKind::ValKeyword
+}
+
+test "Unicode whitespace and diagnostic underline" {
+  val file = SourceFile::new("bad", "é val 2__3")
+  val result = lex(file)
+  assert result:tokens[0]:kind == TokenKind::Invalid and result:tokens[0]:len == 2
+  assert result:tokens[1]:kind == TokenKind::ValKeyword and result:tokens[1]:start == 4
+  assert result:diagnostics:len == 2
+  assert file:format_diagnostic(result:diagnostics[1]):ends_with("bad:1:11\né val 2__3\n      ^^^^")
+}
+
+test "all prefixes of nested strings recover at EOF" {
+  val text = "\"\"\"\n\$(f((1), \"x\$(y)\\n\"))\n\"\"\""
+  for i in text:len + 1 {
+    val result = scan(text:substring(0, i))
+    var depth = 0
+    var end = 0
+    for token in result:tokens {
+      assert token:start >= end
+      end = token:start + token:len
+      match token:kind {
+        when TokenKind::InterpStart, TokenKind::InterpExprStart { depth += 1 }
+        when TokenKind::InterpEnd, TokenKind::InterpExprEnd { depth -= 1 }
+        else {}
+      }
+      assert depth >= 0
+    }
+    assert depth == 0 and end == i
+  }
+}
+
+fn collect(dir string, mut files []SourceFile) {
+  val names = list_dir(dir) or { panic("Cannot list $dir") }
+  for name in names {
+    val path = "$dir/$name"
+    if is_dir(path) {
+      collect(path, mut files)
+    } else if name:ends_with(".pino") {
+      val text = read_file(path) or { panic("Cannot read $path") }
+      files:push(SourceFile::new(path, text))
+    }
+  }
+}
+
+fn expected_error(path string) string {
+  return match path {
+    when "conformance/lexical/err-numeric-underscore.pino" -> "PN1002"
+    when "conformance/strings/escape-unknown.pino" -> "PN1011"
+    when "conformance/strings/err-control-char.pino", "conformance/runes/err-control-char.pino" -> "PN1016"
+    when "conformance/strings/err-keyword-interpolation.pino" -> "PN1017"
+    else -> ""
+  }
+}
+
+test "conformance and self-host modules" {
+  var files = []SourceFile
+  collect("conformance", mut files)
+  assert files:len >= 500
+  val cases = files:len
+  collect("self-host/modules", mut files)
+  assert files:len >= cases + 3
+  var errors = 0
+  var count = 0
+  var bytes = 0
+  for file in files {
+    val result = lex(file)
+    val last = result:tokens[result:tokens:len - 1]
+    assert last:kind == TokenKind::Eof and last:start == file:text:byte_len
+    val expected = expected_error(file:path)
+    var seen = false
+    for d in result:diagnostics {
+      if d:severity == Severity::Error {
+        if seen or d:code != expected { panic(file:format_diagnostic(d)) }
+        seen = true
+        errors += 1
+      }
+    }
+    if not seen and expected != "" { panic("Missing $expected in $(file:path)") }
+    count += result:tokens:len
+    bytes += file:text:byte_len
+  }
+  println("$cases fixtures, $(files:len - cases) modules, $bytes bytes, $count tokens, $errors expected errors")
+}
+
+# Run as a program to time lexing separately from file I/O and line indexing.
+fn main {
+  var files = []SourceFile
+  collect("conformance", mut files)
+  var bytes = 0
+  for file in files { bytes += file:text:byte_len }
+  val rounds = 100
+  var count = 0
+  val start = time()
+  for rounds {
+    for file in files {
+      val result = lex(file)
+      count += result:tokens:len
+    }
+  }
+  val elapsed = time() - start
+  println("$(files:len) files, $bytes bytes, $(count // rounds) tokens, $rounds rounds in $elapsed ms")
+}

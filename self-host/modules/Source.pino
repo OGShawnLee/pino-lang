@@ -1,0 +1,77 @@
+module Source
+
+pub struct Span {
+  pub start int
+  pub len int
+  pub line int
+  pub col int
+}
+
+pub enum Severity { Error Hint }
+
+pub struct Diagnostic {
+  pub code string
+  pub severity Severity
+  pub message string
+  pub span Span
+}
+
+pub struct SourceFile {
+  pub path string
+  pub text string
+  pub line_starts []int
+
+  pub static fn new(path string, text string) SourceFile {
+    var starts = [0]
+    var i = 0
+    for i < text:byte_len {
+      val b = int(text:byte_at(i))
+      i += 1
+      if b == 13 and i < text:byte_len and int(text:byte_at(i)) == 10 { i += 1 }
+      if b == 10 or b == 13 { starts:push(i) }
+    }
+    return SourceFile { path: path, text: text, line_starts: starts }
+  }
+
+  pub fn span(offset int, size int) Span {
+    var lo = 0
+    var hi = line_starts:len
+    for lo + 1 < hi {
+      val mid = (lo + hi) // 2
+      if line_starts[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    return Span { start: offset, len: size, line: lo + 1, col: offset - line_starts[lo] + 1 }
+  }
+
+  # substring takes rune indices. Convert byte boundaries only for display.
+  pub fn slice(start int, size int) string {
+    var first = 0
+    var count = 0
+    for i in start + size {
+      val b = int(text:byte_at(i))
+      if b < 128 or b >= 192 {
+        if i < start { first += 1 } else { count += 1 }
+      }
+    }
+    return text:substring(first, count)
+  }
+
+  pub fn format_diagnostic(d Diagnostic) string {
+    val s = d:span
+    val label = if d:severity == Severity::Error then "error" else "hint"
+    val begin = line_starts[s:line - 1]
+    var end = begin
+    var mark = ""
+    for end < text:byte_len {
+      val b = int(text:byte_at(end))
+      if b == 10 or b == 13 { break }
+      if b < 128 or b >= 192 {
+        if end < s:start { mark += if b == 9 then "\t" else " " }
+        else if end < s:start + s:len { mark += "^" }
+      }
+      end += 1
+    }
+    if not mark:ends_with("^") { mark += "^" }
+    return "$label[$(d:code)]: $(d:message)\n$path:$(s:line):$(s:col)\n$(self:slice(begin, end - begin))\n$mark"
+  }
+}

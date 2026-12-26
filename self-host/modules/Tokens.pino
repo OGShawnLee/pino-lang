@@ -1,0 +1,96 @@
+module Tokens
+
+pub enum TokenKind {
+  Eof
+  Invalid
+  Newline
+  Ident
+  IntLit
+  FloatLit
+  RuneLit
+  StringLit
+  RawStringLit
+  RegexLit
+  InterpStart
+  InterpText
+  InterpExprStart
+  InterpExprEnd
+  InterpEnd
+  AsKeyword
+  BreakKeyword
+  ValKeyword
+  ContinueKeyword
+  ElseKeyword
+  EnumKeyword
+  FromKeyword
+  FnKeyword
+  IfKeyword
+  ImportKeyword
+  InKeyword
+  InterfaceKeyword
+  IsKeyword
+  ForKeyword
+  MatchKeyword
+  ModuleKeyword
+  MutKeyword
+  PubKeyword
+  ReturnKeyword
+  StaticKeyword
+  StructKeyword
+  ThenKeyword
+  VarKeyword
+  WhenKeyword
+  UnionKeyword
+  YieldKeyword
+  TestKeyword
+  AssertKeyword
+  And
+  Or
+  Not
+  BoolTrue
+  BoolFalse
+  At
+  AtAt
+  OpenBrace
+  CloseBrace
+  OpenBracket
+  CloseBracket
+  OpenParen
+  CloseParen
+  Comma
+  Question
+  Plus
+  Minus
+  Star
+  Slash
+  SlashSlash
+  Percent
+  Assign
+  EqualEqual
+  BangEqual
+  Less
+  LessEqual
+  Greater
+  GreaterEqual
+  Colon
+  ColonColon
+  Arrow
+  Dot
+  Range
+  RangeInclusive
+  PlusAssign
+  MinusAssign
+  StarAssign
+  SlashAssign
+  SlashSlashAssign
+  PercentAssign
+}
+
+# Offsets and lengths are UTF-8 bytes. Lines and byte columns start at one.
+pub struct Token {
+  pub kind TokenKind
+  pub start int
+  pub len int
+  pub line int
+  pub col int
+}
