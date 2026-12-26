@@ -26,7 +26,7 @@ public static partial class CliApp {
         .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
     if (string.IsNullOrWhiteSpace(raw)) {
       Version? asmVer = typeof(CliApp).Assembly.GetName().Version;
-      return asmVer is not null ? asmVer.ToString(3) : "0.4.0";
+      return asmVer is not null ? asmVer.ToString(3) : "0.5.0";
     }
 
     int plus = raw.IndexOf('+', StringComparison.Ordinal);

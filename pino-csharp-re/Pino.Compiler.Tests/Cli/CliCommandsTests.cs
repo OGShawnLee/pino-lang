@@ -485,7 +485,7 @@ public sealed class CliCommandsTests : IDisposable {
 
     Assert.Equal(0, result.ExitCode);
     Assert.Equal($"pino {CliApp.GetVersion()}\n", result.Stdout);
-    Assert.Equal("pino 0.4.0\n", result.Stdout);
+    Assert.Equal("pino 0.5.0\n", result.Stdout);
     Assert.Equal(string.Empty, result.Stderr);
   }
 
@@ -497,19 +497,19 @@ public sealed class CliCommandsTests : IDisposable {
     var upToDateFetcher = new FakeHttpFetcher();
     upToDateFetcher.Responses[ReleasesUrl] = new PinoHttpResponse(
         200,
-        Encoding.UTF8.GetBytes("""{"tag_name":"v0.4.0","assets":[]}"""));
+        Encoding.UTF8.GetBytes("""{"tag_name":"v0.5.0","assets":[]}"""));
     CliResult current = Run(["update"], httpFetcher: upToDateFetcher, osPlatform: OSPlatform.Windows, architecture: Architecture.X64);
     Assert.Equal(0, current.ExitCode);
-    Assert.Equal("Pino is already up to date (version 0.4.0).\n", current.Stdout);
+    Assert.Equal("Pino is already up to date (version 0.5.0).\n", current.Stdout);
 
     // 2. Missing asset for OS/arch
     var missingAssetFetcher = new FakeHttpFetcher();
     missingAssetFetcher.Responses[ReleasesUrl] = new PinoHttpResponse(
         200,
-        Encoding.UTF8.GetBytes("""{"tag_name":"v0.5.0","assets":[{"name":"pino-linux-x64.tar.gz","browser_download_url":"https://example.invalid/linux.tar.gz"}]}"""));
+        Encoding.UTF8.GetBytes("""{"tag_name":"v0.6.0","assets":[{"name":"pino-linux-x64.tar.gz","browser_download_url":"https://example.invalid/linux.tar.gz"}]}"""));
     CliResult missingAsset = Run(["update"], httpFetcher: missingAssetFetcher, osPlatform: OSPlatform.OSX, architecture: Architecture.Arm64);
     Assert.Equal(1, missingAsset.ExitCode);
-    Assert.Equal("pino: no release archive 'pino-macos-arm64.tar.gz' was found for v0.5.0.\n", missingAsset.Stderr);
+    Assert.Equal("pino: no release archive 'pino-macos-arm64.tar.gz' was found for v0.6.0.\n", missingAsset.Stderr);
 
     // 3. Network failure
     var failingFetcher = new FakeHttpFetcher { ThrowOnGet = new HttpRequestException("offline") };
@@ -531,7 +531,7 @@ public sealed class CliCommandsTests : IDisposable {
     var installFetcher = new FakeHttpFetcher();
     installFetcher.Responses[ReleasesUrl] = new PinoHttpResponse(
         200,
-        Encoding.UTF8.GetBytes("""{"tag_name":"v0.5.0","assets":[{"name":"pino-windows-x64.zip","browser_download_url":"https://example.invalid/pino-windows-x64.zip"}]}"""));
+        Encoding.UTF8.GetBytes("""{"tag_name":"v0.6.0","assets":[{"name":"pino-windows-x64.zip","browser_download_url":"https://example.invalid/pino-windows-x64.zip"}]}"""));
     installFetcher.Responses["https://example.invalid/pino-windows-x64.zip"] = new PinoHttpResponse(200, releaseZip);
 
     CliResult updated = Run(
@@ -543,8 +543,8 @@ public sealed class CliCommandsTests : IDisposable {
         architecture: Architecture.X64);
 
     Assert.Equal(0, updated.ExitCode);
-    Assert.Contains("Pino v0.5.0 is available (you have 0.4.0). Update now? (y/n): ", updated.Stdout, StringComparison.Ordinal);
-    Assert.Contains("Updated Pino to v0.5.0.\n", updated.Stdout, StringComparison.Ordinal);
+    Assert.Contains("Pino v0.6.0 is available (you have 0.5.0). Update now? (y/n): ", updated.Stdout, StringComparison.Ordinal);
+    Assert.Contains("Updated Pino to v0.6.0.\n", updated.Stdout, StringComparison.Ordinal);
     Assert.Equal("new-binary", File.ReadAllText(exePath));
     Assert.Equal("old-binary", File.ReadAllText(exePath + ".old"));
     Assert.Equal("new-tcc", File.ReadAllText(Path.Combine(installDir, "tooling", "tcc", "tcc.exe")));
@@ -566,7 +566,7 @@ public sealed class CliCommandsTests : IDisposable {
     var fetcher = new FakeHttpFetcher();
     fetcher.Responses[ReleasesUrl] = new PinoHttpResponse(
         200,
-        Encoding.UTF8.GetBytes("""{"tag_name":"v0.5.0","assets":[{"name":"pino-linux-x64.tar.gz","browser_download_url":"https://example.invalid/pino-linux-x64.tar.gz"}]}"""));
+        Encoding.UTF8.GetBytes("""{"tag_name":"v0.6.0","assets":[{"name":"pino-linux-x64.tar.gz","browser_download_url":"https://example.invalid/pino-linux-x64.tar.gz"}]}"""));
     fetcher.Responses["https://example.invalid/pino-linux-x64.tar.gz"] = new PinoHttpResponse(200, tarGz);
 
     CliResult result = Run(
@@ -609,7 +609,7 @@ public sealed class CliCommandsTests : IDisposable {
     var fetcher = new FakeHttpFetcher();
     fetcher.Responses[ReleasesUrl] = new PinoHttpResponse(
         200,
-        Encoding.UTF8.GetBytes("""{"tag_name":"v0.5.0","assets":[{"name":"pino-windows-x64.zip","browser_download_url":"https://example.invalid/pino-windows-x64.zip"}]}"""));
+        Encoding.UTF8.GetBytes("""{"tag_name":"v0.6.0","assets":[{"name":"pino-windows-x64.zip","browser_download_url":"https://example.invalid/pino-windows-x64.zip"}]}"""));
     fetcher.Responses["https://example.invalid/pino-windows-x64.zip"] = new PinoHttpResponse(200, releaseZip);
 
     CliResult result = Run(

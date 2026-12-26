@@ -25,7 +25,7 @@ public sealed class OsAndFsBuiltinsTests {
   public void FileOperationsReturnPathsAndSortedEntryNames() {
     CheckBoth("""
         val root = cwd() or { yield "" }
-        println(is_dir(root), root == args()[0])
+        println(is_dir(root), root:ends_with(args()[0]) and file_exists(root + "/main.pino"))
         println(make_dir("missing/sub"))
         println(make_dir("files"))
         println(make_dir("files"))

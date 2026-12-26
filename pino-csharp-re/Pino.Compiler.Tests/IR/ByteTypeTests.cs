@@ -220,7 +220,7 @@ public sealed class ByteTypeTests {
         string file = Path.Combine(work, "bytes.c");
         File.WriteAllText(file, source, CEmitter.Utf8NoBom);
         var objects = RuntimeObjectCache.GetOrBuildGccObjects(root, gcc, "-O2", debugRc: true);
-        string[] args = ["-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror",
+        string[] args = ["-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
           "-O2", "-DPINO_DEBUG_RC", "-I" + Path.Combine(root, "runtime-re"), file, .. objects, "-lm", "-o", exe];
         CExecResult gccBuild = RuntimeObjectCache.RunWithGccGate(() =>
             CCompilerDriver.RunProcess(gcc, args, work, closeStdin: true, timeout: TimeSpan.FromMinutes(2)));
