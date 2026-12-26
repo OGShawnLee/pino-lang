@@ -601,7 +601,10 @@ public sealed partial class IrLowerer {
 
       case TokenKind.Slash: {
           // TYPE-9, TYPE-E4: always float division with runtime zero check.
-          EmitDivZeroGuard(fb, right, isFloat: true, span);
+          if (!TryGetConstNonZeroFloat(fb, right)) {
+            EmitDivZeroGuard(fb, right, isFloat: true, span);
+          }
+
           IrTempId d = fb.AddTemp(_types.Float);
           fb.Emit(new DivF64(d, left, right, span));
           return d;
@@ -609,11 +612,7 @@ public sealed partial class IrLowerer {
 
       case TokenKind.SlashSlash: {
           // TYPE-14, TYPE-15, TYPE-E4, TYPE-E6, D-164, D-186.
-          bool isFloat = leftType == _types.Float;
-          EmitDivZeroGuard(fb, right, isFloat, span);
-          if (leftType == _types.Int) {
-            EmitIntMinDivOverflowGuard(fb, left, right, span);
-          }
+          EmitFloorDivModGuards(fb, leftType, left, right, span);
 
           IrTempId d = fb.AddTemp(leftType);
           fb.Emit(new FloorDiv(d, left, right, span));
@@ -622,11 +621,7 @@ public sealed partial class IrLowerer {
 
       case TokenKind.Percent: {
           // TYPE-14, TYPE-18, TYPE-E4, TYPE-E6, D-164, D-171, D-186.
-          bool isFloat = leftType == _types.Float;
-          EmitDivZeroGuard(fb, right, isFloat, span);
-          if (leftType == _types.Int) {
-            EmitIntMinDivOverflowGuard(fb, left, right, span);
-          }
+          EmitFloorDivModGuards(fb, leftType, left, right, span);
 
           IrTempId d = fb.AddTemp(leftType);
           fb.Emit(new FloorMod(d, left, right, span));
@@ -636,6 +631,162 @@ public sealed partial class IrLowerer {
       default:
         throw new InvalidOperationException($"Unsupported arithmetic operator '{op}'.");
     }
+  }
+
+  private void EmitFloorDivModGuards(
+      FunctionBuilder fb,
+      IrTypeId leftType,
+      IrOperand left,
+      IrOperand right,
+      SourceSpan span) {
+    if (leftType == _types.Int) {
+      if (TryGetConstInt(fb, right, out long divisor) && divisor != 0) {
+        if (divisor == -1) {
+          EmitIntMinDivOverflowGuardKnownNeg1(fb, left, span);
+        }
+
+        return;
+      }
+
+      EmitDivZeroGuard(fb, right, isFloat: false, span);
+      EmitIntMinDivOverflowGuard(fb, left, right, span);
+      return;
+    }
+
+    if (leftType == _types.Byte) {
+      if (!TryGetConstNonZeroByte(fb, right)) {
+        EmitDivZeroGuard(fb, right, isFloat: false, span);
+      }
+
+      return;
+    }
+
+    if (!TryGetConstNonZeroFloat(fb, right)) {
+      EmitDivZeroGuard(fb, right, isFloat: true, span);
+    }
+  }
+
+  private static IrInstruction? FindTempDef(FunctionBuilder fb, IrTempId id) {
+    List<IrInstruction> cur = fb.CurrentBlock.Instructions;
+    for (int i = cur.Count - 1; i >= 0; i--) {
+      if (cur[i].DefinedTemp == id) {
+        return cur[i];
+      }
+    }
+
+    List<IrBasicBlock> blocks = fb.Function.Blocks;
+    for (int b = blocks.Count - 1; b >= 0; b--) {
+      if (ReferenceEquals(blocks[b], fb.CurrentBlock)) {
+        continue;
+      }
+
+      List<IrInstruction> instrs = blocks[b].Instructions;
+      for (int i = instrs.Count - 1; i >= 0; i--) {
+        if (instrs[i].DefinedTemp == id) {
+          return instrs[i];
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private bool TryGetConstInt(FunctionBuilder fb, IrOperand op, out long value) {
+    value = 0;
+    IrOperand cur = op;
+    bool negate = false;
+    for (int depth = 0; depth < 8 && cur.IsTemp; depth++) {
+      IrInstruction? def = FindTempDef(fb, cur.TempId);
+      switch (def) {
+        case ConstInt ci:
+          value = negate ? unchecked(-ci.Value) : ci.Value;
+          return true;
+
+        case ConstByte cb:
+          value = negate ? -cb.Value : cb.Value;
+          return true;
+
+        case Neg neg when fb.GetOperandType(neg.Operand) == _types.Int:
+          negate = !negate;
+          cur = neg.Operand;
+          continue;
+
+        case Copy cp:
+          cur = cp.Source;
+          continue;
+
+        case Move mv:
+          cur = mv.Source;
+          continue;
+
+        case WidenByte wb:
+          cur = wb.Source;
+          continue;
+
+        default:
+          return false;
+      }
+    }
+
+    return false;
+  }
+
+  private bool TryGetConstNonZeroByte(FunctionBuilder fb, IrOperand op) {
+    IrOperand cur = op;
+    for (int depth = 0; depth < 8 && cur.IsTemp; depth++) {
+      IrInstruction? def = FindTempDef(fb, cur.TempId);
+      switch (def) {
+        case ConstByte cb:
+          return cb.Value != 0;
+
+        case CastToByte ctb:
+          return TryGetConstInt(fb, ctb.Source, out long v) && unchecked((byte) v) != 0;
+
+        case Copy cp:
+          cur = cp.Source;
+          continue;
+
+        case Move mv:
+          cur = mv.Source;
+          continue;
+
+        default:
+          return false;
+      }
+    }
+
+    return false;
+  }
+
+  private bool TryGetConstNonZeroFloat(FunctionBuilder fb, IrOperand op) {
+    IrOperand cur = op;
+    for (int depth = 0; depth < 8 && cur.IsTemp; depth++) {
+      IrInstruction? def = FindTempDef(fb, cur.TempId);
+      switch (def) {
+        case ConstFloat cf:
+          return cf.Value != 0.0;
+
+        case Neg neg when fb.GetOperandType(neg.Operand) == _types.Float:
+          cur = neg.Operand;
+          continue;
+
+        case CastI64ToF64 c:
+          return TryGetConstInt(fb, c.Source, out long v) && v != 0;
+
+        case Copy cp:
+          cur = cp.Source;
+          continue;
+
+        case Move mv:
+          cur = mv.Source;
+          continue;
+
+        default:
+          return false;
+      }
+    }
+
+    return false;
   }
 
   private void EmitDivZeroGuard(FunctionBuilder fb, IrOperand divisor, bool isFloat, SourceSpan span) {
@@ -650,6 +801,22 @@ public sealed partial class IrLowerer {
 
     fb.SwitchTo(bbPanic);
     IrTempId msg = fb.EmitConstString(PanicDivByZero, span);
+    fb.Terminate(new Panic(msg, span));
+
+    fb.SwitchTo(bbOk);
+  }
+
+  private void EmitIntMinDivOverflowGuardKnownNeg1(FunctionBuilder fb, IrOperand left, SourceSpan span) {
+    IrTempId minInt = fb.EmitConstInt(long.MinValue, span);
+    IrTempId isMin = fb.AddTemp(_types.Bool);
+    fb.Emit(new Cmp(isMin, IrCmpOp.Eq, left, minInt, span));
+
+    IrBasicBlock bbPanic = fb.NewBlock();
+    IrBasicBlock bbOk = fb.NewBlock();
+    fb.Terminate(new BrIf(isMin, bbPanic.Id, bbOk.Id, span));
+
+    fb.SwitchTo(bbPanic);
+    IrTempId msg = fb.EmitConstString(PanicIntMinDivOverflow, span);
     fb.Terminate(new Panic(msg, span));
 
     fb.SwitchTo(bbOk);

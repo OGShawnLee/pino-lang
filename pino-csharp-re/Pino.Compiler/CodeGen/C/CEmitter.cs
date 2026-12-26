@@ -32,7 +32,7 @@ public sealed partial class CEmitter {
   private readonly Dictionary<string, SourceText> _sourcesByModuleName = new(StringComparer.Ordinal);
   private readonly SourceText? _rootSource;
 
-  private bool _needsEprintln, _needsDecode, _needsNextPos;
+  private bool _needsEprintln, _needsDecode, _needsNextPos, _needsVecOobPanic, _needsStrByteOobPanic, _needsFloorDivPow2;
   private CBuildFeatures _requiredFeatures;
   private readonly HashSet<IrTypeId> _emptySingletons = [];
   private readonly HashSet<(IrTypeId, bool)> _formatterSet = [];
@@ -146,6 +146,22 @@ public sealed partial class CEmitter {
     _sb.Append("#include <stdlib.h>\n");
     _sb.Append("#include <string.h>\n\n");
 
+    _sb.Append("#ifndef PINO_UNLIKELY\n");
+    _sb.Append("#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)\n");
+    _sb.Append("#define PINO_UNLIKELY(x) __builtin_expect(!!(x), 0)\n");
+    _sb.Append("#else\n");
+    _sb.Append("#define PINO_UNLIKELY(x) (x)\n");
+    _sb.Append("#endif\n");
+    _sb.Append("#endif\n\n");
+
+    _sb.Append("#ifndef PINO_COLD\n");
+    _sb.Append("#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)\n");
+    _sb.Append("#define PINO_COLD __attribute__((noinline, cold))\n");
+    _sb.Append("#else\n");
+    _sb.Append("#define PINO_COLD\n");
+    _sb.Append("#endif\n");
+    _sb.Append("#endif\n\n");
+
     // Hash mixing helper used by map/set hash functions across all key types.
     _sb.Append("static inline uint64_t pino_hash_mix64(uint64_t x) {\n");
     _sb.Append("  x ^= x >> 30;\n");
@@ -254,6 +270,30 @@ public sealed partial class CEmitter {
       _sb.Append("  int used = 0;\n");
       _sb.Append("  (void)pino_utf8_decode(data + byte_pos, data + len, &used);\n");
       _sb.Append("  return byte_pos + (used > 0 ? used : 1);\n");
+      _sb.Append("}\n\n");
+    }
+
+    if (_needsVecOobPanic) {
+      _sb.Append("static PINO_COLD PINO_NORETURN void pino_vec_oob_panic(int64_t idx, int64_t len, PinoLoc loc) {\n");
+      _sb.Append("  pino_panic_vec_index(idx, len, loc);\n");
+      _sb.Append("}\n\n");
+    }
+
+    if (_needsStrByteOobPanic) {
+      _sb.Append("static PINO_COLD PINO_NORETURN void pino_str_byte_oob_panic(int64_t idx, int64_t len, PinoLoc loc) {\n");
+      _sb.Append("  char msg[128];\n");
+      _sb.Append("  snprintf(msg, sizeof msg, \"Byte index %lld is out of range for a string of byte length %lld.\", (long long)idx, (long long)len);\n");
+      _sb.Append("  pino_panic_cstr_at(msg, loc);\n");
+      _sb.Append("}\n\n");
+    }
+
+    if (_needsFloorDivPow2) {
+      _sb.Append("static inline int64_t pino_floordiv_pow2(int64_t a, int shift) {\n");
+      _sb.Append("#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)\n");
+      _sb.Append("  return a >> shift;\n");
+      _sb.Append("#else\n");
+      _sb.Append("  return a < 0 ? (-1LL - (int64_t)((~(uint64_t)a) >> shift)) : (int64_t)((uint64_t)a >> shift);\n");
+      _sb.Append("#endif\n");
       _sb.Append("}\n\n");
     }
   }

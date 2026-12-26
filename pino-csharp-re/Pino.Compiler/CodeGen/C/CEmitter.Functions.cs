@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Numerics;
 
 using Pino.Compiler.IR;
 using Pino.Compiler.IR.Passes;
@@ -346,11 +347,35 @@ public sealed partial class CEmitter {
 
   private sealed record MapFastOpInfo(int ProbeId, MapFastOpKind Kind, bool CheckPtr);
 
+  private enum VecOriginKind : byte {
+    None,
+    Param,
+    MutParam,
+    Slot,
+    Temp,
+  }
+
+  private readonly record struct VecOrigin(VecOriginKind Kind, int Index, IrTypeId VecTypeId);
+
+  private sealed record HoistedVecInfo(
+      int HoistId,
+      VecOrigin Origin,
+      IrTypeId VecTypeId,
+      IrTypeId ElementTypeId,
+      int LoopHeader,
+      HashSet<int> LoopBody,
+      bool NeedsMutableData);
+
   private readonly Dictionary<IrTempId, string> _byteLiterals = [];
+  private readonly Dictionary<int, long> _constIntTemps = [];
   private readonly Dictionary<int, string> _hoistedStrParamData = [];
   private readonly Dictionary<int, string> _hoistedStrTempData = [];
   private readonly Dictionary<int, string> _hoistedStrSlotData = [];
   private readonly Dictionary<int, int> _hoistedTempToSlot = [];
+  private readonly List<HoistedVecInfo> _hoistedVecs = [];
+  private readonly Dictionary<int, List<HoistedVecInfo>> _hoistedVecsByHeader = [];
+  private readonly Dictionary<(int Block, int Instr), HoistedVecInfo> _hoistedVecOps = [];
+  private readonly HashSet<int> _deadHoistedVecLoadTemps = [];
   private readonly List<MapProbeInfo> _mapProbes = [];
   private readonly Dictionary<(int Block, int Instr), MapProbeInfo> _mapContainsProbes = [];
   private readonly Dictionary<(int Block, int Instr), MapFastOpInfo> _mapFastOps = [];
@@ -369,7 +394,9 @@ public sealed partial class CEmitter {
       }
     }
 
+    AnalyzeConstIntTemps(fn);
     AnalyzeHoistableLoopStringData(fn);
+    AnalyzeHoistableLoopVecData(fn);
     AnalyzeMapContainsFastPaths(fn);
 
     SourceText? source = ResolveFunctionSource(fn);
@@ -437,6 +464,15 @@ public sealed partial class CEmitter {
       _sb.Append("  (void)").Append(ptrVar).Append(";\n");
     }
 
+    // Declare hoisted loop-invariant vector `(data, len)` pairs.
+    foreach (HoistedVecInfo hv in _hoistedVecs) {
+      int id = hv.HoistId;
+      string dataType = HoistedVecDataDeclType(hv.ElementTypeId, hv.NeedsMutableData);
+      _sb.Append("  ").Append(dataType).Append(" _vec_data_").Append(id).Append(" = NULL;\n");
+      _sb.Append("  int64_t _vec_len_").Append(id).Append(" = 0;\n");
+      _sb.Append("  (void)_vec_data_").Append(id).Append("; (void)_vec_len_").Append(id).Append(";\n");
+    }
+
     // Declare cached single-lookup map probe state for fused `if k in m` fast paths.
     foreach (MapProbeInfo probe in _mapProbes) {
       int id = probe.ProbeId;
@@ -471,7 +507,7 @@ public sealed partial class CEmitter {
 
       if (bb.Terminator is { } term) {
         EmitLineDirectiveIfNeeded(source, term.Span, ref lastLine, ref lastFile);
-        EmitTerminator(fn, term, source, pushFrame);
+        EmitTerminator(fn, b, term, source, pushFrame);
       } else {
         _sb.Append("  pino_panic_cstr_at(\"unreachable\", ").Append(FormatPinoLoc(source, default)).Append(");\n");
       }
@@ -703,6 +739,741 @@ public sealed partial class CEmitter {
 
     ptrVar = null;
     return false;
+  }
+
+  private void AnalyzeConstIntTemps(IrFunction fn) {
+    _constIntTemps.Clear();
+    bool hasDivMod = false;
+    foreach (IrBasicBlock block in fn.Blocks) {
+      foreach (IrInstruction instr in block.Instructions) {
+        if (instr is FloorDiv or FloorMod) {
+          hasDivMod = true;
+          break;
+        }
+      }
+
+      if (hasDivMod) {
+        break;
+      }
+    }
+
+    if (!hasDivMod) {
+      return;
+    }
+
+    bool changed = true;
+    int pass = 0;
+    while (changed && pass++ < 4) {
+      changed = false;
+      foreach (IrBasicBlock block in fn.Blocks) {
+        foreach (IrInstruction instr in block.Instructions) {
+          switch (instr) {
+            case ConstInt ci when !_constIntTemps.ContainsKey(ci.Dest.Index):
+              _constIntTemps[ci.Dest.Index] = ci.Value;
+              changed = true;
+              break;
+
+            case Neg neg when fn.Temps[neg.Dest.Index].Type == _types.Int
+                && neg.Operand.IsTemp
+                && !_constIntTemps.ContainsKey(neg.Dest.Index)
+                && _constIntTemps.TryGetValue(neg.Operand.Index, out long nv):
+              _constIntTemps[neg.Dest.Index] = unchecked(-nv);
+              changed = true;
+              break;
+
+            case Copy cp when cp.Source.IsTemp
+                && !_constIntTemps.ContainsKey(cp.Dest.Index)
+                && _constIntTemps.TryGetValue(cp.Source.Index, out long cv):
+              _constIntTemps[cp.Dest.Index] = cv;
+              changed = true;
+              break;
+
+            case Move mv when mv.Source.IsTemp
+                && !_constIntTemps.ContainsKey(mv.Dest.Index)
+                && _constIntTemps.TryGetValue(mv.Source.Index, out long mvVal):
+              _constIntTemps[mv.Dest.Index] = mvVal;
+              changed = true;
+              break;
+          }
+        }
+      }
+    }
+  }
+
+  private string HoistedVecDataDeclType(IrTypeId elementTypeId, bool needsMutableData) {
+    string elemT = CType(elementTypeId);
+    if (needsMutableData) {
+      return $"{elemT}*";
+    }
+
+    return elemT.EndsWith('*') ? $"{elemT} const*" : $"const {elemT}*";
+  }
+
+  private string FormatHoistedVecSourceExpr(IrFunction fn, VecOrigin origin) => origin.Kind switch {
+    VecOriginKind.Param => ParamCName(fn, origin.Index),
+    VecOriginKind.MutParam => $"(*({ParamCName(fn, origin.Index)}))",
+    VecOriginKind.Slot => SlotCName(fn, new IrSlotId(origin.Index)),
+    VecOriginKind.Temp => TempCName(new IrTempId(origin.Index)),
+    _ => throw new InvalidOperationException($"Unsupported VecOriginKind '{origin.Kind}'."),
+  };
+
+  /// <summary>
+  /// Detects non-resizing <c>[]T</c> parameters, <c>@mut</c> vector parameters, local slots, and
+  /// loop-invariant SSA vector temps indexed inside natural loops so <c>(data, len)</c> are loaded
+  /// once on loop entry edges rather than reloaded on every iteration.
+  /// </summary>
+  private void AnalyzeHoistableLoopVecData(IrFunction fn) {
+    _hoistedVecs.Clear();
+    _hoistedVecsByHeader.Clear();
+    _hoistedVecOps.Clear();
+    _deadHoistedVecLoadTemps.Clear();
+
+    bool hasVecAccess = false;
+    foreach (IrBasicBlock block in fn.Blocks) {
+      foreach (IrInstruction instr in block.Instructions) {
+        if (instr is VecGet or VecElemAddr or VecSwap) {
+          hasVecAccess = true;
+          break;
+        }
+      }
+
+      if (hasVecAccess) {
+        break;
+      }
+    }
+
+    if (!hasVecAccess || fn.Blocks.Count == 0) {
+      return;
+    }
+
+    IrCfg cfg = IrCfg.Build(fn);
+    List<IrNaturalLoop> loops = cfg.ComputeNaturalLoops();
+    if (loops.Count == 0) {
+      return;
+    }
+
+    // Outermost loops first so an outer hoisted `(data, len)` covers inner loops too.
+    loops.Sort(static (a, b) => b.Body.Count.CompareTo(a.Body.Count));
+
+    PointerAliasInfo aliases = PointerAliasInfo.Analyze(fn);
+
+    var isDerivedSubobject = new bool[fn.Temps.Count];
+    bool derivedChanged = true;
+    while (derivedChanged) {
+      derivedChanged = false;
+      for (int b = 0; b < fn.Blocks.Count; b++) {
+        if (!cfg.Reachable[b]) {
+          continue;
+        }
+
+        foreach (IrInstruction instr in fn.Blocks[b].Instructions) {
+          switch (instr) {
+            case FieldAddr fa when !isDerivedSubobject[fa.Dest.Index]:
+              isDerivedSubobject[fa.Dest.Index] = true;
+              derivedChanged = true;
+              break;
+            case VecElemAddr va when !isDerivedSubobject[va.Dest.Index]:
+              isDerivedSubobject[va.Dest.Index] = true;
+              derivedChanged = true;
+              break;
+            case MapElemAddr ma when !isDerivedSubobject[ma.Dest.Index]:
+              isDerivedSubobject[ma.Dest.Index] = true;
+              derivedChanged = true;
+              break;
+            case PoolElemAddr pa when !isDerivedSubobject[pa.Dest.Index]:
+              isDerivedSubobject[pa.Dest.Index] = true;
+              derivedChanged = true;
+              break;
+            case IfaceFieldAddr ia when !isDerivedSubobject[ia.Dest.Index]:
+              isDerivedSubobject[ia.Dest.Index] = true;
+              derivedChanged = true;
+              break;
+            case CellAddr ca when !isDerivedSubobject[ca.Dest.Index]:
+              isDerivedSubobject[ca.Dest.Index] = true;
+              derivedChanged = true;
+              break;
+            case Copy cp when cp.Source.IsTemp && isDerivedSubobject[cp.Source.Index] && !isDerivedSubobject[cp.Dest.Index]:
+              isDerivedSubobject[cp.Dest.Index] = true;
+              derivedChanged = true;
+              break;
+            case Move mv when mv.Source.IsTemp && isDerivedSubobject[mv.Source.Index] && !isDerivedSubobject[mv.Dest.Index]:
+              isDerivedSubobject[mv.Dest.Index] = true;
+              derivedChanged = true;
+              break;
+          }
+        }
+      }
+    }
+
+    var tempDefBlock = new int[fn.Temps.Count];
+    var tempDefInstr = new int[fn.Temps.Count];
+    Array.Fill(tempDefBlock, -1);
+    Array.Fill(tempDefInstr, -1);
+
+    var copySource = new Dictionary<int, IrOperand>();
+    var tempLoadSlot = new Dictionary<int, int>();
+    var tempLoadPtr = new Dictionary<int, IrOperand>();
+    var rcIncTemps = new HashSet<int>();
+
+    for (int b = 0; b < fn.Blocks.Count; b++) {
+      if (!cfg.Reachable[b]) {
+        continue;
+      }
+
+      List<IrInstruction> instrs = fn.Blocks[b].Instructions;
+      for (int i = 0; i < instrs.Count; i++) {
+        IrInstruction instr = instrs[i];
+        if (instr.DefinedTemp is { } d) {
+          tempDefBlock[d.Index] = b;
+          tempDefInstr[d.Index] = i;
+        }
+
+        switch (instr) {
+          case Copy cp:
+            copySource[cp.Dest.Index] = cp.Source;
+            break;
+          case Move mv:
+            copySource[mv.Dest.Index] = mv.Source;
+            break;
+          case LoadSlot ls:
+            tempLoadSlot[ls.Dest.Index] = ls.Slot.Index;
+            break;
+          case LoadPtr lp:
+            tempLoadPtr[lp.Dest.Index] = lp.Ptr;
+            break;
+          case RcInc ri when ri.Value.IsTemp:
+            rcIncTemps.Add(ri.Value.Index);
+            break;
+        }
+      }
+    }
+
+    IrOperand Canonicalize(IrOperand op) {
+      int guard = 0;
+      while (op.IsTemp && copySource.TryGetValue(op.Index, out IrOperand next) && guard++ < 16) {
+        op = next;
+      }
+
+      return op;
+    }
+
+    bool TryResolveVecPtrOrigin(IrOperand ptrOp, out VecOrigin origin) {
+      IrOperand canon = Canonicalize(ptrOp);
+      if (canon.IsParam && fn.Parameters[canon.Index].Ownership == IrParamOwnership.Mut) {
+        if (_types.GetType(fn.Parameters[canon.Index].Type) is IrPtrType pt
+            && _types.GetType(pt.TargetType) is IrVectorType) {
+          origin = new VecOrigin(VecOriginKind.MutParam, canon.Index, pt.TargetType);
+          return true;
+        }
+      } else if (canon.IsTemp) {
+        if (aliases.PtrToDirectMutParam.TryGetValue(canon.Index, out int mpIdx)
+            && _types.GetType(fn.Parameters[mpIdx].Type) is IrPtrType pt
+            && _types.GetType(pt.TargetType) is IrVectorType) {
+          origin = new VecOrigin(VecOriginKind.MutParam, mpIdx, pt.TargetType);
+          return true;
+        }
+
+        if (aliases.PtrToDirectSlot.TryGetValue(canon.Index, out int sIdx)
+            && _types.GetType(fn.Slots[sIdx].Type) is IrVectorType) {
+          origin = new VecOrigin(VecOriginKind.Slot, sIdx, fn.Slots[sIdx].Type);
+          return true;
+        }
+      }
+
+      origin = default;
+      return false;
+    }
+
+    bool TryResolveVecValueOrigin(IrOperand vecOp, out VecOrigin origin) {
+      IrOperand canon = Canonicalize(vecOp);
+      if (canon.IsParam) {
+        IrParam p = fn.Parameters[canon.Index];
+        if (p.Ownership != IrParamOwnership.Mut && _types.GetType(p.Type) is IrVectorType) {
+          origin = new VecOrigin(VecOriginKind.Param, canon.Index, p.Type);
+          return true;
+        }
+
+        origin = default;
+        return false;
+      }
+
+      if (canon.IsTemp) {
+        IrTypeId tType = fn.Temps[canon.Index].Type;
+        if (_types.GetType(tType) is not IrVectorType) {
+          origin = default;
+          return false;
+        }
+
+        if (tempLoadSlot.TryGetValue(canon.Index, out int sIdx)
+            && _types.GetType(fn.Slots[sIdx].Type) is IrVectorType) {
+          origin = new VecOrigin(VecOriginKind.Slot, sIdx, fn.Slots[sIdx].Type);
+          return true;
+        }
+
+        if (tempLoadPtr.TryGetValue(canon.Index, out IrOperand ptrOp)) {
+          if (TryResolveVecPtrOrigin(ptrOp, out origin)) {
+            return true;
+          }
+
+          // Pointer load from a global or subobject: only treat as loop-invariant Temp if defined outside the loop.
+          origin = new VecOrigin(VecOriginKind.Temp, canon.Index, tType);
+          return true;
+        }
+
+        origin = new VecOrigin(VecOriginKind.Temp, canon.Index, tType);
+        return true;
+      }
+
+      origin = default;
+      return false;
+    }
+
+    bool PtrMayAliasVecHeader(IrOperand ptrOp, VecOrigin origin) {
+      if (origin.Kind == VecOriginKind.Param) {
+        return false;
+      }
+
+      if (ptrOp.IsTemp && isDerivedSubobject[ptrOp.Index]) {
+        return false;
+      }
+
+      IrOperand canon = Canonicalize(ptrOp);
+      switch (origin.Kind) {
+        case VecOriginKind.MutParam:
+          if (canon.IsParam) {
+            return canon.Index == origin.Index;
+          }
+
+          return canon.IsTemp
+              && aliases.PtrToMutParams.TryGetValue(canon.Index, out HashSet<int>? mps)
+              && mps.Contains(origin.Index);
+
+        case VecOriginKind.Slot:
+          return canon.IsTemp
+              && aliases.PtrToSlots.TryGetValue(canon.Index, out HashSet<int>? slots)
+              && slots.Contains(origin.Index);
+
+        case VecOriginKind.Temp:
+          return true;
+
+        default:
+          return true;
+      }
+    }
+
+    bool IsSlotLiveAtLoopHeader(int sIdx, int header, HashSet<int> loopBody) {
+      if (fn.Slots[sIdx].InitFlagSlot is not null) {
+        return false;
+      }
+
+      var queue = new Queue<int>();
+      var visited = new HashSet<int>();
+      foreach (int p in cfg.Preds[header]) {
+        if (cfg.Reachable[p] && !loopBody.Contains(p) && visited.Add(p)) {
+          queue.Enqueue(p);
+        }
+      }
+
+      if (queue.Count == 0) {
+        return false;
+      }
+
+      while (queue.Count > 0) {
+        int b = queue.Dequeue();
+        List<IrInstruction> instrs = fn.Blocks[b].Instructions;
+        bool stored = false;
+        for (int i = instrs.Count - 1; i >= 0; i--) {
+          IrInstruction cur = instrs[i];
+          if (cur is StoreSlot ss && ss.Slot.Index == sIdx) {
+            stored = true;
+            break;
+          }
+
+          if (cur is LoadSlot ls && ls.Slot.Index == sIdx
+              && i + 1 < instrs.Count
+              && ((instrs[i + 1] is RcDec rd && rd.Value.IsTemp && rd.Value.Index == ls.Dest.Index)
+                  || (instrs[i + 1] is Move mv && mv.Source.IsTemp && mv.Source.Index == ls.Dest.Index))) {
+            return false;
+          }
+        }
+
+        if (stored) {
+          continue;
+        }
+
+        if (b == 0) {
+          return false;
+        }
+
+        foreach (int p in cfg.Preds[b]) {
+          if (cfg.Reachable[p] && visited.Add(p)) {
+            queue.Enqueue(p);
+          }
+        }
+      }
+
+      return true;
+    }
+
+    bool IsOperandLiveAtLoopHeader(IrOperand op, int stopBlock, int header, HashSet<int> loopBody) {
+      var queue = new Queue<int>();
+      var visited = new HashSet<int>();
+      foreach (int p in cfg.Preds[header]) {
+        if (cfg.Reachable[p] && !loopBody.Contains(p) && visited.Add(p)) {
+          queue.Enqueue(p);
+        }
+      }
+
+      if (queue.Count == 0) {
+        return false;
+      }
+
+      while (queue.Count > 0) {
+        int b = queue.Dequeue();
+        List<IrInstruction> instrs = fn.Blocks[b].Instructions;
+        for (int i = instrs.Count - 1; i >= 0; i--) {
+          IrInstruction cur = instrs[i];
+          if (op.IsTemp && cur.DefinedTemp == op.TempId) {
+            break;
+          }
+
+          if ((cur is RcDec rd && rd.Value == op) || (cur is Move mv && mv.Source == op)) {
+            return false;
+          }
+        }
+
+        if (b == stopBlock) {
+          continue;
+        }
+
+        foreach (int p in cfg.Preds[b]) {
+          if (cfg.Reachable[p] && visited.Add(p)) {
+            queue.Enqueue(p);
+          }
+        }
+      }
+
+      return true;
+    }
+
+    int[] totalTempUses = FunctionLiveness.CountTempUses(fn);
+    var rewrittenTempUses = new int[fn.Temps.Count];
+
+    foreach (IrNaturalLoop loop in loops) {
+      int header = loop.Header;
+      if (header == 0 || !cfg.Reachable[header]) {
+        continue;
+      }
+
+      bool hasEntryPred = false;
+      foreach (int p in cfg.Preds[header]) {
+        if (cfg.Reachable[p] && !loop.Body.Contains(p)) {
+          hasEntryPred = true;
+          break;
+        }
+      }
+
+      if (!hasEntryPred) {
+        continue;
+      }
+
+      // Collect candidate vector origins accessed inside this loop that are not yet covered by an outer hoist.
+      var candidates = new List<VecOrigin>();
+      var seenCandidates = new HashSet<VecOrigin>();
+      foreach (int b in loop.Body) {
+        if (!cfg.Reachable[b]) {
+          continue;
+        }
+
+        List<IrInstruction> instrs = fn.Blocks[b].Instructions;
+        for (int i = 0; i < instrs.Count; i++) {
+          if (_hoistedVecOps.ContainsKey((b, i))) {
+            continue;
+          }
+
+          VecOrigin cand = default;
+          bool found = instrs[i] switch {
+            VecGet vg => TryResolveVecValueOrigin(vg.Vec, out cand),
+            VecElemAddr vea => TryResolveVecPtrOrigin(vea.VecPtr, out cand),
+            VecSwap vswap => TryResolveVecPtrOrigin(vswap.VecPtr, out cand),
+            _ => false,
+          };
+
+          if (found && seenCandidates.Add(cand)) {
+            candidates.Add(cand);
+          }
+        }
+      }
+
+      foreach (VecOrigin origin in candidates) {
+        // 1. Verify entry liveness / non-NULL guarantee at loop header.
+        bool liveAtEntry = origin.Kind switch {
+          VecOriginKind.MutParam => true,
+          VecOriginKind.Param => IsOperandLiveAtLoopHeader(IrOperand.FromParam(origin.Index), 0, header, loop.Body),
+          VecOriginKind.Slot => IsSlotLiveAtLoopHeader(origin.Index, header, loop.Body),
+          VecOriginKind.Temp => tempDefBlock[origin.Index] >= 0
+              && !loop.Body.Contains(tempDefBlock[origin.Index])
+              && cfg.Dominates(tempDefBlock[origin.Index], header)
+              && IsOperandLiveAtLoopHeader(IrOperand.FromTemp(new IrTempId(origin.Index)), tempDefBlock[origin.Index], header, loop.Body),
+          _ => false,
+        };
+
+        if (!liveAtEntry) {
+          continue;
+        }
+
+        // 2. Verify no instruction in the loop body can resize, reassign, detach (other than handled VecSwap), or drop `origin`.
+        bool hoistable = true;
+        bool needsMutableData = false;
+        bool hasSwapInLoop = false;
+
+        foreach (int b in loop.Body) {
+          if (!cfg.Reachable[b]) {
+            continue;
+          }
+
+          List<IrInstruction> instrs = fn.Blocks[b].Instructions;
+          for (int i = 0; i < instrs.Count; i++) {
+            IrInstruction cur = instrs[i];
+            if (origin.Kind == VecOriginKind.Temp) {
+              IrOperand tempOp = IrOperand.FromTemp(new IrTempId(origin.Index));
+              if (cur is VecPush or VecPop or CollectionMutation or EnsureUnique or VecSwap or StorePtr
+                  or CallDirect or CallClosure or CallIface
+                  || (cur is CallRuntime crt && !crt.Op.IsPureMath())
+                  || (cur is RcDec rd && rd.Value == tempOp)
+                  || (cur is Move mv && mv.Source == tempOp)) {
+                hoistable = false;
+                break;
+              }
+
+              continue;
+            }
+
+            if (origin.Kind == VecOriginKind.Param) {
+              IrOperand paramOp = IrOperand.FromParam(origin.Index);
+              if ((cur is RcDec rd && rd.Value == paramOp) || (cur is Move mv && mv.Source == paramOp)) {
+                hoistable = false;
+                break;
+              }
+
+              continue;
+            }
+
+            // MutParam or Slot
+            switch (cur) {
+              case VecElemAddr vea:
+                if (TryResolveVecPtrOrigin(vea.VecPtr, out VecOrigin veaOrigin) && veaOrigin == origin) {
+                  needsMutableData = true;
+                }
+                break;
+
+              case VecSwap vswap:
+                if (TryResolveVecPtrOrigin(vswap.VecPtr, out VecOrigin swapOrigin) && swapOrigin == origin) {
+                  needsMutableData = true;
+                  hasSwapInLoop = true;
+                } else if (PtrMayAliasVecHeader(vswap.VecPtr, origin)) {
+                  hoistable = false;
+                }
+                break;
+
+              case EnsureUnique eu:
+                if (PtrMayAliasVecHeader(eu.PlacePtr, origin)) {
+                  hoistable = false;
+                }
+                break;
+
+              case VecPush vp:
+                if (PtrMayAliasVecHeader(vp.VecPtr, origin)) {
+                  hoistable = false;
+                }
+                break;
+
+              case VecPop vpop:
+                if (PtrMayAliasVecHeader(vpop.VecPtr, origin)) {
+                  hoistable = false;
+                }
+                break;
+
+              case CollectionMutation cm:
+                if (PtrMayAliasVecHeader(cm.PlacePtr, origin)) {
+                  hoistable = false;
+                }
+                break;
+
+              case StoreSlot ss:
+                if (origin.Kind == VecOriginKind.Slot && ss.Slot.Index == origin.Index) {
+                  hoistable = false;
+                }
+                break;
+
+              case StorePtr sp:
+                if (PtrMayAliasVecHeader(sp.Ptr, origin)) {
+                  hoistable = false;
+                }
+                break;
+
+              case LoadSlot ls when origin.Kind == VecOriginKind.Slot && ls.Slot.Index == origin.Index:
+                if (i + 1 < instrs.Count
+                    && ((instrs[i + 1] is RcDec rd && rd.Value.IsTemp && rd.Value.Index == ls.Dest.Index)
+                        || (instrs[i + 1] is Move mv && mv.Source.IsTemp && mv.Source.Index == ls.Dest.Index))) {
+                  hoistable = false;
+                }
+                break;
+
+              case CallDirect cd:
+                foreach (IrOperand arg in cd.Arguments) {
+                  if (PtrMayAliasVecHeader(arg, origin)) {
+                    hoistable = false;
+                    break;
+                  }
+                }
+                break;
+
+              case CallClosure cc:
+                foreach (IrOperand arg in cc.Arguments) {
+                  if (PtrMayAliasVecHeader(arg, origin)) {
+                    hoistable = false;
+                    break;
+                  }
+                }
+                break;
+
+              case CallIface ci:
+                if (PtrMayAliasVecHeader(ci.Receiver, origin)) {
+                  hoistable = false;
+                  break;
+                }
+
+                foreach (IrOperand arg in ci.Arguments) {
+                  if (PtrMayAliasVecHeader(arg, origin)) {
+                    hoistable = false;
+                    break;
+                  }
+                }
+                break;
+
+              case CallRuntime crt:
+                foreach (IrOperand arg in crt.Arguments) {
+                  if (PtrMayAliasVecHeader(arg, origin)) {
+                    hoistable = false;
+                    break;
+                  }
+                }
+                break;
+            }
+
+            if (!hoistable) {
+              break;
+            }
+          }
+
+          if (!hoistable) {
+            break;
+          }
+        }
+
+        if (!hoistable) {
+          continue;
+        }
+
+        // 3. Collect all ops in `loop.Body` that can safely be rewritten to use the hoisted `(data, len)`.
+        var matchedOps = new List<(int Block, int Instr, IrOperand? RewrittenVecTemp)>();
+        bool hasIndexingOrSwapOp = false;
+
+        foreach (int b in loop.Body) {
+          if (!cfg.Reachable[b]) {
+            continue;
+          }
+
+          List<IrInstruction> instrs = fn.Blocks[b].Instructions;
+          for (int i = 0; i < instrs.Count; i++) {
+            if (_hoistedVecOps.ContainsKey((b, i))) {
+              continue;
+            }
+
+            switch (instrs[i]) {
+              case VecGet vg when TryResolveVecValueOrigin(vg.Vec, out VecOrigin vo) && vo == origin: {
+                  // When the loop can CoW-detach via VecSwap, ensure vg.Vec is a fresh same-block borrow
+                  // (not an RcInc'd snapshot loaded before an intervening VecSwap).
+                  if (hasSwapInLoop) {
+                    if (!vg.Vec.IsTemp
+                        || rcIncTemps.Contains(vg.Vec.Index)
+                        || tempDefBlock[vg.Vec.Index] != b) {
+                      continue;
+                    }
+
+                    bool swapBetween = false;
+                    for (int k = tempDefInstr[vg.Vec.Index] + 1; k < i; k++) {
+                      if (instrs[k] is VecSwap) {
+                        swapBetween = true;
+                        break;
+                      }
+                    }
+
+                    if (swapBetween) {
+                      continue;
+                    }
+                  }
+
+                  hasIndexingOrSwapOp = true;
+                  matchedOps.Add((b, i, vg.Vec));
+                  break;
+                }
+
+              case VecElemAddr vea when TryResolveVecPtrOrigin(vea.VecPtr, out VecOrigin vo) && vo == origin:
+                hasIndexingOrSwapOp = true;
+                matchedOps.Add((b, i, null));
+                break;
+
+              case VecSwap vswap when TryResolveVecPtrOrigin(vswap.VecPtr, out VecOrigin vo) && vo == origin:
+                hasIndexingOrSwapOp = true;
+                matchedOps.Add((b, i, null));
+                break;
+
+              case VecLen vl when TryResolveVecValueOrigin(vl.Vec, out VecOrigin vo) && vo == origin:
+                matchedOps.Add((b, i, vl.Vec));
+                break;
+            }
+          }
+        }
+
+        if (!hasIndexingOrSwapOp) {
+          continue;
+        }
+
+        var vt = (IrVectorType) _types.GetType(origin.VecTypeId);
+        var info = new HoistedVecInfo(
+            _hoistedVecs.Count,
+            origin,
+            origin.VecTypeId,
+            vt.ElementType,
+            header,
+            loop.Body,
+            needsMutableData);
+        _hoistedVecs.Add(info);
+        if (!_hoistedVecsByHeader.TryGetValue(header, out List<HoistedVecInfo>? headerList)) {
+          headerList = [];
+          _hoistedVecsByHeader[header] = headerList;
+        }
+
+        headerList.Add(info);
+        foreach ((int b, int i, IrOperand? rewrittenVecTemp) in matchedOps) {
+          _hoistedVecOps[(b, i)] = info;
+          if (rewrittenVecTemp is { IsTemp: true } vtOp) {
+            rewrittenTempUses[vtOp.Index]++;
+          }
+        }
+      }
+    }
+
+    // Mark pure LoadSlot/LoadPtr vector loads whose ONLY uses were replaced by hoisted ops so we skip dead reloads.
+    for (int t = 0; t < fn.Temps.Count; t++) {
+      if (rewrittenTempUses[t] > 0
+          && rewrittenTempUses[t] == totalTempUses[t]
+          && (tempLoadSlot.ContainsKey(t) || tempLoadPtr.ContainsKey(t))) {
+        _deadHoistedVecLoadTemps.Add(t);
+      }
+    }
   }
 
   private string OperandExpr(IrFunction fn, IrOperand op) {
@@ -1297,6 +2068,9 @@ public sealed partial class CEmitter {
       // Locals & places
       // -----------------------------------------------------------------------
       case LoadSlot ls:
+        if (_deadHoistedVecLoadTemps.Contains(ls.Dest.Index)) {
+          break;
+        }
         _sb.Append("  ").Append(TempCName(ls.Dest)).Append(" = ").Append(SlotCName(fn, ls.Slot)).Append(";\n");
         break;
 
@@ -1330,6 +2104,9 @@ public sealed partial class CEmitter {
         }
 
       case LoadPtr lp:
+        if (_deadHoistedVecLoadTemps.Contains(lp.Dest.Index)) {
+          break;
+        }
         _sb.Append("  ").Append(TempCName(lp.Dest)).Append(" = *(").Append(OperandExpr(fn, lp.Ptr)).Append(");\n");
         break;
 
@@ -1405,6 +2182,34 @@ public sealed partial class CEmitter {
 
       case FloorDiv fdiv: {
           IrTypeId tId = fn.Temps[fdiv.Dest.Index].Type;
+          if (tId == _types.Int
+              && fdiv.Right.IsTemp
+              && _constIntTemps.TryGetValue(fdiv.Right.Index, out long divisor)
+              && divisor != 0
+              && divisor != -1) {
+            string l = OperandExpr(fn, fdiv.Left);
+            string dest = TempCName(fdiv.Dest);
+            if (divisor == 1) {
+              _sb.Append("  ").Append(dest).Append(" = ").Append(l).Append(";\n");
+            } else if (divisor > 0 && (divisor & (divisor - 1)) == 0) {
+              _needsFloorDivPow2 = true;
+              int shift = BitOperations.TrailingZeroCount((ulong) divisor);
+              _sb.Append("  ").Append(dest).Append(" = pino_floordiv_pow2(").Append(l)
+                  .Append(", ").Append(shift).Append(");\n");
+            } else {
+              string cLit = FormatCInt64Literal(divisor);
+              string adjustCond = divisor > 0 ? "_r < 0" : "_r > 0";
+              _sb.Append("  {\n");
+              _sb.Append("    int64_t _a = ").Append(l).Append(";\n");
+              _sb.Append("    int64_t _q = _a / ").Append(cLit).Append(";\n");
+              _sb.Append("    int64_t _r = _a % ").Append(cLit).Append(";\n");
+              _sb.Append("    if (").Append(adjustCond).Append(") _q--;\n");
+              _sb.Append("    ").Append(dest).Append(" = _q;\n");
+              _sb.Append("  }\n");
+            }
+            break;
+          }
+
           string helper = tId == _types.Float ? "pino_floordiv_f64" : "pino_floordiv_i64";
           _sb.Append("  ").Append(TempCName(fdiv.Dest)).Append(" = ").Append(helper).Append('(')
               .Append(OperandExpr(fn, fdiv.Left)).Append(", ").Append(OperandExpr(fn, fdiv.Right))
@@ -1414,6 +2219,31 @@ public sealed partial class CEmitter {
 
       case FloorMod fmod: {
           IrTypeId tId = fn.Temps[fmod.Dest.Index].Type;
+          if (tId == _types.Int
+              && fmod.Right.IsTemp
+              && _constIntTemps.TryGetValue(fmod.Right.Index, out long divisor)
+              && divisor != 0
+              && divisor != -1) {
+            string l = OperandExpr(fn, fmod.Left);
+            string dest = TempCName(fmod.Dest);
+            if (divisor == 1) {
+              _sb.Append("  ").Append(dest).Append(" = 0LL;\n");
+            } else if (divisor > 0 && (divisor & (divisor - 1)) == 0) {
+              ulong mask = (ulong) (divisor - 1);
+              _sb.Append("  ").Append(dest).Append(" = (int64_t)((uint64_t)(").Append(l)
+                  .Append(") & ").Append(mask.ToString(CultureInfo.InvariantCulture)).Append("ULL);\n");
+            } else {
+              string cLit = FormatCInt64Literal(divisor);
+              string adjustCond = divisor > 0 ? "_r < 0" : "_r > 0";
+              _sb.Append("  {\n");
+              _sb.Append("    int64_t _r = (").Append(l).Append(") % ").Append(cLit).Append(";\n");
+              _sb.Append("    if (").Append(adjustCond).Append(") _r += ").Append(cLit).Append(";\n");
+              _sb.Append("    ").Append(dest).Append(" = _r;\n");
+              _sb.Append("  }\n");
+            }
+            break;
+          }
+
           string helper = tId == _types.Float ? "pino_floormod_f64" : "pino_floormod_i64";
           _sb.Append("  ").Append(TempCName(fmod.Dest)).Append(" = ").Append(helper).Append('(')
               .Append(OperandExpr(fn, fmod.Left)).Append(", ").Append(OperandExpr(fn, fmod.Right))
@@ -1739,7 +2569,11 @@ public sealed partial class CEmitter {
         }
 
       case VecLen vl:
-        _sb.Append("  ").Append(TempCName(vl.Dest)).Append(" = (").Append(OperandExpr(fn, vl.Vec)).Append(")->len;\n");
+        if (_hoistedVecOps.TryGetValue((blockIdx, instrIdx), out HoistedVecInfo? hoistedLen)) {
+          _sb.Append("  ").Append(TempCName(vl.Dest)).Append(" = _vec_len_").Append(hoistedLen.HoistId).Append(";\n");
+        } else {
+          _sb.Append("  ").Append(TempCName(vl.Dest)).Append(" = (").Append(OperandExpr(fn, vl.Vec)).Append(")->len;\n");
+        }
         break;
 
       case VecCap vc:
@@ -1747,6 +2581,22 @@ public sealed partial class CEmitter {
         break;
 
       case VecGet vg: {
+          if (_hoistedVecOps.TryGetValue((blockIdx, instrIdx), out HoistedVecInfo? hoistedGet)) {
+            int hid = hoistedGet.HoistId;
+            string idx = OperandExpr(fn, vg.Index);
+            if (!vg.Unchecked) {
+              _needsVecOobPanic = true;
+              _sb.Append("  if (PINO_UNLIKELY((uint64_t)").Append(idx)
+                  .Append(" >= (uint64_t)_vec_len_").Append(hid).Append(")) pino_vec_oob_panic(")
+                  .Append(idx).Append(", _vec_len_").Append(hid).Append(", ")
+                  .Append(FormatPinoLoc(source, vg.Span)).Append(");\n");
+            }
+
+            _sb.Append("  ").Append(TempCName(vg.Dest)).Append(" = _vec_data_").Append(hid)
+                .Append('[').Append(idx).Append("];\n");
+            break;
+          }
+
           IrTypeId vId = GetOperandType(fn, vg.Vec);
           if (vg.Unchecked) {
             _sb.Append("  ").Append(TempCName(vg.Dest)).Append(" = (").Append(OperandExpr(fn, vg.Vec))
@@ -1760,6 +2610,22 @@ public sealed partial class CEmitter {
         }
 
       case VecElemAddr vea: {
+          if (_hoistedVecOps.TryGetValue((blockIdx, instrIdx), out HoistedVecInfo? hoistedAddr)) {
+            int hid = hoistedAddr.HoistId;
+            string idx = OperandExpr(fn, vea.Index);
+            if (!vea.Unchecked) {
+              _needsVecOobPanic = true;
+              _sb.Append("  if (PINO_UNLIKELY((uint64_t)").Append(idx)
+                  .Append(" >= (uint64_t)_vec_len_").Append(hid).Append(")) pino_vec_oob_panic(")
+                  .Append(idx).Append(", _vec_len_").Append(hid).Append(", ")
+                  .Append(FormatPinoLoc(source, vea.Span)).Append(");\n");
+            }
+
+            _sb.Append("  ").Append(TempCName(vea.Dest)).Append(" = &_vec_data_").Append(hid)
+                .Append('[').Append(idx).Append("];\n");
+            break;
+          }
+
           var ptrT = (IrPtrType) _types.GetType(GetOperandType(fn, vea.VecPtr));
           if (vea.Unchecked) {
             _sb.Append("  ").Append(TempCName(vea.Dest)).Append(" = &((*(")
@@ -1807,6 +2673,42 @@ public sealed partial class CEmitter {
 
       case VecSwap vswap: {
           var ptrT = (IrPtrType) _types.GetType(GetOperandType(fn, vswap.VecPtr));
+          if (_hoistedVecOps.TryGetValue((blockIdx, instrIdx), out HoistedVecInfo? hoistedSwap)) {
+            int hid = hoistedSwap.HoistId;
+            string vpExpr = OperandExpr(fn, vswap.VecPtr);
+            string idxA = OperandExpr(fn, vswap.IndexA);
+            string idxB = OperandExpr(fn, vswap.IndexB);
+            string elemT = CType(hoistedSwap.ElementTypeId);
+            _sb.Append("  {\n");
+            _sb.Append("    ").Append(CType(ptrT.TargetType)).Append(" _v = *(").Append(vpExpr).Append(");\n");
+            _sb.Append("    if (PINO_UNLIKELY(_v->hdr.rc != 1)) {\n");
+            _sb.Append("      ").Append(VecEnsureUniqueFnName(ptrT.TargetType)).Append('(').Append(vpExpr).Append(");\n");
+            _sb.Append("      _v = *(").Append(vpExpr).Append(");\n");
+            _sb.Append("      _vec_data_").Append(hid).Append(" = _v->data;\n");
+            _sb.Append("    }\n");
+            if (!vswap.Unchecked) {
+              _needsVecOobPanic = true;
+              string loc = FormatPinoLoc(source, vswap.Span);
+              _sb.Append("    if (PINO_UNLIKELY((uint64_t)").Append(idxA)
+                  .Append(" >= (uint64_t)_vec_len_").Append(hid).Append(")) pino_vec_oob_panic(")
+                  .Append(idxA).Append(", _vec_len_").Append(hid).Append(", ").Append(loc).Append(");\n");
+              if (!string.Equals(idxA, idxB, StringComparison.Ordinal)) {
+                _sb.Append("    if (PINO_UNLIKELY((uint64_t)").Append(idxB)
+                    .Append(" >= (uint64_t)_vec_len_").Append(hid).Append(")) pino_vec_oob_panic(")
+                    .Append(idxB).Append(", _vec_len_").Append(hid).Append(", ").Append(loc).Append(");\n");
+              }
+            }
+            if (!string.Equals(idxA, idxB, StringComparison.Ordinal)) {
+              _sb.Append("    if (").Append(idxA).Append(" != ").Append(idxB).Append(") {\n");
+              _sb.Append("      ").Append(elemT).Append(" _tmp = _vec_data_").Append(hid).Append('[').Append(idxA).Append("];\n");
+              _sb.Append("      _vec_data_").Append(hid).Append('[').Append(idxA).Append("] = _vec_data_").Append(hid).Append('[').Append(idxB).Append("];\n");
+              _sb.Append("      _vec_data_").Append(hid).Append('[').Append(idxB).Append("] = _tmp;\n");
+              _sb.Append("    }\n");
+            }
+            _sb.Append("  }\n");
+            break;
+          }
+
           if (vswap.Unchecked) {
             _sb.Append("  ").Append(VecSwapUncheckedFnName(ptrT.TargetType)).Append('(')
                 .Append(OperandExpr(fn, vswap.VecPtr)).Append(", ")
@@ -2167,11 +3069,10 @@ public sealed partial class CEmitter {
           string str = OperandExpr(fn, read.Str);
           string index = OperandExpr(fn, read.ByteIndex);
           if (!read.Unchecked) {
-            _sb.Append("  if ((uint64_t)").Append(index).Append(" >= (uint64_t)pino_str_len(&").Append(str).Append(")) {\n")
-                .Append("    char msg[128];\n")
-                .Append("    snprintf(msg, sizeof msg, \"Byte index %lld is out of range for a string of byte length %lld.\", (long long)")
-                .Append(index).Append(", (long long)pino_str_len(&").Append(str).Append("));\n")
-                .Append("    pino_panic_cstr_at(msg, ").Append(FormatPinoLoc(source, read.Span)).Append(");\n  }\n");
+            _needsStrByteOobPanic = true;
+            _sb.Append("  {\n    int64_t _blen = pino_str_len(&").Append(str).Append(");\n")
+                .Append("    if (PINO_UNLIKELY((uint64_t)").Append(index).Append(" >= (uint64_t)_blen)) pino_str_byte_oob_panic(")
+                .Append(index).Append(", _blen, ").Append(FormatPinoLoc(source, read.Span)).Append(");\n  }\n");
           }
           if (TryGetHoistedStrDataVar(read.Str, out string? hoistedDataPtr)) {
             _sb.Append("  ").Append(TempCName(read.Dest)).Append(" = ").Append(hoistedDataPtr)
@@ -2850,25 +3751,90 @@ public sealed partial class CEmitter {
     _sb.Append("  }\n");
   }
 
-  private void EmitTerminator(IrFunction fn, IrTerminator term, SourceText? source, bool pushFrame) {
+  private bool EdgeHasHoistedVecInits(int fromBlock, int targetBlock) {
+    if (!_hoistedVecsByHeader.TryGetValue(targetBlock, out List<HoistedVecInfo>? list)) {
+      return false;
+    }
+
+    foreach (HoistedVecInfo hv in list) {
+      if (!hv.LoopBody.Contains(fromBlock)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private void EmitHoistedVecEdgeInits(IrFunction fn, int fromBlock, int targetBlock, string indent) {
+    if (!_hoistedVecsByHeader.TryGetValue(targetBlock, out List<HoistedVecInfo>? list)) {
+      return;
+    }
+
+    foreach (HoistedVecInfo hv in list) {
+      if (hv.LoopBody.Contains(fromBlock)) {
+        continue;
+      }
+
+      string srcExpr = FormatHoistedVecSourceExpr(fn, hv.Origin);
+      _sb.Append(indent).Append("{\n");
+      _sb.Append(indent).Append("  ").Append(CType(hv.VecTypeId)).Append(" _hv = ").Append(srcExpr).Append(";\n");
+      _sb.Append(indent).Append("  _vec_data_").Append(hv.HoistId).Append(" = _hv->data;\n");
+      _sb.Append(indent).Append("  _vec_len_").Append(hv.HoistId).Append(" = _hv->len;\n");
+      _sb.Append(indent).Append("}\n");
+    }
+  }
+
+  private void EmitTerminator(IrFunction fn, int blockIdx, IrTerminator term, SourceText? source, bool pushFrame) {
     switch (term) {
       case Br br:
+        EmitHoistedVecEdgeInits(fn, blockIdx, br.Target.Index, "  ");
         _sb.Append("  goto ").Append(BlockLabel(br.Target)).Append(";\n");
         break;
 
-      case BrIf brIf:
-        _sb.Append("  if (").Append(OperandExpr(fn, brIf.Condition)).Append(") goto ")
-            .Append(BlockLabel(brIf.TrueTarget)).Append("; else goto ")
-            .Append(BlockLabel(brIf.FalseTarget)).Append(";\n");
-        break;
+      case BrIf brIf: {
+          bool trueInits = EdgeHasHoistedVecInits(blockIdx, brIf.TrueTarget.Index);
+          bool falseInits = EdgeHasHoistedVecInits(blockIdx, brIf.FalseTarget.Index);
+          if (!trueInits && !falseInits) {
+            _sb.Append("  if (").Append(OperandExpr(fn, brIf.Condition)).Append(") goto ")
+                .Append(BlockLabel(brIf.TrueTarget)).Append("; else goto ")
+                .Append(BlockLabel(brIf.FalseTarget)).Append(";\n");
+          } else {
+            _sb.Append("  if (").Append(OperandExpr(fn, brIf.Condition)).Append(") {\n");
+            if (trueInits) {
+              EmitHoistedVecEdgeInits(fn, blockIdx, brIf.TrueTarget.Index, "    ");
+            }
+            _sb.Append("    goto ").Append(BlockLabel(brIf.TrueTarget)).Append(";\n");
+            _sb.Append("  } else {\n");
+            if (falseInits) {
+              EmitHoistedVecEdgeInits(fn, blockIdx, brIf.FalseTarget.Index, "    ");
+            }
+            _sb.Append("    goto ").Append(BlockLabel(brIf.FalseTarget)).Append(";\n");
+            _sb.Append("  }\n");
+          }
+          break;
+        }
 
       case Switch sw:
         _sb.Append("  switch (").Append(OperandExpr(fn, sw.Scrutinee)).Append(") {\n");
         foreach ((int caseVal, IrBlockId target) in sw.Cases) {
-          _sb.Append("    case ").Append(caseVal).Append(": goto ").Append(BlockLabel(target)).Append(";\n");
+          if (EdgeHasHoistedVecInits(blockIdx, target.Index)) {
+            _sb.Append("    case ").Append(caseVal).Append(": {\n");
+            EmitHoistedVecEdgeInits(fn, blockIdx, target.Index, "      ");
+            _sb.Append("      goto ").Append(BlockLabel(target)).Append(";\n");
+            _sb.Append("    }\n");
+          } else {
+            _sb.Append("    case ").Append(caseVal).Append(": goto ").Append(BlockLabel(target)).Append(";\n");
+          }
         }
         if (sw.DefaultTarget is { } defTarget) {
-          _sb.Append("    default: goto ").Append(BlockLabel(defTarget)).Append(";\n");
+          if (EdgeHasHoistedVecInits(blockIdx, defTarget.Index)) {
+            _sb.Append("    default: {\n");
+            EmitHoistedVecEdgeInits(fn, blockIdx, defTarget.Index, "      ");
+            _sb.Append("      goto ").Append(BlockLabel(defTarget)).Append(";\n");
+            _sb.Append("    }\n");
+          } else {
+            _sb.Append("    default: goto ").Append(BlockLabel(defTarget)).Append(";\n");
+          }
         } else {
           _sb.Append("    default: pino_panic_cstr_at(\"unreachable switch arm\", ")
               .Append(FormatPinoLoc(source, sw.Span)).Append(");\n");

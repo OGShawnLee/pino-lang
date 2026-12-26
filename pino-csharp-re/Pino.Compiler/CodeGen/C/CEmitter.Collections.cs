@@ -78,9 +78,9 @@ public sealed partial class CEmitter {
             _sb.Append("static void ").Append(VecEnsureUniqueFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp);\n");
             _sb.Append("static void ").Append(VecPushFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, ").Append(elemT).Append(" val);\n");
             _sb.Append("static bool ").Append(VecPopFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, ").Append(elemT).Append("* out);\n");
-            _sb.Append("static ").Append(elemT).Append(' ').Append(VecGetFnName(vt.Id)).Append('(').Append(vecPtr).Append(" v, int64_t idx, PinoLoc loc);\n");
-            _sb.Append("static ").Append(elemT).Append("* ").Append(VecElemAddrFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t idx, PinoLoc loc);\n");
-            _sb.Append("static void ").Append(VecSwapFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t a, int64_t b, PinoLoc loc);\n");
+            _sb.Append("static inline ").Append(elemT).Append(' ').Append(VecGetFnName(vt.Id)).Append('(').Append(vecPtr).Append(" v, int64_t idx, PinoLoc loc);\n");
+            _sb.Append("static inline ").Append(elemT).Append("* ").Append(VecElemAddrFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t idx, PinoLoc loc);\n");
+            _sb.Append("static inline void ").Append(VecSwapFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t a, int64_t b, PinoLoc loc);\n");
             _sb.Append("static inline void ").Append(VecSwapUncheckedFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t a, int64_t b);\n");
             _sb.Append("static bool ").Append(VecContainsFnName(vt.Id)).Append('(').Append(vecPtr).Append(" v, ").Append(elemT).Append(" val);\n");
             break;
@@ -323,25 +323,30 @@ public sealed partial class CEmitter {
     _sb.Append("  return true;\n");
     _sb.Append("}\n\n");
 
+    _needsVecOobPanic = true;
+
     // get(v, idx, loc) - returns borrowed shallow copy (RcInsertPass adds RcInc)
-    _sb.Append("static ").Append(elemT).Append(' ').Append(VecGetFnName(vt.Id)).Append('(').Append(vecPtr).Append(" v, int64_t idx, PinoLoc loc) {\n");
-    _sb.Append("  if (idx < 0 || idx >= v->len) pino_panic_vec_index(idx, v->len, loc);\n");
+    _sb.Append("static inline ").Append(elemT).Append(' ').Append(VecGetFnName(vt.Id)).Append('(').Append(vecPtr).Append(" v, int64_t idx, PinoLoc loc) {\n");
+    _sb.Append("  if (PINO_UNLIKELY((uint64_t)idx >= (uint64_t)v->len)) pino_vec_oob_panic(idx, v->len, loc);\n");
     _sb.Append("  return v->data[idx];\n");
     _sb.Append("}\n\n");
 
     // elem_addr(vp, idx, loc)
-    _sb.Append("static ").Append(elemT).Append("* ").Append(VecElemAddrFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t idx, PinoLoc loc) {\n");
+    _sb.Append("static inline ").Append(elemT).Append("* ").Append(VecElemAddrFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t idx, PinoLoc loc) {\n");
     _sb.Append("  ").Append(vecPtr).Append(" v = *vp;\n");
-    _sb.Append("  if (idx < 0 || idx >= v->len) pino_panic_vec_index(idx, v->len, loc);\n");
+    _sb.Append("  if (PINO_UNLIKELY((uint64_t)idx >= (uint64_t)v->len)) pino_vec_oob_panic(idx, v->len, loc);\n");
     _sb.Append("  return &v->data[idx];\n");
     _sb.Append("}\n\n");
 
     // swap(vp, a, b, loc) - checks BOTH bounds first (VECLIB-E2)
-    _sb.Append("static void ").Append(VecSwapFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t a, int64_t b, PinoLoc loc) {\n");
-    _sb.Append("  ").Append(VecEnsureUniqueFnName(vt.Id)).Append("(vp);\n");
+    _sb.Append("static inline void ").Append(VecSwapFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t a, int64_t b, PinoLoc loc) {\n");
     _sb.Append("  ").Append(vecPtr).Append(" v = *vp;\n");
-    _sb.Append("  if (a < 0 || a >= v->len) pino_panic_vec_index(a, v->len, loc);\n");
-    _sb.Append("  if (b < 0 || b >= v->len) pino_panic_vec_index(b, v->len, loc);\n");
+    _sb.Append("  if (PINO_UNLIKELY(v->hdr.rc != 1)) {\n");
+    _sb.Append("    ").Append(VecEnsureUniqueFnName(vt.Id)).Append("(vp);\n");
+    _sb.Append("    v = *vp;\n");
+    _sb.Append("  }\n");
+    _sb.Append("  if (PINO_UNLIKELY((uint64_t)a >= (uint64_t)v->len)) pino_vec_oob_panic(a, v->len, loc);\n");
+    _sb.Append("  if (PINO_UNLIKELY((uint64_t)b >= (uint64_t)v->len)) pino_vec_oob_panic(b, v->len, loc);\n");
     _sb.Append("  if (a == b) return;\n");
     _sb.Append("  ").Append(elemT).Append(" tmp = v->data[a];\n");
     _sb.Append("  v->data[a] = v->data[b];\n");
@@ -350,8 +355,11 @@ public sealed partial class CEmitter {
 
     // swap_unchecked(vp, a, b) - omits bounds checks while preserving CoW ensure_unique(vp)
     _sb.Append("static inline void ").Append(VecSwapUncheckedFnName(vt.Id)).Append('(').Append(vecPtr).Append("* vp, int64_t a, int64_t b) {\n");
-    _sb.Append("  ").Append(VecEnsureUniqueFnName(vt.Id)).Append("(vp);\n");
     _sb.Append("  ").Append(vecPtr).Append(" v = *vp;\n");
+    _sb.Append("  if (PINO_UNLIKELY(v->hdr.rc != 1)) {\n");
+    _sb.Append("    ").Append(VecEnsureUniqueFnName(vt.Id)).Append("(vp);\n");
+    _sb.Append("    v = *vp;\n");
+    _sb.Append("  }\n");
     _sb.Append("  if (a == b) return;\n");
     _sb.Append("  ").Append(elemT).Append(" tmp = v->data[a];\n");
     _sb.Append("  v->data[a] = v->data[b];\n");
