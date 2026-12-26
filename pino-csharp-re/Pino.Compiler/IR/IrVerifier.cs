@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 
+using Pino.Compiler.Checking;
 using Pino.Compiler.IR.Passes;
 
 namespace Pino.Compiler.IR;
@@ -1512,6 +1513,25 @@ public static class IrVerifier {
       case IrRuntimeOp.Cwd:
         ExpectRuntimeArgs(fn, types, bb, idx, call, label, [], errors);
         ExpectUnionDest(fn, types, bb, idx, call.Dest, label, errors);
+        break;
+
+      case IrRuntimeOp.JsonParse:
+        ExpectRuntimeArgs(fn, types, bb, idx, call, label, [types.String], errors);
+        if (call.Dest is not { } jsonDest || !TryGetTempIrType(fn, types, jsonDest, out IrType? result)
+            || result is not IrUnionType { TypeArguments: [var json, var failure] } res
+            || res.Definition != PreludeSymbols.Instance.ResultUnion || failure != types.String
+            || !types.TryGetType(json, out IrType? jsonType) || jsonType is not IrUnionType payload
+            || payload.Definition != PreludeSymbols.Instance.JSONUnion) {
+          errors.Add(new IrVerificationError("IR-TYPE-03", fn.Name, bb, idx, $"{label} must return Result[JSON, string]."));
+        }
+        break;
+
+      case IrRuntimeOp.JsonStringify:
+        if (call.Arguments.Length != 1 || !TryGetOperandIrType(fn, types, call.Arguments[0], out IrType? jsonArg)
+            || jsonArg is not IrUnionType input || input.Definition != PreludeSymbols.Instance.JSONUnion) {
+          errors.Add(new IrVerificationError("IR-TYPE-03", fn.Name, bb, idx, $"{label} expects one JSON value."));
+        }
+        VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.String, errors);
         break;
 
       case IrRuntimeOp.ListDir:

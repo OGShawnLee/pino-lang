@@ -1,0 +1,13 @@
+# covers: JSON-2, JSON-7, JSON-E1
+var text = "null"
+var i = 0
+for i < 64 {
+  text = "[" + text + "]"
+  i = i + 1
+}
+val parsed = json_parse(text) or { panic("expected depth 64") }
+println(json_stringify(parsed) == text)
+match json_parse("[" + text + "]") {
+  when Result::Success(_) { panic("accepted depth 65") }
+  when Result::Failure(message) { println(message) }
+}

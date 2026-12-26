@@ -1121,6 +1121,8 @@ public static class IrPrinter {
     IrRuntimeOp.RemoveFile => "pino_remove_file",
     IrRuntimeOp.IsDir => "pino_is_dir",
     IrRuntimeOp.AppendFile => "pino_append_file",
+    IrRuntimeOp.JsonParse => "pino_json_parse",
+    IrRuntimeOp.JsonStringify => "pino_json_stringify",
     IrRuntimeOp.ReadFile => "pino_read_file",
     IrRuntimeOp.WriteFile => "pino_write_file",
     IrRuntimeOp.FileExists => "pino_file_exists",

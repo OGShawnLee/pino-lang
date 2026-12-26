@@ -1,0 +1,8 @@
+# covers: JSON-1, JSON-2, JSON-3, JSON-5, JSON-6, JSON-7, JSON-8
+val text = " {\"a\": [null,true,false,{},[]],\"b\":\"old payload long enough to own a buffer\",\"c\":42,\"\\u0062\":{\"x\":1}} "
+val parsed = json_parse(text) or { panic("expected JSON") }
+println(json_stringify(parsed))
+println(json_stringify(JSON::Null))
+println(json_stringify(JSON::Bool(true)))
+println(json_stringify(JSON::Number(3.5)))
+println(json_stringify(JSON::String("hello")))

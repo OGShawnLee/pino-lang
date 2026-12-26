@@ -138,4 +138,6 @@ public enum IntrinsicId : byte {
   MinFloat,
   MaxInt,
   MaxFloat,
+  JsonParse,
+  JsonStringify,
 }

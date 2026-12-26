@@ -51,6 +51,7 @@ Stdlib files have a `## Signatures` table (`Member | Signature | Returns`) follo
 | :--- | :--- | :--- | :--- |
 | `stdlib/string.md` | `STRLIB` | 005 | migrated |
 | `stdlib/regex.md` | `RGX` | 005 | migrated |
+| `stdlib/json.md` | `JSON` | 140 | migrated |
 | `stdlib/builtins.md` | `BUILTIN` | 006 | migrated |
 | `stdlib/vector.md` | `VECLIB` | 007 | migrated |
 | `stdlib/map.md` | `MAPLIB` | 007 | migrated |

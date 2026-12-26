@@ -1,0 +1,20 @@
+# covers: JSON-1, JSON-6, JSON-8
+fn array_snapshot() JSON {
+  var xs = [JSON::String("original array payload stored on the heap")]
+  val saved = JSON::Array(xs)
+  xs:push(saved)
+  println(json_stringify(saved))
+  return JSON::Array(xs)
+}
+
+fn object_snapshot() JSON {
+  var obj = map[string, JSON] { "a" -> JSON::Null, "b" -> JSON::Bool(false) }
+  val saved = JSON::Object(obj)
+  obj["snapshot"] = saved
+  val removed = obj:remove("a")
+  println(json_stringify(JSON::Object(obj)))
+  return saved
+}
+
+println(json_stringify(array_snapshot()))
+println(json_stringify(object_snapshot()))

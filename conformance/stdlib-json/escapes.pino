@@ -1,0 +1,4 @@
+# covers: JSON-4, JSON-5, JSON-9
+val text = "{\"\\u0000a\":\"\\uD83D\\uDE00\\u2028<>&'\\/\\\"\\\\\\b\\f\\n\\r\\t\\u0000\\u000B\\u001F\",\"\\u0000b\":true}"
+val parsed = json_parse(text) or { panic("expected escaped strings") }
+println(json_stringify(parsed))

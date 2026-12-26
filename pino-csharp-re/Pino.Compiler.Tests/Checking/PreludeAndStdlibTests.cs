@@ -67,7 +67,7 @@ public sealed class PreludeAndStdlibTests {
       "sqrt", "floor", "ceil", "round", "pow", "sin", "cos", "log", "abs", "min", "max",
       "println", "readline", "int", "float", "rune", "byte", "str", "type",
       "rand", "rand_seed", "time", "sleep", "clear", "panic", "regex",
-      "read_file", "write_file", "file_exists",
+      "json_parse", "json_stringify", "read_file", "write_file", "file_exists",
       "args", "env", "exit", "cwd", "list_dir", "make_dir", "remove_file", "is_dir", "append_file",
     ];
     Assert.Equal(expectedGlobals.Length, StdlibCatalog.Globals.Count);

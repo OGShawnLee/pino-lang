@@ -1,0 +1,8 @@
+# covers: JSON-E2
+var v = JSON::Null
+var i = 0
+for i < 65 {
+  v = JSON::Array([v])
+  i = i + 1
+}
+println(json_stringify(v))

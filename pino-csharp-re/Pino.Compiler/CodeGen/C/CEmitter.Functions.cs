@@ -2639,6 +2639,16 @@ public sealed partial class CEmitter {
         _sb.Append("  pino_clear();\n");
         break;
 
+      case IrRuntimeOp.JsonParse:
+        _sb.Append("  ").Append(TempCName(crt.Dest!.Value)).Append(" = pino_json_parse(")
+            .Append(OperandExpr(fn, crt.Arguments[0])).Append(");\n");
+        break;
+
+      case IrRuntimeOp.JsonStringify:
+        _sb.Append("  ").Append(TempCName(crt.Dest!.Value)).Append(" = pino_json_stringify(")
+            .Append(OperandExpr(fn, crt.Arguments[0])).Append(", ").Append(loc).Append(");\n");
+        break;
+
       case IrRuntimeOp.RegexCompile:
         _sb.Append("  ").Append(TempCName(crt.Dest!.Value)).Append(" = pino_regex_compile(")
             .Append(OperandExpr(fn, crt.Arguments[0])).Append(", ").Append(loc).Append(");\n");

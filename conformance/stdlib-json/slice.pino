@@ -1,0 +1,8 @@
+# covers: JSON-1, JSON-2, JSON-4, JSON-7
+val text = "xx{\"values\":[\"embedded\\u0000zero\",true]}yy"
+val parsed = json_parse(text:substring(2, text:len - 4)) or { panic("bad slice") }
+if parsed is JSON::Object(fields) {
+  if fields["values"] is JSON::Array(xs) {
+    for item in xs { println(json_stringify(item)) }
+  }
+}

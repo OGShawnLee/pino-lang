@@ -105,6 +105,8 @@ public enum IrRuntimeOp : byte {
   MinFloat,
   MaxInt,
   MaxFloat,
+  JsonParse,
+  JsonStringify,
 }
 
 internal static class RuntimeOpEffects {

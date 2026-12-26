@@ -1,0 +1,29 @@
+# covers: JSON-2, JSON-3, JSON-4, JSON-5, JSON-E1
+val invalid = [
+  ""
+  "﻿true"
+  "/* hello */null"
+  "[1,]"
+  "{\"a\":0,}"
+  "true false"
+  "\"\\uD800\""
+  "\"\\uDC00\""
+  "{\"\\uD800\":0}"
+  "\"\\q\""
+  "\"\t\""
+  "01"
+  "1."
+  "+1"
+  "1e999"
+  "NaN"
+  "{\"x\":1e999,\"x\":0}"
+  "[\"an owned value with a long payload\", {\"long pending key needs releasing\":"
+  "{\"root\":\"string large enough to allocate\"} false"
+  "{\"a\":[1,2,3],\"a\":[\"a replacement with a heap allocation\"], \"z\""
+]
+for text in invalid {
+  match json_parse(text) {
+    when Result::Success(_) { panic("accepted invalid JSON") }
+    when Result::Failure(message) { println(message) }
+  }
+}

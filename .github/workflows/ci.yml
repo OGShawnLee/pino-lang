@@ -114,8 +114,8 @@ jobs:
         run: |
           set -euo pipefail
           gcc -std=c99 -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
-            -Iruntime-re runtime-re/tests/test_runtime.c runtime-re/pino_alloc.c runtime-re/pino_str.c \
-            runtime-re/pino_io.c runtime-re/pino_regex.c -lm -o /tmp/test_runtime_san
+            -DPINO_TEST_JSON -Iruntime-re runtime-re/tests/test_runtime.c runtime-re/pino_alloc.c runtime-re/pino_str.c \
+            runtime-re/pino_io.c runtime-re/pino_regex.c runtime-re/pino_json.c -lm -o /tmp/test_runtime_san
           ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 /tmp/test_runtime_san
 
           PINO_CLI="pino-csharp-re/Pino.Cli/bin/Debug/net11.0/pino"

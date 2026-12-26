@@ -88,6 +88,7 @@ public static class BatchedCRunner {
       string runtimeReDir = Path.Combine(repoRoot, "runtime-re");
       string guid = Guid.NewGuid().ToString("N");
 
+      CBuildFeatures features = CBuildFeatures.None;
       var caseFiles = new List<string>(items.Count);
       var driver = new StringBuilder(items.Count * 220 + 512);
       driver.Append("#include \"pino_rt.h\"\n");
@@ -96,6 +97,7 @@ public static class BatchedCRunner {
 
       for (int i = 0; i < items.Count; i++) {
         string caseFile = $"case_{i}.c";
+        features |= CCompilerDriver.ParseFeatureManifest(items[i].CSource);
         caseFiles.Add(caseFile);
         File.WriteAllText(Path.Combine(tempDir, caseFile), items[i].CSource, CEmitter.Utf8NoBom);
         driver.Append("int ").Append(items[i].EntryPointName).Append("(void);\n");
@@ -129,7 +131,7 @@ public static class BatchedCRunner {
       File.WriteAllText(Path.Combine(tempDir, "driver.c"), driver.ToString(), CEmitter.Utf8NoBom);
 
       string exePath = Path.Combine(tempDir, OperatingSystem.IsWindows() ? "pino_batch.exe" : "pino_batch");
-      CExecResult build = CompileBatchBinary(repoRoot, runtimeReDir, tempDir, caseFiles, exePath, out string compilerUsed);
+      CExecResult build = CompileBatchBinary(repoRoot, runtimeReDir, tempDir, caseFiles, features, exePath, out string compilerUsed);
       if (build.TimedOut || build.ExitCode != 0) {
         return new BatchCRunResult(
             false,
@@ -184,12 +186,13 @@ public static class BatchedCRunner {
       string runtimeReDir,
       string tempDir,
       IReadOnlyList<string> caseFiles,
+      CBuildFeatures features,
       string exePath,
       out string compilerUsed) {
     string? bundledTcc = CCompilerDriver.FindBundledTcc(repoRoot);
     if (bundledTcc is not null) {
       compilerUsed = bundledTcc;
-      IReadOnlyList<string> objs = RuntimeObjectCache.GetOrBuildTccObjects(repoRoot, debugRc: true);
+      IReadOnlyList<string> objs = RuntimeObjectCache.GetOrBuildTccObjects(repoRoot, debugRc: true, features: features);
       List<string> args = ["-DPINO_DEBUG_RC", $"-I{runtimeReDir}", "driver.c"];
       args.AddRange(caseFiles);
       args.AddRange(objs);
@@ -201,7 +204,7 @@ public static class BatchedCRunner {
     string? systemCc = CCompilerDriver.FindSystemCompiler();
     if (systemCc is not null) {
       compilerUsed = systemCc;
-      IReadOnlyList<string> objs = RuntimeObjectCache.GetOrBuildGccObjects(repoRoot, systemCc, optFlag: string.Empty, debugRc: true);
+      IReadOnlyList<string> objs = RuntimeObjectCache.GetOrBuildGccObjects(repoRoot, systemCc, optFlag: string.Empty, debugRc: true, features: features);
       List<string> args = ["-std=c99", "-DPINO_DEBUG_RC", $"-I{runtimeReDir}", "driver.c"];
       args.AddRange(caseFiles);
       args.AddRange(objs);
@@ -215,7 +218,7 @@ public static class BatchedCRunner {
     string? pathTcc = CCompilerDriver.FindOnPath("tcc");
     if (pathTcc is not null) {
       compilerUsed = pathTcc;
-      IReadOnlyList<string> objs = RuntimeObjectCache.GetOrBuildTccObjects(repoRoot, debugRc: true);
+      IReadOnlyList<string> objs = RuntimeObjectCache.GetOrBuildTccObjects(repoRoot, debugRc: true, features: features);
       List<string> args = ["-DPINO_DEBUG_RC", $"-I{runtimeReDir}", "driver.c"];
       args.AddRange(caseFiles);
       args.AddRange(objs);
@@ -302,6 +305,8 @@ public static class ConformanceRunner {
         ["functions/err-mut-same-slot-runtime.pino"] = "Runtime D-184 exclusivity panic on aliased dynamic mut slots.",
         ["maps/err-missing-key.pino"] = "Runtime lookup of a missing map key.",
         ["pools/err-stale-index.pino"] = "Runtime panic on indexing a Pool[T] with a stale Handle[T].",
+        ["stdlib-json/err-depth.pino"] = "JSON nesting exceeds the writer depth limit.",
+        ["stdlib-json/err-nonfinite.pino"] = "A non-finite number cannot be written as JSON.",
         ["stdlib-regex/err-backreference.pino"] = "Runtime regex compilation failure on backreference (RGX-E10).",
         ["stdlib-regex/err-invalid-escape.pino"] = "Runtime regex compilation failure on invalid escape (RGX-E6).",
         ["stdlib-regex/err-invalid-pattern.pino"] = "Runtime regex compilation failure on invalid pattern string (RGX-E1).",

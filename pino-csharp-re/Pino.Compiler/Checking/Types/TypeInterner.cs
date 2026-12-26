@@ -21,6 +21,18 @@ public sealed class TypeInterner {
   private readonly Dictionary<NominalKey<UnionSymbol>, UnionType> _unions = [];
   private readonly Dictionary<NominalKey<InterfaceSymbol>, InterfaceType> _interfaces = [];
 
+  // Non-generic prelude payloads are used directly by constructors and patterns.
+  // Preserve their identity while keeping subsequent interning compilation-local.
+  public TypeInterner() : this(PreludeSymbols.Instance.DeclaredTypes) { }
+
+  internal TypeInterner(TypeInterner? seed) {
+    if (seed is null) return;
+    foreach (var entry in seed._unions) _unions.Add(entry.Key, entry.Value);
+    foreach (var entry in seed._structs) _structs.Add(entry.Key, entry.Value);
+    foreach (var entry in seed._vectors) _vectors.Add(entry.Key, entry.Value);
+    foreach (var entry in seed._maps) _maps.Add(entry.Key, entry.Value);
+  }
+
   public PrimitiveType Bool => PrimitiveType.Bool;
 
   public PrimitiveType Int => PrimitiveType.Int;

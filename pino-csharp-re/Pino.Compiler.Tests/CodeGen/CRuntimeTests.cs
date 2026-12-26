@@ -18,6 +18,7 @@ public sealed class CRuntimeTests : IDisposable {
     "runtime-re/pino_str.c",
     "runtime-re/pino_io.c",
     "runtime-re/pino_regex.c",
+    "runtime-re/pino_json.c",
   ];
 
   private readonly string _work = Path.Combine(Path.GetTempPath(), "pino-re-cruntime-" + Guid.NewGuid().ToString("N"));
@@ -71,14 +72,14 @@ public sealed class CRuntimeTests : IDisposable {
     string exe = ExePath(tag);
 
     // Compiles runtime-re/*.c with -std=c99 -pedantic-errors -Wall -Wextra -Werror on cache miss.
-    IReadOnlyList<string> runtimeObjs = RuntimeObjectCache.GetOrBuildGccObjects(root, cc, optFlag: "-O2", debugRc: debug);
+    IReadOnlyList<string> runtimeObjs = RuntimeObjectCache.GetOrBuildGccObjects(root, cc, optFlag: "-O2", debugRc: debug, features: CBuildFeatures.Json);
 
     List<string> args = ["-O2", "-std=gnu99", "-Wpedantic", "-Wall", "-Wextra", "-Werror"];
     if (debug) {
       args.Add("-DPINO_DEBUG_RC");
     }
 
-    args.AddRange(["-Iruntime-re", "runtime-re/tests/test_runtime.c", .. runtimeObjs, "-lm", "-o", exe]);
+    args.AddRange(["-DPINO_TEST_JSON", "-Iruntime-re", "runtime-re/tests/test_runtime.c", .. runtimeObjs, "-lm", "-o", exe]);
     ProcessResult build = RuntimeObjectCache.RunWithGccGate(() => Run(cc, args, root, failOnLeak: false));
     Assert.True(build.ExitCode == 0, Describe("cc build " + tag, build));
 
@@ -109,7 +110,7 @@ public sealed class CRuntimeTests : IDisposable {
     string exe = ExePath("dev-" + tag);
     string? tcc = CCompilerDriver.FindBundledTcc(root);
     if (tcc is not null) {
-      IReadOnlyList<string> runtimeObjs = RuntimeObjectCache.GetOrBuildTccObjects(root, debugRc: debug);
+      IReadOnlyList<string> runtimeObjs = RuntimeObjectCache.GetOrBuildTccObjects(root, debugRc: debug, features: CBuildFeatures.Json);
       List<string> args = [];
       if (!OperatingSystem.IsWindows()) {
         string? tccDir = Path.GetDirectoryName(tcc);
@@ -122,7 +123,7 @@ public sealed class CRuntimeTests : IDisposable {
         args.Add("-DPINO_DEBUG_RC");
       }
 
-      args.AddRange(["-Iruntime-re", "runtime-re/tests/test_runtime.c", .. runtimeObjs.Count > 0 ? runtimeObjs : s_runtimeSources]);
+      args.AddRange(["-DPINO_TEST_JSON", "-Iruntime-re", "runtime-re/tests/test_runtime.c", .. runtimeObjs.Count > 0 ? runtimeObjs : s_runtimeSources]);
       if (!OperatingSystem.IsWindows()) {
         args.Add("-lm");
       }
@@ -136,13 +137,13 @@ public sealed class CRuntimeTests : IDisposable {
 
     string? cc = CCompilerDriver.FindSystemCompiler();
     Assert.True(cc is not null, $"Neither bundled TCC nor a system C compiler (cc/clang/gcc) was found.");
-    IReadOnlyList<string> ccObjs = RuntimeObjectCache.GetOrBuildGccObjects(root, cc!, optFlag: "-O0", debugRc: debug);
+    IReadOnlyList<string> ccObjs = RuntimeObjectCache.GetOrBuildGccObjects(root, cc!, optFlag: "-O0", debugRc: debug, features: CBuildFeatures.Json);
     List<string> ccArgs = [];
     if (debug) {
       ccArgs.Add("-DPINO_DEBUG_RC");
     }
 
-    ccArgs.AddRange(["-Iruntime-re", "runtime-re/tests/test_runtime.c", .. ccObjs, "-lm", "-o", exe]);
+    ccArgs.AddRange(["-DPINO_TEST_JSON", "-Iruntime-re", "runtime-re/tests/test_runtime.c", .. ccObjs, "-lm", "-o", exe]);
 
     ProcessResult ccBuild = RuntimeObjectCache.RunWithGccGate(() => Run(cc!, ccArgs, root, failOnLeak: false));
     Assert.True(ccBuild.ExitCode == 0, Describe("cc build " + tag, ccBuild));

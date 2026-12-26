@@ -1,0 +1,6 @@
+# covers: JSON-E2
+var big = 100000000000000000000.0
+big = big * big
+big = big * big
+val inf = big * big * big * big
+println(json_stringify(JSON::Number(inf - inf)))

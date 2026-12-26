@@ -1,0 +1,8 @@
+# covers: JSON-1, JSON-2, JSON-7
+val texts = [JSON::Null, JSON::Bool(true)]:map(json_stringify)
+println(texts)
+val results = texts:map(json_parse)
+for result in results {
+  val item = result or { panic("expected a valid round-trip") }
+  println(json_stringify(item))
+}

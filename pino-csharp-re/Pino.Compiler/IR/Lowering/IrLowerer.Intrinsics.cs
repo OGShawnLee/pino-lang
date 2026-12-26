@@ -278,6 +278,12 @@ public sealed partial class IrLowerer {
       case IntrinsicId.AppendFile:
         return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.AppendFile, [evaluatedArgs[0], evaluatedArgs[1]], AllocRegion.Heap, span);
 
+      case IntrinsicId.JsonParse:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.JsonParse, [evaluatedArgs[0]], AllocRegion.Heap, span);
+
+      case IntrinsicId.JsonStringify:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.JsonStringify, [evaluatedArgs[0]], AllocRegion.Heap, span);
+
       case IntrinsicId.ReadFile:
         return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.ReadFile, [evaluatedArgs[0]], AllocRegion.Heap, span);
 

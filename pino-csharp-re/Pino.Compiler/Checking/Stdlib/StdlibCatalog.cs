@@ -200,6 +200,22 @@ public abstract record StdlibTypeSpec {
         $"Result[{Success.Format(receiverParamNames, methodParamNames)}, {Failure.Format(receiverParamNames, methodParamNames)}]";
   }
 
+  public sealed record JSON : StdlibTypeSpec {
+    public static JSON Instance { get; } = new();
+    private JSON() { }
+
+    public override TypeSymbol Resolve(
+        TypeInterner types,
+        PreludeSymbols prelude,
+        ReadOnlySpan<TypeSymbol> receiverArgs,
+        ReadOnlySpan<TypeSymbol> methodArgs) =>
+        types.GetUnion(prelude.JSONUnion);
+
+    public override string Format(
+        IReadOnlyList<string> receiverParamNames,
+        IReadOnlyList<string> methodParamNames) => "JSON";
+  }
+
   public sealed record IOError : StdlibTypeSpec {
     public static IOError Instance { get; } = new();
     private IOError() { }
@@ -435,6 +451,16 @@ public static class StdlibCatalog {
               [Sig(IntrinsicId.RegexCompile, [Fixed("pattern", s_string)], s_regex)],
               "Compiles a regular expression pattern.",
               ["BUILTIN-8", "RGX-1", "D-029"]),
+          Global(
+              "json_parse",
+              [Sig(IntrinsicId.JsonParse, [Fixed("text", s_string)], new StdlibTypeSpec.Result(StdlibTypeSpec.JSON.Instance, s_string))],
+              "Parses one JSON value or returns a failure.",
+              ["JSON-2", "JSON-E1"]),
+          Global(
+              "json_stringify",
+              [Sig(IntrinsicId.JsonStringify, [Fixed("v", StdlibTypeSpec.JSON.Instance)], s_string)],
+              "Writes a JSON value as compact text.",
+              ["JSON-7", "JSON-E2"]),
           Global(
               "read_file",
               [Sig(IntrinsicId.ReadFile, [Fixed("path", s_string)], new StdlibTypeSpec.Result(s_string, s_ioError))],

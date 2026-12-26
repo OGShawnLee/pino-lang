@@ -244,6 +244,12 @@ public sealed partial class PinoVm {
       case IrRuntimeOp.IsDir:
         return PinoValue.FromBool(_host.Fs.IsDirectory(StrArg(0).ToString()));
 
+      case IrRuntimeOp.JsonParse:
+        return ParseJson(StrArg(0), destType);
+
+      case IrRuntimeOp.JsonStringify:
+        return StringifyJson(Arg(0));
+
       case IrRuntimeOp.ReadFile:
         return ExecReadFile(StrArg(0).ToString(), destType);
 

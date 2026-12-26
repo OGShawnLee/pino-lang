@@ -1424,7 +1424,7 @@ internal sealed partial class BodyChecker {
     }
 
     // 3. Non-lambda expression (e.g., function value variable): synthesize and match arity.
-    TypeSymbol callbackType = Synthesize(arg0.Expression);
+    TypeSymbol callbackType = ResolveJsonCallback(arg0.Expression, Synthesize(arg0.Expression));
     if (IsSilent(callbackType) || callbackType is PendingReturnType) {
       return _types.Error;
     }
@@ -1525,7 +1525,7 @@ internal sealed partial class BodyChecker {
       return;
     }
 
-    TypeSymbol actualType = CheckWithContextualExpectation(arg0.Expression, expectedFn);
+    TypeSymbol actualType = ResolveJsonCallback(arg0.Expression, CheckWithContextualExpectation(arg0.Expression, expectedFn));
     if (!TryConvert(arg0.Expression, actualType, expectedFn)) {
       Report(
           DiagnosticCodes.TypeMismatch,
@@ -1534,6 +1534,18 @@ internal sealed partial class BodyChecker {
     }
 
     _state.CallResolutions[call.Id] = new CallResolution(CallKind.Intrinsic, Intrinsic: sig.Id);
+  }
+
+  // Intrinsics normally have no standalone function value. The two JSON
+  // callbacks have closed signatures that can be checked before loop lowering.
+  private TypeSymbol ResolveJsonCallback(ExpressionSyntax expression, TypeSymbol actual) {
+    if (UnwrapParens(expression) is IdentifierExpressionSyntax id
+        && _state.ReferencedSymbols[id.Id] is FunctionSymbol { Intrinsic: IntrinsicId.JsonParse or IntrinsicId.JsonStringify } fn) {
+      var signature = _types.GetFunction([new FunctionParameter(fn.Parameters[0].Type, IsMutable: false)], fn.ReturnType);
+      SetWrappedExpressionType(expression, signature);
+      return signature;
+    }
+    return actual;
   }
 
   private void SetWrappedExpressionType(ExpressionSyntax expression, TypeSymbol type) {

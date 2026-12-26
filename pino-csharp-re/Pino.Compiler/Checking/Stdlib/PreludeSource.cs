@@ -6,7 +6,7 @@ namespace Pino.Compiler.Checking;
 
 /// <summary>
 /// Embedded <c>prelude.pino</c> declaring pure-Pino standard library unions
-/// (<c>Option[T]</c>, <c>Result[T, E]</c>, <c>IOError</c>), parsed once with the real parser.
+/// (<c>Option[T]</c>, <c>Result[T, E]</c>, <c>IOError</c>, <c>JSON</c>), parsed once with the real parser.
 /// </summary>
 public static class PreludeSource {
   public const string VirtualPath = "<prelude>";
@@ -29,6 +29,15 @@ public static class PreludeSource {
       PermissionDenied(string)
       AlreadyExists(string)
       Gremlin(string)
+    }
+
+    pub union JSON {
+      Null
+      Bool(bool)
+      Number(float)
+      String(string)
+      Array([]JSON)
+      Object(map[string, JSON])
     }
     """;
 

@@ -760,6 +760,7 @@ public sealed partial class IrLowerer {
 
   private TypeSymbol InferBuiltinReturnType(string builtinName, TypeSymbol argType) => builtinName switch {
     "str" or "type" => _compilation.Types.String,
+    "json_parse" or "json_stringify" => _compilation.Prelude.GlobalFunctions[builtinName].ReturnType,
     "int" => argType is PrimitiveType { Kind: PrimitiveKind.String }
         ? _compilation.Types.GetUnion(_compilation.Prelude.ResultUnion, [_compilation.Types.Int, _compilation.Types.String])
         : _compilation.Types.Int,

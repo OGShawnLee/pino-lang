@@ -17,12 +17,14 @@ public sealed class PreludeSymbols {
 
   private PreludeSymbols(
       Scope scope,
+      TypeInterner declaredTypes,
       UnionSymbol optionUnion,
       UnionVariantSymbol optionSomeVariant,
       UnionVariantSymbol optionNoneVariant,
       UnionSymbol resultUnion,
       UnionVariantSymbol resultSuccessVariant,
       UnionVariantSymbol resultFailureVariant,
+      UnionSymbol jsonUnion,
       UnionSymbol ioErrorUnion,
       UnionVariantSymbol ioErrorNotFoundVariant,
       UnionVariantSymbol ioErrorPermissionDeniedVariant,
@@ -30,12 +32,14 @@ public sealed class PreludeSymbols {
       UnionVariantSymbol ioErrorGremlinVariant,
       FrozenDictionary<string, FunctionSymbol> globalFunctions) {
     Scope = scope;
+    DeclaredTypes = declaredTypes;
     OptionUnion = optionUnion;
     OptionSomeVariant = optionSomeVariant;
     OptionNoneVariant = optionNoneVariant;
     ResultUnion = resultUnion;
     ResultSuccessVariant = resultSuccessVariant;
     ResultFailureVariant = resultFailureVariant;
+    JSONUnion = jsonUnion;
     IOErrorUnion = ioErrorUnion;
     IOErrorNotFoundVariant = ioErrorNotFoundVariant;
     IOErrorPermissionDeniedVariant = ioErrorPermissionDeniedVariant;
@@ -45,6 +49,8 @@ public sealed class PreludeSymbols {
   }
 
   public Scope Scope { get; }
+
+  internal TypeInterner DeclaredTypes { get; }
 
   public UnionSymbol OptionUnion { get; }
 
@@ -57,6 +63,8 @@ public sealed class PreludeSymbols {
   public UnionVariantSymbol ResultSuccessVariant { get; }
 
   public UnionVariantSymbol ResultFailureVariant { get; }
+
+  public UnionSymbol JSONUnion { get; }
 
   public UnionSymbol IOErrorUnion { get; }
 
@@ -78,18 +86,48 @@ public sealed class PreludeSymbols {
     }
 
     var scope = new Scope(ScopeKind.Prelude);
+    var types = new TypeInterner(seed: null);
     var unionsByName = new Dictionary<string, UnionSymbol>(StringComparer.Ordinal);
 
+    // Declare all nominal types before resolving any payload or field.
     foreach (SyntaxNode item in parsed.Root.Items) {
       if (item is UnionDeclarationSyntax unionSyntax) {
-        UnionSymbol union = BuildUnionSymbol(parsed.Lex, unionSyntax);
+        UnionSymbol union = DeclareUnion(parsed.Lex, unionSyntax);
         unionsByName.Add(union.Name, union);
         scope.TryDeclareHoisted(union, out _);
+      } else if (item is StructDeclarationSyntax st) {
+        string name = parsed.Lex.GetText(st.NameToken).ToString();
+        scope.TryDeclareHoisted(new StructSymbol(name, SymbolVisibility.Public, [], st.Id,
+            st.NameToken.Span, PreludeSource.VirtualPath), out _);
+      }
+    }
+
+    foreach (SyntaxNode item in parsed.Root.Items) {
+      if (item is UnionDeclarationSyntax syntax) {
+        BindVariants(parsed.Lex, syntax, unionsByName[parsed.Lex.GetText(syntax.NameToken).ToString()], scope, types);
+      } else if (item is StructDeclarationSyntax st
+          && scope.TryLookup(parsed.Lex.GetText(st.NameToken).ToString(), out Symbol? symbol)
+          && symbol is StructSymbol owner) {
+        var fields = ImmutableArray.CreateBuilder<FieldSymbol>();
+        var members = new Scope(ScopeKind.StructMember, scope, owner);
+        foreach (var field in st.Members.OfType<FieldDeclarationSyntax>()) {
+          var member = new FieldSymbol(parsed.Lex.GetText(field.NameToken).ToString(),
+              ResolvePreludeTypeSyntax(parsed.Lex, field.Type, [], scope, types),
+              field.Visibility?.IsPub == true ? SymbolVisibility.Public : SymbolVisibility.Private,
+              fields.Count, owner, field.Id, field.NameToken.Span, PreludeSource.VirtualPath,
+              isMutable: field.MutKeyword is not null);
+          fields.Add(member);
+          members.TryDeclareHoisted(member, out _);
+        }
+        members.Freeze();
+        owner.MemberScope = members;
+        owner.AllFields = owner.Fields = fields.ToImmutable();
       }
     }
 
     UnionSymbol optionUnion = unionsByName["Option"];
     UnionSymbol resultUnion = unionsByName["Result"];
+    UnionSymbol jsonUnion = unionsByName["JSON"];
     UnionSymbol ioErrorUnion = unionsByName["IOError"];
 
     VirtualStdlibStub stub = VirtualStdlibStub.Instance;
@@ -100,7 +138,7 @@ public sealed class PreludeSymbols {
       var parameters = ImmutableArray.CreateBuilder<ParameterSymbol>(primary.Parameters.Length);
       for (int i = 0; i < primary.Parameters.Length; i++) {
         IntrinsicParameter p = primary.Parameters[i];
-        TypeSymbol paramType = ResolveStubParamType(p, optionUnion, resultUnion, ioErrorUnion);
+        TypeSymbol paramType = ResolveStubParamType(p, unionsByName, types);
         parameters.Add(new ParameterSymbol(
             p.Name,
             paramType,
@@ -111,7 +149,7 @@ public sealed class PreludeSymbols {
             filePath: VirtualStdlibStub.VirtualPath));
       }
 
-      TypeSymbol returnType = ResolveStubReturnType(primary.ReturnType, optionUnion, resultUnion, ioErrorUnion);
+      TypeSymbol returnType = ResolveStubReturnType(primary.ReturnType, unionsByName, types);
       Text.SourceSpan nameSpan = stub.TryGetEntry(StdlibReceiverKind.Global, descriptor.Name, out VirtualStdlibEntry? entry)
           ? entry.NameSpan
           : default;
@@ -138,12 +176,14 @@ public sealed class PreludeSymbols {
 
     return new PreludeSymbols(
         scope,
+        types,
         optionUnion,
         FindVariant(optionUnion, "Some"),
         FindVariant(optionUnion, "None"),
         resultUnion,
         FindVariant(resultUnion, "Success"),
         FindVariant(resultUnion, "Failure"),
+        jsonUnion,
         ioErrorUnion,
         FindVariant(ioErrorUnion, "NotFound"),
         FindVariant(ioErrorUnion, "PermissionDenied"),
@@ -152,10 +192,9 @@ public sealed class PreludeSymbols {
         globalFunctions.ToFrozenDictionary(StringComparer.Ordinal));
   }
 
-  private static UnionSymbol BuildUnionSymbol(LexResult lex, UnionDeclarationSyntax syntax) {
+  private static UnionSymbol DeclareUnion(LexResult lex, UnionDeclarationSyntax syntax) {
     string unionName = lex.GetText(syntax.NameToken).ToString();
     var typeParams = ImmutableArray.CreateBuilder<TypeParameterSymbol>();
-    var typeParamMap = new Dictionary<string, TypeParameterSymbol>(StringComparer.Ordinal);
 
     if (syntax.GenericDecorator is { } generic) {
       for (int i = 0; i < generic.Parameters.Length; i++) {
@@ -163,7 +202,6 @@ public sealed class PreludeSymbols {
         string gpName = lex.GetText(gp.NameToken).ToString();
         var tp = new TypeParameterSymbol(gpName, i, gp.Id, gp.NameToken.Span, PreludeSource.VirtualPath);
         typeParams.Add(tp);
-        typeParamMap.Add(gpName, tp);
       }
     }
 
@@ -182,6 +220,11 @@ public sealed class PreludeSymbols {
       tp.Owner = union;
     }
 
+    return union;
+  }
+
+  private static void BindVariants(LexResult lex, UnionDeclarationSyntax syntax, UnionSymbol union, Scope scope, TypeInterner types) {
+    var typeParamMap = union.TypeParameters.ToDictionary(p => p.Name, StringComparer.Ordinal);
     var variants = ImmutableArray.CreateBuilder<UnionVariantSymbol>();
     int tag = 0;
     foreach (SyntaxNode node in syntax.Variants) {
@@ -201,7 +244,7 @@ public sealed class PreludeSymbols {
       var fields = ImmutableArray.CreateBuilder<UnionVariantField>(variantSyntax.Fields.Length);
       for (int f = 0; f < variantSyntax.Fields.Length; f++) {
         UnionVariantFieldSyntax fieldSyntax = variantSyntax.Fields[f];
-        TypeSymbol fieldType = ResolvePreludeTypeSyntax(lex, fieldSyntax.Type, typeParamMap);
+        TypeSymbol fieldType = ResolvePreludeTypeSyntax(lex, fieldSyntax.Type, typeParamMap, scope, types);
         fields.Add(new UnionVariantField(
             Name: null,
             fieldType,
@@ -215,19 +258,32 @@ public sealed class PreludeSymbols {
     }
 
     union.Variants = variants.ToImmutable();
-    return union;
   }
 
   private static TypeSymbol ResolvePreludeTypeSyntax(
       LexResult lex,
       TypeSyntax typeSyntax,
-      Dictionary<string, TypeParameterSymbol> typeParams) {
+      Dictionary<string, TypeParameterSymbol> typeParams, Scope scope, TypeInterner types) {
+    TypeSymbol Resolve(TypeSyntax syntax) => ResolvePreludeTypeSyntax(lex, syntax, typeParams, scope, types);
+    if (typeSyntax is VectorTypeSyntax vector) {
+      return types.GetVector(Resolve(vector.ElementType));
+    }
+    if (typeSyntax is MapTypeSyntax map) {
+      return types.GetMap(Resolve(map.KeyType), Resolve(map.ValueType));
+    }
     if (typeSyntax is NamedTypeSyntax named) {
       string name = lex.GetText(named.NameToken).ToString();
       if (typeParams.TryGetValue(name, out TypeParameterSymbol? tp)) {
         return tp.Type;
       }
 
+      if (scope.TryLookup(name, out Symbol? symbol)) {
+        return symbol switch {
+          UnionSymbol union => types.GetUnion(union),
+          StructSymbol st => types.GetStruct(st),
+          _ => ErrorType.Instance,
+        };
+      }
       return name switch {
         "bool" => PrimitiveType.Bool,
         "int" => PrimitiveType.Int,
@@ -256,34 +312,31 @@ public sealed class PreludeSymbols {
 
   private static TypeSymbol ResolveStubParamType(
       IntrinsicParameter parameter,
-      UnionSymbol optionUnion,
-      UnionSymbol resultUnion,
-      UnionSymbol ioErrorUnion) =>
+      Dictionary<string, UnionSymbol> unionsByName, TypeInterner types) =>
       parameter.Kind == IntrinsicParamKind.Fixed
-          ? ResolveStubReturnType(parameter.TypeSpec, optionUnion, resultUnion, ioErrorUnion)
+          ? ResolveStubReturnType(parameter.TypeSpec, unionsByName, types)
           : ErrorType.Instance;
 
   private static TypeSymbol ResolveStubReturnType(
       StdlibTypeSpec spec,
-      UnionSymbol optionUnion,
-      UnionSymbol resultUnion,
-      UnionSymbol ioErrorUnion) =>
+      Dictionary<string, UnionSymbol> unionsByName, TypeInterner types) =>
       spec switch {
         StdlibTypeSpec.Primitive p => PrimitiveType.FromKind(p.Kind),
         StdlibTypeSpec.Void => VoidType.Instance,
         StdlibTypeSpec.Never => NeverType.Instance,
-        StdlibTypeSpec.IOError => new UnionType(ioErrorUnion, []),
-        StdlibTypeSpec.Option opt => new UnionType(
-            optionUnion,
-            [ResolveStubReturnType(opt.Element, optionUnion, resultUnion, ioErrorUnion)]),
-        StdlibTypeSpec.Result res => new UnionType(
-            resultUnion,
+        StdlibTypeSpec.IOError => types.GetUnion(unionsByName["IOError"], []),
+        StdlibTypeSpec.JSON => types.GetUnion(unionsByName["JSON"], []),
+        StdlibTypeSpec.Option opt => types.GetUnion(
+            unionsByName["Option"],
+            [ResolveStubReturnType(opt.Element, unionsByName, types)]),
+        StdlibTypeSpec.Result res => types.GetUnion(
+            unionsByName["Result"],
             [
-              ResolveStubReturnType(res.Success, optionUnion, resultUnion, ioErrorUnion),
-              ResolveStubReturnType(res.Failure, optionUnion, resultUnion, ioErrorUnion),
+              ResolveStubReturnType(res.Success, unionsByName, types),
+              ResolveStubReturnType(res.Failure, unionsByName, types),
             ]),
-        StdlibTypeSpec.Vector vec => new VectorType(
-            ResolveStubReturnType(vec.Element, optionUnion, resultUnion, ioErrorUnion)),
+        StdlibTypeSpec.Vector vec => types.GetVector(
+            ResolveStubReturnType(vec.Element, unionsByName, types)),
         _ => ErrorType.Instance,
       };
 }
