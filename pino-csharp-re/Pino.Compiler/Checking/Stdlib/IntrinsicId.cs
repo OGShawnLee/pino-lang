@@ -115,12 +115,13 @@ public enum IntrinsicId : byte {
   PoolHandles,
   PoolClear,
 
-  // regex properties & methods (RGX-1..7)
+  // regex properties & methods (RGX-1..7, RGX-23)
   RegexPattern,
   RegexHasMatch,
   RegexMatchPrefix,
   RegexFind,
   RegexFindAll,
+  RegexCount,
   RegexReplace,
 
   // Pure numeric builtins (D-191).

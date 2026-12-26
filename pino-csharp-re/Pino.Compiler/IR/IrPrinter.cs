@@ -1146,6 +1146,7 @@ public static class IrPrinter {
     IrRuntimeOp.RegexMatchPrefix => "pino_regex_match_prefix",
     IrRuntimeOp.RegexFind => "pino_regex_find",
     IrRuntimeOp.RegexFindAll => "pino_regex_find_all",
+    IrRuntimeOp.RegexCount => "pino_regex_count",
     IrRuntimeOp.RegexReplace => "pino_regex_replace",
     _ => op.ToString(),
   };

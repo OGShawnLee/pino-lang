@@ -1,0 +1,18 @@
+# covers: RGX-23, RGX-6, RGX-18, RGX-20
+fn show_count(r regex, text string) {
+  val n int = r:count(text)
+  println(n)
+  println(n == r:find_all(text):len)
+}
+
+val email = regex("\\w+@\\w+\\.com")
+show_count(email, "a@b@c.com foo_bar@baz.com")
+show_count(email, "@@@.com")
+show_count(regex("[A-Za-z_][A-Za-z0-9_]*"), "123 alpha_1 4beta _")
+show_count(regex("a*"), "baaac")
+show_count(regex("a*"), "aaa")
+show_count(regex(""), "ñ🙂")
+show_count(regex("(?i)á"), "Árbol á")
+show_count(regex("(?m)^x$"), "x\ny\nx")
+show_count(regex("a|aa"), "aa")
+show_count(regex("aa"), "aaa")

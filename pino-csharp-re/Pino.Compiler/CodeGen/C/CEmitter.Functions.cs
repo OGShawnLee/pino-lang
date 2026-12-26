@@ -3393,6 +3393,8 @@ public sealed partial class CEmitter {
     _sb.Append("  }\n");
   }
 
+  private bool _emittedRegexHeader;
+
   private void EmitCallRuntime(IrFunction fn, CallRuntime crt, SourceText? source) {
     string loc = FormatPinoLoc(source, crt.Span);
     switch (crt.Op) {
@@ -3693,6 +3695,16 @@ public sealed partial class CEmitter {
 
       case IrRuntimeOp.RegexFindAll:
         EmitBinaryRtCall(fn, crt, "pino_regex_find_all");
+        break;
+
+      case IrRuntimeOp.RegexCount:
+        // The count prototype lives in pino_regex.h. Prepend it once to the
+        // function section, which EmitProgram collects before the file header.
+        if (!_emittedRegexHeader) {
+          _sb.Insert(0, "#include \"pino_regex.h\"\n");
+          _emittedRegexHeader = true;
+        }
+        EmitBinaryRtCall(fn, crt, "pino_regex_count");
         break;
 
       case IrRuntimeOp.RegexReplace:

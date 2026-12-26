@@ -171,6 +171,36 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
     byte[] utf8 = Encoding.UTF8.GetBytes(sample);
     List<string> found = [.. email.FindAll(utf8).Select(m => Encoding.UTF8.GetString(utf8, m.Start, m.End - m.Start))];
     Assert.Equal(["a@b.com", "c@d.com"], found);
+    Assert.Equal(found.Count, email.Count(utf8));
+    Assert.Equal(found.Count, email.Count(sample));
+  }
+
+  [Theory]
+  [InlineData(@"\w+@\w+\.com", "a@b@c.com foo_bar@baz.com", 2)]
+  [InlineData("[A-Za-z_][A-Za-z0-9_]*", "123 _a foo2", 2)]
+  [InlineData("aa", "aaa", 1)]
+  [InlineData("a|aa", "aa", 2)]
+  [InlineData("a*", "baaac", 3)]
+  [InlineData("a*", "aaa", 1)]
+  [InlineData("", "", 1)]
+  [InlineData("", "ñ🙂", 3)]
+  [InlineData(@"(?m)^", "ab\nc\n", 3)]
+  [InlineData(@"\b", "ab cd", 4)]
+  [InlineData("(?i)ñ", "Ññ", 2)]
+  [InlineData("^a{130}", "short", 0)]
+  public void Count_MatchesFindAllWithoutAllocatingResults(string pattern, string text, int expected) {
+    PinoRegex rx = PinoRegex.Compile(pattern);
+    byte[] utf8 = Encoding.UTF8.GetBytes(text);
+    Assert.Equal(expected, rx.FindAll(utf8).Count);
+    Assert.Equal(expected, rx.Count(text));
+    Assert.Equal(expected, rx.Count(utf8));
+
+    // Measure only warmed searches. Compiling and populating the DFA can allocate.
+    long before = GC.GetAllocatedBytesForCurrentThread();
+    long count = rx.Count(utf8);
+    long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+    Assert.Equal(expected, count);
+    Assert.Equal(0, allocated);
   }
 
   [Fact]
@@ -185,6 +215,7 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
       PinoRegex rx = PinoRegex.Compile(patterns[i]);
       Assert.False(rx.HasMatch(texts[i]));
       Assert.False(rx.Find(texts[i], out _, out _));
+      Assert.Equal(0, rx.Count(texts[i]));
     }
 
     swCs.Stop();
@@ -221,6 +252,7 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
       Assert.Equal(-1, br.ReadInt32()); // find start == none
       Assert.Equal(-1, br.ReadInt32()); // find end == none
       Assert.Equal(0, br.ReadInt32()); // find_all span count == 0
+      Assert.Equal(0, br.ReadInt32()); // count == 0
       Assert.Equal(0, br.ReadInt32()); // find_all slice count == 0
       int repLen = br.ReadInt32();
       br.ReadBytes(repLen);
@@ -292,6 +324,7 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
         cAll[j] = (br.ReadInt32(), br.ReadInt32());
       }
 
+      int cCount = br.ReadInt32();
       int cAllSliceCount = br.ReadInt32();
       var cAllSlices = new byte[cAllSliceCount][];
       for (int j = 0; j < cAllSliceCount; j++) {
@@ -313,6 +346,7 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
       }
 
       List<(int Start, int End)> csAll = rx.FindAll(txtBytes);
+      long csCount = rx.Count(txtBytes);
       byte[] csRepBytes = rx.Replace(txtBytes, repBytes);
 
       string ctx = $"Case #{i}: pattern=/{pattern}/ text={FormatEscaped(text)} repl='{repl}'";
@@ -320,6 +354,8 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
       Assert.True(csPrefixEnd == cPrefixEnd, $"{ctx}: match_prefix C#={csPrefixEnd} vs C={cPrefixEnd}");
       Assert.True(csStart == cFindStart && csEnd == cFindEnd, $"{ctx}: find C#=({csStart},{csEnd}) vs C=({cFindStart},{cFindEnd})");
       Assert.True(csAll.Count == cAll.Length, $"{ctx}: find_all span count C#={csAll.Count} vs C={cAll.Length}");
+      Assert.True(csCount == csAll.Count && csCount == cCount && csCount == rx.Count(text),
+          $"{ctx}: count C#={csCount} vs C={cCount}, expected {csAll.Count}");
       Assert.True(csAll.Count == cAllSlices.Length, $"{ctx}: find_all slice count C#={csAll.Count} vs C={cAllSlices.Length}");
       for (int j = 0; j < csAll.Count; j++) {
         Assert.True(csAll[j] == cAll[j], $"{ctx}: find_all[{j}] C#={csAll[j]} vs C={cAll[j]}");
@@ -653,7 +689,7 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
           }
           free(spans);
 
-          /* High-level find_all and replace via PinoRegex wrapper (SSO-safe accessors) */
+          /* High-level count, find_all and replace via PinoRegex wrapper (SSO-safe accessors) */
           PinoRegex* rx = (PinoRegex*)PINO_RC_ALLOC(pino_cur_alloc, sizeof(PinoRegex), 0, 0, "regex");
           rx->pattern = PINO_STR_EMPTY;
           rx->prog = prog;
@@ -661,6 +697,7 @@ public sealed class RegexEngineTests : IClassFixture<RegexEngineTests.HarnessFix
           PinoString txt_s = PINO_STR_STATIC(txt, (int64_t)txt_len);
           PinoString rep_s = PINO_STR_STATIC(rep, (int64_t)rep_len);
 
+          write_i32(fout, (int32_t)pino_regex_count(rx, txt_s));
           PinoVec_string* all = pino_regex_find_all(rx, txt_s);
           write_i32(fout, (int32_t)all->len);
           for (int64_t j = 0; j < all->len; j++) {

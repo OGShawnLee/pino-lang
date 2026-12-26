@@ -88,6 +88,7 @@ public enum IrRuntimeOp : byte {
   RegexMatchPrefix,
   RegexFind,
   RegexFindAll,
+  RegexCount,
   RegexReplace,
 
   // Pure numeric builtins (D-191).

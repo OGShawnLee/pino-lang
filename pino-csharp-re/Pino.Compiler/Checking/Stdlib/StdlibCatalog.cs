@@ -689,6 +689,7 @@ public static class StdlibCatalog {
           Method(StdlibReceiverKind.Regex, "match_prefix", [Sig(IntrinsicId.RegexMatchPrefix, [Fixed("text", s_string)], s_string)], "Returns anchored prefix match or empty string.", ["RGX-4"]),
           Method(StdlibReceiverKind.Regex, "find", [Sig(IntrinsicId.RegexFind, [Fixed("text", s_string)], s_string)], "Returns first match in text or empty string.", ["RGX-5"]),
           Method(StdlibReceiverKind.Regex, "find_all", [Sig(IntrinsicId.RegexFindAll, [Fixed("text", s_string)], new StdlibTypeSpec.Vector(s_string))], "Returns all non-overlapping matches in text.", ["RGX-6"]),
+          Method(StdlibReceiverKind.Regex, "count", [Sig(IntrinsicId.RegexCount, [Fixed("text", s_string)], s_int)], "Counts non-overlapping matches without collecting them.", ["RGX-23"]),
           Method(StdlibReceiverKind.Regex, "replace", [Sig(IntrinsicId.RegexReplace, [Fixed("text", s_string), Fixed("repl", s_string)], s_string)], "Replaces every match in text with repl.", ["RGX-7"]),
         ]);
 

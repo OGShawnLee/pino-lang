@@ -546,6 +546,9 @@ public sealed partial class IrLowerer {
           return EmitRuntimeOp2(fb, vecStr, IrRuntimeOp.RegexFindAll, receiver!.Value, evaluatedArgs[0], AllocRegion.Heap, span);
         }
 
+      case IntrinsicId.RegexCount:
+        return EmitRuntimeOp2(fb, _types.Int, IrRuntimeOp.RegexCount, receiver!.Value, evaluatedArgs[0], AllocRegion.Stack, span);
+
       case IntrinsicId.RegexReplace: {
           IrTempId d = fb.AddTemp(_types.String);
           fb.Emit(new CallRuntime(

@@ -1,5 +1,5 @@
 {
-  "ruleCount": 630,
+  "ruleCount": 631,
   "rules": [
     {
       "id": "IF-1",
@@ -3819,238 +3819,245 @@
     {
       "id": "RGX-1",
       "file": "spec/stdlib/regex.md",
-      "line": 33,
+      "line": 34,
       "section": "Rules",
       "summary": "`regex(pattern)` compiles the pattern string and returns a value whose `type` is `\"regex\"`. [src: LANGUAGE_REFERENCE.md §9 \"`regex(pattern)`\"; StdlibTests.TestRegexConstructorAndPattern; LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"]"
     },
     {
       "id": "RGX-2",
       "file": "spec/stdlib/regex.md",
-      "line": 34,
+      "line": 35,
       "section": "Rules",
       "summary": "`r:pattern` returns the original pattern string that `r` was compiled from. [src: LANGUAGE_REFERENCE.md §10 \"Regex Methods\"; StdlibTests.TestRegexConstructorAndPattern; LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"]"
     },
     {
       "id": "RGX-3",
       "file": "spec/stdlib/regex.md",
-      "line": 35,
+      "line": 36,
       "section": "Rules",
       "summary": "`r:has_match(text)` returns `true` when the pattern matches anywhere in `text` and `false` otherwise. [src: LANGUAGE_REFERENCE.md §10 \"Regex Methods\"; StdlibTests.TestRegexHasMatch]"
     },
     {
       "id": "RGX-4",
       "file": "spec/stdlib/regex.md",
-      "line": 36,
+      "line": 37,
       "section": "Rules",
       "summary": "`r:match_prefix(text)` matches the pattern anchored at the beginning of `text` and returns the matched substring, or `\"\"` when `text` does not start with a match. [src: LANGUAGE_REFERENCE.md §10 \"Regex Methods\"; StdlibTests.TestRegexMatchPrefix]"
     },
     {
       "id": "RGX-5",
       "file": "spec/stdlib/regex.md",
-      "line": 37,
+      "line": 38,
       "section": "Rules",
       "summary": "`r:find(text)` returns the first match of the pattern anywhere in `text`, or `\"\"` when there is none. [src: LANGUAGE_REFERENCE.md §10 \"Regex Methods\"; StdlibTests.TestRegexFind]"
     },
     {
       "id": "RGX-6",
       "file": "spec/stdlib/regex.md",
-      "line": 38,
+      "line": 39,
       "section": "Rules",
       "summary": "`r:find_all(text)` returns a vector of all non-overlapping matches of the pattern in `text`, in order. [src: LANGUAGE_REFERENCE.md §10 \"Regex Methods\"; StdlibTests.TestRegexFindAll]"
     },
     {
       "id": "RGX-7",
       "file": "spec/stdlib/regex.md",
-      "line": 39,
+      "line": 40,
       "section": "Rules",
       "summary": "`r:replace(text, repl)` returns a new string in which every match of the pattern in `text` is replaced by `repl`. [src: LANGUAGE_REFERENCE.md §10 \"Regex Methods\"; StdlibTests.TestRegexReplace]"
     },
     {
       "id": "RGX-8",
       "file": "spec/stdlib/regex.md",
-      "line": 40,
+      "line": 41,
       "section": "Rules",
       "summary": "Patterns match Unicode code points (runes), decoding UTF-8 strings rune by rune. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-9",
       "file": "spec/stdlib/regex.md",
-      "line": 41,
+      "line": 42,
       "section": "Rules",
       "summary": "Any non-metacharacter rune matches itself literally, and any metacharacter (`\\ . + * ? ( ) [ ] { } ^ $ |`) escaped with `\\` matches itself literally. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-10",
       "file": "spec/stdlib/regex.md",
-      "line": 42,
+      "line": 43,
       "section": "Rules",
       "summary": "Escape sequences `\\n`, `\\t`, `\\r`, `\\f`, `\\v`, `\\0`, `\\xFF`, `\\x{10FFFF}`, and `\\\\` match their corresponding code points. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-11",
       "file": "spec/stdlib/regex.md",
-      "line": 43,
+      "line": 44,
       "section": "Rules",
       "summary": "`.` matches any single rune except `\\n`, or any rune including `\\n` when the `(?s)` flag is active. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-12",
       "file": "spec/stdlib/regex.md",
-      "line": 44,
+      "line": 45,
       "section": "Rules",
       "summary": "Character classes `[abc]`, `[a-z]`, and negated classes `[^a-z]` match one rune in or outside the specified set, treating a leading `]` or a leading, trailing, or escaped `-` as literal, and allowing shorthand classes inside brackets. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-13",
       "file": "spec/stdlib/regex.md",
-      "line": 45,
+      "line": 46,
       "section": "Rules",
       "summary": "Shorthand classes `\\d` (`[0-9]`), `\\w` (`[0-9A-Za-z_]`), `\\s` (`[\\t\\n\\f\\r ]`), and their negations `\\D`, `\\W`, and `\\S` match ASCII sets. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-14",
       "file": "spec/stdlib/regex.md",
-      "line": 46,
+      "line": 47,
       "section": "Rules",
       "summary": "Anchors `^` and `$` match the start and end of text (or of each `\\n`-delimited line under `(?m)`), `\\A` and `\\z` always match the start and end of text, and `\\b` and `\\B` match ASCII word boundaries and non-boundaries. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-15",
       "file": "spec/stdlib/regex.md",
-      "line": 47,
+      "line": 48,
       "section": "Rules",
       "summary": "Groups `(...)` and non-capturing groups `(?:...)` group subexpressions, and `a|b` matches either branch in order. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-16",
       "file": "spec/stdlib/regex.md",
-      "line": 48,
+      "line": 49,
       "section": "Rules",
       "summary": "Quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, and `{n,m}` (with `n, m <= 1000`) repeat greedily, and their `?`-suffixed forms repeat lazily. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-17",
       "file": "spec/stdlib/regex.md",
-      "line": 49,
+      "line": 50,
       "section": "Rules",
       "summary": "Inline flags `(?i)`, `(?m)`, `(?s)`, combined flags such as `(?is)`, negated flags such as `(?-i)`, and scoped groups such as `(?i:...)` control case-insensitive, multiline, and dot-matches-newline modes. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-18",
       "file": "spec/stdlib/regex.md",
-      "line": 50,
+      "line": 51,
       "section": "Rules",
       "summary": "Matching uses leftmost-first semantics: among matches starting at the earliest possible position, the matcher chooses the first branch or quantifier path in pattern order. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-19",
       "file": "spec/stdlib/regex.md",
-      "line": 51,
+      "line": 52,
       "section": "Rules",
       "summary": "Case-insensitive matching `(?i)` uses simple one-to-one Unicode case folding across both literals and character classes. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-20",
       "file": "spec/stdlib/regex.md",
-      "line": 52,
+      "line": 53,
       "section": "Rules",
-      "summary": "After an empty match in `find_all` or `replace`, scanning advances by one rune, and an empty match at the end position of an immediately preceding non-empty match is skipped. [src: spec/decisions/D-190-regex-syntax.md]"
+      "summary": "After an empty match in `find_all`, `count`, or `replace`, scanning advances by one rune, and an empty match at the end position of an immediately preceding non-empty match is skipped. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-21",
       "file": "spec/stdlib/regex.md",
-      "line": 53,
+      "line": 54,
       "section": "Rules",
       "summary": "`r:replace(text, repl)` inserts `repl` literally without interpreting `$1` or other replacement escapes. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-22",
       "file": "spec/stdlib/regex.md",
-      "line": 54,
+      "line": 55,
       "section": "Rules",
       "summary": "Matching runs in time linear in the length of the input text for every valid pattern, preventing catastrophic backtracking. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
+      "id": "RGX-23",
+      "file": "spec/stdlib/regex.md",
+      "line": 56,
+      "section": "Rules",
+      "summary": "`r:count(text)` returns the number of non-overlapping leftmost-first matches as an `int`, equal to `r:find_all(text):len`, without creating match strings or a result vector. [src: spec/decisions/D-190-regex-syntax.md; conformance/stdlib-regex/count.pino]"
+    },
+    {
       "id": "RGX-E1",
       "file": "spec/stdlib/regex.md",
-      "line": 57,
+      "line": 59,
       "section": "Errors",
       "summary": "`regex(pattern)` with an invalid pattern panics with `Invalid pattern '<pattern>': <reason>.`. [src: spec/decisions/D-029-regex-syntax-and-invalid-patterns.md; spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-E2",
       "file": "spec/stdlib/regex.md",
-      "line": 58,
+      "line": 60,
       "section": "Errors",
       "summary": "An unterminated character class panics with reason `missing ]`. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-E3",
       "file": "spec/stdlib/regex.md",
-      "line": 59,
+      "line": 61,
       "section": "Errors",
       "summary": "An unclosed group panics with reason `missing )`. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-E4",
       "file": "spec/stdlib/regex.md",
-      "line": 60,
+      "line": 62,
       "section": "Errors",
       "summary": "An unmatched closing parenthesis panics with reason `unexpected )`. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-E5",
       "file": "spec/stdlib/regex.md",
-      "line": 61,
+      "line": 63,
       "section": "Errors",
       "summary": "A quantifier with no preceding repeatable atom panics with reason `nothing to repeat before '<op>'`. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-E6",
       "file": "spec/stdlib/regex.md",
-      "line": 62,
+      "line": 64,
       "section": "Errors",
       "summary": "An unrecognized or malformed escape sequence panics with reason `invalid escape '\\<c>'`. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-E7",
       "file": "spec/stdlib/regex.md",
-      "line": 63,
+      "line": 65,
       "section": "Errors",
       "summary": "A malformed `{...}` repetition specifier or reversed bounds `{n,m}` with `n > m` panics with reason `invalid repetition count {<text>}`. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-E8",
       "file": "spec/stdlib/regex.md",
-      "line": 64,
+      "line": 66,
       "section": "Errors",
       "summary": "A repetition count above `1000` panics with reason `repetition count above 1000`. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-E9",
       "file": "spec/stdlib/regex.md",
-      "line": 65,
+      "line": 67,
       "section": "Errors",
       "summary": "A reversed character class range `a-b` with `a > b` panics with reason `invalid character range <a>-<b>`. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-E10",
       "file": "spec/stdlib/regex.md",
-      "line": 66,
+      "line": 68,
       "section": "Errors",
       "summary": "A backreference `\\1` through `\\9` panics with reason `backreferences like '\\<n>' aren't supported; Pino's regex always runs in linear time`. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-E11",
       "file": "spec/stdlib/regex.md",
-      "line": 67,
+      "line": 69,
       "section": "Errors",
       "summary": "A lookaround prefix (`(?=`, `(?!`, `(?<=`, or `(?<!`) panics with reason `lookaround like '<prefix>' isn't supported; Pino's regex always runs in linear time`. [src: spec/decisions/D-190-regex-syntax.md]"
     },
     {
       "id": "RGX-E12",
       "file": "spec/stdlib/regex.md",
-      "line": 68,
+      "line": 70,
       "section": "Errors",
       "summary": "An unrecognized flag character in `(?...)` panics with reason `unknown flag '<c>'`. [src: spec/decisions/D-190-regex-syntax.md]"
     },

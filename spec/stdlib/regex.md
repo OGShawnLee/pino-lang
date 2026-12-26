@@ -12,6 +12,7 @@ A regular expression is a value of type `regex` created with the global function
 | `match_prefix` | `r:match_prefix(text string)` | `string` |
 | `find` | `r:find(text string)` | `string` |
 | `find_all` | `r:find_all(text string)` | `[]string` |
+| `count` | `r:count(text string)` | `int` |
 | `replace` | `r:replace(text string, repl string)` | `string` |
 
 ## Syntax
@@ -49,9 +50,10 @@ A regular expression is a value of type `regex` created with the global function
 - RGX-17: Inline flags `(?i)`, `(?m)`, `(?s)`, combined flags such as `(?is)`, negated flags such as `(?-i)`, and scoped groups such as `(?i:...)` control case-insensitive, multiline, and dot-matches-newline modes. [src: spec/decisions/D-190-regex-syntax.md]
 - RGX-18: Matching uses leftmost-first semantics: among matches starting at the earliest possible position, the matcher chooses the first branch or quantifier path in pattern order. [src: spec/decisions/D-190-regex-syntax.md]
 - RGX-19: Case-insensitive matching `(?i)` uses simple one-to-one Unicode case folding across both literals and character classes. [src: spec/decisions/D-190-regex-syntax.md]
-- RGX-20: After an empty match in `find_all` or `replace`, scanning advances by one rune, and an empty match at the end position of an immediately preceding non-empty match is skipped. [src: spec/decisions/D-190-regex-syntax.md]
+- RGX-20: After an empty match in `find_all`, `count`, or `replace`, scanning advances by one rune, and an empty match at the end position of an immediately preceding non-empty match is skipped. [src: spec/decisions/D-190-regex-syntax.md]
 - RGX-21: `r:replace(text, repl)` inserts `repl` literally without interpreting `$1` or other replacement escapes. [src: spec/decisions/D-190-regex-syntax.md]
 - RGX-22: Matching runs in time linear in the length of the input text for every valid pattern, preventing catastrophic backtracking. [src: spec/decisions/D-190-regex-syntax.md]
+- RGX-23: `r:count(text)` returns the number of non-overlapping leftmost-first matches as an `int`, equal to `r:find_all(text):len`, without creating match strings or a result vector. [src: spec/decisions/D-190-regex-syntax.md; conformance/stdlib-regex/count.pino]
 
 ## Errors
 - RGX-E1: `regex(pattern)` with an invalid pattern panics with `Invalid pattern '<pattern>': <reason>.`. [src: spec/decisions/D-029-regex-syntax-and-invalid-patterns.md; spec/decisions/D-190-regex-syntax.md]

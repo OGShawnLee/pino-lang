@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 
 namespace Pino.Vm.Regex;
@@ -108,6 +109,28 @@ public sealed class PinoRegex {
 
   public List<(int Start, int End)> FindAll(ReadOnlySpan<byte> text) {
     var results = new List<(int Start, int End)>();
+    ScanAll(text, results);
+    return results;
+  }
+
+  public long Count(string text) {
+    int size = Encoding.UTF8.GetByteCount(text);
+    byte[]? rented = null;
+    Span<byte> utf8 = size <= 512 ? stackalloc byte[size] : (rented = ArrayPool<byte>.Shared.Rent(size));
+    try {
+      int written = Encoding.UTF8.GetBytes(text, utf8);
+      return Count(utf8[..written]);
+    } finally {
+      if (rented is not null) {
+        ArrayPool<byte>.Shared.Return(rented);
+      }
+    }
+  }
+
+  public long Count(ReadOnlySpan<byte> text) => ScanAll(text, null);
+
+  private long ScanAll(ReadOnlySpan<byte> text, List<(int Start, int End)>? results) {
+    long count = 0;
     if (_prog.IsExactLiteral) {
       int litLen = _prog.LiteralPrefix.Length;
       int p = 0;
@@ -118,11 +141,12 @@ public sealed class PinoRegex {
         }
 
         int mStart = p + idx;
-        results.Add((mStart, mStart + litLen));
+        results?.Add((mStart, mStart + litLen));
+        count++;
         p = mStart + litLen;
       }
 
-      return results;
+      return count;
     }
 
     int pos = 0;
@@ -141,7 +165,8 @@ public sealed class PinoRegex {
         continue;
       }
 
-      results.Add((mStart, mEnd));
+      results?.Add((mStart, mEnd));
+      count++;
       prevMatchEnd = mEnd;
       if (mEnd > mStart) {
         pos = mEnd;
@@ -158,7 +183,7 @@ public sealed class PinoRegex {
       }
     }
 
-    return results;
+    return count;
   }
 
   public string Replace(string text, string repl) =>
@@ -352,13 +377,33 @@ public sealed class PinoRegex {
   }
 
   private bool RunPikeVm(ReadOnlySpan<byte> text, int fromPos, bool anchored, out int matchStart, out int matchEnd) {
-    RegexInst[] insts = _prog.Instructions;
-    int ninst = insts.Length;
+    // A scan can enter Pike once per match. Keep the two thread lists and
+    // visited/stack buffers local, bounding stack use to 3 KiB per search.
+    int n = _prog.Instructions.Length;
+    if (n <= 128) {
+      return RunPikeVmCore(text, fromPos, anchored, stackalloc Thread[2 * n], stackalloc int[2 * n],
+          out matchStart, out matchEnd);
+    }
 
-    Thread[] clist = new Thread[ninst];
-    Thread[] nlist = new Thread[ninst];
-    int[] visited = new int[ninst];
-    int[] stack = new int[ninst];
+    Thread[] threads = ArrayPool<Thread>.Shared.Rent(2 * n);
+    int[] work = ArrayPool<int>.Shared.Rent(2 * n);
+    try {
+      return RunPikeVmCore(text, fromPos, anchored, threads, work, out matchStart, out matchEnd);
+    } finally {
+      ArrayPool<int>.Shared.Return(work);
+      ArrayPool<Thread>.Shared.Return(threads);
+    }
+  }
+
+  private bool RunPikeVmCore(ReadOnlySpan<byte> text, int fromPos, bool anchored, Span<Thread> threads,
+      Span<int> work, out int matchStart, out int matchEnd) {
+    RegexInst[] insts = _prog.Instructions;
+    int n = insts.Length;
+    Span<Thread> clist = threads[..n];
+    Span<Thread> nlist = threads.Slice(n, n);
+    Span<int> visited = work[..n];
+    visited.Clear();
+    Span<int> stack = work.Slice(n, n);
     int ccount = 0;
     int ncount = 0;
     int gen = 0;
@@ -424,7 +469,9 @@ public sealed class PinoRegex {
       }
 
       // Swap clist and nlist.
-      (clist, nlist) = (nlist, clist);
+      Span<Thread> tmp = clist;
+      clist = nlist;
+      nlist = tmp;
       ccount = ncount;
 
       if (bytePos >= len) {
@@ -452,10 +499,10 @@ public sealed class PinoRegex {
 
   private void AddThread(
       RegexInst[] insts,
-      Thread[] list,
+      Span<Thread> list,
       ref int count,
-      int[] visited,
-      int[] stack,
+      Span<int> visited,
+      Span<int> stack,
       int gen,
       int startPc,
       int startPos,

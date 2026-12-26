@@ -1699,6 +1699,11 @@ public static class IrVerifier {
         ExpectVectorOf(fn, types, bb, idx, call.Dest ?? IrTempId.Invalid, types.String, label, errors);
         break;
 
+      case IrRuntimeOp.RegexCount:
+        ExpectRuntimeArgs(fn, types, bb, idx, call, label, [types.Regex, types.String], errors);
+        VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.Int, errors);
+        break;
+
       case IrRuntimeOp.RegexReplace:
         ExpectRuntimeArgs(fn, types, bb, idx, call, label, [types.Regex, types.String, types.String], errors);
         VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.String, errors);

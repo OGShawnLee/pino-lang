@@ -255,7 +255,7 @@ public sealed class PreludeAndStdlibTests {
     Assert.Same(types.Void, poolClear.Signatures[0].ReturnType.Resolve(types, prelude, [types.Int], []));
 
     // regex members
-    string[] expectedRegex = ["pattern", "has_match", "match_prefix", "find", "find_all", "replace"];
+    string[] expectedRegex = ["pattern", "has_match", "match_prefix", "find", "find_all", "count", "replace"];
     Assert.Equal(expectedRegex.Length, StdlibCatalog.RegexMembers.Count);
     foreach (string name in expectedRegex) {
       Assert.True(StdlibCatalog.TryGetMember(types.Regex, name, out _), $"Missing regex:{name}");

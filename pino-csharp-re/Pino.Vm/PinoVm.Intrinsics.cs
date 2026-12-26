@@ -371,6 +371,9 @@ public sealed partial class PinoVm {
           return PinoValue.FromObject(vec);
         }
 
+      case IrRuntimeOp.RegexCount:
+        return PinoValue.FromInt(RegexArg(Arg(0)).Regex.Count(StrArg(1).Span));
+
       case IrRuntimeOp.RegexReplace: {
           PinoVmString text = StrArg(1);
           PinoVmString repl = StrArg(2);
