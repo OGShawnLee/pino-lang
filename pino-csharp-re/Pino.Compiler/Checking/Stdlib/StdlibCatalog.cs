@@ -216,6 +216,15 @@ public abstract record StdlibTypeSpec {
         IReadOnlyList<string> methodParamNames) => "JSON";
   }
 
+  public sealed record ProcessResult : StdlibTypeSpec {
+    public override TypeSymbol Resolve(
+        TypeInterner types, PreludeSymbols prelude,
+        ReadOnlySpan<TypeSymbol> receiverArgs, ReadOnlySpan<TypeSymbol> methodArgs) => types.ProcessResult;
+
+    public override string Format(
+        IReadOnlyList<string> receiverParamNames, IReadOnlyList<string> methodParamNames) => "ProcessResult";
+  }
+
   public sealed record IOError : StdlibTypeSpec {
     public static IOError Instance { get; } = new();
     private IOError() { }
@@ -361,6 +370,18 @@ public static class StdlibCatalog {
               [Sig(IntrinsicId.Println, [VariadicAny("args")], s_void)],
               "Prints arguments separated by spaces followed by a newline.",
               ["BUILTIN-2", "BUILTIN-3", "BUILTIN-4", "BUILTIN-15"]),
+          Global(
+              "eprintln",
+              [Sig(IntrinsicId.Eprintln, [VariadicAny("args")], s_void)],
+              "Prints arguments to standard error and flushes the line.", ["BUILTIN-33", "D-199"]),
+          Global(
+              "exec_process",
+              [Sig(IntrinsicId.ExecProcess, [Fixed("cmd", s_string), Fixed("argv", new StdlibTypeSpec.Vector(s_string))],
+                  new StdlibTypeSpec.Result(new StdlibTypeSpec.ProcessResult(), s_ioError))],
+              "Runs an executable and captures its exit code and output streams.", ["BUILTIN-34", "D-199"]),
+          Global(
+              "temp_dir", [Sig(IntrinsicId.TempDir, [], s_string)],
+              "Returns the temporary directory.", ["BUILTIN-35", "D-199"]),
           Global(
               "readline",
               [

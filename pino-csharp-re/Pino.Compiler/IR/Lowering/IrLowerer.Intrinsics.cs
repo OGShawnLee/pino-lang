@@ -78,6 +78,7 @@ public sealed partial class IrLowerer {
       // Global built-ins (#1..#21)
       // -----------------------------------------------------------------------
 
+      case IntrinsicId.Eprintln:
       case IntrinsicId.Println: {
           var strArgs = ImmutableArray.CreateBuilder<IrOperand>(evaluatedArgs.Length);
           for (int i = 0; i < evaluatedArgs.Length; i++) {
@@ -91,7 +92,8 @@ public sealed partial class IrLowerer {
             }
           }
 
-          fb.Emit(new CallRuntime(null, IrRuntimeOp.PrintlnN, strArgs.MoveToImmutable(), AllocRegion.Heap, span));
+          var op = intrinsic == IntrinsicId.Eprintln ? IrRuntimeOp.Eprintln : IrRuntimeOp.PrintlnN;
+          fb.Emit(new CallRuntime(null, op, strArgs.MoveToImmutable(), AllocRegion.Heap, span));
           return null;
         }
 
@@ -259,6 +261,12 @@ public sealed partial class IrLowerer {
         fb.Emit(new CallRuntime(null, IrRuntimeOp.Exit, [evaluatedArgs[0]], AllocRegion.Stack, span));
         fb.Terminate(new Unreachable(span));
         return null;
+
+      case IntrinsicId.TempDir:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.TempDir, [], AllocRegion.Heap, span);
+
+      case IntrinsicId.ExecProcess:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.ExecProcess, [evaluatedArgs[0], evaluatedArgs[1]], AllocRegion.Heap, span);
 
       case IntrinsicId.Cwd:
         return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.Cwd, [], AllocRegion.Heap, span);

@@ -68,6 +68,7 @@ public sealed partial class PinoVm {
     IrTypeId destType = call.Dest is { } dest ? DestType(func, dest) : IrTypeId.Invalid;
 
     switch (call.Op) {
+      case IrRuntimeOp.Eprintln:
       case IrRuntimeOp.PrintlnN: {
           var sb = new StringBuilder();
           for (int i = 0; i < call.Arguments.Length; i++) {
@@ -79,14 +80,32 @@ public sealed partial class PinoVm {
           }
 
           sb.Append('\n');
-          _host.Out.Write(sb.ToString());
+          if (call.Op == IrRuntimeOp.Eprintln) {
+            _host.Out.Flush();
+            _host.Err.Write(sb.ToString());
+            _host.Err.Flush();
+          } else {
+            _host.Out.Write(sb.ToString());
+          }
           return default;
         }
 
-      case IrRuntimeOp.Eprintln:
-        _host.Err.Write(StrArg(0).ToString() + "\n");
-        _host.Err.Flush();
-        return default;
+      case IrRuntimeOp.TempDir:
+        return NewStringValue(_host.Fs.TempDirectory);
+
+      case IrRuntimeOp.ExecProcess: {
+          string command = StrArg(0).ToString();
+          var vec = VecFrom(func, regs, call.Arguments[1]);
+          var arguments = new string[vec.Count];
+          for (int i = 0; i < arguments.Length; i++) {
+            arguments[i] = UseObject((PinoVmString) vec.Items[i].Obj!, "process argument").ToString();
+          }
+          if (_host.Process.Run(command, arguments, out var result) is { } error) {
+            return MakeIoError(destType, error, command);
+          }
+          PinoValue[] fields = [PinoValue.FromInt(result.ExitCode), NewStringValue(result.Stdout), NewStringValue(result.Stderr)];
+          return MakeUnion(destType, "Success", PinoValue.FromObject(fields));
+        }
 
       case IrRuntimeOp.Exit:
         _host.Out.Flush();

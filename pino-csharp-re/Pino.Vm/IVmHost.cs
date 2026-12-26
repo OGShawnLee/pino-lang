@@ -20,6 +20,8 @@ public interface IVmFileSystem {
 
   bool Exists(string path);
 
+  string TempDirectory => "/tmp";
+
   bool IsDirectory(string path) => false;
 
   VmFileError AccessDenied(string path) => new(VmFileErrorKind.PermissionDenied, path);
@@ -42,6 +44,24 @@ public interface IVmFileSystem {
 }
 
 /// <summary>
+/// Host capability for direct process execution. Embedded hosts deny it by default.
+/// </summary>
+public interface IVmProcess {
+  VmFileError? Run(string command, string[] arguments, out VmProcessResult result);
+}
+
+public readonly record struct VmProcessResult(int ExitCode, string Stdout, string Stderr);
+
+public sealed class NullVmProcess : IVmProcess {
+  public static NullVmProcess Instance { get; } = new();
+
+  public VmFileError? Run(string command, string[] arguments, out VmProcessResult result) {
+    result = default;
+    return new(VmFileErrorKind.PermissionDenied, "Process execution is disabled.");
+  }
+}
+
+/// <summary>
 /// Everything the VM needs from the outside world. The VM core never touches <see cref="Console"/>,
 /// <see cref="File"/> or the clock directly, so the same VM runs under the CLI, tests and a WASM host.
 /// </summary>
@@ -53,6 +73,8 @@ public interface IVmHost {
   TextReader In { get; }
 
   IVmFileSystem Fs { get; }
+
+  IVmProcess Process => NullVmProcess.Instance;
 
   IReadOnlyList<string> Arguments => [];
 

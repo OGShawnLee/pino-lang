@@ -771,6 +771,16 @@ typedef struct PinoFileResult {
   PinoString value;
 } PinoFileResult;
 
+typedef struct PinoProcessResult {
+  int64_t exit_code;
+  PinoString out_text;
+  PinoString err_text;
+} PinoProcessResult;
+
+/* Success transfers both captured strings to the caller, even on nonzero exit. */
+PinoFileResult pino_exec_process(PinoString command, const PinoVec_string* args, PinoProcessResult* out);
+PinoString pino_temp_dir(void);
+void pino_eprintln(const PinoString* parts, int64_t n);
 void pino_println_n(const PinoString* parts, int64_t n);
 /* Prints `prompt` (when not empty), reads one line. Returns true with the owned
  * line in *out (CR and LF removed). At end of input or on a read error returns

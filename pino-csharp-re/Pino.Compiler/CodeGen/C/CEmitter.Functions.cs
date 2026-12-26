@@ -3641,9 +3641,11 @@ public sealed partial class CEmitter {
   private void EmitCallRuntime(IrFunction fn, CallRuntime crt, SourceText? source) {
     string loc = FormatPinoLoc(source, crt.Span);
     switch (crt.Op) {
+      case IrRuntimeOp.Eprintln:
       case IrRuntimeOp.PrintlnN:
+        string print = crt.Op == IrRuntimeOp.Eprintln ? "pino_eprintln" : "pino_println_n";
         if (crt.Arguments.IsEmpty) {
-          _sb.Append("  pino_println_n(NULL, 0);\n");
+          _sb.Append("  ").Append(print).Append("(NULL, 0);\n");
         } else {
           _sb.Append("  {\n");
           _sb.Append("    PinoString _pargs[").Append(crt.Arguments.Length).Append("] = {");
@@ -3652,14 +3654,18 @@ public sealed partial class CEmitter {
             _sb.Append(OperandExpr(fn, crt.Arguments[i]));
           }
           _sb.Append("};\n");
-          _sb.Append("    pino_println_n(_pargs, ").Append(crt.Arguments.Length).Append("LL);\n");
+          _sb.Append("    ").Append(print).Append("(_pargs, ").Append(crt.Arguments.Length).Append("LL);\n");
           _sb.Append("  }\n");
         }
         break;
 
-      case IrRuntimeOp.Eprintln:
-        _needsEprintln = true;
-        _sb.Append("  pino_eprintln(").Append(OperandExpr(fn, crt.Arguments[0])).Append(");\n");
+      case IrRuntimeOp.TempDir:
+        _sb.Append("  ").Append(TempCName(crt.Dest!.Value)).Append(" = pino_temp_dir();\n");
+        break;
+
+      case IrRuntimeOp.ExecProcess:
+        EmitFileResultCall(fn, crt.Dest!.Value,
+            $"pino_exec_process({OperandExpr(fn, crt.Arguments[0])}, {OperandExpr(fn, crt.Arguments[1])}, &_process)", process: true);
         break;
 
       case IrRuntimeOp.Exit:
@@ -3973,7 +3979,7 @@ public sealed partial class CEmitter {
         .Append(OperandExpr(fn, crt.Arguments[1])).Append(");\n");
   }
 
-  private void EmitFileResultCall(IrFunction fn, IrTempId dest, string callExpr, bool listDir = false) {
+  private void EmitFileResultCall(IrFunction fn, IrTempId dest, string callExpr, bool listDir = false, bool process = false) {
     IrTypeId resTypeId = fn.Temps[dest.Index].Type;
     var resUnion = (IrUnionType) _types.GetType(resTypeId);
     IrTypeId errTypeId = resUnion.Variants[1].Fields[0].Type;
@@ -3983,13 +3989,21 @@ public sealed partial class CEmitter {
     _sb.Append("  {\n");
     if (listDir) {
       _sb.Append("    PinoVec_string* _entries = NULL;\n");
+    } else if (process) {
+      _sb.Append("    PinoProcessResult _process;\n");
     }
 
     _sb.Append("    PinoFileResult _fr = ").Append(callExpr).Append(";\n");
     _sb.Append("    ").Append(resCType).Append(" _res = {0};\n");
     _sb.Append("    if (_fr.ok) {\n");
     _sb.Append("      _res.tag = 0;\n");
-    _sb.Append("      _res.u.v0.f0 = ").Append(listDir ? "_entries" : "_fr.value").Append(";\n");
+    if (process) {
+      _sb.Append("      _res.u.v0.f0.pfld_0_exit_code = _process.exit_code;\n");
+      _sb.Append("      _res.u.v0.f0.pfld_1_stdout = _process.out_text;\n");
+      _sb.Append("      _res.u.v0.f0.pfld_2_stderr = _process.err_text;\n");
+    } else {
+      _sb.Append("      _res.u.v0.f0 = ").Append(listDir ? "_entries" : "_fr.value").Append(";\n");
+    }
     _sb.Append("    } else {\n");
     _sb.Append("      ").Append(errCType).Append(" _ioe = {0};\n");
     _sb.Append("      _ioe.tag = _fr.err_tag;\n");

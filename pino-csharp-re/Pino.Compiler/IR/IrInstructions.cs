@@ -62,6 +62,8 @@ public enum IrRuntimeOp : byte {
   FileExists,
   Args,
   Env,
+  TempDir,
+  ExecProcess,
   Cwd,
   ListDir,
   MakeDir,

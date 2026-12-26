@@ -66,6 +66,8 @@ public sealed class PreludeSymbols {
 
   public UnionSymbol JSONUnion { get; }
 
+  public StructSymbol ProcessResultStruct => DeclaredTypes.ProcessResult.Definition;
+
   public UnionSymbol IOErrorUnion { get; }
 
   public UnionVariantSymbol IOErrorNotFoundVariant { get; }
@@ -129,6 +131,11 @@ public sealed class PreludeSymbols {
     UnionSymbol resultUnion = unionsByName["Result"];
     UnionSymbol jsonUnion = unionsByName["JSON"];
     UnionSymbol ioErrorUnion = unionsByName["IOError"];
+
+    if (!scope.TryLookup("ProcessResult", out Symbol? process) || process is not StructSymbol processResult) {
+      throw new InvalidOperationException("Missing ProcessResult in the prelude.");
+    }
+    types.ProcessResult = types.GetStruct(processResult);
 
     VirtualStdlibStub stub = VirtualStdlibStub.Instance;
     var globalFunctions = new Dictionary<string, FunctionSymbol>(StringComparer.Ordinal);
@@ -326,6 +333,7 @@ public sealed class PreludeSymbols {
         StdlibTypeSpec.Never => NeverType.Instance,
         StdlibTypeSpec.IOError => types.GetUnion(unionsByName["IOError"], []),
         StdlibTypeSpec.JSON => types.GetUnion(unionsByName["JSON"], []),
+        StdlibTypeSpec.ProcessResult => types.ProcessResult,
         StdlibTypeSpec.Option opt => types.GetUnion(
             unionsByName["Option"],
             [ResolveStubReturnType(opt.Element, unionsByName, types)]),

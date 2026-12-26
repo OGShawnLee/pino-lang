@@ -1,0 +1,2 @@
+# covers: BUILTIN-35
+println(temp_dir():len > 0)

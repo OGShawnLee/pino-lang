@@ -7,6 +7,9 @@ namespace Pino.Compiler.Checking;
 public enum IntrinsicId : byte {
   // Global built-ins (spec/stdlib/builtins.md)
   Println,
+  Eprintln,
+  TempDir,
+  ExecProcess,
   ReadlineNoPrompt,
   ReadlineWithPrompt,
   ByteFromInt,

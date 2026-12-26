@@ -1483,6 +1483,7 @@ public static class IrVerifier {
       ImmutableArray<IrVerificationError>.Builder errors) {
     string label = $"call.rt {call.Op}";
     switch (call.Op) {
+      case IrRuntimeOp.Eprintln:
       case IrRuntimeOp.PrintlnN:
         foreach (IrOperand arg in call.Arguments) {
           ExpectOperandType(fn, types, bb, idx, arg, types.String, label, errors);
@@ -1490,9 +1491,26 @@ public static class IrVerifier {
         VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.Void, errors);
         break;
 
-      case IrRuntimeOp.Eprintln:
-        ExpectRuntimeArgs(fn, types, bb, idx, call, label, [types.String], errors);
-        VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.Void, errors);
+      case IrRuntimeOp.TempDir:
+        ExpectRuntimeArgs(fn, types, bb, idx, call, label, [], errors);
+        VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.String, errors);
+        break;
+
+      case IrRuntimeOp.ExecProcess:
+        if (call.Arguments.Length != 2
+            || !TryGetOperandIrType(fn, types, call.Arguments[0], out var cmd) || cmd.Id != types.String
+            || !TryGetOperandIrType(fn, types, call.Arguments[1], out var argv)
+            || argv is not IrVectorType args || args.ElementType != types.String
+            || call.Dest is not { } processDest || !TryGetTempIrType(fn, types, processDest, out var processType)
+            || processType is not IrUnionType { TypeArguments: [var success, var error] } processResult
+            || processResult.Definition != PreludeSymbols.Instance.ResultUnion
+            || !types.TryGetType(success, out var process) || process is not IrStructType st
+            || st.Definition != PreludeSymbols.Instance.ProcessResultStruct
+            || !types.TryGetType(error, out var io) || io is not IrUnionType ioError
+            || ioError.Definition != PreludeSymbols.Instance.IOErrorUnion) {
+          errors.Add(new IrVerificationError("IR-TYPE-03", fn.Name, bb, idx,
+              $"{label} expects a string and []string and must return Result[ProcessResult, IOError]."));
+        }
         break;
 
       case IrRuntimeOp.Exit:

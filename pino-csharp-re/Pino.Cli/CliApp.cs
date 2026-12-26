@@ -955,7 +955,8 @@ public static partial class CliApp {
       CliEnvironment? environment = null,
       string[]? programArgs = null,
       bool headless = false,
-      int? seed = null) {
+      int? seed = null,
+      bool allowProcesses = true) {
     Compilation compilation = inline ?? CompileFile(path, requestedDisplayPath);
     SourceText source = compilation.RootModel.Tree.Source;
 
@@ -989,7 +990,7 @@ public static partial class CliApp {
       return 1;
     }
 
-    var host = new ConsoleVmHost(stdout, stderr, stdin, environment, programArgs, headless, seed);
+    var host = new ConsoleVmHost(stdout, stderr, stdin, environment, programArgs, headless, seed, allowProcesses);
     var vm = new PinoVm(
         module,
         host,
@@ -1152,7 +1153,9 @@ public static partial class CliApp {
 
   private sealed class ConsoleVmHost(TextWriter stdout, TextWriter stderr, TextReader? stdin = null,
       CliEnvironment? environment = null, string[]? programArgs = null,
-      bool headless = false, int? seed = null) : IVmHost {
+      bool headless = false, int? seed = null, bool allowProcesses = true) : IVmHost {
+    public IVmProcess Process { get; } = allowProcesses ? new DesktopProcess(environment?.WorkingDirectory) : NullVmProcess.Instance;
+
     public IReadOnlyList<string> Arguments { get; } = programArgs ?? [];
 
     public string? GetEnvironmentVariable(string key) =>
@@ -1184,6 +1187,17 @@ public static partial class CliApp {
   }
 
   private sealed partial class DiskVmFileSystem(string? workingDirectory) : IVmFileSystem {
+    public string TempDirectory {
+      get {
+        string path = Path.GetTempPath();
+        int root = Path.GetPathRoot(path)?.Length ?? 0;
+        while (path.Length > root && Path.EndsInDirectorySeparator(path)) {
+          path = path[..^1];
+        }
+        return path;
+      }
+    }
+
     private string Resolve(string path) =>
         string.IsNullOrEmpty(workingDirectory) || path.Length == 0 ? path : Path.Combine(workingDirectory, path);
 

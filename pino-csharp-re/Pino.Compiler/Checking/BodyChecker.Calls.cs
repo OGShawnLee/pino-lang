@@ -1033,7 +1033,7 @@ internal sealed partial class BodyChecker {
 
     CheckNoUnexpectedMutArguments(call, calleeKind, descriptor.Name);
 
-    // 1. Variadic builtin: println(args...)
+    // 1. Variadic builtins share formatting and argument checks (println and eprintln).
     if (descriptor.Signatures.Length == 1
         && descriptor.Signatures[0].Parameters.Length == 1
         && descriptor.Signatures[0].Parameters[0].IsVariadic) {

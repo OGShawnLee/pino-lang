@@ -299,6 +299,13 @@ public static partial class CliApp {
       var options = new DiagnosticRenderOptions { Voice = DiagnosticVoice.Plain };
       bool checkMemory = args.TryGetProperty("check_memory", out var check) && check.GetBoolean();
       bool native = args.TryGetProperty("engine", out var engine) && engine.ValueEquals("c");
+      // Enforce the capability before invoking a compiler or native executable.
+      // Run restricted programs in the VM so Pino can handle PermissionDenied.
+      if (native && !compilation.Diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error)
+          && IrLowerer.Lower(compilation).Functions.Any(fn => fn.Blocks.Any(block =>
+              block.Instructions.Any(i => i is CallRuntime { Op: IrRuntimeOp.ExecProcess })))) {
+        native = false;
+      }
       bool stats = native && args.TryGetProperty("stats", out var report) && report.GetBoolean();
       int exitCode;
       if (native) {
@@ -313,7 +320,7 @@ public static partial class CliApp {
       } else {
         int maxSteps = args.TryGetProperty("max_steps", out var steps) ? steps.GetInt32() : 5_000_000;
         exitCode = RunOnVm("<mcp>", "<mcp>", checkMemory, options, TextReader.Null, stdout, stderr,
-            CancellationToken.None, compilation, maxSteps);
+            CancellationToken.None, compilation, maxSteps, allowProcesses: false);
       }
 
       string errorOutput = stderr.ToString();

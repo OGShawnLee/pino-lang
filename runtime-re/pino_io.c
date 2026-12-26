@@ -21,8 +21,16 @@
 #define WIN32_LEAN_AND_MEAN
 #include <process.h>
 #include <windows.h>
+#ifndef CP_UTF8
+/* Bundled TCC imports this kernel32 function but omits winnls.h. */
+#define CP_UTF8 65001
+WINBASEAPI int WINAPI MultiByteToWideChar(UINT, DWORD, LPCSTR, int, LPWSTR, int);
+#endif
 #else
 #include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -121,10 +129,10 @@ double pino_fmod_f64(double a, double b) { return fmod(a, b); }
 /* Console                                                                    */
 /* ------------------------------------------------------------------------- */
 
-void pino_println_n(const PinoString* parts, int64_t n) {
+static void print_line(FILE* stream, const PinoString* parts, int64_t n) {
   for (int64_t i = 0; i < n; i++) {
     if (i > 0) {
-      fputc(' ', stdout);
+      fputc(' ', stream);
     }
     int64_t len = pino_str_len(&parts[i]);
     if (len > 0) {
@@ -136,20 +144,30 @@ void pino_println_n(const PinoString* parts, int64_t n) {
       for (int64_t k = 0; k < len; k++) {
         if (p[k] == '\r' && k + 1 < len && p[k + 1] == '\n') {
           if (k > start) {
-            fwrite(p + start, 1, (size_t)(k - start), stdout);
+            fwrite(p + start, 1, (size_t)(k - start), stream);
           }
           start = k + 1;
         }
       }
       if (len > start) {
-        fwrite(p + start, 1, (size_t)(len - start), stdout);
+        fwrite(p + start, 1, (size_t)(len - start), stream);
       }
 #else
-      fwrite(p, 1, (size_t)len, stdout);
+      fwrite(p, 1, (size_t)len, stream);
 #endif
     }
   }
-  fputc('\n', stdout);
+  fputc('\n', stream);
+}
+
+void pino_println_n(const PinoString* parts, int64_t n) {
+  print_line(stdout, parts, n);
+}
+
+void pino_eprintln(const PinoString* parts, int64_t n) {
+  fflush(stdout);
+  print_line(stderr, parts, n);
+  fflush(stderr);
 }
 
 bool pino_readline(PinoString prompt, PinoString* out) {
@@ -392,6 +410,286 @@ PinoFileResult pino_cwd(void) {
     if (err != ERANGE) return file_failure(err, PINO_STR_LIT("."));
     cap *= 2;
   }
+}
+
+PinoString pino_temp_dir(void) {
+#ifdef _WIN32
+  char buf[32768];
+  DWORD count = GetTempPathA((DWORD)sizeof buf, buf);
+  const char* path = count && count < sizeof buf ? buf : getenv("TEMP");
+  if (!path || !*path) path = getenv("TMP");
+#else
+  const char* path = getenv("TMPDIR");
+#endif
+  if (!path || !*path) path = "/tmp";
+  size_t len = strlen(path);
+#ifdef _WIN32
+  size_t root = len >= 3 && path[1] == ':' ? 3 : 1;
+  while (len > root && (path[len - 1] == '/' || path[len - 1] == '\\')) len--;
+#else
+  while (len > 1 && path[len - 1] == '/') len--;
+#endif
+  return pino_str_from_bytes(path, (int64_t)len);
+}
+
+static void append_output(PinoString* text, const char* buf, size_t n) {
+  PinoString chunk = pino_str_from_bytes(buf, (int64_t)n);
+  *text = pino_str_append_owned(*text, chunk);
+  pino_str_release(chunk);
+}
+
+#ifdef _WIN32
+/* Always quote, including empty arguments. Double backslashes before the
+ * closing quote and double them plus one before a literal quote. */
+static char* quote_argument(char* dst, PinoString arg) {
+  const char* s = pino_str_data(&arg);
+  int64_t n = pino_str_len(&arg);
+  *dst++ = '"';
+  for (int64_t i = 0; i < n;) {
+    int64_t start = i;
+    while (i < n && s[i] == '\\') i++;
+    int64_t slashes = i - start;
+    if (i == n || s[i] == '"') slashes *= 2;
+    while (slashes-- > 0) *dst++ = '\\';
+    if (i < n) {
+      if (s[i] == '"') *dst++ = '\\';
+      *dst++ = s[i++];
+    }
+  }
+  *dst++ = '"';
+  return dst;
+}
+
+static int run_process(PinoString cmd, const PinoVec_string* args, PinoProcessResult* out) {
+  if (memchr(pino_str_data(&cmd), '"', (size_t)pino_str_len(&cmd))) return EINVAL;
+  size_t cap = 2 * (size_t)pino_str_len(&cmd) + 3;
+  for (int64_t i = 0; i < args->len; i++) cap += 2 * (size_t)pino_str_len(&args->data[i]) + 3;
+  char* line = (char*)PINO_ALLOC(pino_cur_alloc, cap, "process command line");
+  char* end = quote_argument(line, cmd);
+  for (int64_t i = 0; i < args->len; i++) {
+    *end++ = ' ';
+    end = quote_argument(end, args->data[i]);
+  }
+  *end = '\0';
+
+  SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+  STARTUPINFOA si = {0};
+  PROCESS_INFORMATION pi = {0};
+  HANDLE reads[2] = {NULL, NULL}, writes[2] = {NULL, NULL};
+  HANDLE input = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  int err = EIO;
+  if (input == INVALID_HANDLE_VALUE) goto cleanup;
+  for (int i = 0; i < 2; i++) {
+    if (!CreatePipe(&reads[i], &writes[i], &sa, 0)
+        || !SetHandleInformation(reads[i], HANDLE_FLAG_INHERIT, 0)) goto cleanup;
+  }
+  si.cb = sizeof si;
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = input;
+  si.hStdOutput = writes[0];
+  si.hStdError = writes[1];
+  /* The ANSI API is lossless for ASCII only. Pass UTF-8 command lines
+   * through the wide entry point to preserve non-ASCII characters. */
+  bool ascii = true;
+  for (char* p = line; p < end; p++) {
+    if ((unsigned char)*p >= 128) { ascii = false; break; }
+  }
+  if (ascii) {
+    if (!CreateProcessA(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+      err = windows_file_error(GetLastError());
+      goto cleanup;
+    }
+  } else {
+    int count = MultiByteToWideChar(CP_UTF8, 0, line, -1, NULL, 0);
+    if (!count) goto cleanup;
+    size_t bytes = (size_t)count * sizeof(WCHAR);
+    WCHAR* wide = (WCHAR*)PINO_ALLOC(pino_cur_alloc, bytes, "wide command line");
+    STARTUPINFOW info = {0};
+    info.cb = sizeof info;
+    info.dwFlags = si.dwFlags;
+    info.hStdInput = input;
+    info.hStdOutput = writes[0];
+    info.hStdError = writes[1];
+    BOOL started = MultiByteToWideChar(CP_UTF8, 0, line, -1, wide, count)
+        && CreateProcessW(NULL, wide, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &info, &pi);
+    if (!started) err = windows_file_error(GetLastError());
+    pino_dealloc(pino_cur_alloc, wide, bytes);
+    if (!started) goto cleanup;
+  }
+  CloseHandle(pi.hThread);
+  for (int i = 0; i < 2; i++) {
+    CloseHandle(writes[i]);
+    writes[i] = NULL;
+  }
+
+  /* Service one chunk from each stream per turn. Never wait for the child
+   * while it may be blocked on a full pipe. Drain after exit as well. */
+  err = 0;
+  bool exited = false;
+  for (;;) {
+    bool progress = false;
+    for (int i = 0; i < 2; i++) {
+      DWORD available = 0, got = 0;
+      char buf[8192];
+      if (!reads[i]) continue;
+      if (!PeekNamedPipe(reads[i], NULL, 0, NULL, &available, NULL)) {
+        if (GetLastError() != ERROR_BROKEN_PIPE) err = EIO;
+        CloseHandle(reads[i]);
+        reads[i] = NULL;
+      } else if (available) {
+        DWORD size = available < sizeof buf ? available : (DWORD)sizeof buf;
+        if (!ReadFile(reads[i], buf, size, &got, NULL)) {
+          err = EIO;
+          CloseHandle(reads[i]);
+          reads[i] = NULL;
+        } else {
+          append_output(i ? &out->err_text : &out->out_text, buf, got);
+          progress = true;
+        }
+      }
+    }
+    if (progress) continue;
+    if (exited) break;
+    DWORD status = WaitForSingleObject(pi.hProcess, 1);
+    if (status == WAIT_FAILED) { err = EIO; break; }
+    exited = status == WAIT_OBJECT_0;
+  }
+  DWORD code = 0;
+  if (!GetExitCodeProcess(pi.hProcess, &code)) err = EIO;
+  out->exit_code = (int32_t)code;
+  CloseHandle(pi.hProcess);
+
+cleanup:
+  if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
+  for (int i = 0; i < 2; i++) {
+    if (reads[i]) CloseHandle(reads[i]);
+    if (writes[i]) CloseHandle(writes[i]);
+  }
+  pino_dealloc(pino_cur_alloc, line, cap);
+  return err;
+}
+#else
+static void close_fd(int* fd) {
+  if (*fd >= 0) close(*fd);
+  *fd = -1;
+}
+
+/* Keep pipe descriptors clear of 0..2 even when the host closed stdin. */
+static int process_pipe(int fds[2]) {
+  if (pipe(fds) < 0) return errno;
+  for (int i = 0; i < 2; i++) {
+    if (fds[i] <= STDERR_FILENO) {
+      int copy = fcntl(fds[i], F_DUPFD, STDERR_FILENO + 1);
+      if (copy < 0) return errno;
+      close(fds[i]);
+      fds[i] = copy;
+    }
+    if (fcntl(fds[i], F_SETFD, FD_CLOEXEC) < 0) return errno;
+  }
+  return 0;
+}
+
+static int capture_pipes(int output, int errors, PinoProcessResult* out) {
+  struct pollfd streams[2] = {{output, POLLIN, 0}, {errors, POLLIN, 0}};
+  while (streams[0].fd >= 0 || streams[1].fd >= 0) {
+    if (poll(streams, 2, -1) < 0) {
+      if (errno == EINTR) continue;
+      return errno;
+    }
+    for (int i = 0; i < 2; i++) {
+      if (!streams[i].revents) continue;
+      char buf[8192];
+      ssize_t got = read(streams[i].fd, buf, sizeof buf);
+      if (got < 0) {
+        if (errno == EINTR) continue;
+        return errno;
+      }
+      if (!got) streams[i].fd = -1;
+      else append_output(i ? &out->err_text : &out->out_text, buf, (size_t)got);
+    }
+  }
+  return 0;
+}
+
+static int run_process(PinoString cmd, const PinoVec_string* args, PinoProcessResult* out) {
+  size_t bytes = (size_t)pino_str_len(&cmd) + 1;
+  for (int64_t i = 0; i < args->len; i++) bytes += (size_t)pino_str_len(&args->data[i]) + 1;
+  size_t ptrs = ((size_t)args->len + 2) * sizeof(char*);
+  char** argv = (char**)PINO_ALLOC(pino_cur_alloc, ptrs + bytes, "process arguments");
+  char* cursor = (char*)argv + ptrs;
+  for (int64_t i = 0; i <= args->len; i++) {
+    const PinoString* s = i ? &args->data[i - 1] : &cmd;
+    size_t n = (size_t)pino_str_len(s);
+    argv[i] = cursor;
+    memcpy(cursor, pino_str_data(s), n);
+    cursor[n] = '\0';
+    cursor += n + 1;
+  }
+  argv[args->len + 1] = NULL;
+
+  int pipes[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
+  int err = 0;
+  for (int i = 0; i < 3; i++) {
+    err = process_pipe(pipes[i]);
+    if (err) goto cleanup;
+  }
+  pid_t pid = fork();
+  if (pid < 0) { err = errno; goto cleanup; }
+  if (pid == 0) {
+    int input = open("/dev/null", O_RDONLY);
+    if (input >= 0 && dup2(input, STDIN_FILENO) >= 0 &&
+        dup2(pipes[0][1], STDOUT_FILENO) >= 0 && dup2(pipes[1][1], STDERR_FILENO) >= 0) {
+      if (input > STDERR_FILENO) close(input);
+      execvp(argv[0], argv);
+    }
+    /* The third pipe closes on successful exec. Only failures write errno. */
+    int failure = errno;
+    ssize_t sent;
+    do { sent = write(pipes[2][1], &failure, sizeof failure); } while (sent < 0 && errno == EINTR);
+    _exit(127);
+  }
+
+  for (int i = 0; i < 3; i++) close_fd(&pipes[i][1]);
+  int failure = 0;
+  ssize_t got;
+  do { got = read(pipes[2][0], &failure, sizeof failure); } while (got < 0 && errno == EINTR);
+  if (got == 0) err = capture_pipes(pipes[0][0], pipes[1][0], out);
+  else err = got == (ssize_t)sizeof failure ? failure : EIO;
+  for (int i = 0; i < 3; i++) close_fd(&pipes[i][0]);
+  int status;
+  pid_t waited;
+  do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+  if (waited < 0) err = errno;
+  else out->exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+
+cleanup:
+  for (int i = 0; i < 3; i++) {
+    close_fd(&pipes[i][0]);
+    close_fd(&pipes[i][1]);
+  }
+  pino_dealloc(pino_cur_alloc, argv, ptrs + bytes);
+  return err;
+}
+#endif
+
+PinoFileResult pino_exec_process(PinoString command, const PinoVec_string* args, PinoProcessResult* out) {
+  PinoFileResult invalid = {false, PINO_IOERR_GREMLIN, PINO_STR_LIT("Process arguments cannot contain NUL.")};
+  if (contains_nul(command)) return invalid;
+  for (int64_t i = 0; i < args->len; i++) {
+    if (contains_nul(args->data[i])) return invalid;
+  }
+  if (!pino_str_len(&command)) return file_failure(ENOENT, command);
+  out->out_text = PINO_STR_EMPTY;
+  out->err_text = PINO_STR_EMPTY;
+  int err = run_process(command, args, out);
+  if (err) {
+    pino_str_release(out->out_text);
+    pino_str_release(out->err_text);
+    return file_failure(err == EEXIST ? EIO : err, command);
+  }
+  PinoFileResult result = {true, 0, PINO_STR_EMPTY};
+  return result;
 }
 
 static PinoFileResult change_entry(PinoString path, bool create) {

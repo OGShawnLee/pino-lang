@@ -31,6 +31,12 @@ public static class PreludeSource {
       Gremlin(string)
     }
 
+    pub struct ProcessResult {
+      pub exit_code int
+      pub stdout string
+      pub stderr string
+    }
+
     pub union JSON {
       Null
       Bool(bool)

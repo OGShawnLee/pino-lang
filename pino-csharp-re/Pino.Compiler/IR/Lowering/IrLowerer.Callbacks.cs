@@ -648,6 +648,7 @@ public sealed partial class IrLowerer {
       SourceSpan span) {
     IntrinsicId id = builtinFn.Intrinsic!.Value;
     switch (builtinFn.Name) {
+      case "eprintln":
       case "println": {
           IrOperand strArg;
           if (fb.GetOperandType(elemArg) == _types.String) {
@@ -658,7 +659,8 @@ public sealed partial class IrLowerer {
             strArg = fmt;
           }
 
-          fb.Emit(new CallRuntime(null, IrRuntimeOp.PrintlnN, [strArg], AllocRegion.Heap, span));
+          var op = id == IntrinsicId.Eprintln ? IrRuntimeOp.Eprintln : IrRuntimeOp.PrintlnN;
+          fb.Emit(new CallRuntime(null, op, [strArg], AllocRegion.Heap, span));
           return null;
         }
 

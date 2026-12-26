@@ -1127,6 +1127,8 @@ public static class IrPrinter {
     IrRuntimeOp.RegexCompile => "pino_regex_compile",
     IrRuntimeOp.Args => "pino_args",
     IrRuntimeOp.Env => "pino_env",
+    IrRuntimeOp.TempDir => "pino_temp_dir",
+    IrRuntimeOp.ExecProcess => "pino_exec_process",
     IrRuntimeOp.Cwd => "pino_cwd",
     IrRuntimeOp.ListDir => "pino_list_dir",
     IrRuntimeOp.MakeDir => "pino_make_dir",

@@ -32,7 +32,7 @@ public sealed partial class CEmitter {
   private readonly Dictionary<string, SourceText> _sourcesByModuleName = new(StringComparer.Ordinal);
   private readonly SourceText? _rootSource;
 
-  private bool _needsEprintln, _needsDecode, _needsNextPos, _needsVecOobPanic, _needsStrByteOobPanic, _needsFloorDivPow2;
+  private bool _needsDecode, _needsNextPos, _needsVecOobPanic, _needsStrByteOobPanic, _needsFloorDivPow2;
   private CBuildFeatures _requiredFeatures;
   private readonly HashSet<IrTypeId> _emptySingletons = [];
   private readonly HashSet<(IrTypeId, bool)> _formatterSet = [];
@@ -240,18 +240,6 @@ public sealed partial class CEmitter {
   }
 
   private void EmitRuntimeHelpers() {
-    if (_needsEprintln) {
-      _sb.Append("static void pino_eprintln(PinoString s) {\n");
-      _sb.Append("  fflush(stdout);\n");
-      _sb.Append("  int64_t len = pino_str_len(&s);\n");
-      _sb.Append("  if (len > 0) {\n");
-      _sb.Append("    fwrite(pino_str_data(&s), 1, (size_t)len, stderr);\n");
-      _sb.Append("  }\n");
-      _sb.Append("  fputc('\\n', stderr);\n");
-      _sb.Append("  fflush(stderr);\n");
-      _sb.Append("}\n\n");
-    }
-
     if (_needsDecode) {
       _sb.Append("static int32_t pino_str_decode_at(PinoString s, int64_t byte_pos) {\n");
       _sb.Append("  int64_t len = pino_str_len(&s);\n");

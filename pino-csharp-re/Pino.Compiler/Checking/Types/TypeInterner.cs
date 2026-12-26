@@ -27,11 +27,14 @@ public sealed class TypeInterner {
 
   internal TypeInterner(TypeInterner? seed) {
     if (seed is null) return;
+    ProcessResult = seed.ProcessResult;
     foreach (var entry in seed._unions) _unions.Add(entry.Key, entry.Value);
     foreach (var entry in seed._structs) _structs.Add(entry.Key, entry.Value);
     foreach (var entry in seed._vectors) _vectors.Add(entry.Key, entry.Value);
     foreach (var entry in seed._maps) _maps.Add(entry.Key, entry.Value);
   }
+
+  public StructType ProcessResult { get; internal set; } = null!;
 
   public PrimitiveType Bool => PrimitiveType.Bool;
 

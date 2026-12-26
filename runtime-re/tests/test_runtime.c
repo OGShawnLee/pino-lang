@@ -1472,6 +1472,50 @@ static void test_os(void) {
   pino_str_release(cwd.value);
 }
 
+static void test_process_and_temp(void) {
+  PinoString dir = pino_temp_dir();
+  CHECK(pino_str_len(&dir) > 0 && pino_is_dir(dir));
+  pino_str_release(dir);
+
+  PinoString command = pino_str_from_bytes(g_argv0, (int64_t)strlen(g_argv0));
+  PinoVec_string* args = pino_vec_string_new(6);
+  pino_vec_string_push(&args, LIT("--process-child"));
+  pino_vec_string_push(&args, LIT("two words"));
+  pino_vec_string_push(&args, LIT(""));
+  pino_vec_string_push(&args, LIT("a\\\"b"));
+  pino_vec_string_push(&args, LIT("ends with \\"));
+  pino_vec_string_push(&args, LIT("$HOME & * | ;"));
+  PinoProcessResult result;
+  PinoFileResult status = pino_exec_process(command, args, &result);
+  CHECK(status.ok);
+  if (status.ok) {
+    CHECK(result.exit_code == 37);
+    CHECK(pino_str_len(&result.out_text) == 65536);
+    CHECK(pino_str_len(&result.err_text) == 65536);
+    CHECK(memchr(pino_str_data(&result.out_text), 'e', (size_t)pino_str_len(&result.out_text)) == NULL);
+    CHECK(memchr(pino_str_data(&result.err_text), 'o', (size_t)pino_str_len(&result.err_text)) == NULL);
+    pino_str_release(result.out_text);
+    pino_str_release(result.err_text);
+  }
+  pino_str_release(status.value);
+
+  status = pino_exec_process(LIT("no-such-pino-executable-152"), args, &result);
+  CHECK(!status.ok && status.err_tag == PINO_IOERR_NOT_FOUND);
+  pino_str_release(status.value);
+  status = pino_exec_process(LIT("pino-missing-\xcf\x80-152"), args, &result);
+  CHECK(!status.ok && status.err_tag == PINO_IOERR_NOT_FOUND);
+  pino_str_release(status.value);
+  status = pino_exec_process(LIT("bad\0command"), args, &result);
+  CHECK(!status.ok && status.err_tag == PINO_IOERR_GREMLIN);
+  pino_str_release(status.value);
+  pino_vec_string_push(&args, LIT("bad\0arg"));
+  status = pino_exec_process(command, args, &result);
+  CHECK(!status.ok && status.err_tag == PINO_IOERR_GREMLIN);
+  pino_str_release(status.value);
+  pino_vec_string_release(args);
+  pino_str_release(command);
+}
+
 static void test_directory(void) {
 #ifdef _WIN32
   int pid = _getpid();
@@ -2266,6 +2310,19 @@ static void test_json(void) {
 
 int main(int argc, char** argv) {
   g_argv0 = argv[0];
+  if (argc >= 2 && strcmp(argv[1], "--process-child") == 0) {
+    if (argc != 7 || strcmp(argv[2], "two words") || strcmp(argv[3], "") ||
+        strcmp(argv[4], "a\\\"b") || strcmp(argv[5], "ends with \\") ||
+        strcmp(argv[6], "$HOME & * | ;") || getchar() != EOF) return 1;
+    char buf[4096];
+    for (int i = 0; i < 16; i++) {
+      memset(buf, 'e', sizeof buf);
+      fwrite(buf, 1, sizeof buf, stderr);
+      memset(buf, 'o', sizeof buf);
+      fwrite(buf, 1, sizeof buf, stdout);
+    }
+    return 37;
+  }
   if (argc >= 3 && strcmp(argv[1], "--child") == 0) {
     return child_main(argv[2]);
   }
@@ -2288,6 +2345,7 @@ int main(int argc, char** argv) {
   test_math();
   test_system();
   test_os();
+  test_process_and_temp();
   test_directory();
   test_files();
   test_panics();

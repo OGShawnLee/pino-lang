@@ -40,6 +40,9 @@ Global built-ins are available in every Pino source file without an import. Ther
 | `args` | `args()` | `[]string` |
 | `env` | `env(key string)` | `Option[string]` |
 | `exit` | `exit(code int)` | `never` |
+| `eprintln` | `eprintln(args...)` | `void` |
+| `exec_process` | `exec_process(cmd string, argv []string)` | `Result[ProcessResult, IOError]` |
+| `temp_dir` | `temp_dir()` | `string` |
 | `cwd` | `cwd()` | `Result[string, IOError]` |
 | `list_dir` | `list_dir(path string)` | `Result[[]string, IOError]` |
 | `make_dir` | `make_dir(path string)` | `Result[string, IOError]` |
@@ -77,6 +80,10 @@ Semantics of `panic` are in [`features/errors.md`](../features/errors.md). Seman
 - BUILTIN-30: `is_dir(path)` returns `true` if the path exists and names a directory and `false` otherwise. [src: spec/decisions/D-193-os-and-fs-builtins.md]
 - BUILTIN-31: `append_file(path, content)` appends the text to the file, creating the file if absent. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: writes to the file system]
 - BUILTIN-32: `rand_seed(seed)` returns `void` and resets the shared sequence for `rand()` and `rand(limit)`. The same integer seed and sequence of calls produce identical results on both engines using SplitMix64 and xoshiro256** as specified in D-194. [src: spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md]
+
+- BUILTIN-33: `eprintln(args...)` returns void and writes the same space-separated text and final newline as `println` to standard error, then flushes it. [src: spec/decisions/D-199-selfhost-process-and-stderr.md]
+- BUILTIN-34: `exec_process(cmd, argv)` runs an executable directly with the exact argument list and closed stdin. It waits and returns `Result::Success` containing a public `ProcessResult` with public fields `exit_code int`, `stdout string` and `stderr string`, including for nonzero exits. Output streams are captured separately as UTF-8. Launch failures return `IOError::NotFound`, `PermissionDenied` or `Gremlin`, including Gremlin for embedded NUL. Sandboxed hosts return `IOError::PermissionDenied("Process execution is disabled.")` without launching. [src: spec/decisions/D-199-selfhost-process-and-stderr.md] [no-case: depends on host executables and process permissions]
+- BUILTIN-35: `temp_dir()` returns the host temporary directory without redundant trailing separators, preserving roots. A sandbox may return a virtual directory or an empty string. [src: spec/decisions/D-199-selfhost-process-and-stderr.md]
 
 ## Errors
 None documented.

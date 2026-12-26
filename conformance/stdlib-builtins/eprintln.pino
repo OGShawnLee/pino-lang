@@ -1,0 +1,4 @@
+# covers: BUILTIN-33
+eprintln("message", 42, true)
+eprintln()
+println("stdout")
