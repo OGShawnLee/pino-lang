@@ -3,7 +3,7 @@
  *
  * Implements RE2/Go-style syntax with guaranteed linear time:
  *   - Thompson NFA + Pike VM (Russ Cox 2009) for exact leftmost-first matching
- *   - Exact-literal and literal-prefix fast paths (memchr + memcmp)
+ *   - Exact-literal, literal-prefix and required separator fast paths
  *   - ASCII byte-class lazy DFA (Russ Cox 2007/2010) with sound TRANS_RESET tracking
  *
  * Written from scratch for Pino Lang (MIT).
@@ -12,9 +12,7 @@
 #ifndef PINO_REGEX_H
 #define PINO_REGEX_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "pino_rt.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +49,9 @@ bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size
 
 /* Advances `pos` by one UTF-8 rune (matching pino_utf8_decode). */
 size_t pino_re_next_rune_pos(const char* text, size_t text_len, size_t pos);
+
+/* Same non-overlapping matches as find_all, without allocating a result vector or strings. */
+int64_t pino_regex_count(PinoRegex* re, PinoString text);
 
 #ifdef __cplusplus
 }

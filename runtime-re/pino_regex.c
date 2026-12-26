@@ -5,7 +5,7 @@
  *   1. Recursive-descent parser -> arena-allocated AST
  *   2. AST simplification + literal/prefix/anchor/unambiguous-greedy analysis
  *   3. Thompson NFA bytecode compiler + ASCII byte equivalence class partitioning
- *   4. Exact-literal / prefix memchr fast paths, ASCII byte-class lazy DFA
+ *   4. Literal / required separator memchr fast paths, ASCII byte-class lazy DFA
  *      (Russ Cox 2007/2010) with sound TRANS_RESET tracking, and Pike VM
  *      (Russ Cox 2009) for guaranteed O(M * N) leftmost-first matching
  *   5. High-level PinoRegex runtime entry points (pino_regex_*)
@@ -114,6 +114,10 @@ struct PinoReProg {
   bool can_use_dfa;
   bool is_unambiguous_greedy;
 
+  uint64_t start_ascii_lo;
+  uint64_t start_ascii_hi;
+  int32_t inner_byte; /* -1 unless a required separator follows an ASCII class run */
+
   uint8_t ascii_byte_class[128];
   int32_t ascii_class_rep[128];
   int32_t num_ascii_classes;
@@ -161,11 +165,12 @@ size_t pino_re_next_rune_pos(const char* text, size_t text_len, size_t pos) {
 /* Character class helpers                                                    */
 /* ------------------------------------------------------------------------- */
 
+static inline bool ascii_mask_contains(uint64_t lo, uint64_t hi, unsigned b) {
+  return (((b < 64 ? lo : hi) >> (b & 63u)) & 1ULL) != 0;
+}
+
 static inline bool cc_matches_ascii(const ReCharClass* cc, int32_t b) {
-  if (b < 64) {
-    return ((cc->ascii_lo >> (unsigned)b) & 1ULL) != 0;
-  }
-  return ((cc->ascii_hi >> (unsigned)(b - 64)) & 1ULL) != 0;
+  return ascii_mask_contains(cc->ascii_lo, cc->ascii_hi, (unsigned)b);
 }
 
 static bool cc_matches(const ReCharClass* cc, int32_t rune) {
@@ -2035,37 +2040,78 @@ static int32_t dfa_compute_trans(const PinoReProg* prog, ReDfa* dfa, int32_t sta
   return next_id;
 }
 
-static int dfa_has_match_ascii(const PinoReProg* prog, ReDfa* dfa, const char* text, size_t text_len, size_t from_pos) {
-  if (dfa->is_match[0]) {
-    return 1;
+/* State zero's epsilon closure already contains every possible first instruction,
+ * including alternatives and the successors of optional prefixes. Publish a mask
+ * only when every one consumes ASCII and the closure cannot accept empty. */
+static void compute_search_filters(PinoReProg* prog, const AstPool* a, int32_t root) {
+  const ReDfa* dfa = prog->unanchored_dfa;
+  if (dfa->is_match[0] || prog->literal_prefix_len != 0) {
+    return;
   }
-  const uint8_t* bc = prog->ascii_byte_class;
-  int32_t* trans = dfa->trans;
-  uint8_t* is_match = dfa->is_match;
-  size_t stride = (size_t)dfa->num_classes;
-  int32_t state = 0;
-
-  for (size_t i = from_pos; i < text_len; i++) {
-    unsigned char b = (unsigned char)text[i];
-    if (b >= 0x80u) {
-      return -1;
-    }
-    int32_t cls = (int32_t)bc[b];
-    int32_t next = trans[(size_t)state * stride + (size_t)cls];
-    if (next == PINO_DFA_UNKNOWN) {
-      next = dfa_compute_trans(prog, dfa, state, cls);
-      if (next == PINO_DFA_UNKNOWN) {
-        return -1;
+  const ReDfaState* start = &dfa->states[0];
+  uint64_t lo = 0, hi = 0;
+  for (int32_t i = 0; i < start->nfa_count; i++) {
+    const ReInst* ins = &prog->insts[start->nfa_pcs[i]];
+    if (ins->op == INST_CLASS) {
+      const ReCharClass* cc = &prog->classes[ins->arg];
+      if (cc->len && cc->ranges[cc->len - 1].hi >= 128) {
+        return;
       }
-      trans = dfa->trans;
-      is_match = dfa->is_match;
-    }
-    state = next & PINO_DFA_STATE_MASK;
-    if (is_match[state]) {
-      return 1;
+      lo |= cc->ascii_lo;
+      hi |= cc->ascii_hi;
+    } else if (ins->op == INST_RUNE && ins->arg < 128) {
+      if (ins->arg < 64) {
+        lo |= 1ULL << ins->arg;
+      } else {
+        hi |= 1ULL << (ins->arg - 64);
+      }
+    } else {
+      return;
     }
   }
-  return 0;
+  prog->start_ascii_lo = lo;
+  prog->start_ascii_hi = hi;
+
+  /* Only C+ followed by an exact ASCII byte outside C gives us this bound.
+   * A separator in an optional group or alternative need not occur at all. */
+  const AstNode* cat = &a->nodes[root];
+  if (cat->kind != AST_CONCAT || cat->val2 < 2) {
+    return;
+  }
+  const AstNode* run = &a->nodes[a->children[cat->val]];
+  const AstNode* sep = &a->nodes[a->children[cat->val + 1]];
+  if (run->kind == AST_REPEAT && run->val == 1 && run->val2 < 0 && a->nodes[run->child].kind == AST_CLASS &&
+      sep->kind == AST_LITERAL && !sep->flag && sep->val < 128 && !ascii_mask_contains(lo, hi, (unsigned)sep->val)) {
+    prog->inner_byte = sep->val;
+  }
+}
+
+/* Every possible match starts in the C run just before its separator. Runs
+ * are disjoint because the separator isn't in C. Reject empty runs and stop
+ * at the first viable run, never retrying the suffix for each separator. */
+static bool find_inner_start(const PinoReProg* prog, const char* text, size_t len, size_t* pos) {
+  size_t scan = *pos;
+  while (scan < len) {
+    const char* hit = (const char*)memchr(text + scan, prog->inner_byte, len - scan);
+    if (hit == NULL) {
+      return false;
+    }
+    size_t end = (size_t)(hit - text);
+    size_t start = end;
+    while (start > scan) {
+      unsigned char b = (unsigned char)text[start - 1];
+      if (b >= 128 || !ascii_mask_contains(prog->start_ascii_lo, prog->start_ascii_hi, b)) {
+        break;
+      }
+      start--;
+    }
+    if (start < end) {
+      *pos = start;
+      return true;
+    }
+    scan = end + 1;
+  }
+  return false;
 }
 
 static int dfa_scan_for_match_ascii(const PinoReProg* prog, ReDfa* dfa, const char* text, size_t text_len,
@@ -2080,9 +2126,21 @@ static int dfa_scan_for_match_ascii(const PinoReProg* prog, ReDfa* dfa, const ch
   uint8_t* is_match = dfa->is_match;
   size_t stride = (size_t)dfa->num_classes;
   int32_t state = 0;
+  uint64_t lo = prog->start_ascii_lo, hi = prog->start_ascii_hi;
 
   for (size_t i = from_pos; i < text_len; i++) {
     unsigned char b = (unsigned char)text[i];
+    if (state == 0 && (lo | hi) != 0) {
+      /* Returning to state zero alone doesn't kill earlier starts (a*b).
+       * Only a byte outside the mask proves every active thread died. */
+      while (b >= 128 || !ascii_mask_contains(lo, hi, b)) {
+        if (++i == text_len) {
+          return 0;
+        }
+        b = (unsigned char)text[i];
+        *window_start = i;
+      }
+    }
     if (b >= 0x80u) {
       return -1;
     }
@@ -2395,6 +2453,7 @@ PinoReProg* pino_re_compile(const char* pat, size_t pat_len, char* err_buf, size
 
   PinoReProg* prog = (PinoReProg*)PINO_ALLOC(pino_cur_alloc, sizeof(PinoReProg), "re prog");
   memset(prog, 0, sizeof(*prog));
+  prog->inner_byte = -1;
 
   extract_literal_prefix(&ast, root, prog);
   prog->is_anchored_start = ast_is_anchored_start(&ast, root);
@@ -2402,7 +2461,6 @@ PinoReProg* pino_re_compile(const char* pat, size_t pat_len, char* err_buf, size
 
   compile_node(&ast, root, prog);
   prog_emit(prog, (ReInst){(uint8_t)INST_MATCH, 0, 0});
-  ast_free(&ast);
 
   prog->can_use_dfa = !prog->has_asserts && prog->inst_len <= 4096;
   prog->is_unambiguous_greedy = unambiguous && !prog->has_asserts;
@@ -2410,11 +2468,13 @@ PinoReProg* pino_re_compile(const char* pat, size_t pat_len, char* err_buf, size
   if (prog->can_use_dfa && !prog->is_exact_literal) {
     compute_ascii_byte_classes(prog);
     prog->unanchored_dfa = dfa_create(prog, false);
+    compute_search_filters(prog, &ast, root);
     if (prog->is_unambiguous_greedy) {
       prog->anchored_dfa = dfa_create(prog, true);
     }
   }
 
+  ast_free(&ast);
   return prog;
 }
 
@@ -2450,10 +2510,15 @@ bool pino_re_has_match(PinoReProg* prog, const char* text, size_t text_len) {
     return run_pike_vm(prog, text, text_len, 0, true, NULL, NULL);
   }
   if (prog->unanchored_dfa != NULL) {
-    int dfa_res = dfa_has_match_ascii(prog, prog->unanchored_dfa, text, text_len, 0);
+    size_t from = 0, window, end;
+    if (prog->inner_byte >= 0 && !find_inner_start(prog, text, text_len, &from)) {
+      return false;
+    }
+    int dfa_res = dfa_scan_for_match_ascii(prog, prog->unanchored_dfa, text, text_len, from, &window, &end);
     if (dfa_res >= 0) {
       return dfa_res != 0;
     }
+    return run_pike_vm(prog, text, text_len, window, false, NULL, NULL);
   }
   return pino_re_find_from(prog, text, text_len, 0, NULL, NULL);
 }
@@ -2513,36 +2578,30 @@ bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size
     return run_pike_vm(prog, text, text_len, 0, true, start_out, end_out);
   }
 
-  if (prog->literal_prefix_len > 0) {
-    size_t search_pos = from_pos;
-    while (search_pos <= text_len && prog->literal_prefix_len <= text_len - search_pos) {
-      size_t cand = 0;
-      if (!find_literal_bytes(text, text_len, search_pos, prog->literal_prefix, prog->literal_prefix_len, &cand)) {
+  if (prog->literal_prefix_len > 0 || prog->inner_byte >= 0) {
+    if (prog->inner_byte >= 0) {
+      if (!find_inner_start(prog, text, text_len, &from_pos)) {
         return false;
       }
-      if (prog->anchored_dfa != NULL) {
-        size_t end = 0;
-        int r = dfa_anchored_longest_ascii(prog, prog->anchored_dfa, text, text_len, cand, &end);
-        if (r == 1) {
-          if (start_out != NULL) {
-            *start_out = cand;
-          }
-          if (end_out != NULL) {
-            *end_out = end;
-          }
-          return true;
+    } else if (!find_literal_bytes(text, text_len, from_pos, prog->literal_prefix, prog->literal_prefix_len, &from_pos)) {
+      return false;
+    }
+    /* Try at most one anchored scan. On failure keep all overlapping
+     * candidates in one unanchored search, even for an unbounded suffix. */
+    if (prog->anchored_dfa != NULL) {
+      size_t end;
+      int r = dfa_anchored_longest_ascii(prog, prog->anchored_dfa, text, text_len, from_pos, &end);
+      if (r == 1) {
+        if (start_out != NULL) {
+          *start_out = from_pos;
         }
-        if (r == 0) {
-          search_pos = pino_re_next_rune_pos(text, text_len, cand);
-          continue;
+        if (end_out != NULL) {
+          *end_out = end;
         }
-      }
-      if (run_pike_vm(prog, text, text_len, cand, true, start_out, end_out)) {
         return true;
       }
-      search_pos = pino_re_next_rune_pos(text, text_len, cand);
     }
-    return false;
+    return run_pike_vm(prog, text, text_len, from_pos, false, start_out, end_out);
   }
 
   if (prog->unanchored_dfa != NULL) {
@@ -2634,12 +2693,11 @@ PinoString pino_regex_find(const PinoRegex* r, PinoString text) {
   return PINO_STR_EMPTY;
 }
 
-PinoVec_string* pino_regex_find_all(const PinoRegex* r, PinoString text) {
-  PinoVec_string* v = &pino_vec_string_empty;
-  const char* text_data = pino_str_data(&text);
-  size_t text_len = (size_t)pino_str_len(&text);
+static int64_t regex_scan_all(const PinoRegex* r, const PinoString* text, PinoVec_string** out) {
+  const char* text_data = pino_str_data(text);
+  size_t text_len = (size_t)pino_str_len(text);
+  int64_t count = 0;
   size_t pos = 0;
-  bool has_prev_end = false;
   size_t prev_match_end = 0;
 
   while (pos <= text_len) {
@@ -2648,7 +2706,7 @@ PinoVec_string* pino_regex_find_all(const PinoRegex* r, PinoString text) {
     if (!pino_re_find_from(r->prog, text_data, text_len, pos, &m_start, &m_end)) {
       break;
     }
-    if (m_start == m_end && has_prev_end && m_start == prev_match_end) {
+    if (m_start == m_end && count != 0 && m_start == prev_match_end) {
       if (pos >= text_len) {
         break;
       }
@@ -2656,8 +2714,25 @@ PinoVec_string* pino_regex_find_all(const PinoRegex* r, PinoString text) {
       continue;
     }
 
-    pino_vec_string_push(&v, pino_str_slice_from(&text, (int64_t)m_start, (int64_t)(m_end - m_start)));
-    has_prev_end = true;
+    if (out != NULL) {
+      size_t len = m_end - m_start;
+      PinoString match;
+      if (len <= PINO_STR_INLINE_MAX) {
+        match = pino_str_make_inline(text_data + m_start, len);
+      } else {
+        match = pino_str_slice_from(text, (int64_t)m_start, (int64_t)len);
+      }
+      if (count == 0) {
+        *out = pino_vec_string_new(16);
+      }
+      PinoVec_string* v = *out;
+      if (v->len == v->cap) {
+        pino_vec_string_push(out, match); /* reuse the vector's doubling policy */
+      } else {
+        v->data[v->len++] = match;
+      }
+    }
+    count++;
     prev_match_end = m_end;
 
     if (m_end > m_start) {
@@ -2673,6 +2748,16 @@ PinoVec_string* pino_regex_find_all(const PinoRegex* r, PinoString text) {
       break;
     }
   }
+  return count;
+}
+
+int64_t pino_regex_count(PinoRegex* re, PinoString text) {
+  return regex_scan_all(re, &text, NULL);
+}
+
+PinoVec_string* pino_regex_find_all(const PinoRegex* r, PinoString text) {
+  PinoVec_string* v = &pino_vec_string_empty;
+  regex_scan_all(r, &text, &v);
   return v;
 }
 

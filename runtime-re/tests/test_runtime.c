@@ -12,6 +12,7 @@
  * again with `--child <case>` and checks the exit code and the text written to stderr.
  */
 #include "../pino_rt.h"
+#include "../pino_regex.h"
 #ifdef PINO_TEST_JSON
 #include "../pino_json.h"
 #endif
@@ -1202,6 +1203,126 @@ static void test_formatting(void) {
   CHECK(pino_str_first_rune(LIT("A")) == 'A');
 }
 
+static void check_regex_matches(PinoString pattern, PinoString text, int64_t expected, const char* first) {
+  PinoRegex* re = pino_regex_compile(pattern, PINO_HERE);
+  int64_t count = pino_regex_count(re, text);
+  PinoVec_string* all = pino_regex_find_all(re, text);
+  CHECK(count == expected && count == all->len);
+  CHECK(pino_regex_has_match(re, text) == (expected != 0));
+  if (expected == 0) {
+    CHECK(all == &pino_vec_string_empty);
+  } else {
+    CHECK(all->len > 0 && str_is(all->data[0], first));
+  }
+  pino_vec_string_release(all);
+  pino_regex_release(re);
+}
+
+static void test_regex_count(void) {
+  PinoString email = LIT("\\w+@\\w+\\.com");
+  check_regex_matches(email, LIT("a@b@c.com"), 1, "b@c.com");
+  check_regex_matches(email, LIT("@@@.com"), 0, NULL);
+  check_regex_matches(email, LIT("x@.com a@b.co invalid@@x.com"), 0, NULL);
+  check_regex_matches(email, LIT("@@foo_bar@baz.comx@y.com"), 2, "foo_bar@baz.com");
+  check_regex_matches(email, LIT("\xC3\xA9" "a@b.com\xC3\xA9" "_@0.com"), 2, "a@b.com");
+  PinoRegex* nul = pino_regex_compile(LIT("[a-z]+\\x00!"), PINO_HERE);
+  PinoVec_string* binary = pino_regex_find_all(nul, LIT("9abc\0!"));
+  CHECK(pino_regex_count(nul, LIT("9abc\0!")) == 1 && binary->len == 1);
+  CHECK(binary->len == 1 && pino_str_eq(binary->data[0], LIT("abc\0!")));
+  pino_vec_string_release(binary);
+  pino_regex_release(nul);
+  check_regex_matches(LIT("[a@]+@x"), LIT("a@@x"), 1, "a@@x");
+  check_regex_matches(LIT("[a-z]+@(?:b|bc)"), LIT("aa@bc"), 1, "aa@b");
+  check_regex_matches(LIT("[a-z]+@.*?x"), LIT("aa@bb@xx"), 1, "aa@bb@x");
+  check_regex_matches(LIT("[a-z]+(?:@x)?"), LIT("abc def@x"), 2, "abc");
+  check_regex_matches(LIT("[a-z]+@x|[0-9]+"), LIT("123 abc@x"), 2, "123");
+  check_regex_matches(LIT("[a-z\xC3\xA9]+@x"), LIT("\xC3\xA9" "a@x"), 1, "\xC3\xA9" "a@x");
+  check_regex_matches(LIT("(?i)[a-z]+x"), LIT("aX"), 1, "aX");
+  check_regex_matches(LIT("(?i)\\w+@\\w+\\.com"), LIT("Ab@cd.CoM"), 1, "Ab@cd.CoM");
+  check_regex_matches(LIT("(?m)^"), LIT("a\nb\n"), 3, "");
+  check_regex_matches(LIT("(?m)$"), LIT("a\nb\n"), 3, "");
+  check_regex_matches(LIT("^"), LIT("abc"), 1, "");
+  check_regex_matches(LIT("$"), LIT("abc"), 1, "");
+  check_regex_matches(LIT("\\b"), LIT("ab cd"), 4, "");
+  check_regex_matches(LIT(""), LIT(""), 1, "");
+  check_regex_matches(LIT("a*"), LIT("baaac"), 3, "");
+  check_regex_matches(LIT("a*"), LIT("aaa"), 1, "aaa");
+  check_regex_matches(LIT("a*"), LIT("\xC3\xA9\xF0\x9F\x98\x80"), 3, "");
+  check_regex_matches(LIT("a*b"), LIT("!!aaab"), 1, "aaab");
+  check_regex_matches(LIT("ab"), LIT("ababab"), 3, "ab");
+  check_regex_matches(LIT("aa"), LIT("aaa"), 1, "aa");
+  check_regex_matches(LIT("(?:a?){25}a{25}"), LIT("aaaaaaaaaaaaaaaaaaaaaaaaa"), 1,
+                      "aaaaaaaaaaaaaaaaaaaaaaaaa");
+
+  /* Cold DFA transitions may allocate. Once warm, even long slices and
+   * multiple vector growth boundaries must cost count no allocations. */
+  PinoRegex* ident = pino_regex_compile(LIT("[A-Za-z_][A-Za-z0-9_]*"), PINO_HERE);
+  PinoString text = pino_str_concat(LIT("99!_123456789012345678901 a1234567890123456789012 "),
+                                    LIT("a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F"));
+  CHECK(pino_regex_count(ident, text) == 34);
+  uint64_t allocs = pino_stat_alloc_count;
+  CHECK(pino_regex_count(ident, text) == 34);
+  CHECK(pino_stat_alloc_count == allocs && text.u.heap.owner->hdr.rc == 1);
+  PinoVec_string* all = pino_regex_find_all(ident, text);
+  CHECK(all->len == 34 && all->cap == 64);
+  CHECK(pino_str_is_inline(&all->data[0]) && str_is(all->data[0], "_123456789012345678901"));
+  CHECK(!pino_str_is_inline(&all->data[1]) && all->data[1].u.heap.owner == text.u.heap.owner);
+  pino_str_release(text);
+  CHECK(str_is(all->data[1], "a1234567890123456789012") && str_is(all->data[33], "F"));
+  pino_vec_string_release(all);
+  pino_regex_release(ident);
+}
+
+/* The assertion (\b|\B) always succeeds and forces the reference through
+ * the Pike VM. Compare offsets as well as materialized matches, including
+ * searches that begin inside the run immediately preceding a separator. */
+static void check_regex_prefilter(PinoString pattern, PinoString reference) {
+  PinoRegex* fast = pino_regex_compile(pattern, PINO_HERE);
+  PinoRegex* pike = pino_regex_compile(reference, PINO_HERE);
+  const char suffix[] = "@b.com_2@x.com";
+  char bytes[5 + sizeof(suffix)];
+  memcpy(bytes + 5, suffix, sizeof(suffix));
+  for (int i = 0; i < 3125; i++) {
+    int digits = i;
+    for (int j = 0; j < 5; j++) {
+      bytes[j] = "a0@. "[digits % 5];
+      digits /= 5;
+    }
+    size_t len = sizeof(bytes) - 1;
+    size_t from = (size_t)i % 6;
+    size_t s1 = 0, e1 = 0, s2 = 0, e2 = 0;
+    bool found = pino_re_find_from(fast->prog, bytes, len, from, &s1, &e1);
+    bool expected = pino_re_find_from(pike->prog, bytes, len, from, &s2, &e2);
+    CHECK(found == expected && s1 == s2 && e1 == e2);
+    PinoString text = PINO_STR_STATIC(bytes, (int64_t)len);
+    PinoVec_string* all = pino_regex_find_all(fast, text);
+    PinoVec_string* oracle = pino_regex_find_all(pike, text);
+    CHECK(pino_regex_count(fast, text) == all->len && all->len == oracle->len);
+    for (int64_t j = 0; j < all->len && j < oracle->len; j++) {
+      CHECK(pino_str_eq(all->data[j], oracle->data[j]));
+    }
+    pino_vec_string_release(oracle);
+    pino_vec_string_release(all);
+  }
+  pino_regex_release(pike);
+  pino_regex_release(fast);
+}
+
+static void test_regex_prefilters(void) {
+  check_regex_prefilter(LIT("\\w+@\\w+\\.com"), LIT("(?:\\b|\\B)\\w+@\\w+\\.com"));
+  check_regex_prefilter(LIT("[A-Za-z_][A-Za-z0-9_]*"), LIT("(?:\\b|\\B)[A-Za-z_][A-Za-z0-9_]*"));
+
+  /* A failing unbounded suffix must not be retried at every candidate. */
+  char misses[32768];
+  for (size_t i = 0; i < sizeof(misses); i += 2) {
+    misses[i] = 'a';
+    misses[i + 1] = '@';
+  }
+  PinoString text = PINO_STR_STATIC(misses, sizeof(misses));
+  check_regex_matches(LIT("[a]+@[^!]*!"), text, 0, NULL);
+  check_regex_matches(LIT("a@[^!]*!"), text, 0, NULL);
+}
+
 static void test_regex(void) {
   PinoRegex* r = pino_regex_compile(LIT("[0-9]+"), PINO_HERE);
   CHECK(r->hdr.rc == 1);
@@ -2159,6 +2280,8 @@ int main(int argc, char** argv) {
   test_string_hash();
   test_formatting();
   test_regex();
+  test_regex_count();
+  test_regex_prefilters();
 #ifdef PINO_TEST_JSON
   test_json();
 #endif
