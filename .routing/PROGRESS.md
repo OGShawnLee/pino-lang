@@ -8,8 +8,8 @@ Full history is archived in [archive/PROGRESS-2026-11-19-to-2026-11-23.md](archi
 
 ## Where we are (2026-12-25)
 
-- **Branch:** `main` at **`7b3e704`** (`v0.5.0` tagged at `6ae5b53`, site v0.5.0 S12 at `9d9b025`, Pino 0.6 JSON Pillar `137`..`140`, Perf Wave `147`+`145`+`150`+`148`; `069` remains parked on `archive/069-re-ir-arenas` at `147496e`). Canonical repo path is `C:\dev\Systems Programming\Pino`.
-- **Tests:** **6,418 / 6,418 passing** (`0` warnings, `0` format diffs), including 728 conformance cases (`0` known failures), **631** spec rules (`spec/rules.json`), 4 `.ir.snap` golden snapshots, `PinoFormatter` 734-file idempotency sweep, 20+ `pino lsp` tests, MCP server tests, differential suite, fuzzer, games (VM + C99/TCC + headless CLI), regex fuzzer, plus `projects/pino-compiler/` (**265/265** `--strict` tests & VM/C `--check-memory` `main.pino` passing with 0 leaks).
+- **Branch:** `main` at **`be698e5`** (`v0.5.0` tagged at `6ae5b53`, site v0.5.0 S12 at `9d9b025`, Pino 0.6 JSON Pillar `137`..`140`, Perf Wave `147`+`145`+`150`+`148`+`146`; `069` remains parked on `archive/069-re-ir-arenas` at `147496e`). Canonical repo path is `C:\dev\Systems Programming\Pino`.
+- **Tests:** **6,427 / 6,427 passing** (`0` warnings, `0` format diffs), including 728 conformance cases (`0` known failures), **631** spec rules (`spec/rules.json`), 4 `.ir.snap` golden snapshots, `PinoFormatter` 734-file idempotency sweep, 20+ `pino lsp` tests, MCP server tests, differential suite, fuzzer, games (VM + C99/TCC + headless CLI), regex fuzzer, plus `projects/pino-compiler/` (**265/265** `--strict` tests & VM/C `--check-memory` `main.pino` passing with 0 leaks).
 - **Memory & perf model (0.5 stack COMPLETE):** non-atomic Perceus RC (moves, Tarjan SCC borrow inference, dup/drop fusion + borrowed loop-element iteration, uniqueness, drop specialization, FBIP `reset`/`reuse`, Pre-RC small-function/callback inlining) + 6-class reclaimed small-object free list (`16–128 B` in `pino_alloc.c`) + 22-byte Small String Optimization (`sizeof(PinoString) == 24`) + `BoundsCheckElimPass` & `PINO_RESTRICT`. Automatic intraprocedural arenas (`069`) remain parked on `archive/069-re-ir-arenas`. Legacy `pino-csharp/` and `runtime/` are deleted.
 
 ## Architecture decisions (accepted)
@@ -26,6 +26,8 @@ Full history is archived in [archive/PROGRESS-2026-11-19-to-2026-11-23.md](archi
 - **Owner direction:** Go-like microservices and games. Goals: VM within 1.5–3× Python, native (`--release`) within 1–2× Rust.
 
 ## Done (recent — 0.5 memory stack & 0.6 kickoff)
+
+- **146 Compiled `switch` / length-`memcmp` `match` & inline ASCII SSO `pino_str_substring`** (`be698e5`, Gemini Helium High, fresh worktree; one pass). Added `static inline` ASCII `<= 22 B` SSO fast path for `pino_str_substring` in `runtime-re/pino_rt.h` (falling back to `pino_str_substring_slow`), added `AnalyzeMatchSwitchChains` / `EmitMatchSwitch` in `CEmitter.Functions.cs` lowering `>= 3` scalar/enum checks to C99 `switch` and `>= 3` string literals to `switch (pino_str_len)` + inline `memcmp`, refactored `benchmarks/lexer/main.pino` to idiomatic `match`, and added 9 unit tests. `lexer` `pino-gcc`: **`3.560 → 1.130 ms` (`3.15×`, `1.02×` Rust `1.107 ms`)**, `pino-medium`: **`4.756 → 1.337 ms` (`3.56×`)**, only **4 allocs / 4 frees** (`0` leaks). Router: full `dotnet format` + `-All` (`49,127–49,148` C checks `allocs == frees` + `6,427/6,427`, 0 warnings) clean; worktree pruned.
 
 - **148 `regex:count(text)` across Checker, IR, VM, C & spec (`RGX-23`)** (`7b3e704`, GPT-6.3 Astra High, warm reuse of `147` thread rebased cleanly onto `150`; one pass). Wired zero-allocation `re:count(text) int` across Checker/IR/VM (`Pino.Vm/Regex/RegexEngine.cs` 0 managed bytes on warmed span calls) and C (`pino_regex_count`), updated `spec/stdlib/regex.md` + `spec/rules.json` (`631` rules) + `conformance/stdlib-regex/count.{pino,out}` + `benchmarks/regex/main.pino` (`-O3 -flto -DPINO_STATS`: **`2.657 ms`**, `158` allocs `-99.0%`, `304 KB` peak `-84.4%`, `0` leaks, vs Rust `4.741 ms`). Router: full `dotnet format` + `-Gate` (`6,418/6,418`, 0 warnings) + `PINO_CONFORMANCE_STATUS=1` clean; 2-ticket worktree pruned.
 
@@ -88,11 +90,13 @@ Full history is archived in [archive/PROGRESS-2026-11-19-to-2026-11-23.md](archi
 
 ## Active & Next
 
-- **Dispatched (Perf Wave Part 2B):**
-  - **`146-perf-match-switch-and-inline-sso-slice`** (Gemini Helium High, fresh worktree — C `switch` / string-len `memcmp` `match` + inline ASCII SSO `pino_str_substring`, targeting `lexer`).
-- **Queued (Perf Wave Part 2C, owner-approved):**
-  - **`149-perf-tco-unique-swap-fused-fieldget`** (GPT-6.3 Astra High — TCO `PINO_FRAME_POP` placement + proven-unique `VecSwap` + fused `VecGet+FieldGet` + unchecked guarded div, targeting `sort` & `nbody`).
-- **Next major focus (owner direction):** **`self-host/`** Pino-in-Pino compiler (prereq: `exec_process` + `eprintln` + `temp_dir` stdlib ticket) + FTLC `x64-windows` unity builds; Wave 2 TCP/HTTP (`141`–`144`) remains drafted in `.tickets/`.
+- **Paused at finish line (awaiting Codex credit reset — worktree preserved intact at `t3-bf25cf3a-b31d6226fb1f0d01`):**
+  - **`149-perf-tco-unique-swap-fused-fieldget`** (GPT-6.3 Astra High — all 5 compiler files + `TcoAndFusedVecTests.cs` written on disk; remaining: run final tests/format/measurements, write changelog, commit).
+- **Drafted & ready when quotas reset:**
+  - **`151-workflow-lf-gitattributes-and-verify-polish`** (Gemini Helium Medium — `.gitattributes` `eol=lf`, `verify.ps1 -uall`, `setup-worktree.ps1` `benchmarks/data/`, `_POSIX_C_SOURCE` guard).
+  - **`152-stdlib-selfhost-cli-prereqs`** (GPT-6.3 Astra High / Gemini Helium High — `eprintln`, `exec_process` + `ProcessResult`, `temp_dir` across VM & C, sandbox-denied in Playground/MCP).
+  - **`153-selfhost-architecture-and-roadmap`** (design doc in `.tickets/153-selfhost-architecture-and-roadmap/design.md` — clean staged blueprint for Pino-in-Pino `self-host/` with FTLC unity-build driver & Stage 1 → Stage 2 → Stage 3 bootstrap).
+- **Drafted (Pino 0.6 Wave 2 — TCP & HTTP/1.1, paused during Perf Wave / Self-Host):** `141` native TCP → `142` `TCPListener`/`TCPStream` → `143` HTTP client → `144` HTTP server.
 1. **`v0.5.0` tagged & pushed (`6ae5b53` on `origin/main`, plus `7c382ec` closing Issue #13; `6,275/6,275` tests, `717/717` conformance, `618` spec rules):**
    - Local `~/.pino/` updated with fresh NativeAOT `pino.exe`, `runtime-re/`, and 0.5 `games/`.
    - 3-platform GitHub CI triggered on push; ready to run **Actions → FTLC Experiment** (`ftlc-experiment.yml`) and cut the `v0.5.0` version bump + tag whenever ready.
