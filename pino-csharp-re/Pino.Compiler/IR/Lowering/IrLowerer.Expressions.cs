@@ -606,7 +606,7 @@ public sealed partial class IrLowerer {
           }
 
           IrTempId d = fb.AddTemp(_types.Float);
-          fb.Emit(new DivF64(d, left, right, span));
+          fb.Emit(new DivF64(d, left, right, span, Unchecked: true));
           return d;
         }
 
@@ -615,7 +615,7 @@ public sealed partial class IrLowerer {
           EmitFloorDivModGuards(fb, leftType, left, right, span);
 
           IrTempId d = fb.AddTemp(leftType);
-          fb.Emit(new FloorDiv(d, left, right, span));
+          fb.Emit(new FloorDiv(d, left, right, span, Unchecked: true));
           return d;
         }
 
@@ -624,7 +624,7 @@ public sealed partial class IrLowerer {
           EmitFloorDivModGuards(fb, leftType, left, right, span);
 
           IrTempId d = fb.AddTemp(leftType);
-          fb.Emit(new FloorMod(d, left, right, span));
+          fb.Emit(new FloorMod(d, left, right, span, Unchecked: true));
           return d;
         }
 

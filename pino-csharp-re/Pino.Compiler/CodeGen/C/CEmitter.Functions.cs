@@ -305,7 +305,108 @@ public sealed partial class CEmitter {
   // Function bodies & 1-to-1 instruction/terminator emission
   // ---------------------------------------------------------------------------
 
+  // A physical tail call still has a logical caller in a Pino panic trace. Keep
+  // those records off the C stack. The common case needs no allocation, and
+  // overflow pages never move addresses already linked into pino_frame_top.
+  private void EmitTailFrameHelpers() {
+    _sb.Append("""
+        typedef struct PinoTailPage {
+          struct PinoTailPage* prev;
+          size_t used;
+          PinoFrame frames[256];
+        } PinoTailPage;
+        static PinoTailPage pino_tail_base;
+        static PinoTailPage* pino_tail_page = &pino_tail_base;
+
+        static inline PinoFrame* pino_save_tail(PinoFrame frame) {
+          PinoTailPage* page = pino_tail_page;
+          if (PINO_UNLIKELY(page->used == sizeof page->frames / sizeof page->frames[0])) {
+            page = (PinoTailPage*)PINO_ALLOC(&pino_sys_alloc, sizeof *page, "tail frames");
+            page->prev = pino_tail_page;
+            page->used = 0;
+            pino_tail_page = page;
+          }
+          page->frames[page->used] = frame;
+          return &page->frames[page->used++];
+        }
+
+        static inline void pino_pop_tails(void) {
+          PinoTailPage* page = pino_tail_page;
+          while (page->used && pino_frame_top == &page->frames[page->used - 1]) {
+            pino_frame_top = pino_frame_top->prev;
+            if (PINO_UNLIKELY(--page->used == 0 && page->prev)) {
+              pino_tail_page = page->prev;
+              pino_dealloc(&pino_sys_alloc, page, sizeof *page);
+              page = pino_tail_page;
+            }
+          }
+        }
+
+        """);
+  }
+
+  private readonly Dictionary<IrFuncId, Dictionary<int, CallDirect>> _tailCalls = [];
+  private readonly HashSet<IrFuncId> _tailTargets = [];
+
+  private bool PushesFrame(IrFunction fn) =>
+      _options.EmitFrames && !fn.Name.StartsWith("__", StringComparison.Ordinal);
+
+  private void AnalyzeTailCalls(IrFunction fn) {
+    foreach (IrBasicBlock block in fn.Blocks) {
+      if (block.Instructions.Count == 0 || block.Instructions[^1] is not CallDirect call) {
+        continue;
+      }
+
+      // A final if without an else branches to a shared, empty return block.
+      IrTerminator? exit = block.Terminator;
+      if (exit is Br br && fn.Blocks[br.Target.Index] is { Instructions.Count: 0 } next) {
+        exit = next.Terminator;
+      }
+
+      IrFunction callee = _module.Functions[call.Callee.Index];
+      if (callee.ReturnType != fn.ReturnType
+          || (PushesFrame(fn) && !PushesFrame(callee))
+          || !(exit is RetVoid && call.Dest is null && fn.ReturnType == _types.Void
+              || exit is Ret ret && call.Dest is { } dest && ret.Value == dest)
+          || !CanForwardArguments(fn, call, callee)) {
+        continue;
+      }
+
+      if (!_tailCalls.TryGetValue(fn.Id, out Dictionary<int, CallDirect>? calls)) {
+        _tailCalls.Add(fn.Id, calls = []);
+      }
+      calls.Add(block.Id.Index, call);
+      if (PushesFrame(fn)) {
+        _tailTargets.Add(call.Callee);
+      }
+    }
+  }
+
+  private bool CanForwardArguments(IrFunction fn, CallDirect call, IrFunction callee) {
+    for (int i = 0; i < call.Arguments.Length; i++) {
+      IrOperand arg = call.Arguments[i];
+      IrParam param = callee.Parameters[i];
+      // The ABI takes the address of a large value unless its caller also
+      // received a const pointer. For mut, only forward incoming pointers.
+      if (IsPassByConstPtr(param.Type, param.Ownership)) {
+        if (!arg.IsParam || !IsPassByConstPtr(fn.Parameters[arg.Index].Type, fn.Parameters[arg.Index].Ownership)) {
+          return false;
+        }
+      } else if (_types.GetType(param.Type) is IrPtrType && !arg.IsParam) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private void EmitFunctionBodies() {
+    foreach (IrFunction fn in _module.Functions) {
+      AnalyzeTailCalls(fn);
+    }
+    if (_tailTargets.Count > 0) {
+      EmitTailFrameHelpers();
+    }
+
     _sb.Append("/* Function bodies */\n");
     foreach (IrFunction fn in _module.Functions) {
       EmitFunctionBody(fn);
@@ -394,6 +495,8 @@ public sealed partial class CEmitter {
   private readonly Dictionary<int, List<HoistedVecInfo>> _hoistedVecsByHeader = [];
   private readonly Dictionary<(int Block, int Instr), HoistedVecInfo> _hoistedVecOps = [];
   private readonly HashSet<int> _deadHoistedVecLoadTemps = [];
+  private readonly Dictionary<IrTempId, string> _fusedVecElements = [];
+  private int[]? _tempUseCounts;
   private readonly List<MapProbeInfo> _mapProbes = [];
   private readonly Dictionary<(int Block, int Instr), MapProbeInfo> _mapContainsProbes = [];
   private readonly Dictionary<(int Block, int Instr), MapFastOpInfo> _mapFastOps = [];
@@ -415,15 +518,17 @@ public sealed partial class CEmitter {
       }
     }
 
+    _tempUseCounts = null;
     AnalyzeConstIntTemps(fn);
     AnalyzeHoistableLoopStringData(fn);
     AnalyzeHoistableLoopVecData(fn);
+    AnalyzeVecFieldReads(fn);
     AnalyzeMapContainsFastPaths(fn);
     AnalyzeMatchSwitchChains(fn);
 
     SourceText? source = ResolveFunctionSource(fn);
-    bool pushFrame = _options.EmitFrames
-        && !fn.Name.StartsWith("__", StringComparison.Ordinal);
+    bool pushFrame = PushesFrame(fn);
+    _tailCalls.TryGetValue(fn.Id, out Dictionary<int, CallDirect>? tails);
 
     EmitFunctionSignature(fn);
     _sb.Append(" {\n");
@@ -431,10 +536,6 @@ public sealed partial class CEmitter {
     // Suppress unused-parameter warnings for GCC -Wall.
     for (int p = 0; p < fn.Parameters.Length; p++) {
       _sb.Append("  (void)").Append(ParamCName(fn, p)).Append(";\n");
-    }
-
-    if (pushFrame) {
-      _sb.Append("  PINO_FRAME_PUSH(\"").Append(EscapeCString(fn.Name)).Append("\");\n");
     }
 
     // Declare all local slots (zero-initialized).
@@ -455,7 +556,7 @@ public sealed partial class CEmitter {
     for (int t = 0; t < fn.Temps.Count; t++) {
       IrTemp tmp = fn.Temps[t];
       IrType tt = _types.GetType(tmp.Type);
-      if (tt.Kind is IrTypeKind.Void or IrTypeKind.Never || _byteLiterals.ContainsKey(tmp.Id)) {
+      if (tt.Kind is IrTypeKind.Void or IrTypeKind.Never || _byteLiterals.ContainsKey(tmp.Id) || _fusedVecElements.ContainsKey(tmp.Id)) {
         continue;
       }
 
@@ -506,6 +607,15 @@ public sealed partial class CEmitter {
           .Append("; (void)_ms_").Append(id).Append("; (void)_mb_").Append(id).Append(";\n");
     }
 
+    // GCC needs the lifetime of the address-taken PinoFrame to end before
+    // the sibling call. Keep argument temps outside this inner scope.
+    if (pushFrame) {
+      if (tails is not null) {
+        _sb.Append("  {\n");
+      }
+      _sb.Append("  PINO_FRAME_PUSH(\"").Append(EscapeCString(fn.Name)).Append("\");\n");
+    }
+
     int lastLine = -1;
     string? lastFile = null;
 
@@ -527,7 +637,7 @@ public sealed partial class CEmitter {
         }
 
         targets.Add(matchPlan.DefaultTarget);
-      } else {
+      } else if (tails is null || !tails.ContainsKey(b)) {
         fn.Blocks[b].Terminator?.CollectTargets(targets);
       }
     }
@@ -542,7 +652,9 @@ public sealed partial class CEmitter {
         _sb.Append(BlockLabel(bb.Id)).Append(":;\n");
       }
 
-      for (int i = 0; i < bb.Instructions.Count; i++) {
+      bool tail = tails is not null && tails.ContainsKey(b);
+      int count = bb.Instructions.Count - (tail ? 1 : 0);
+      for (int i = 0; i < count; i++) {
         if (_skippedMatchChainInstrs.Contains((b, i))) {
           continue;
         }
@@ -553,7 +665,15 @@ public sealed partial class CEmitter {
         EmitHoistedStrDataUpdateIfNeeded(fn, instr);
       }
 
-      if (bb.Terminator is { } term) {
+      if (tail) {
+        if (pushFrame) {
+          // POP restores prev. Link it to the saved record until the last
+          // callee returns, so a panic can still report the whole chain.
+          _sb.Append("  pino_frame_self_.prev = pino_save_tail(pino_frame_self_);\n");
+          _sb.Append("  PINO_FRAME_POP();\n");
+        }
+        _sb.Append($"  goto tail_{b};\n");
+      } else if (bb.Terminator is { } term) {
         EmitLineDirectiveIfNeeded(source, term.Span, ref lastLine, ref lastFile);
         EmitTerminator(fn, b, term, source, pushFrame);
       } else {
@@ -561,6 +681,16 @@ public sealed partial class CEmitter {
       }
     }
 
+    if (tails is not null) {
+      if (pushFrame) {
+        _sb.Append("  }\n");
+      }
+      foreach ((int b, CallDirect call) in tails) {
+        _sb.Append($"tail_{b}:;\n");
+        EmitLineDirectiveIfNeeded(source, call.Span, ref lastLine, ref lastFile);
+        EmitDirectCall(fn, call, tail: true);
+      }
+    }
     _sb.Append("}\n\n");
   }
 
@@ -1204,7 +1334,7 @@ public sealed partial class CEmitter {
       return true;
     }
 
-    int[] totalTempUses = FunctionLiveness.CountTempUses(fn);
+    int[] totalTempUses = _tempUseCounts ??= FunctionLiveness.CountTempUses(fn);
     var rewrittenTempUses = new int[fn.Temps.Count];
 
     foreach (IrNaturalLoop loop in loops) {
@@ -1520,6 +1650,41 @@ public sealed partial class CEmitter {
           && rewrittenTempUses[t] == totalTempUses[t]
           && (tempLoadSlot.ContainsKey(t) || tempLoadPtr.ContainsKey(t))) {
         _deadHoistedVecLoadTemps.Add(t);
+      }
+    }
+  }
+
+  // Only defer the element read if every use (including RC and terminator uses)
+  // is a field projection in the same uninterrupted read-only region.
+  private void AnalyzeVecFieldReads(IrFunction fn) {
+    _fusedVecElements.Clear();
+    if (!fn.Temps.Any(t => _types.GetType(t.Type) is IrStructType)) {
+      return;
+    }
+
+    var pending = new Dictionary<IrTempId, int>();
+    foreach (IrBasicBlock block in fn.Blocks) {
+      pending.Clear();
+      foreach (IrInstruction instr in block.Instructions) {
+        switch (instr) {
+          case VecGet get when _types.GetType(fn.Temps[get.Dest.Index].Type) is IrStructType:
+            _tempUseCounts ??= FunctionLiveness.CountTempUses(fn);
+            pending[get.Dest] = _tempUseCounts[get.Dest.Index];
+            break;
+          case FieldGet { Target.IsTemp: true } field when pending.ContainsKey(field.Target.TempId):
+            if (--pending[field.Target.TempId] == 0) {
+              // Fill in the expression at VecGet emission, after any bounds check.
+              _fusedVecElements.Add(field.Target.TempId, string.Empty);
+            }
+            break;
+          case ConstInt or ConstFloat or ConstByte or ConstBool or LoadSlot or LoadPtr
+              or VecLen or VecGet or FieldGet or Add or Sub or Mul or Neg or Cmp:
+            break;
+          default:
+            // Includes stores through aliases, calls, CoW detach, moves and drops.
+            pending.Clear();
+            break;
+        }
       }
     }
   }
@@ -2067,6 +2232,29 @@ public sealed partial class CEmitter {
   private IrTypeId GetOperandType(IrFunction fn, IrOperand op) =>
       op.IsTemp ? fn.Temps[op.Index].Type : fn.Parameters[op.Index].Type;
 
+  // Lowering already checked zero and (for signed integers) INT64_MIN / -1.
+  // C99 truncates toward zero, so correct only nonzero remainders of opposite sign.
+  private void EmitGuardedFloor(IrFunction fn, IrTempId dest, IrOperand left, IrOperand right, bool modulo) {
+    IrTypeId type = fn.Temps[dest.Index].Type;
+    string a = OperandExpr(fn, left);
+    string b = OperandExpr(fn, right);
+    string result = TempCName(dest);
+    if (type == _types.Byte) {
+      _sb.Append($"  {result} = (uint8_t)({a} {(modulo ? "%" : "/")} {b});\n");
+    } else if (type == _types.Float && !modulo) {
+      _sb.Append($"  {result} = pino_floor_f64({a} / {b});\n");
+    } else {
+      string rem = type == _types.Float ? $"pino_fmod_f64({a}, {b})" : $"{a} % {b}";
+      _sb.Append("  {\n");
+      _sb.Append($"    {CType(type)} _r = {rem};\n");
+      string value = modulo ? "_r" : $"{a} / {b}";
+      string adjust = modulo ? $"{result} += {b}" : $"{result}--";
+      _sb.Append($"    {result} = {value};\n");
+      _sb.Append($"    if (_r != 0 && ((_r < 0) != ({b} < 0))) {adjust};\n");
+      _sb.Append("  }\n");
+    }
+  }
+
   private void EmitInstruction(IrFunction fn, IrInstruction instr, SourceText? source, int blockIdx, int instrIdx) {
     switch (instr) {
       // -----------------------------------------------------------------------
@@ -2137,7 +2325,9 @@ public sealed partial class CEmitter {
       case FieldGet fg: {
           var st = (IrStructType) _types.GetType(GetOperandType(fn, fg.Target));
           string fName = FieldCName(fg.FieldIndex, st.Fields[fg.FieldIndex].Name);
-          _sb.Append("  ").Append(TempCName(fg.Dest)).Append(" = ").Append(OperandExpr(fn, fg.Target))
+          string target = fg.Target.IsTemp && _fusedVecElements.TryGetValue(fg.Target.TempId, out string? element)
+              ? element : OperandExpr(fn, fg.Target);
+          _sb.Append("  ").Append(TempCName(fg.Dest)).Append(" = ").Append(target)
               .Append('.').Append(fName).Append(";\n");
           break;
         }
@@ -2222,6 +2412,11 @@ public sealed partial class CEmitter {
           break;
         }
 
+      case DivF64 { Unchecked: true } div:
+        _sb.Append("  ").Append(TempCName(div.Dest)).Append(" = ").Append(OperandExpr(fn, div.Left))
+            .Append(" / ").Append(OperandExpr(fn, div.Right)).Append(";\n");
+        break;
+
       case DivF64 div:
         _sb.Append("  ").Append(TempCName(div.Dest)).Append(" = pino_div_f64(")
             .Append(OperandExpr(fn, div.Left)).Append(", ").Append(OperandExpr(fn, div.Right))
@@ -2258,6 +2453,11 @@ public sealed partial class CEmitter {
             break;
           }
 
+          if (fdiv.Unchecked) {
+            EmitGuardedFloor(fn, fdiv.Dest, fdiv.Left, fdiv.Right, modulo: false);
+            break;
+          }
+
           string helper = tId == _types.Float ? "pino_floordiv_f64" : "pino_floordiv_i64";
           _sb.Append("  ").Append(TempCName(fdiv.Dest)).Append(" = ").Append(helper).Append('(')
               .Append(OperandExpr(fn, fdiv.Left)).Append(", ").Append(OperandExpr(fn, fdiv.Right))
@@ -2289,6 +2489,11 @@ public sealed partial class CEmitter {
               _sb.Append("    ").Append(dest).Append(" = _r;\n");
               _sb.Append("  }\n");
             }
+            break;
+          }
+
+          if (fmod.Unchecked) {
+            EmitGuardedFloor(fn, fmod.Dest, fmod.Left, fmod.Right, modulo: true);
             break;
           }
 
@@ -2629,19 +2834,23 @@ public sealed partial class CEmitter {
         break;
 
       case VecGet vg: {
-          if (_hoistedVecOps.TryGetValue((blockIdx, instrIdx), out HoistedVecInfo? hoistedGet)) {
-            int hid = hoistedGet.HoistId;
+          bool fused = _fusedVecElements.ContainsKey(vg.Dest);
+          if (_hoistedVecOps.TryGetValue((blockIdx, instrIdx), out HoistedVecInfo? hoistedGet) || fused) {
             string idx = OperandExpr(fn, vg.Index);
+            string vec = OperandExpr(fn, vg.Vec);
+            string data = hoistedGet is null ? $"({vec})->data" : $"_vec_data_{hoistedGet.HoistId}";
             if (!vg.Unchecked) {
               _needsVecOobPanic = true;
-              _sb.Append("  if (PINO_UNLIKELY((uint64_t)").Append(idx)
-                  .Append(" >= (uint64_t)_vec_len_").Append(hid).Append(")) pino_vec_oob_panic(")
-                  .Append(idx).Append(", _vec_len_").Append(hid).Append(", ")
-                  .Append(FormatPinoLoc(source, vg.Span)).Append(");\n");
+              string len = hoistedGet is null ? $"({vec})->len" : $"_vec_len_{hoistedGet.HoistId}";
+              string loc = FormatPinoLoc(source, vg.Span);
+              _sb.Append($"  if (PINO_UNLIKELY((uint64_t){idx} >= (uint64_t){len})) pino_vec_oob_panic({idx}, {len}, {loc});\n");
             }
 
-            _sb.Append("  ").Append(TempCName(vg.Dest)).Append(" = _vec_data_").Append(hid)
-                .Append('[').Append(idx).Append("];\n");
+            if (fused) {
+              _fusedVecElements[vg.Dest] = $"{data}[{idx}]";
+            } else {
+              _sb.Append($"  {TempCName(vg.Dest)} = {data}[{idx}];\n");
+            }
             break;
           }
 
@@ -2721,36 +2930,35 @@ public sealed partial class CEmitter {
 
       case VecSwap vswap: {
           var ptrT = (IrPtrType) _types.GetType(GetOperandType(fn, vswap.VecPtr));
-          if (_hoistedVecOps.TryGetValue((blockIdx, instrIdx), out HoistedVecInfo? hoistedSwap)) {
-            int hid = hoistedSwap.HoistId;
+          if (_hoistedVecOps.TryGetValue((blockIdx, instrIdx), out HoistedVecInfo? hoistedSwap) || vswap.KnownUnique) {
             string vpExpr = OperandExpr(fn, vswap.VecPtr);
             string idxA = OperandExpr(fn, vswap.IndexA);
             string idxB = OperandExpr(fn, vswap.IndexB);
-            string elemT = CType(hoistedSwap.ElementTypeId);
+            string elemT = CType(((IrVectorType) _types.GetType(ptrT.TargetType)).ElementType);
+            string data = hoistedSwap is null ? $"(*({vpExpr}))->data" : $"_vec_data_{hoistedSwap.HoistId}";
+            string len = hoistedSwap is null ? $"(*({vpExpr}))->len" : $"_vec_len_{hoistedSwap.HoistId}";
             _sb.Append("  {\n");
-            _sb.Append("    ").Append(CType(ptrT.TargetType)).Append(" _v = *(").Append(vpExpr).Append(");\n");
-            _sb.Append("    if (PINO_UNLIKELY(_v->hdr.rc != 1)) {\n");
-            _sb.Append("      ").Append(VecEnsureUniqueFnName(ptrT.TargetType)).Append('(').Append(vpExpr).Append(");\n");
-            _sb.Append("      _v = *(").Append(vpExpr).Append(");\n");
-            _sb.Append("      _vec_data_").Append(hid).Append(" = _v->data;\n");
-            _sb.Append("    }\n");
+            if (!vswap.KnownUnique) {
+              _sb.Append("    ").Append(CType(ptrT.TargetType)).Append(" _v = *(").Append(vpExpr).Append(");\n");
+              _sb.Append("    if (PINO_UNLIKELY(_v->hdr.rc != 1)) {\n");
+              _sb.Append("      ").Append(VecEnsureUniqueFnName(ptrT.TargetType)).Append('(').Append(vpExpr).Append(");\n");
+              _sb.Append("      _v = *(").Append(vpExpr).Append(");\n");
+              _sb.Append("      ").Append(data).Append(" = _v->data;\n");
+              _sb.Append("    }\n");
+            }
             if (!vswap.Unchecked) {
               _needsVecOobPanic = true;
               string loc = FormatPinoLoc(source, vswap.Span);
-              _sb.Append("    if (PINO_UNLIKELY((uint64_t)").Append(idxA)
-                  .Append(" >= (uint64_t)_vec_len_").Append(hid).Append(")) pino_vec_oob_panic(")
-                  .Append(idxA).Append(", _vec_len_").Append(hid).Append(", ").Append(loc).Append(");\n");
-              if (!string.Equals(idxA, idxB, StringComparison.Ordinal)) {
-                _sb.Append("    if (PINO_UNLIKELY((uint64_t)").Append(idxB)
-                    .Append(" >= (uint64_t)_vec_len_").Append(hid).Append(")) pino_vec_oob_panic(")
-                    .Append(idxB).Append(", _vec_len_").Append(hid).Append(", ").Append(loc).Append(");\n");
+              _sb.Append($"    if (PINO_UNLIKELY((uint64_t){idxA} >= (uint64_t){len})) pino_vec_oob_panic({idxA}, {len}, {loc});\n");
+              if (idxA != idxB) {
+                _sb.Append($"    if (PINO_UNLIKELY((uint64_t){idxB} >= (uint64_t){len})) pino_vec_oob_panic({idxB}, {len}, {loc});\n");
               }
             }
-            if (!string.Equals(idxA, idxB, StringComparison.Ordinal)) {
-              _sb.Append("    if (").Append(idxA).Append(" != ").Append(idxB).Append(") {\n");
-              _sb.Append("      ").Append(elemT).Append(" _tmp = _vec_data_").Append(hid).Append('[').Append(idxA).Append("];\n");
-              _sb.Append("      _vec_data_").Append(hid).Append('[').Append(idxA).Append("] = _vec_data_").Append(hid).Append('[').Append(idxB).Append("];\n");
-              _sb.Append("      _vec_data_").Append(hid).Append('[').Append(idxB).Append("] = _tmp;\n");
+            if (idxA != idxB) {
+              _sb.Append($"    if ({idxA} != {idxB}) {{\n");
+              _sb.Append($"      {elemT} _tmp = {data}[{idxA}];\n");
+              _sb.Append($"      {data}[{idxA}] = {data}[{idxB}];\n");
+              _sb.Append($"      {data}[{idxB}] = _tmp;\n");
               _sb.Append("    }\n");
             }
             _sb.Append("  }\n");
@@ -3218,22 +3426,9 @@ public sealed partial class CEmitter {
       // -----------------------------------------------------------------------
       // Calls
       // -----------------------------------------------------------------------
-      case CallDirect cd: {
-          IrFunction callee = _module.Functions[cd.Callee.Index];
-          bool hasDest = cd.Dest is { } d && fn.Temps[d.Index].Type != _types.Void && fn.Temps[d.Index].Type != _types.Never;
-          _sb.Append("  ");
-          if (hasDest) {
-            _sb.Append(TempCName(cd.Dest!.Value)).Append(" = ");
-          }
-          _sb.Append(FuncCName(cd.Callee)).Append('(');
-          for (int a = 0; a < cd.Arguments.Length; a++) {
-            if (a > 0) _sb.Append(", ");
-            IrParam p = callee.Parameters[a];
-            _sb.Append(OperandArgForParam(fn, cd.Arguments[a], p.Type, p.Ownership));
-          }
-          _sb.Append(");\n");
-          break;
-        }
+      case CallDirect cd:
+        EmitDirectCall(fn, cd, tail: false);
+        break;
 
       case CallClosure cc: {
           var closType = (IrClosureType) _types.GetType(GetOperandType(fn, cc.Closure));
@@ -3844,6 +4039,26 @@ public sealed partial class CEmitter {
     }
   }
 
+  private void EmitDirectCall(IrFunction fn, CallDirect call, bool tail) {
+    IrFunction callee = _module.Functions[call.Callee.Index];
+    _sb.Append("  ");
+    if (tail && call.Dest is not null) {
+      _sb.Append("return ");
+    } else if (call.Dest is { } d && !IsVoidOrNever(fn.Temps[d.Index].Type)) {
+      _sb.Append(TempCName(d)).Append(" = ");
+    }
+    _sb.Append(FuncCName(call.Callee)).Append('(');
+    for (int a = 0; a < call.Arguments.Length; a++) {
+      if (a > 0) _sb.Append(", ");
+      IrParam p = callee.Parameters[a];
+      _sb.Append(OperandArgForParam(fn, call.Arguments[a], p.Type, p.Ownership));
+    }
+    _sb.Append(");\n");
+    if (tail && call.Dest is null) {
+      _sb.Append("  return;\n");
+    }
+  }
+
   private void EmitTerminator(IrFunction fn, int blockIdx, IrTerminator term, SourceText? source, bool pushFrame) {
     switch (term) {
       case Br br:
@@ -3907,18 +4122,18 @@ public sealed partial class CEmitter {
         _sb.Append("  }\n");
         break;
 
-      case Ret ret:
+      case Ret or RetVoid:
         if (pushFrame) {
           _sb.Append("  PINO_FRAME_POP();\n");
+          if (_tailTargets.Contains(fn.Id)) {
+            _sb.Append("  pino_pop_tails();\n");
+          }
         }
-        _sb.Append("  return ").Append(OperandExpr(fn, ret.Value)).Append(";\n");
-        break;
-
-      case RetVoid:
-        if (pushFrame) {
-          _sb.Append("  PINO_FRAME_POP();\n");
+        if (term is Ret ret) {
+          _sb.Append("  return ").Append(OperandExpr(fn, ret.Value)).Append(";\n");
+        } else {
+          _sb.Append("  return;\n");
         }
-        _sb.Append("  return;\n");
         break;
 
       case Panic panic:
@@ -3968,31 +4183,11 @@ public sealed partial class CEmitter {
     var constInts = new Dictionary<int, (long Value, IrTypeId Type)>();
     var constStrings = new Dictionary<int, int>();
     var tempDefCount = new int[fn.Temps.Count];
-    var tempUseCount = new int[fn.Temps.Count];
-    var readOps = new List<IrOperand>();
-
+    int[] tempUseCount = _tempUseCounts ??= FunctionLiveness.CountTempUses(fn);
     foreach (IrBasicBlock block in fn.Blocks) {
       foreach (IrInstruction instr in block.Instructions) {
         if (instr.DefinedTemp is { } d) {
           tempDefCount[d.Index]++;
-        }
-
-        readOps.Clear();
-        instr.CollectReadOperands(readOps);
-        foreach (IrOperand op in readOps) {
-          if (op.IsTemp) {
-            tempUseCount[op.Index]++;
-          }
-        }
-      }
-
-      if (block.Terminator is { } term) {
-        readOps.Clear();
-        term.CollectReadOperands(readOps);
-        foreach (IrOperand op in readOps) {
-          if (op.IsTemp) {
-            tempUseCount[op.Index]++;
-          }
         }
       }
     }

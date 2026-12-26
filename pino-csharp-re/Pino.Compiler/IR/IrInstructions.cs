@@ -315,7 +315,7 @@ public sealed record Mul(IrTempId Dest, IrOperand Left, IrOperand Right, SourceS
   }
 }
 
-public sealed record DivF64(IrTempId Dest, IrOperand Left, IrOperand Right, SourceSpan Span = default) : IrInstruction(Span) {
+public sealed record DivF64(IrTempId Dest, IrOperand Left, IrOperand Right, SourceSpan Span = default, bool Unchecked = false) : IrInstruction(Span) {
   public override IrTempId? DefinedTemp => Dest;
   public override void CollectReadOperands(List<IrOperand> operands) {
     operands.Add(Left);
@@ -323,7 +323,7 @@ public sealed record DivF64(IrTempId Dest, IrOperand Left, IrOperand Right, Sour
   }
 }
 
-public sealed record FloorDiv(IrTempId Dest, IrOperand Left, IrOperand Right, SourceSpan Span = default) : IrInstruction(Span) {
+public sealed record FloorDiv(IrTempId Dest, IrOperand Left, IrOperand Right, SourceSpan Span = default, bool Unchecked = false) : IrInstruction(Span) {
   public override IrTempId? DefinedTemp => Dest;
   public override void CollectReadOperands(List<IrOperand> operands) {
     operands.Add(Left);
@@ -331,7 +331,7 @@ public sealed record FloorDiv(IrTempId Dest, IrOperand Left, IrOperand Right, So
   }
 }
 
-public sealed record FloorMod(IrTempId Dest, IrOperand Left, IrOperand Right, SourceSpan Span = default) : IrInstruction(Span) {
+public sealed record FloorMod(IrTempId Dest, IrOperand Left, IrOperand Right, SourceSpan Span = default, bool Unchecked = false) : IrInstruction(Span) {
   public override IrTempId? DefinedTemp => Dest;
   public override void CollectReadOperands(List<IrOperand> operands) {
     operands.Add(Left);
@@ -620,7 +620,8 @@ public sealed record VecSwap(
     IrOperand IndexA,
     IrOperand IndexB,
     SourceSpan Span = default,
-    bool Unchecked = false) : IrInstruction(Span) {
+    bool Unchecked = false,
+    bool KnownUnique = false) : IrInstruction(Span) {
   public override void CollectReadOperands(List<IrOperand> operands) {
     operands.Add(VecPtr);
     operands.Add(IndexA);

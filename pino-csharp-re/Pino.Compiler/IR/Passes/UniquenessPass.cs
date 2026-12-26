@@ -437,18 +437,21 @@ public static class UniquenessPass {
       int[] callSiteCount,
       UniqueLattice[][] interprocMutUnique) {
     bool hasEnsureUnique = false;
+    bool hasSwap = false;
     bool hasDirectCall = false;
     foreach (IrBasicBlock block in fn.Blocks) {
       foreach (IrInstruction instr in block.Instructions) {
         if (instr is EnsureUnique) {
           hasEnsureUnique = true;
+        } else if (instr is VecSwap) {
+          hasSwap = true;
         } else if (instr is CallDirect) {
           hasDirectCall = true;
         }
       }
     }
 
-    if (!hasEnsureUnique && !hasDirectCall) {
+    if (!hasEnsureUnique && !hasSwap && !hasDirectCall) {
       return;
     }
 
@@ -1250,6 +1253,15 @@ public static class UniquenessPass {
           } else if (!(sp.Ptr.IsTemp && isDerivedSubobject[sp.Ptr.Index])) {
             // Element/field writes via VecElemAddr/FieldAddr cannot replace or share the outer container.
             PoisonPointerAliases(sp.Ptr, state, aliases);
+          }
+          break;
+
+        // Attach proofs only during final replay, never from a provisional loop entry.
+        case VecSwap swap when elide:
+          bool unique = TryResolveCoWTarget(fn, types, swap.VecPtr, aliases, out UniqueTarget target)
+              && GetTargetState(state, target) == UniqueLattice.Unique;
+          if (swap.KnownUnique != unique) {
+            instrs[i] = swap with { KnownUnique = unique };
           }
           break;
 

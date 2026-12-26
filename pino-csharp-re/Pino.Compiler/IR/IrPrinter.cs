@@ -293,18 +293,27 @@ public static class IrPrinter {
       case DivF64 d:
         AppendDest(sb, fn, d.Dest);
         sb.Append("div.f64 ").Append(FormatOperand(fn, d.Left)).Append(", ").Append(FormatOperand(fn, d.Right));
+        if (d.Unchecked) {
+          sb.Append(" [unchecked]");
+        }
         break;
 
       case FloorDiv d:
         AppendDest(sb, fn, d.Dest);
         sb.Append("floordiv.").Append(FormatNumericSuffix(module.Types, GetOperandType(fn, d.Left)));
         sb.Append(' ').Append(FormatOperand(fn, d.Left)).Append(", ").Append(FormatOperand(fn, d.Right));
+        if (d.Unchecked) {
+          sb.Append(" [unchecked]");
+        }
         break;
 
       case FloorMod m:
         AppendDest(sb, fn, m.Dest);
         sb.Append("floormod.").Append(FormatNumericSuffix(module.Types, GetOperandType(fn, m.Left)));
         sb.Append(' ').Append(FormatOperand(fn, m.Left)).Append(", ").Append(FormatOperand(fn, m.Right));
+        if (m.Unchecked) {
+          sb.Append(" [unchecked]");
+        }
         break;
 
       case Neg n:
@@ -510,6 +519,9 @@ public static class IrPrinter {
         sb.Append(", ").Append(FormatOperand(fn, v.IndexA)).Append(", ").Append(FormatOperand(fn, v.IndexB));
         if (v.Unchecked) {
           sb.Append(" [unchecked]");
+        }
+        if (v.KnownUnique) {
+          sb.Append(" [unique]");
         }
         break;
 
