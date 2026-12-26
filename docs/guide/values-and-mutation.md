@@ -1,10 +1,6 @@
 # Values, not objects
 
-In Pino, a variable holds a **value**. When you assign it or pass it to a function, the other side gets its own value. Changing one never changes the other.
-
-This one rule is why Pino stays simple (no pointers, no "who else is holding this?") and why it can be fast (the compiler knows that plain data can't form tangled webs). Pino is aimed at Go-like microservices and games, and this is how it gets there.
-
-Short snippets on this page run as scripts. Longer ones use `fn main()`. Every example was run through the checker (`pino check`).
+Assigning a collection or struct gives you an independent value. Learn how to choose a binding and how to let a function change the caller’s data with `mut`.
 
 ## 1. Assigning copies
 
@@ -48,9 +44,7 @@ fn main() {
 }
 ```
 
-You may worry that copying a big vector on every assignment is slow. It isn't, because Pino uses **copy-on-write**. `var b = a` is a cheap "both names share the data for now". The real copy happens only if one of the two is changed while the other still holds on. If nobody else is holding the data, a change happens in place with no copy at all.
-
-Sets and unions work the same way.
+Sets and unions work the same way. You can reason about each value independently, even when Pino can avoid copying the data in memory. Section 5 explains how.
 
 *Spec: VEC-19, MAP-13, SET-7, STRUCT-16, UNION-24, D-177.*
 
@@ -61,12 +55,12 @@ Sets and unions work the same way.
 | `val` | `val x = [1, 2]` | no | no | Things that never change. The default choice. |
 | `val mut` | `val mut x = []int` | no | yes | A collection or struct you fill up but never replace. |
 | `var` | `var x = 0` | yes | yes | Counters, accumulators, anything you reassign. |
-| `mut` parameter | `fn f(mut x []int)`, called as `f(mut a)` | | yes, and the caller sees it | A function that changes its caller's data. |
+| `mut` parameter | `fn f(mut x []int)`, called as `f(mut a)` | yes, inside the function | yes, and the caller sees it | A function that changes its caller's data. |
 
 Three things to know:
 
-- **`val` is frozen all the way down.** A `val` vector can't be pushed to, and a `val` struct can't have its fields changed. Other languages' `const` and `final` only freeze the name. Pino's `val` freezes the contents too.
-- **Plain parameters are frozen too.** A function can read what you pass it, but it can't change it. To let it change your data, the parameter says `mut`, and so does the call: `f(mut a)`. The `mut` at the call site means you can always see which calls may change your variables.
+- **`val` is frozen all the way down.** A `val` vector can't be pushed to, and a `val` struct can't have its fields changed. JavaScript’s `const` and Java’s `final` only freeze the name. Pino's `val` freezes the contents too.
+- **Plain parameters are read-only.** A `mut` parameter can change or replace the caller’s value. Both the declaration and the call must say `mut`. Even a `val mut` binding can be passed this way, though you can’t reassign it directly.
 - **`mut` is never a fourth way to declare a variable.** It's a word that goes *after* `val`, or in front of a field, method or parameter.
 
 Here are all four together:
@@ -117,7 +111,7 @@ fn main() {
 }
 ```
 
-`val mut` only makes sense for types that have something inside to change: vectors, maps, sets, structs with a `mut` field, and interfaces with a `mut` member. For a number, a string or a union such as `Option`, use `val` or `var`.
+`val mut` only makes sense for types that have something inside to change: vectors, maps, sets, pools, structs with a `mut` field, and interfaces with a `mut` member. For a number, a string or a union such as `Option`, use `val` or `var`.
 
 <!-- check: PN3223 -->
 ```pino
@@ -159,11 +153,9 @@ fn main() {
 }
 ```
 
-A rule of thumb: start with `val`. Move to `val mut` when you need to fill something up. Move to `var` when you need to point the name at something new.
+Start with `val`. Use `val mut` to fill a collection without replacing it, and `var` when you need to reassign it.
 
-*Spec: VAR-1, VAR-2, VAR-12, VAR-13, VAR-E1, VAR-E10, VAR-E12, VAR-E13, FN-1, FN-E14, FN-E15, FN-E16, LEX-2, D-177, D-180, D-183.*
-
-Two calls can't hand out the same variable twice as `mut`, since each would change it behind the other's back:
+You can pass the same variable as `mut` in successive calls. **Within a single call**, the checker rejects two `mut` arguments that it can prove overlap (FN-E16, PN3226). That includes a whole struct and one of its fields, or the same variable twice as in `swap(mut x, mut x)`. If two indices can only be compared at run time, Pino checks them before the function runs.
 
 <!-- check: PN3226 -->
 ```pino
@@ -179,7 +171,7 @@ fn main() {
 }
 ```
 
-*Spec: FN-E16, D-180.*
+*Spec: VAR-1, VAR-2, VAR-12, VAR-13, VAR-E1, VAR-E10, VAR-E12, VAR-E13, FN-1, FN-32 to FN-36, FN-E14 to FN-E16, LEX-2, D-177, D-180, D-183, D-184.*
 
 ## 3. `mut` on struct fields, methods, interfaces and `pub`
 
@@ -304,6 +296,8 @@ fn main() {
 
 **`pub mut`.** Visibility and mutability are separate. `pub` lets other modules read a field. `pub mut` lets them read it and change it (when they hold a mutable value). `pub` always comes first. `mut pub` is an error (PN2022).
 
+Save these files as `modules/Shapes.pino` and `main.pino`.
+
 <!-- check: ok group=shapes file=modules/Shapes.pino -->
 ```pino
 module Shapes
@@ -325,14 +319,12 @@ import Shapes
 
 fn main() {
   var s = Shapes::make("hero")
-  s:x += 1            # fine: pub mut
+  s:x += 1
   println(s:x)        # 1
-  # s:name = "villain"   would be PN3221: 'name' is pub but not mut
-  # s:hp                 would be an error: 'hp' is private to Shapes
 }
 ```
 
-If you want a field that everyone can read but only the module can change, make it private and add a `pub fn` getter.
+Callers can update `s:x`, read `s:name` and have no access to `s:hp`. To let callers read the current health while keeping writes private, add a `pub fn` getter.
 
 <!-- check: PN2022 -->
 ```pino
@@ -346,7 +338,7 @@ fn main() {
 
 *Spec: STRUCT-2, STRUCT-4 to STRUCT-9, STRUCT-20, STRUCT-E15, STRUCT-E16, STRUCT-E17, STRUCT-E18, IFACE-1, IFACE-4 to IFACE-6, IFACE-E7, D-163, D-179.*
 
-## 4. The linked-data caveat
+## 4. Link data with IDs
 
 Because storing something stores a **copy**, you can't keep a "pointer" to a struct by putting it inside another struct. This is the biggest thing to unlearn if you come from Python, Java or JavaScript.
 
@@ -364,14 +356,12 @@ fn main() {
   var goblin = Enemy { hp: 10 }
   var hero = Hero { target: goblin }
   hero:target:hp = 6
-  println(goblin:hp)         # 10, the goblin is untouched
-  println(hero:target:hp)    # 6, the hero holds its own copy
+  println(goblin:hp)         # 10
+  println(hero:target:hp)    # 6
 }
 ```
 
-If you wanted "the hero is fighting *that* goblin", this isn't it. The hero holds a copy of the goblin as it was.
-
-**The fix is to keep things in one place and point at them by number.** Put all the enemies in one vector, and let others remember an index (or an ID):
+The hero holds a copy of the goblin. To make a hit affect the original enemy, keep all enemies in one vector and store the target’s index.
 
 <!-- check: ok -->
 ```pino
@@ -399,9 +389,9 @@ fn main() {
 }
 ```
 
-There is one goblin, in `world:enemies`, and everything else says "enemy number 0". This is the same pattern used in many fast game engines, and it works well with Pino's value model.
+Now `world:target` selects enemy number 0. But what if removing an enemy changes the indices?
 
-`Pool[T]` and `Handle[T]` are built in. A pool hands out a checked ID (a handle) for each value you add, so a stale ID is caught instead of pointing at the wrong enemy:
+A **handle** is an ID that lets a pool check whether an entry is still valid. A `Pool[T]` gives you a `Handle[T]` for each value you add. Removing that value invalidates the handle, even if a new enemy later takes the same slot.
 
 <!-- check: ok -->
 ```pino
@@ -417,30 +407,35 @@ fn main() {
 }
 ```
 
-See `spec/features/pools.md` for the full rules: [pools](../../spec/features/pools.md). There is no other shared-reference type.
+See [Idiomatic patterns](patterns.md) for a way to check a handle before using it.
 
 *Spec: D-177 ("Linked-data caveat"), STRUCT-16.*
 
-## 5. Surprise copies, and how to avoid them
+## 5. Advanced · When does Pino copy data?
 
-Copy-on-write is cheap until you change something that is still shared. Then Pino has to make the copy it put off.
+**Logical independence** is the guarantee. After `val snapshot = scores`, changing `scores` leaves `snapshot` unchanged. Passing `mut scores` lets a function update the caller’s `scores`. The snapshot still keeps its original value.
+
+**Copy-on-write** is how Pino avoids unnecessary copies. Two independent vectors can share their **backing storage**, the memory that holds their elements. Reading through a plain parameter doesn’t copy the elements. A write through a `mut` parameter updates uniquely owned storage in place. If another live value still shares the storage, Pino first detaches the vector being changed by copying the shared data.
 
 <!-- check: ok -->
 ```pino
+fn award(mut scores []int) {
+  scores[0] += 1
+}
+
 fn main() {
-  var big = []int { len: 1000, init: it }
-  val snapshot = big   # both names share the data for now
-  big:push(1)          # big changes while snapshot still holds it: the copy happens here
-  println(snapshot:len)   # 1000
-  println(big:len)        # 1001
+  var scores = [7, 4]
+  award(mut scores)
+  val snapshot = scores
+  award(mut scores)
+  println(snapshot)   # [8, 4]
+  println(scores)     # [9, 4]
 }
 ```
 
-That is the right result, and sometimes it's what you want (a snapshot!). It's a surprise only when you didn't mean to keep a second name. Three habits avoid it:
+The first call can update the only vector in place. The second must preserve `snapshot`. Both calls use the same `mut` syntax.
 
-- **Don't keep an extra name for something big that you're about to change.** If you only need to look at it, pass it to a function and let that function finish before you change it.
-- **Reading is free.** Passing a collection to a plain parameter doesn't copy it.
-- **Let a function change it for you.** A `mut` parameter changes your data in place, with no copy.
+If all you need is a total, compute it before changing the vector. Keeping the number lets Pino reuse the vector’s storage.
 
 <!-- check: ok -->
 ```pino
@@ -452,21 +447,22 @@ fn total(items []int) int {
   return sum
 }
 
-fn main() {
-  var big = []int { len: 1000, init: it }
-  println(total(big))   # reading doesn't copy: 499500
-  big:push(1)           # nobody else holds big, so this changes it in place
-  println(big:len)      # 1001
-}
+var scores = [7, 4]
+val before = total(scores)
+scores[0] += 1
+println(before)          # 11
+println(total(scores))   # 12
 ```
 
-*Spec: D-177 (copy-on-write, "copies are logical"), VEC-19.*
+Growing a vector can still require more memory, even with a single owner.
 
-## 6. Module-level state
+*Spec: D-177, VEC-19.*
 
-Sometimes you need a counter or a cache that lives for the whole program. Pino allows this in one place, and asks you to think twice.
+## 6. Advanced · Module-level state
 
-**Allowed:** a *private* top-level `var` or `val mut` in an **imported module**.
+An imported module can keep a private top-level `var` or `val mut`. Within one running program, all callers share a single instance of that module’s state. Here each call to `Ids::new_id()` advances the same counter.
+
+Save the module as `modules/Ids.pino` and the caller as `main.pino`.
 
 <!-- check: ok group=ids file=modules/Ids.pino -->
 ```pino
@@ -500,7 +496,7 @@ fn main() {
 
 **Not allowed:**
 
-- `pub var` and `pub val mut`. Other modules reach module state only through your `pub fn`s. (`pub val` is fine: it's a frozen constant.)
+- `pub var` and `pub val mut`. Expose operations through a `pub fn`. A frozen `pub val` is allowed.
 - A top-level `var` or `val mut` in the **main file of a program** (a file with `fn main`). A single-file *script* without `fn main` may have them.
 
 <!-- check: PN3007 -->
@@ -543,28 +539,23 @@ fn main() {
 }
 ```
 
-Now every function that can change `ctx` says so at the call site (`mut ctx`).
+A call to `Ids::new_id()` changes hidden state. Passing `mut ctx` makes the change visible and lets you create independent counters.
 
-**What module state costs you:**
+**Tests start fresh.** `pino test` initializes the program and its imported modules again for every `test` block (TEST-4). Calls within one test share the module’s counter. The next test starts at 1. See [Testing](testing.md).
 
-- **It's hidden.** It's the one place where a call can change something and the call site doesn't show it. `Ids::new_id()` looks like it changes nothing, but it does.
-- **There is only one of it.** A module is loaded once, so you can't have two independent counters.
-- **Tests share it.** Tests in the same run see each other's changes unless you reset the state yourself.
-- **Threads will need a rule.** Pino has no concurrency yet. When it arrives, module state will need an explicit rule about sharing.
+**Concurrency and threading are unreleased (planned for 0.6+).** Pino 0.5 has no rules for sharing module state across threads.
 
-Behind the scenes, the compiler works out which functions read or write module state, so future optimizations can use it. That needs no syntax from you and gives no warnings.
-
-*Spec: VAR-7, VAR-12, MAIN-3, MAIN-E3, MOD-5, MOD-E9, D-182, D-183.*
+*Spec: VAR-7, VAR-12, MAIN-3, MAIN-E3, MOD-5, MOD-E9, TEST-4, D-182, D-183.*
 
 ## 7. `===` and `!==` are gone
 
-Other languages have two kinds of equality: "equal contents" (`==`) and "the very same object" (`===`, `is`, `==` on references). Pino has only the first.
+Python’s `is` asks whether two names refer to the same object. Pino compares values by their contents with `==`.
 
 <!-- check: ok -->
 ```pino
 val a = [1, 2]
 val b = a
-println(a == b)   # true: same contents
+println(a == b)   # true
 ```
 
 <!-- check: PN2023 -->
@@ -578,9 +569,13 @@ println(a === b)   # PN2023: Identity operator '===' has been removed; use '=='.
 
 *Spec: EQ-1 to EQ-9, EQ-13, EQ-E1, D-178.*
 
-## 8. `push` returns nothing
+## 8. What collection methods return
 
-`v:push(x)` changes `v` and returns nothing, like `set:add`. So you can't chain it, and you can't use it as a value:
+A mutating method changes its receiver, the value before `:`. Its return type tells you what you get back.
+
+- Vector `push` and `add`, set `add` and `remove`, and collection `clear` and `reserve` return `void`. You can’t chain these calls. Returning the collection for chaining would introduce a hidden logical copy.
+- Vector `pop` and map or pool `remove` return an `Option`. A successful removal gives you `Option::Some(removed)`. If there’s nothing to remove, you get `Option::None` and the collection stays unchanged.
+- Pool `add` returns a handle to the new entry.
 
 <!-- check: ok -->
 ```pino
@@ -596,9 +591,22 @@ var v = []int
 v:push(1):push(2)   # PN3208: Type 'void' does not have method 'push'
 ```
 
-*Why:* a chain would have to return a vector, and under value semantics that would be a copy, not your `v`. Methods that change their receiver (`push`, `add`, `pop`, `remove`) simply change it.
+<!-- check: ok -->
+```pino
+var scores = [7]
+println(scores:pop())   # Option::Some(7)
+println(scores:pop())   # Option::None
 
-*Spec: VECLIB-5 to VECLIB-7, VECLIB-E1, D-181.*
+var points = map[string, int] { "Ada" -> 4 }
+println(points:remove("Ada"))   # Option::Some(4)
+println(points:len)             # 0
+
+var players = set[string] { "Ada" }
+players:remove("Ada")
+println(players:len)   # 0
+```
+
+*Spec: VECLIB-5, VECLIB-8, VECLIB-28, VECLIB-29, VECLIB-E1, MAPLIB-6, MAPLIB-8, MAPLIB-9, SETLIB-3, SETLIB-4, SETLIB-10, SETLIB-11, POOLLIB-3, POOLLIB-4, D-181.*
 
 ## 9. Where Pino shines, and where it's weaker
 
@@ -624,8 +632,8 @@ You can still build these in Pino with IDs and flat containers (see section 4), 
 ## Coming from...
 
 > - **Python:** `b = a` shares one list there. Here `var b = a` gives you your own, so `b:push(4)` leaves `a` alone. There's no `copy.deepcopy` and no `:clone()`, because you never need one.
-> - **JavaScript:** `const` only stops you reassigning; the array or object inside can still change. `val` freezes everything inside as well, and `val mut` is the "can fill, can't reassign" form. Objects aren't shared references, so two names never see each other's changes.
-> - **Go:** Structs copy like in Go, but so do slices and maps (no shared backing array). There are no pointers. A `mut` parameter does the job of `*T`, and the call site says `f(mut x)` where Go says `f(&x)`.
-> - **Rust:** `val` is `let`, `var` is `let mut`, and `mut` parameters are `&mut` with `mut` at the call site. There are no lifetimes and no borrow annotations. The price is that you can't hold a reference inside a struct. Use an index.
+> - **JavaScript:** `const` only stops you reassigning; the array or object inside can still change. `val` freezes everything inside as well, and `val mut` lets you fill a collection without reassigning the binding directly. Objects aren't shared references, so two names never see each other's changes.
+> - **Go:** Assigning a Go slice or map can leave changes visible through both names. Assigning a Pino vector or map gives each name an independent value. For updates through a parameter, write `f(mut x)` where Go would use `f(&x)`.
+> - **Rust:** Think of `val` and `var` as roughly like `let` and `let mut`. Pino lets a function update a caller’s value with `mut`. To link structs, store an index or a handle.
 
-Next: [Things that surprise newcomers](surprises.md).
+Prev: [Getting started](getting-started.md) · Next: [Things that surprise newcomers](surprises.md).

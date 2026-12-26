@@ -1,10 +1,8 @@
 # Things that surprise newcomers
 
-Pino borrows from many languages, so most of it will feel familiar. This page lists the places where it does something *different* from what Python, JavaScript, Go or Java would do. Each entry says what you'd expect, what Pino does, why, and where the rule is written down.
+See how Pino handles division, commas, loops, collections and missing values. Each example with a PN code shows a mistake the checker catches.
 
-Most snippets run as short scripts (no `fn main`). Every example was run through the checker (`pino check`). Lines marked with an error code show exactly what the checker says.
-
-Looking for the big one, copies and `mut`? That has its own page: [Values, not objects](values-and-mutation.md).
+If you’re new to scripts, start with [Getting started](getting-started.md). For copies and `mut`, see [Values, not objects](values-and-mutation.md).
 
 **On this page:** [Numbers](#numbers) · [Syntax](#syntax) · [Functions and structs](#functions-and-structs) · [Order, modules and `main`](#order-modules-and-main) · [Collections](#collections) · [Strings and runes](#strings-and-runes) · [Absence, errors and `match`](#absence-errors-and-match)
 
@@ -12,10 +10,10 @@ Looking for the big one, copies and `mut`? That has its own page: [Values, not o
 
 ## Numbers
 
-### `/` always gives a float, `//` divides integers
+### `/` always gives a float, `//` rounds down
 
 - **You'd expect:** `5 / 2` is `2` (C, Java, Go), or `2.5` (Python 3).
-- **Pino does:** `/` always returns a `float`. `//` is integer (floor) division and rounds *down*, so `-7 // 2` is `-4`.
+- **Pino does:** `/` always returns a `float`. `//` floors the quotient. Two integers give an `int`, and a `float` on either side gives a `float`.
 
 <!-- check: ok -->
 ```pino
@@ -23,6 +21,7 @@ println(5 / 2)     # 2.5
 println(6 / 3)     # 2.0
 println(5 // 2)    # 2
 println(-7 // 2)   # -4
+println(7.0 // 2)  # 3.0
 ```
 
 - **Why:** an integer division should never happen by accident. You write `//` when you mean it. This is also why `n /= 2` on an `int` is an error (use `//=`):
@@ -44,27 +43,29 @@ n /= 2   # PN3102: Cannot use '/=' on an 'int' target because '/' produces a 'fl
 ```pino
 println(-7 % 2)      # 1
 println(-7.5 % 2)    # 0.5
-println(2.0)         # 2.0: a float keeps its ".0" when printed
+println(2.0)         # 2.0
 ```
 
-- **Why:** one rule that always holds: `a == (a // b) * b + a % b`, for ints and floats. (Python does the same.)
+- **Why:** floor division and modulo work together. For example, `-7` equals `(-4 * 2) + 1`.
 
 *Spec: TYPE-14, TYPE-18, TYPE-10, D-164, D-171.*
 
 ### Dividing by zero panics, even for floats
 
-- **You'd expect:** `1.0 / 0.0` is `Inf` (JavaScript, Go, Java), or an exception (Python).
-- **Pino does:** at run time, `/`, `//` and `%` by zero **panic** and end the program (exit code 101). There is no `Inf` or `NaN`. If the divisor is a constant zero, the checker catches it before you run anything.
+- **You'd expect:** `1.0 / 0.0` gives `Infinity` in JavaScript and Java, or raises an exception in Python.
+- **Pino does:** at run time, `/`, `//` and `%` by zero **panic** and end the program (exit code 101). Division by zero never produces infinity or `NaN`. If the divisor is a constant zero, the checker catches it before you run anything.
 
 <!-- check: PN3501 -->
 ```pino
 println(1 / 0)   # PN3501: Division by Zero: divisor is statically zero.
 ```
 
-<!-- check: ok -->
+This version passes the checker and panics when run.
+
+<!-- check: ok no-run -->
 ```pino
 var zero = 0
-println(10 / zero)   # compiles fine, then panics at run time
+println(10 / zero)
 ```
 
 - **Why:** a quiet `Inf` or `NaN` travels a long way before it hurts. A loud stop is easier to debug.
@@ -73,7 +74,7 @@ println(10 / zero)   # compiles fine, then panics at run time
 
 ### `int` widens to `float`, never the other way
 
-- **You'd expect:** `val n int = 1.5` quietly truncates (C), or you get an `int` anyway.
+- **You'd expect:** a fractional value assigned to an integer is truncated, as in C’s `int n = 1.5`.
 - **Pino does:** an `int` becomes a `float` where one is needed (`1 + 2.5`, `val x float = 1`). A `float` is never narrowed to an `int` silently.
 
 <!-- check: PN3102 -->
@@ -151,10 +152,10 @@ val m = map[string, int] { "a" => 1 }   # PN2010: '=>' is not valid; use '->' in
 
 *Spec: MAP-1, MAP-E4, LEX-18, LEX-E5, D-100.*
 
-### Commas are optional, but a trailing comma is an error
+### Commas are optional in lists, but a trailing comma is an error
 
 - **You'd expect:** commas required between items (most languages), and a trailing comma is fine (Go, JavaScript, Python).
-- **Pino does:** items can be separated by whitespace or newlines, with or without commas. A comma after the *last* item is an error.
+- **Pino does:** in vector literals and argument lists, whitespace can separate items. A comma after the last item is an error (PN2007). Untyped lambda parameters and positional union payload types still need commas between them.
 
 <!-- check: ok -->
 ```pino
@@ -168,7 +169,7 @@ println(a == b)   # true
 val v = [1, 2,]   # PN2007: Trailing comma is not allowed.
 ```
 
-- **Why:** one way to write a list, with no dangling commas. (In lists where commas are optional, `a -b` is flagged as ambiguous. Write `a - b`, or `a, -b` for two items.)
+- **Why:** optional commas keep multiline lists and calls uncluttered. A comma always signals another item, so a trailing comma would leave the list ambiguous. To distinguish subtraction from a negative item, write `a - b` or `a, -b`. Pino rejects `a -b` in these lists.
 
 *Spec: LEX-9 to LEX-19, LEX-E2, LEX-E4, D-010, D-108.*
 
@@ -204,14 +205,17 @@ if 0 {                      # PN3112: The 'if' condition must have type 'bool', 
 
 <!-- check: ok -->
 ```pino
+var indices = []int
 for 3 {
-  println(it)   # 0, then 1, then 2
+  indices:push(it)
 }
+println(indices)   # [0, 1, 2]
 
 var n = 3
 for n > 0 {
   n -= 1
 }
+println(n)   # 0
 ```
 
 - **Why:** one word to learn. And loop variables can't be changed inside the loop.
@@ -220,7 +224,7 @@ for n > 0 {
 
 ### `for v in map` gives the *values*
 
-- **You'd expect:** looping over a map gives keys (Python, and JavaScript's `for...in`), or key-value pairs (Go's `range`).
+- **You'd expect:** one loop variable gets keys in Python’s `for k in d` and Go’s `for k := range m`. JavaScript’s `for...of` over a `Map` gives key-value pairs.
 - **Pino does:** `for v in m` gives the **values**. Use `for k, v in m` for both. With a vector, `for i, x in v` puts the index *first*.
 
 <!-- check: ok -->
@@ -232,12 +236,14 @@ for v in m {
 for k, v in m {
   println("$k $v")     # a 1
 }
+var indexed = []string
 for i, x in [10, 20] {
-  println("$i $x")     # 0 10, then 1 20
+  indexed:push("$i $x")
 }
+println(indexed)       # ["0 10", "1 20"]
 ```
 
-- **Why:** it matches how Pino's own compiler loops over maps, and it's the same rule for every collection: the *last* name is always the element.
+- **Why:** the last name in either loop always receives the element.
 
 *Spec: LOOP-7, LOOP-9, LOOP-10, D-120.*
 
@@ -253,13 +259,13 @@ struct point {   # PN3010: Name 'point' must be capitalized
 }
 ```
 
-- **Why:** Pino enforces its naming style: `PascalCase` for types, `snake_case` for everything else. Only the capital letter on type names is checked today.
+- **Why:** the capital letter makes a type or variant easy to spot. The checker doesn’t enforce the rest of the naming style.
 
 *Spec: LEX-20, LEX-21, LEX-E6, D-014.*
 
 ### A few line breaks matter
 
-- **You'd expect:** a statement ends when the expression looks finished; `return` followed by a new line returns nothing (JavaScript and Go both end the statement there).
+- **You'd expect:** JavaScript and Go end a `return` statement at the line break after `return`.
 - **Pino does:** `return` at the end of a line *continues* onto the next line. It returns nothing only when the next thing is `}` or the end of the file. A call's `(` must be on the same line as the function name.
 
 <!-- check: ok -->
@@ -272,7 +278,7 @@ fn plus_one(a int) int {
 println(plus_one(1))   # 2
 ```
 
-- **Why:** it lets you break a long returned expression across lines, which the self-hosted compiler's own code does.
+- **Why:** it lets you break a long returned expression across lines.
 
 *Spec: FN-22, FN-23, D-142, D-144.*
 
@@ -325,7 +331,7 @@ val p = Point { x: 1 }   # PN3207: Missing property 'y' in struct literal 'Point
 ### Interfaces are matched by shape
 
 - **You'd expect:** a Java-style `implements` clause.
-- **Pino does:** there is none. A struct satisfies an interface just by having the right methods (like Go).
+- **Pino does:** a struct satisfies an interface by providing the required methods and properties. Go also matches methods implicitly.
 
 <!-- check: ok -->
 ```pino
@@ -351,7 +357,7 @@ greet(Dog {})   # Rex
 ### No overloading, and no default parameter values
 
 - **You'd expect:** two functions with the same name but different parameters (Java), or `greet(name, punct = "!")` (Python, JavaScript).
-- **Pino does:** one name, one function per scope. A default value is an error. *Defaults aren't supported yet, since the feature hasn't been designed.* Until then, write two functions with two names.
+- **Pino does:** use one function per name in a scope. **Default parameter values are not supported in Pino 0.5.** The feature is unreleased and has no accepted design. To offer a default, write a second function that passes it explicitly.
 
 <!-- check: PN3002 -->
 ```pino
@@ -377,7 +383,7 @@ fn greet(name string, punctuation string = "!") {   # PN3113: ... default parame
 
 ### Arrow bodies are for lambdas, not named functions
 
-- **You'd expect:** `fn one() int -> 1` as a short form (Kotlin, Rust-style).
+- **You'd expect:** a short expression body like Kotlin’s `fun one() = 1`.
 - **Pino does:** `fn name(...) { ... }` always has braces. The `->` body form is for lambdas (`fn (n) -> n + 1`), and a lambda can't declare a return type.
 
 <!-- check: PN2019 -->
@@ -389,7 +395,7 @@ fn one() int -> 1   # PN2019: Named functions and methods must have a '{ ... }' 
 
 ### The return type can be left out
 
-- **You'd expect:** a Go or Java signature always names its return type.
+- **You'd expect:** a named function that returns a value declares its return type, as in Go or Java.
 - **Pino does:** you can leave it out and Pino works it out from your `return` statements. (Write it when you want to be clear, and where it's required: recursion with no base-case `return`.)
 
 <!-- check: ok -->
@@ -437,7 +443,7 @@ val t = @(x: 1, y: 2)   # PN3309: Tuple literals can only be used as a return va
 
 ### Declarations can come in any order, `val` and `var` can't
 
-- **You'd expect:** either everything is hoisted (JavaScript functions) or nothing is (C).
+- **You'd expect:** a function can be called before its declaration in JavaScript, while C requires a prior declaration.
 - **Pino does:** `fn`, `struct`, `enum`, `union` and `interface` can be used before the line where they're written. A top-level `val` or `var` follows strict top-to-bottom order, and a function that reads one declared *below* it is an error, even if you only call the function later.
 
 <!-- check: PN3001 -->
@@ -457,7 +463,7 @@ show()
 ### A file with `fn main` can only hold declarations
 
 - **You'd expect:** any statements at the top level, next to `main` (Python's `if __name__ == ...`).
-- **Pino does:** a file *without* `main` is a script, and its top-level statements run in order. A file *with* `fn main` is a program: the top level is for declarations and `val` constants only, and `main` is called for you.
+- **Pino does:** a root file *without* `main` is a script, and its top-level statements run in order. A file *with* `fn main` is a program: the top level is for declarations and `val` constants only, and `main` is called for you.
 
 <!-- check: PN3410 -->
 ```pino
@@ -469,10 +475,10 @@ fn main() {
 
 *Spec: MAIN-1 to MAIN-4, MAIN-E2.*
 
-### `fn main` takes no parameters (for now)
+### Read arguments with `args()` because `fn main` takes no parameters
 
 - **You'd expect:** `main(args)` to get the command-line arguments.
-- **Pino does:** `main` can't take parameters yet. Command-line arguments haven't been designed, and this is a temporary stop.
+- **Pino does:** in Pino 0.5, `fn main` takes no parameters. The built-in `args() -> []string` returns the arguments in order, excluding the program path. For example, `pino run main.pino -- Ada` makes `args()[0]` equal to `"Ada"`.
 
 <!-- check: PN3412 -->
 ```pino
@@ -480,13 +486,15 @@ fn main(args []string) {   # PN3412: Function 'main' cannot take parameters.
 }
 ```
 
-*Spec: MAIN-E4, D-036 (the design is still open).*
+*Spec: MAIN-E4, BUILTIN-23, D-036.*
 
 ### Modules: one file, `module Name`, and a `modules/` folder
 
-- **You'd expect:** the import path is the file's path (Python, JavaScript), or the package is a folder (Go).
-- **Pino does:** a module file starts with `module Name`, and lives in a `modules/` folder next to the file that imports it (or next to a parent folder's). `import Name` gives you `Name::thing`. `from Name import a b` brings names in directly. Only `pub` things are visible. A module can't define `main`.
+- **You'd expect:** an import can name a relative file path, as in JavaScript, or a package, as in Go.
+- **Pino does:** a module file starts with `module Name`, and lives in a `modules/` folder. `import Name` gives you `Name::thing`. `from Name import a b` brings names in directly. Normal imports expose `pub` declarations. [Test files](testing.md) can also import `@@Testable` helpers. A module can't define `main`.
 - **File lookup:** for `import Greeter`, Pino looks for `modules/Greeter.pino` first, then `modules/greeter.pino`, in the importing file's folder and then in each parent folder.
+
+Save the following files as `modules/Greeter.pino` and `main.pino`.
 
 <!-- check: ok group=greeter file=modules/Greeter.pino -->
 ```pino
@@ -509,7 +517,7 @@ fn main() {
 }
 ```
 
-- **Why:** everything in a module is private unless you mark it `pub`, so a module decides exactly what it shows.
+- **Why:** the module decides which names callers can use.
 
 *Spec: MOD-1 to MOD-7, MOD-E4, MOD-E6, D-063.*
 
@@ -519,8 +527,8 @@ fn main() {
 
 ### Sets and maps keep insertion order
 
-- **You'd expect:** a random-looking order (Go maps, JavaScript sets of mixed keys), or hash order.
-- **Pino does:** sets and maps iterate, print and list their keys in the order you put things in. Changing an existing key's value keeps its place. Removing a key and adding it again moves it to the end.
+- **You'd expect:** Go maps have unspecified iteration order, which can vary from one loop to the next. Python’s `set` and Java’s `HashSet` also give no insertion-order guarantee. JavaScript’s `Set` has preserved insertion order since ES2015.
+- **Pino does:** sets and maps iterate and print in insertion order. A map’s `:keys()` follows that order too. Changing an existing key's value keeps its place. Removing a key and adding it again moves it to the end.
 
 <!-- check: ok -->
 ```pino
@@ -534,18 +542,20 @@ println(m:keys())   # [1, 2, 3]
 
 var s = set[int] { 3, 1 }
 s:add(2)
+var order = []int
 for x in s {
-  println(x)        # 3, then 1, then 2
+  order:push(x)
 }
+println(order)      # [3, 1, 2]
 ```
 
-- **Why:** the same program prints the same output on every run.
+- **Why:** the same sequence of insertions gives the same iteration order on every run.
 
 *Spec: MAP-9, MAPLIB-3, MAPLIB-4, SETLIB-7, LOOP-9, LOOP-10, LOOP-18, D-004, D-175.*
 
 ### Empty collections have no braces, and `{ 1, 2, 3 }` is not a set
 
-- **You'd expect:** `[]` for an empty list, `{}` for an empty dict, and `{1, 2, 3}` for a set (Python, JavaScript).
+- **You'd expect:** `[]` for an empty list, `{}` for an empty dict, and `{1, 2, 3}` for a set (Python).
 - **Pino does:** `[]int`, `map[string, int]`, `set[int]`. These say the element type, with nothing after them. A set literal needs `set[T]`.
 
 <!-- check: ok -->
@@ -575,7 +585,7 @@ var m = map[string, int]
 if "a" in m {
   println(m["a"])
 }
-println(v[2])    # 3 (v[5] would panic)
+println(v[2])    # 3
 ```
 
 Methods that might find nothing return an `Option` instead: `v:pop()` and `v:find(...)` give `Option::Some(x)` or `Option::None`, and `m:remove(k)` too.
@@ -597,9 +607,9 @@ match v:pop() {
 
 ## Strings and runes
 
-### `string + rune` works; `rune + rune` and `string + int` don't
+### Adding a `rune` to a `string` works
 
-- **You'd expect:** `+` joins anything with a string (JavaScript, Java), or fails with any type mix (Python, Go).
+- **You'd expect:** `"n=" + 1` produces `"n=1"` in JavaScript and Java. Python and Go reject that expression.
 - **Pino does:** `string + rune` and `rune + string` give a string. Rune arithmetic stays rune arithmetic: `'A' + 1` is `'B'`, and `'c' - 'a'` is the `int` `2`. Two runes added together, or a string and a number, are errors. Use interpolation: `"$a$b"` or `"n=$n"`.
 
 <!-- check: ok -->
@@ -632,17 +642,17 @@ println("n=" + 1)    # PN3203: Cannot use '+' with a 'string' and a non-string .
 
 ## Absence, errors and `match`
 
-### There is no `null`, and no exceptions
+### Pino has no `null` or exceptions
 
 - **You'd expect:** `null`, `None` or `nil` somewhere, and `try`/`catch`.
 - **Pino does:** a value that might be missing is an `Option[T]` (`Option::Some(x)` or `Option::None`). An operation that might fail is a `Result[T, E]` (`Result::Success(x)` or `Result::Failure(e)`). A bug you can't recover from is a `panic`. Use `expr?` to pass a failure up to your caller, and `expr or { ... }` to recover on the spot.
 
 *Spec: TYPE-12, ERR-1, ERR-3, ERR-7 to ERR-14, D-013.*
 
-### `Option::None` can't be a `val`
+### A `val` can’t start with a literal `Option::None`
 
 - **You'd expect:** `val x = None` is a fine way to say "nothing yet".
-- **Pino does:** it's an error. A `val` never changes, so it would be empty forever. Use a `var`.
+- **Pino does:** the checker rejects a literal `Option::None` as a `val` initializer. Use `var` if you plan to supply a value later. A `val` can still hold the result of a call that might return `Option::None`.
 
 <!-- check: PN3206 -->
 ```pino
@@ -653,6 +663,7 @@ val x Option[int] = Option::None   # PN3206: Cannot initialize immutable 'val' '
 ```pino
 var x Option[int] = Option::None
 x = Option::Some(3)
+println(x)   # Option::Some(3)
 ```
 
 *Spec: VAR-E7, D-160.*
@@ -660,7 +671,7 @@ x = Option::Some(3)
 ### A `Result` with no value is written `Result::Success`
 
 - **You'd expect:** `Ok(())` (Rust), `return nil` (Go), or `Result::Success()`.
-- **Pino does:** for a `Result[void, E]` (a function that can only fail), success is the bare `Result::Success`, with no parentheses, just like `Option::None`.
+- **Pino does:** for a `Result[void, E]` (success carries no data), success is the bare `Result::Success`, with no parentheses, just like `Option::None`.
 
 <!-- check: ok -->
 ```pino
@@ -672,7 +683,7 @@ fn check(n int) Result[void, string] {
 }
 
 match check(1) {
-  when Result::Success { println("ok") }
+  when Result::Success { println("ok") }   # ok
   when Result::Failure(e) { println(e) }
 }
 ```
@@ -721,4 +732,4 @@ fn describe(n int) {
 
 ---
 
-See also: [Values, not objects](values-and-mutation.md) for copies, `val`, `val mut`, `var` and `mut`.
+Prev: [Values, not objects](values-and-mutation.md) · Next: [Testing](testing.md).

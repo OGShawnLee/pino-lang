@@ -1,8 +1,8 @@
 # Idiomatic patterns in Pino
 
-This page collects the patterns that work with Pino 0.5's value semantics, mutability rules, error handling, and tooling instead of fighting them.
+Use modules to enforce rules, update collections efficiently, handle failures and link records safely. Each example runs on Pino 0.5.
 
-Short snippets are designed to run inside a file or script; multi-file examples show each file's module header. Every snippet follows the Pino 0.5 specification in [`spec/SPEC.md`](../../spec/SPEC.md).
+Run each example separately. For a module and its caller, save both files under the paths shown. See the [language specification](../../spec/SPEC.md) for the full rules.
 
 ## 1. Protect invariants with private fields and `static fn new`
 
@@ -11,6 +11,9 @@ In Pino, struct fields are **private to their module by default** (`D-163`). Use
 - **Plain data (DTOs, configs, geometry):** mark fields `pub` (or `pub mut`) so callers can build and read them directly with struct literals.
 - **Types with invariants (balances, non-empty names, valid ranges):** leave the fields private and expose a `static fn new(...) Result[T, string]` constructor (or a `pub fn`) that checks the rules before returning an instance.
 
+Save the account type in `modules/Bank.pino`.
+
+<!-- check: ok group=bank file=modules/Bank.pino -->
 ```pino
 module Bank
 
@@ -42,8 +45,9 @@ pub struct Account {
 }
 ```
 
-Outside `Bank`, callers can't construct an `Account` with a negative balance or overwrite `balance` directly (`STRUCT-E13`):
+Outside `Bank`, callers can't construct an `Account` with a negative balance or overwrite `balance` directly (`STRUCT-E13`). Save this caller in `main.pino`.
 
+<!-- check: ok group=bank file=main.pino -->
 ```pino
 from Bank import Account
 
@@ -57,25 +61,29 @@ fn main() Result[void, string] {
 
 When a struct has no invariants to guard, keep it simple with `pub` fields:
 
+<!-- check: ok -->
 ```pino
 pub struct Point {
   pub mut x float
   pub mut y float
 }
+
+var p = Point { x: 1.0, y: 2.0 }
+p:x += 1.0
+println(p:x)   # 2.0
 ```
 
 *Spec: STRUCT-2, STRUCT-11, STRUCT-15, STRUCT-20, STRUCT-E13, D-163, D-179.*
 
-## 2. Mutate in place without hidden copies
+## 2. Reuse a collection across calls
 
-Pino uses **copy-on-write (CoW)** backed by Perceus reference counting. When a vector, map, set, or pool has only one live owner, mutating it happens **in place** with zero copying. A copy only happens if you mutate a value while another live binding still holds it.
+With [copy-on-write](values-and-mutation.md), updates can reuse storage when a collection has a single owner. A write detaches shared storage if another live value needs the original contents. Growth can still allocate memory.
 
-Three habits keep hot paths allocation-free:
+- Use `val mut` for a buffer you fill without reassigning it.
+- Pass it as `mut` so the function can update it directly.
+- Keep a snapshot across a change only when you need the original data.
 
-- Use **`val mut`** for a collection or struct you populate in place but never replace with a new value.
-- Use **`mut` parameters** (`fn f(mut items []int)`) and call-site **`mut`** (`f(mut buf)`) so functions update your buffer directly instead of returning a copy.
-- Avoid keeping an extra snapshot variable alive across a mutation unless you actually want a snapshot.
-
+<!-- check: ok -->
 ```pino
 fn append_squares(mut out []int, count int) {
   for i in count {
@@ -94,6 +102,7 @@ At a call site, Pino enforces **exclusivity**: you can't pass the same variable 
 
 Inside structs, pair `mut` fields with `mut fn` methods when you want in-place updates:
 
+<!-- check: ok -->
 ```pino
 struct Stats {
   mut total int
@@ -104,6 +113,11 @@ struct Stats {
     count += 1
   }
 }
+
+var stats = Stats { total: 0, count: 0 }
+stats:record(7)
+stats:record(4)
+println(stats:total, stats:count)   # 11 2
 ```
 
 See [Values, not objects](values-and-mutation.md) for the full breakdown of `val`, `val mut`, `var`, and `mut`.
@@ -112,16 +126,17 @@ See [Values, not objects](values-and-mutation.md) for the full breakdown of `val
 
 ## 3. Handle errors with `Result`, `Option`, `?`, and `or { ... }`
 
-Pino has no exceptions. Use:
+Choose how to handle an operation by considering what can go wrong.
 
-- **`Option[T]`** (`Option::Some(v)` / `Option::None`) when a missing value is normal.
-- **`Result[T, E]`** (`Result::Success(v)` / `Result::Failure(e)`) when the caller needs to know *why* something failed.
-- **`?`** to propagate failures up to the enclosing function.
-- **`or { ... }`** to recover locally (inside the block, `err` holds the failure value, or `"None"` for `Option::None`).
-- **`panic(message)`** only for unrecoverable bugs—never for invalid user input.
+- Use **`Option[T]`** (`Option::Some(v)` / `Option::None`) when a missing value is normal.
+- Use **`Result[T, E]`** (`Result::Success(v)` / `Result::Failure(e)`) when the caller needs to know *why* something failed.
+- **`?`** returns a failure or `None` early from the enclosing function.
+- **`or { ... }`** lets you recover locally. Inside the block, `err` holds the failure value, or `"None"` for `Option::None`.
+- Reserve **`panic(message)`** for unrecoverable bugs. Return a failure for invalid user input.
 
 ### Parsing and recovering without panicking
 
+<!-- check: ok -->
 ```pino
 fn parse_port(raw string) Result[int, string] {
   val n = int(raw:trim()) or {
@@ -135,14 +150,18 @@ fn parse_port(raw string) Result[int, string] {
 
 fn load_port(raw string) int {
   return parse_port(raw) or {
-    println("Warning: $err; using 8080")
+    println("Warning: $err. Using 8080.")   # Warning: port out of range: 0. Using 8080.
     yield 8080
   }
 }
+
+println(load_port("0"))     # 8080
+println(load_port("443"))   # 443
 ```
 
 When you want to handle both outcomes explicitly, `match` expressions use `->` for single-expression arms:
 
+<!-- check: ok -->
 ```pino
 fn describe_port(res Result[int, string]) string {
   return match res {
@@ -150,16 +169,19 @@ fn describe_port(res Result[int, string]) string {
     when Result::Failure(e) -> "invalid config: $e"
   }
 }
+
+println(describe_port(Result::Success(443)))   # listening on :443
 ```
 
 ### Returning `Result` from `main`
 
 For CLI tools, let `main` return `Result[void, string]` so you can use `?` directly. If `main` returns `Result::Failure(e)`, Pino prints `Error: <e>` to `stderr` and exits with code `1`. For `Result[void, E]`, write the success value as bare `Result::Success` (no parentheses).
 
+<!-- check: ok -->
 ```pino
 fn main() Result[void, string] {
-  val port = parse_port("8080")?
-  println("Ready on port $port")
+  val port = int("8080")?
+  println("Ready on port $port")   # Ready on port 8080
   return Result::Success
 }
 ```
@@ -168,14 +190,15 @@ fn main() Result[void, string] {
 
 ## 4. Model linked and graph data with `Pool[T]` and `Handle[T]`
 
-Because values copy on assignment, storing one struct directly inside another won't give you a shared reference. Instead of object webs or reference cycles, keep entities in a **`Pool[T]`** and link them with **`Handle[T]`**.
+Because values copy on assignment, storing one struct directly inside another won't give you a shared reference. Keep entities in a **`Pool[T]`** and link them with **`Handle[T]`**, a checked ID for a pool entry.
 
-A `Handle[T]` stores a slot index plus a generation counter:
+Each handle stores a slot index and a generation counter.
 
 - Removing an element increments its slot's generation, so stale handles are **caught instead of silently aliasing a reused slot**.
-- Optional links use `Option[Handle[T]]`; lists of neighbors use `[]Handle[T]`.
-- There are no reference cycles and no GC pauses.
+- Use `Option[Handle[T]]` for optional links and `[]Handle[T]` for lists of neighbors.
+- A link stores only an ID, so two nodes can link to one another without keeping each other alive.
 
+<!-- check: ok -->
 ```pino
 struct Node {
   pub label string
@@ -193,7 +216,6 @@ fn main() {
   }
   println(nodes[first_next]:label)   # end
 
-  # Remove safely and handle stale references without panicking:
   nodes:remove(b)
   val still_there = nodes:get(b)
   match still_there {
@@ -201,13 +223,13 @@ fn main() {
       println(n:label)
     }
     when Option::None {
-      println("node was removed")
+      println("node was removed")   # node was removed
     }
   }
 }
 ```
 
-Check liveness with `h in nodes` or `nodes:get(h)` when a handle might be stale; indexing `nodes[h]` directly panics if `h` has been removed. See [`spec/features/pools.md`](../../spec/features/pools.md) and [`spec/stdlib/pool.md`](../../spec/stdlib/pool.md) for full details.
+Check `h in nodes` or use `nodes:get(h)` when a handle might be stale. Indexing `nodes[h]` directly panics if `h` has been removed. See [`spec/features/pools.md`](../../spec/features/pools.md) and [`spec/stdlib/pool.md`](../../spec/stdlib/pool.md) for full details.
 
 *Spec: POOL-1 to POOL-14, POOLLIB-1 to POOLLIB-8, D-185.*
 
@@ -222,6 +244,7 @@ Pino strings are UTF-8:
 
 Reach for **runes** when you're working with user-visible text. Reach for **bytes** when you're writing ASCII parsers, lexers, protocol decoders, or checksum loops where O(1) indexing matters.
 
+<!-- check: ok -->
 ```pino
 fn count_newlines(input string) int {
   val nl = byte('\n')
@@ -242,7 +265,7 @@ fn main() {
   val sample = "alpha\nbeta\ngamma\n"
   println(count_newlines(sample))        # 3
   println(is_ascii_digit(byte('7')))     # true
-  println(int(sample:byte_at(0)))        # 97 ('a')
+  println(int(sample:byte_at(0)))        # 97
 }
 ```
 
@@ -258,6 +281,9 @@ Expose only the functions and types other modules actually need with `pub`. When
 - Regular production files cannot import them (`MOD-E8`).
 - `pub` and `@@Testable` are mutually exclusive (`MOD-E5`), and neither can be placed on a top-level `var` or `val mut` (`MOD-E9`).
 
+Save the module in `modules/Pricing.pino`. Here `//` rounds the discount down to whole units.
+
+<!-- check: ok group=pricing file=modules/Pricing.pino -->
 ```pino
 module Pricing
 
@@ -273,12 +299,14 @@ module Pricing
 
 pub fn apply_discount(price int, pct int) int {
   val safe = clamp_discount(pct)
-  return price - (price * safe) / 100
+  return price - (price * safe) // 100
 }
 ```
 
+Save the tests in `test/pricing_test.pino`.
+
+<!-- check: ok group=pricing file=test/pricing_test.pino -->
 ```pino
-# test/pricing_test.pino
 from Pricing import clamp_discount, apply_discount
 
 test "clamps out-of-range discounts" {
@@ -288,6 +316,7 @@ test "clamps out-of-range discounts" {
 
 test "applies capped discount" {
   assert(apply_discount(200, 80) == 100)
+  assert(apply_discount(99, 10) == 90)
 }
 ```
 
@@ -327,4 +356,4 @@ A quick reference for getting the most out of the 0.5 toolchain:
 
 ---
 
-Back to [Pino guide](README.md).
+Prev: [Testing](testing.md) · Back to the [Pino guide](README.md).
