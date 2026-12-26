@@ -1,0 +1,479 @@
+module Ast
+
+from Source import SourceFile, Span
+from Tokens import Token
+
+# Each file has one arena. Token IDs address the original UTF-8 spelling.
+# Node ranges are [first, end), and -1 means a missing child or token.
+pub struct Slice {
+  pub start int
+  pub count int
+}
+
+pub fn empty() Slice { return Slice { start: 0, count: 0 } }
+
+pub struct Program {
+  pub items Slice
+}
+
+pub enum ExprKind {
+  Missing Name Literal Group Unary Binary Assign Is IsNot
+  Call Index Member StaticMember Generic Bubble Recover
+  Vector VectorInit Set Map Pool Handle Struct Tuple StringParts
+  Lambda If Match Do
+}
+
+# left/right/third are expression IDs (If uses all three). Is stores a
+# pattern in right. body is a block statement and typ is a type ID.
+# items selects args, arms, params, map_entries or struct_fields by kind.
+# Vector, Set, StringParts and Generic use int_lists (Generic holds types).
+pub struct Expr {
+  pub kind ExprKind
+  pub first int
+  pub mut end int
+  pub mut token int
+  pub mut left int
+  pub mut right int
+  pub mut third int
+  pub mut body int
+  pub mut typ int
+  pub mut items Slice
+}
+
+pub fn expr(kind ExprKind, first int) Expr {
+  return Expr { kind: kind, first: first, end: first, token: first, left: -1, right: -1, third: -1, body: -1, typ: -1, items: empty() }
+}
+
+pub enum StmtKind { Block Decl Expr If For Return Yield Break Continue Assert }
+
+# Program and block items are statement IDs in int_lists. A Decl statement
+# wraps a declaration ID, preserving the order of script items.
+pub struct Stmt {
+  pub mut kind StmtKind
+  pub first int
+  pub mut end int
+  pub mut decl int
+  pub mut value int
+  pub mut message int
+  pub mut body int
+  pub mut alternate int
+  pub mut binding int
+  pub mut second int
+  pub mut items Slice
+}
+
+pub fn stmt(kind StmtKind, first int) Stmt {
+  return Stmt { kind: kind, first: first, end: first, decl: -1, value: -1, message: -1, body: -1, alternate: -1, binding: -1, second: -1, items: empty() }
+}
+
+pub enum DeclKind { Module Import From Fn Struct Interface Union Enum Test Val Var }
+
+pub struct ImportSpec {
+  pub module_name int
+  pub items Slice
+}
+
+pub struct ImportItem {
+  pub name int
+  pub alias int
+}
+
+pub struct Modifiers {
+  pub mut exported bool
+  pub mut testable bool
+  pub mut mutable bool
+  pub mut shared bool
+  pub mut generics Slice
+}
+
+pub fn modifiers() Modifiers {
+  return Modifiers { exported: false, testable: false, mutable: false, shared: false, generics: empty() }
+}
+
+# generics and parameters index params. methods indexes int_lists of
+# declaration IDs. Tuple destructuring uses pattern IDs in bindings.
+pub struct Decl {
+  pub kind DeclKind
+  pub first int
+  pub mut end int
+  pub mut name int
+  pub mut mods Modifiers
+  pub mut parameters Slice
+  pub mut typ int
+  pub mut body int
+  pub mut value int
+  pub mut bindings Slice
+  pub mut fields Slice
+  pub mut methods Slice
+  pub mut variants Slice
+  pub mut spec ImportSpec
+}
+
+pub fn decl(kind DeclKind, first int, mods Modifiers) Decl {
+  return Decl { kind: kind, first: first, end: first, name: -1, mods: mods, parameters: empty(), typ: -1, body: -1, value: -1, bindings: empty(), fields: empty(), methods: empty(), variants: empty(), spec: ImportSpec { module_name: -1, items: empty() } }
+}
+
+pub enum TypeKind { Missing Named Vector Function Tuple }
+
+# child holds the vector element or function return type. items holds
+# type IDs in int_lists for Named, and params for Function and Tuple.
+pub struct TypeExpr {
+  pub kind TypeKind
+  pub first int
+  pub end int
+  pub name int
+  pub qualifier int
+  pub child int
+  pub items Slice
+}
+
+pub enum PatternKind { Missing Binding Label Literal Variant }
+
+pub struct Pattern {
+  pub kind PatternKind
+  pub first int
+  pub end int
+  pub name int
+  pub label int
+  pub typ int
+  pub value int
+  pub children Slice
+}
+
+pub struct Param {
+  pub name int
+  pub typ int
+  pub mutable bool
+  pub default_value int
+}
+
+pub struct FieldDecl {
+  pub name int
+  pub mods Modifiers
+  pub typ int
+  pub default_value int
+}
+
+pub struct VariantDecl {
+  pub name int
+  pub payload Slice
+}
+
+pub struct MatchArm {
+  pub patterns Slice
+  pub guard int
+  pub value int
+  pub body int
+  pub fallback bool
+}
+
+pub struct CallArg {
+  pub name int
+  pub mutable bool
+  pub value int
+}
+
+pub struct MapEntry {
+  pub key int
+  pub value int
+}
+
+pub struct StructInitField {
+  pub name int
+  pub value int
+}
+
+pub struct AstArena {
+  pub source SourceFile
+  pub tokens []Token
+  pub mut exprs []Expr
+  pub mut stmts []Stmt
+  pub mut decls []Decl
+  pub mut types []TypeExpr
+  pub mut patterns []Pattern
+  pub mut int_lists []int
+  pub mut params []Param
+  pub mut fields []FieldDecl
+  pub mut variants []VariantDecl
+  pub mut arms []MatchArm
+  pub mut args []CallArg
+  pub mut map_entries []MapEntry
+  pub mut struct_fields []StructInitField
+  pub mut imports []ImportItem
+
+  pub static fn new(source SourceFile, tokens []Token) AstArena {
+    return AstArena {
+      source: source, tokens: tokens,
+      exprs: []Expr,
+      stmts: []Stmt,
+      decls: []Decl,
+      types: []TypeExpr,
+      patterns: []Pattern,
+      int_lists: []int,
+      params: []Param,
+      fields: []FieldDecl,
+      variants: []VariantDecl,
+      arms: []MatchArm,
+      args: []CallArg,
+      map_entries: []MapEntry,
+      struct_fields: []StructInitField,
+      imports: []ImportItem
+    }
+  }
+
+  pub fn span(first int, end int) Span {
+    val t = tokens[first]
+    var size = 0
+    if end > first {
+      val last = tokens[end - 1]
+      size = last:start + last:len - t:start
+    }
+    return Span { start: t:start, len: size, line: t:line, col: t:col }
+  }
+
+  pub fn spelling(id int) string {
+    if id < 0 { return "_" }
+    val t = tokens[id]
+    return source:slice(t:start, t:len)
+  }
+
+  pub mut fn add_expr(node Expr) int {
+    exprs:push(node)
+    return exprs:len - 1
+  }
+
+  pub mut fn add_stmt(node Stmt) int {
+    stmts:push(node)
+    return stmts:len - 1
+  }
+
+  pub mut fn add_decl(node Decl) int {
+    decls:push(node)
+    return decls:len - 1
+  }
+
+  pub mut fn add_type(node TypeExpr) int {
+    types:push(node)
+    return types:len - 1
+  }
+
+  pub mut fn add_pattern(node Pattern) int {
+    patterns:push(node)
+    return patterns:len - 1
+  }
+}
+
+# The dump is intentionally source-oriented. Literal spellings are kept
+# verbatim and optional children are omitted except for missing nodes.
+pub fn dump_program(arena AstArena, program Program) string {
+  val printer = Printer { a: arena }
+  return "(program" + printer:statements(program:items) + ")"
+}
+
+struct Printer {
+  a AstArena
+
+  fn statements(items Slice) string {
+    var out = ""
+    for i in items:count { out += " " + self:statement(a:int_lists[items:start + i]) }
+    return out
+  }
+
+  fn statement(id int) string {
+    if id < 0 { return "_" }
+    val s = a:stmts[id]
+    match s:kind {
+      when StmtKind::Block { return "(block" + self:statements(s:items) + ")" }
+      when StmtKind::Decl { return self:declaration(s:decl) }
+      when StmtKind::Expr { return self:value(s:value) }
+      else {}
+    }
+    var out = "(" + a:spelling(s:first)
+    if s:binding >= 0 {
+      out += " " + a:spelling(s:binding)
+      if s:second >= 0 { out += " " + a:spelling(s:second) }
+      out += " in"
+    }
+    if s:value >= 0 { out += " " + self:value(s:value) }
+    if s:message >= 0 { out += " " + self:value(s:message) }
+    if s:body >= 0 { out += " " + self:statement(s:body) }
+    if s:alternate >= 0 { out += " " + self:statement(s:alternate) }
+    return out + ")"
+  }
+
+  fn types(items Slice) string {
+    var out = ""
+    for i in items:count { out += " " + self:typ(a:int_lists[items:start + i]) }
+    return out
+  }
+
+  fn typ(id int) string {
+    if id < 0 { return "_" }
+    val t = a:types[id]
+    if t:kind == TypeKind::Missing { return "_" }
+    if t:kind == TypeKind::Vector { return "[]" + self:typ(t:child) }
+    if t:kind == TypeKind::Named {
+      var name = a:spelling(t:name)
+      if t:qualifier >= 0 { name = a:spelling(t:qualifier) + "::" + name }
+      if t:items:count == 0 { return name }
+      return "(" + name + self:types(t:items) + ")"
+    }
+    var out = if t:kind == TypeKind::Function then "(fn" else "(tuple"
+    out += self:params(t:items)
+    if t:child >= 0 { out += " -> " + self:typ(t:child) }
+    return out + ")"
+  }
+
+  fn params(items Slice) string {
+    var out = ""
+    for i in items:count {
+      val p = a:params[items:start + i]
+      out += " ("
+      if p:mutable { out += "mut " }
+      if p:name >= 0 { out += a:spelling(p:name) }
+      if p:typ >= 0 {
+        if p:name >= 0 { out += " " }
+        out += self:typ(p:typ)
+      }
+      if p:default_value >= 0 { out += " = " + self:value(p:default_value) }
+      out += ")"
+    }
+    return out
+  }
+
+  fn prefix(m Modifiers, binding bool) string {
+    var out = ""
+    if m:generics:count > 0 { out += "(generic" + self:params(m:generics) + ") " }
+    if m:exported { out += "pub " }
+    if m:testable { out += "@@Testable " }
+    if m:shared { out += "static " }
+    if m:mutable and not binding { out += "mut " }
+    return out
+  }
+
+  fn declaration(id int) string {
+    if id < 0 { return "_" }
+    val d = a:decls[id]
+    val tag = match d:kind {
+      when DeclKind::Fn -> "fn"
+      when DeclKind::Enum -> "enum"
+      when DeclKind::Struct -> "struct"
+      when DeclKind::Interface -> "interface"
+      when DeclKind::Union -> "union"
+      when DeclKind::Val -> "val"
+      when DeclKind::Var -> "var"
+      when DeclKind::Module -> "module"
+      when DeclKind::Import -> "import"
+      when DeclKind::From -> "from"
+      when DeclKind::Test -> "test"
+    }
+    var out = "(" + self:prefix(d:mods, d:kind == DeclKind::Val) + tag
+    if d:kind == DeclKind::Val and d:mods:mutable { out += " mut" }
+    if d:name >= 0 { out += " " + a:spelling(d:name) }
+    for i in d:spec:items:count {
+      val item = a:imports[d:spec:items:start + i]
+      out += " " + a:spelling(item:name)
+      if item:alias >= 0 { out += " as " + a:spelling(item:alias) }
+    }
+    out += self:patterns(d:bindings) + self:params(d:parameters)
+    if d:typ >= 0 { out += " " + self:typ(d:typ) }
+    if d:value >= 0 { out += " " + self:value(d:value) }
+    for i in d:fields:count {
+      val f = a:fields[d:fields:start + i]
+      out += " (" + self:prefix(f:mods, false) + a:spelling(f:name)
+      if f:typ >= 0 { out += " " + self:typ(f:typ) }
+      if f:default_value >= 0 { out += " = " + self:value(f:default_value) }
+      out += ")"
+    }
+    for i in d:methods:count { out += " " + self:declaration(a:int_lists[d:methods:start + i]) }
+    for i in d:variants:count {
+      val v = a:variants[d:variants:start + i]
+      out += " (" + a:spelling(v:name) + self:params(v:payload) + ")"
+    }
+    if d:body >= 0 { out += " " + self:statement(d:body) }
+    return out + ")"
+  }
+
+  fn patterns(items Slice) string {
+    var out = ""
+    for i in items:count { out += " " + self:pattern(a:int_lists[items:start + i]) }
+    return out
+  }
+
+  fn pattern(id int) string {
+    if id < 0 { return "_" }
+    val p = a:patterns[id]
+    if p:kind == PatternKind::Literal { return self:value(p:value) }
+    if p:kind == PatternKind::Label { return "(@" + a:spelling(p:label) + " " + a:spelling(p:name) + ")" }
+    if p:kind == PatternKind::Variant { return "(" + self:typ(p:typ) + "::" + a:spelling(p:name) + self:patterns(p:children) + ")" }
+    return a:spelling(p:name)
+  }
+
+  fn value(id int) string {
+    if id < 0 { return "_" }
+    val e = a:exprs[id]
+    val k = e:kind
+    if k == ExprKind::Missing { return "_" }
+    if k == ExprKind::Name or k == ExprKind::Literal { return a:spelling(e:token) }
+    var tag = match k {
+      when ExprKind::Group -> "group"
+      when ExprKind::Call -> "call"
+      when ExprKind::Generic -> "generic"
+      when ExprKind::Index -> "index"
+      when ExprKind::Member -> ":"
+      when ExprKind::StaticMember -> "::"
+      when ExprKind::Struct -> "struct"
+      when ExprKind::Tuple -> "tuple"
+      when ExprKind::Vector, ExprKind::VectorInit -> "vec"
+      when ExprKind::StringParts -> "string"
+      when ExprKind::Map -> "map"
+      when ExprKind::Set -> "set"
+      when ExprKind::Lambda -> "lambda"
+      when ExprKind::Recover -> "recover"
+      when ExprKind::IsNot -> "is not"
+      else -> a:spelling(e:token)
+    }
+    if k == ExprKind::Binary and tag == "not" { tag = "not in" }
+    var out = "(" + tag
+    if k == ExprKind::Lambda { out += self:params(e:items) }
+    if e:typ >= 0 { out += " " + self:typ(e:typ) }
+    if e:left >= 0 { out += " " + self:value(e:left) }
+    if k == ExprKind::Member or k == ExprKind::StaticMember { out += " " + a:spelling(e:token) }
+    if k == ExprKind::Is or k == ExprKind::IsNot { out += " " + self:pattern(e:right) }
+    else if e:right >= 0 { out += " " + self:value(e:right) }
+    if e:third >= 0 { out += " " + self:value(e:third) }
+    if k == ExprKind::Generic { out += self:types(e:items) }
+    for i in e:items:count {
+      val index = e:items:start + i
+      match k {
+        when ExprKind::Call {
+          val arg = a:args[index]
+          if arg:name >= 0 { out += " " + a:spelling(arg:name) + ":" }
+          if arg:mutable { out += " mut" }
+          out += " " + self:value(arg:value)
+        }
+        when ExprKind::Struct, ExprKind::Tuple, ExprKind::VectorInit {
+          val field = a:struct_fields[index]
+          out += " (" + a:spelling(field:name) + " " + self:value(field:value) + ")"
+        }
+        when ExprKind::Map {
+          val entry = a:map_entries[index]
+          out += " (" + self:value(entry:key) + " " + self:value(entry:value) + ")"
+        }
+        when ExprKind::Vector, ExprKind::StringParts, ExprKind::Set { out += " " + self:value(a:int_lists[index]) }
+        when ExprKind::Match {
+          val arm = a:arms[index]
+          out += if arm:fallback then " (else" else " (when"
+          out += self:patterns(arm:patterns)
+          if arm:guard >= 0 { out += " if " + self:value(arm:guard) }
+          if arm:body >= 0 { out += " " + self:statement(arm:body) }
+          else { out += " " + self:value(arm:value) }
+          out += ")"
+        }
+        else {}
+      }
+    }
+    if e:body >= 0 { out += " " + self:statement(e:body) }
+    return out + ")"
+  }
+}

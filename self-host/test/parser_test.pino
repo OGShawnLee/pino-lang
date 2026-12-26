@@ -1,0 +1,250 @@
+from Source import SourceFile, Severity
+from Parser import parse, ParseResult
+from Ast import dump_program
+
+fn read(text string) ParseResult {
+  return parse(SourceFile::new("test", text))
+}
+
+fn tree(text string) string {
+  val r = read(text)
+  for d in r:diagnostics {
+    if d:severity == Severity::Error { panic(r:arena:source:format_diagnostic(d)) }
+  }
+  return dump_program(r:arena, r:program)
+}
+
+fn golden(text string, expected string) {
+  val actual = tree(text)
+  if actual != "(program $expected)" { panic("Unexpected tree for $text\n$actual") }
+}
+
+fn rejects(text string, code string) {
+  val r = read(text)
+  for d in r:diagnostics {
+    if d:severity == Severity::Error and d:code == code { return }
+  }
+  panic("Expected $code for $text")
+}
+
+test "Pratt precedence and right associative assignment" {
+  golden("x = y += not a == -b:c? + 2 * 3 < d and e or f", "(= x (+= y (or (and (== (not a) (< (+ (- (? (: b c))) (* 2 3)) d)) e) f)))")
+  golden("a not in b and x is not U::V(v)", "(and (not in a b) (is not x (U::V v)))")
+  golden("1 + 2..=3 * 4", "(..= (+ 1 2) (* 3 4))")
+  golden("x -= 1 x *= 2 x /= 3 x //= 4 x %= 5", "(-= x 1) (*= x 2) (/= x 3) (//= x 4) (%= x 5)")
+}
+
+test "generic calls, type probes, newline boundaries and nested argument slices" {
+  golden("f[int](g(1 2) mut a, b:len, key: 4)", "(call (generic f int) (call g 1 2) mut a (: b len) key: 4)")
+  golden("fs[i + 1](x):m[T](2)?", "(? (call (generic (: (call (index fs (+ i 1)) x) m) T) 2))")
+  golden("fs[0](9)\n[1]\n(2)", "(call (index fs 0) 9) (vec 1) (group 2)")
+  val result = read("fs[types[i] + 1](9)")
+  assert result:diagnostics:len == 0
+  assert result:arena:types:len == 0
+}
+
+test "module imports, generic bounds, fields and methods" {
+  golden("module M import A from B import C D, E", "(module M) (import A) (from B C D E)")
+  golden("@@Generic[T is I[int]] pub struct Box { pub mut x T static fn make { return } mut fn put(y T) { x = y } }", "((generic (T (I int))) pub struct Box (pub mut x T) (static fn make (block (return))) (mut fn put (y T) (block (= x y))))")
+  golden("struct S { Base\n x int = 2 } fn id[T is I](x T) T { return x }", "(struct S (Base) (x int = 2)) ((generic (T I)) fn id (x T) T (block (return x)))")
+  golden("interface I { mut x int mut fn get(n int) int } enum E { A, B C }", "(interface I (mut x int) (mut fn get (n int) int)) (enum E (A) (B) (C))")
+  golden("@@Testable fn run { assert(true, \"ok\") } test \"run\" { run() }", "(@@Testable fn run (block (assert true \"ok\"))) (test \"run\" (block (call run)))")
+}
+
+test "unions, nested patterns, guards and match arms" {
+  golden("union U { Pair(int, []string) Empty } union V { Named(x int y int) }", "(union U (Pair (int) ([]string)) (Empty)) (union V (Named (x int) (y int)))")
+  golden("val r = match x { when V::Named(@y: z) if z > 0 -> z when 1, 2 3 { yield 7 } else -> 0 }", "(val r (match x (when (V::Named (@y z)) if (> z 0) z) (when 1 2 3 (block (yield 7))) (else 0)))")
+  golden("match x { when U[int]::A(V::B(n)) { break } else {} }", "(match x (when ((U int)::A (V::B n)) (block (break))) (else (block)))")
+  golden("val y = match x { when 1 -> match z { else -> 2 } else -> 3 }", "(val y (match x (when 1 (match z (else 2))) (else 3)))")
+}
+
+test "function types, tuples, lambda bodies and defaults" {
+  golden("fn f(g fn(mut int) -> []T, n int = 3) @(x int y T) { return @(x: n y) }", "(fn f (g (fn (mut int) -> []T)) (n int = 3) (tuple (x int) (y T)) (block (return (tuple (x n) (y y)))))")
+  golden("val @(x, y: z) = f() var a = fn(x, y) -> x + y", "(val (@x x) (@y z) (call f)) (var a (lambda (x) (y) (+ x y)))")
+  golden("val b = fn(x int) int { return x } val c = fn(mut v []int) { v:push(1) }", "(val b (lambda (x int) int (block (return x)))) (val c (lambda (mut v []int) (block (call (: v push) 1))))")
+}
+
+test "nested typed collections and struct literals" {
+  golden("val mut xs []int = []int { len: 2 init: 0 }", "(val mut xs []int (vec []int (len 2) (init 0)))")
+  golden("map[int, set[int]] { 1 -> set[int] { 2 3 } 4 -> set[int] }", "(map (map int (set int)) (1 (set (set int) 2 3)) (4 (set (set int))))")
+  golden("[P { a: Q { b: 2 }, c } M::Point { x: 3 } Box[T] { data: [1 2] }]", "(vec (struct P (a (struct Q (b 2))) (c c)) (struct (:: M Point) (x 3)) (struct (generic Box T) (data (vec 1 2))))")
+  golden("val p = Pool[Thing] val h = Handle[Thing]", "(val p (Pool (Pool Thing))) (val h (Handle (Handle Thing)))")
+  golden("val m = {\"x\": 1, \"y\": 2}", "(val m (map (\"x\" 1) (\"y\" 2)))")
+}
+
+test "loop heads, conditional forms and recovery" {
+  golden("for { break } for ok { continue } for i, x in xs { f(i x) }", "(for (block (break))) (for ok (block (continue))) (for i x in xs (block (call f i x)))")
+  golden("for i in a..b {} for j in n {} for i x in xs {}", "(for i in (.. a b) (block)) (for j in n (block)) (for i x in xs (block))")
+  golden("if ok { return } else if c { return 2 } else { return 3 }", "(if ok (block (return)) (if c (block (return 2)) (block (return 3))))")
+  golden("val x = if ok then f()? else do { yield g() or { yield 0 } }", "(val x (if ok (? (call f)) (do (block (yield (recover (call g) (block (yield 0))))))))")
+}
+
+test "string pieces and UTF-8 token ranges" {
+  golden("\"hi \$name \$(n + 1)!\"", "(string hi  name   (+ n 1) !)")
+  golden("r\"raw\" re\"a+\" 'x' 3.2 false", "r\"raw\" re\"a+\" 'x' 3.2 false")
+  val result = read("\"é\"\nval x = 2 + 3")
+  val d = result:arena:decls[0]
+  val span = result:arena:span(d:first, d:end)
+  assert span:start == 5 and span:len == 13 and span:line == 2 and span:col == 1
+}
+
+test "syntax diagnostics and recovery preserve later statements" {
+  rejects("@pub_testing fn f {}", "PN2021")
+  rejects("mut val x = 1", "PN2022")
+  rejects("val mut @(a b) = f()", "PN2022")
+  rejects("a !== b", "PN2023")
+  rejects("union U { A, B }", "PN2008")
+  rejects("union U { Pair([]int string) }", "PN2001")
+  rejects("union U {}", "PN2016")
+  rejects("fn f { a(1,,2) }", "PN2008")
+  rejects("val a = match n { else -> 1 else -> 2 }", "PN2018")
+  val broken = read("fn broken { return 1\nfn good { return 2 }")
+  assert broken:diagnostics[0]:code == "PN2001"
+  assert broken:program:items:count == 2
+  val result = read("val x = \nval y = 2;\nfn ok {}")
+  assert result:diagnostics:len == 2
+  assert result:diagnostics[0]:code == "PN1018" and result:diagnostics[0]:severity == Severity::Hint
+  assert result:diagnostics[1]:code == "PN2002"
+  assert result:program:items:count == 3
+  assert result:arena:spelling(result:arena:decls[2]:name) == "ok"
+}
+
+test "truncation, unexpected closers and recursion limits" {
+  val source = "@@Generic[T is I] fn f(x T) { val y = match x { when U::A(@n: v) -> \"\$(g(v))\" else -> []int } }"
+  for i in source:len + 1 {
+    val r = read(source:substring(0, i))
+    assert r:arena:tokens:len > 0
+  }
+  rejects("} ] ) , @@ fn (=> [ }", "PN2002")
+  for prefix in ["(", "f(", "[", "if true {", "match x { when 1 {", "fn f {", "struct S { fn f {", "val v = fn() {", "map[int,int] { 1 -> ", "P { x: ", "do { yield ", "if x {} else ", "fn() -> ", "if x then ", "x or { yield ", "set[int] { "] {
+    var deep = ""
+    for 600 { deep += prefix }
+    rejects(deep, "PN2020")
+  }
+  var arms = "val v = "
+  for 600 { arms += "match x { when 1 -> " }
+  rejects(arms, "PN2020")
+  var typ = "val n "
+  var pat = "if x is "
+  for 600 {
+    typ += "Box["
+    pat += "U::X("
+  }
+  rejects(typ, "PN2020")
+  rejects(pat, "PN2020")
+}
+
+test "malformed token sequences make progress through EOF" {
+  val pieces = ["fn", "mut", "var", "(", ")", "]", "[", "{", "}", ":", "::", "=", ",", "->", "@", "@@", "x", "match", "when", "else", "if", "for", "1", "or", "?", "union", "test", "struct", "is", "from", "!", "not"]
+  var seed = 37
+  for 256 {
+    var source = ""
+    for 24 {
+      seed = (seed * 48271) % 2147483647
+      source += pieces[seed % pieces:len] + " "
+    }
+    val r = read(source)
+    for d in r:diagnostics {
+      assert d:span:start >= 0 and d:span:start + d:span:len <= source:byte_len
+    }
+  }
+}
+
+fn collect(dir string, mut files []SourceFile) {
+  val names = list_dir(dir) or { panic("Cannot list $dir") }
+  for name in names {
+    val path = "$dir/$name"
+    if is_dir(path) { collect(path, mut files) }
+    else if name:ends_with(".pino") {
+      val text = read_file(path) or { panic("Cannot read $path") }
+      files:push(SourceFile::new(path, text))
+    }
+  }
+}
+
+# Parser and lexer failures from the reference front end. All other
+# negative fixtures must parse too (checker or runtime failures).
+fn expected_error(path string) string {
+  return match path {
+    when "conformance/lexical/err-numeric-underscore.pino" -> "PN1002"
+    when "conformance/strings/escape-unknown.pino" -> "PN1011"
+    when "conformance/strings/err-control-char.pino", "conformance/runes/err-control-char.pino" -> "PN1016"
+    when "conformance/strings/err-keyword-interpolation.pino" -> "PN1017"
+    when "conformance/conditionals/err-expression-missing-else.pino", "conformance/maps/err-entry-without-value.pino",
+    "conformance/maps/err-missing-value-type.pino", "conformance/match/err-arrow-arm-in-statement.pino",
+    "conformance/functions/err-lambda-return-type.pino" -> "PN2001"
+    when "conformance/match/err-arrow-return.pino", "conformance/testing/err-non-string-test-name.pino" -> "PN2002"
+    when "conformance/modules/err-pub-and-testable.pino" -> "PN2003"
+    when "conformance/sets/err-index-set-var.pino" -> "PN2004"
+    when "conformance/unions/err-is-pattern-label.pino" -> "PN2005"
+    when "conformance/functions/err-keyword-parameter-name.pino", "conformance/lexical/err-mut-as-identifier.pino",
+    "conformance/lexical/keyword-as-identifier-rejected.pino" -> "PN2006"
+    when "conformance/lexical/err-trailing-comma.pino" -> "PN2007"
+    when "conformance/lexical/minus-ambiguous-call.pino", "conformance/lexical/minus-ambiguous-trailing.pino",
+    "conformance/lexical/minus-ambiguous-vector.pino" -> "PN2009"
+    when "conformance/lexical/err-fat-arrow.pino" -> "PN2010"
+    when "conformance/conditionals/err-missing-braces.pino" -> "PN2011"
+    when "conformance/conditionals/err-else-arrow.pino" -> "PN2012"
+    when "conformance/match/err-arrow-block.pino" -> "PN2013"
+    when "conformance/generics/err-inline-struct-generic.pino" -> "PN2014"
+    when "conformance/unions/err-mixed-payloads.pino" -> "PN2015"
+    when "conformance/sets/err-bare-brace-set.pino" -> "PN2017"
+    when "conformance/functions/err-arrow-named-fn.pino" -> "PN2019"
+    when "conformance/structs/err-mut-modifier-placement.pino", "conformance/variables/err-var-mut.pino" -> "PN2022"
+    when "conformance/equality/err-identity-operators.pino" -> "PN2023"
+    else -> ""
+  }
+}
+
+test "conformance and self-host modules" {
+  var files = []SourceFile
+  collect("conformance", mut files)
+  val cases = files:len
+  assert cases >= 700
+  collect("self-host/modules", mut files)
+  assert files:len >= cases + 5
+  var negatives = 0
+  var failures = 0
+  for file in files {
+    val result = parse(file)
+    val expected = expected_error(file:path)
+    var seen = false
+    for d in result:diagnostics {
+      if d:severity == Severity::Error {
+        if expected == "" and not seen {
+          println(file:format_diagnostic(d))
+          failures += 1
+        }
+        if d:code == expected or expected == "" { seen = true }
+      }
+    }
+    if expected != "" {
+      negatives += 1
+      if not seen {
+        println("Missing $expected in $(file:path)")
+        failures += 1
+      }
+    }
+  }
+  println("$cases fixtures, $negatives expected failures, $(files:len - cases) modules, $failures mismatches")
+  assert negatives == 33 and failures == 0
+}
+
+# Time lexing and parsing preloaded sources, including malformed files.
+fn main {
+  var files = []SourceFile
+  collect("conformance", mut files)
+  var bytes = 0
+  for file in files { bytes += file:text:byte_len }
+  val rounds = 100
+  var nodes = 0
+  val start = time()
+  for rounds {
+    for file in files {
+      val r = parse(file)
+      nodes += r:arena:exprs:len + r:arena:stmts:len + r:arena:decls:len + r:arena:types:len + r:arena:patterns:len
+    }
+  }
+  val elapsed = time() - start
+  println("$(files:len) files, $bytes bytes, $(nodes // rounds) nodes, $rounds rounds in $elapsed ms")
+}
