@@ -78,6 +78,16 @@ public sealed class PrimitiveType : TypeSymbol {
   };
 }
 
+/// <summary>Nominal prelude resources have no user-visible fields or constructors (D-195).</summary>
+public sealed class ResourceType : TypeSymbol {
+  public static ResourceType TCPListener { get; } = new("TCPListener");
+  public static ResourceType TCPStream { get; } = new("TCPStream");
+
+  private ResourceType(string name) => DisplayName = name;
+
+  public override string DisplayName { get; }
+}
+
 public sealed class VoidType : TypeSymbol {
   public static VoidType Instance { get; } = new();
 

@@ -211,7 +211,8 @@ public static partial class CliApp {
         continue;
       }
 
-      if (useC) {
+      // Native sockets have no sandbox policy. Enforce the test host's denial in the VM.
+      if (useC && !NeedsRestrictedVm(ir, denyProcess: false)) {
         if (!RunTestsWithCEngine(
             ir,
             compilation,

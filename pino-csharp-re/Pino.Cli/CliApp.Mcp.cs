@@ -302,8 +302,7 @@ public static partial class CliApp {
       // Enforce the capability before invoking a compiler or native executable.
       // Run restricted programs in the VM so Pino can handle PermissionDenied.
       if (native && !compilation.Diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error)
-          && IrLowerer.Lower(compilation).Functions.Any(fn => fn.Blocks.Any(block =>
-              block.Instructions.Any(i => i is CallRuntime { Op: IrRuntimeOp.ExecProcess })))) {
+          && NeedsRestrictedVm(IrLowerer.Lower(compilation), denyProcess: true)) {
         native = false;
       }
       bool stats = native && args.TryGetProperty("stats", out var report) && report.GetBoolean();

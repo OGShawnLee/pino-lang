@@ -244,6 +244,8 @@ public sealed partial class PinoVm {
     } catch {
       ClearFrames();
       throw;
+    } finally {
+      CloseSockets();
     }
   }
 
@@ -407,6 +409,8 @@ public sealed partial class PinoVm {
     } catch {
       ClearFrames();
       throw;
+    } finally {
+      CloseSockets();
     }
   }
 
@@ -431,6 +435,8 @@ public sealed partial class PinoVm {
         RcErrorKind = rcError.Kind,
         Steps = _steps,
       };
+    } finally {
+      CloseSockets();
     }
   }
 
@@ -1777,6 +1783,10 @@ public sealed partial class PinoVm {
   /// <summary>Drops owned children on final release or when clearing a unique collection.</summary>
   private void DropChildren(PinoVmHeapObject obj) {
     switch (obj) {
+      case PinoVmSocket socket:
+        CloseSocket(socket);
+        break;
+
       case PinoVmRegex rx:
         DecObject(rx.Pattern);
         break;

@@ -63,6 +63,10 @@ public sealed partial class CEmitter {
           break;
         }
 
+      case IrResourceType:
+        _sb.Append("  (void)v; return PINO_STR_LIT(\"").Append(t.Name).Append("\");\n");
+        break;
+
       case IrPrimitiveType { Kind: IrTypeKind.Regex }:
         _sb.Append("  PinoFmtBuf fb;\n");
         _sb.Append("  pino_fb_init(&fb, v != NULL ? pino_str_len(&v->pattern) + 12 : 12);\n");

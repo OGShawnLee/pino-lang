@@ -3663,6 +3663,10 @@ public sealed partial class CEmitter {
         _sb.Append("  ").Append(TempCName(crt.Dest!.Value)).Append(" = pino_temp_dir();\n");
         break;
 
+      case var op when op.IsTcp():
+        EmitTcpCall(fn, crt);
+        break;
+
       case IrRuntimeOp.ExecProcess:
         EmitFileResultCall(fn, crt.Dest!.Value,
             $"pino_exec_process({OperandExpr(fn, crt.Arguments[0])}, {OperandExpr(fn, crt.Arguments[1])}, &_process)", process: true);

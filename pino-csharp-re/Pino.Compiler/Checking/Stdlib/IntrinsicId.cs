@@ -144,4 +144,14 @@ public enum IntrinsicId : byte {
   MaxFloat,
   JsonParse,
   JsonStringify,
+
+  // Blocking TCP (D-197).
+  TcpListen,
+  TcpConnect,
+  TcpLocalAddr,
+  TcpAccept,
+  TcpListenerClose,
+  TcpRead,
+  TcpWrite,
+  TcpStreamClose,
 }

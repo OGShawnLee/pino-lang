@@ -252,6 +252,19 @@ public sealed class PinoVmString : PinoVmHeapObject {
   internal override void CollectChildren(List<PinoVmHeapObject> into) { }
 }
 
+internal sealed class PinoVmSocket(IDisposable handle) : PinoVmHeapObject {
+  public IDisposable? Handle { get; private set; } = handle;
+  public override string KindName => "socket";
+
+  public void Close() {
+    var current = Handle;
+    Handle = null;
+    current?.Dispose();
+  }
+
+  internal override void CollectChildren(List<PinoVmHeapObject> into) { }
+}
+
 public sealed class PinoVmRegex : PinoVmHeapObject {
   public PinoVmRegex(PinoVmString pattern, Regex.PinoRegex regex) {
     Pattern = pattern;

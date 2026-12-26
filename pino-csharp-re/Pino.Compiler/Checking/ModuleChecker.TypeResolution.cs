@@ -1,11 +1,70 @@
 using System.Collections.Immutable;
 
 using Pino.Compiler.Diagnostics;
+using Pino.Compiler.Lexing;
 using Pino.Compiler.Syntax;
 
 namespace Pino.Compiler.Checking;
 
 internal sealed partial class CheckerSession {
+  // D-195 applies to structural equality and hashing as well as direct operations.
+  // Wait for the concrete generic instantiations so declaration order doesn't matter.
+  private void ValidateResourceUses(TypeReachabilityGraph graph) {
+    if (!graph.Edges.ContainsKey(ResourceType.TCPListener) && !graph.Edges.ContainsKey(ResourceType.TCPStream)) return;
+
+    var parents = new Dictionary<TypeSymbol, List<TypeSymbol>>();
+    void AddParent(TypeSymbol child, TypeSymbol parent) {
+      if (!parents.TryGetValue(child, out var list)) parents.Add(child, list = []);
+      list.Add(parent);
+    }
+    foreach (var (type, edges) in graph.Edges) {
+      // Closure equality compares identity. Interface method signatures are not fields.
+      if (type is FunctionType or InterfaceType) continue;
+      foreach (var edge in edges) AddParent(edge.Target, type);
+    }
+    foreach (var inst in _instantiationKeys) {
+      ImmutableArray<TypeParameterSymbol> parameters = inst.Definition switch {
+        FunctionSymbol fn => fn.TypeParameters,
+        MethodSymbol { ContainingType: StructSymbol owner } method => [.. owner.TypeParameters, .. method.TypeParameters],
+        StructSymbol st => st.TypeParameters,
+        UnionSymbol union => union.TypeParameters,
+        _ => [],
+      };
+      if (parameters.Length != inst.TypeArguments.Length) continue;
+      for (int i = 0; i < parameters.Length; i++) AddParent(inst.TypeArguments[i], parameters[i].Type);
+    }
+
+    var blocked = new HashSet<TypeSymbol>();
+    var work = new Stack<TypeSymbol>([ResourceType.TCPListener, ResourceType.TCPStream]);
+    while (work.TryPop(out var type)) {
+      if (!blocked.Add(type) || !parents.TryGetValue(type, out var enclosing)) continue;
+      foreach (var parent in enclosing) work.Push(parent);
+    }
+
+    foreach (var state in _orderedModules) {
+      for (int i = 0; i < state.NodeTypes.Length; i++) {
+        if (state.NodeTypes[i] is not { } type || !blocked.Contains(type)) continue;
+        switch (state.ParentsByNodeId[i]) {
+          case MapTypeSyntax map when map.KeyType.Id == i:
+            state.Diagnostics.ReportError(DiagnosticCodes.TypeMismatch, map.KeyType.Span,
+                $"A '{type.DisplayName}' cannot be used as a map key.");
+            break;
+          case SetTypeSyntax set when set.ElementType.Id == i:
+            state.Diagnostics.ReportError(DiagnosticCodes.TypeMismatch, set.ElementType.Span,
+                $"A '{type.DisplayName}' cannot be used as a set element.");
+            break;
+          case BinaryExpressionSyntax binary when binary.Left.Id == i
+              && (binary.OperatorToken.Kind is TokenKind.EqualEqual or TokenKind.BangEqual or TokenKind.InKeyword
+                  || binary.SecondaryOperatorToken is { Kind: TokenKind.InKeyword }):
+            string op = binary.SecondaryOperatorToken is null ? state.Lex.GetText(binary.OperatorToken).ToString() : "not in";
+            state.Diagnostics.ReportError(DiagnosticCodes.InvalidOperatorOperands, binary.Span,
+                $"Values of type '{type.DisplayName}' cannot be compared with '{op}'.");
+            break;
+        }
+      }
+    }
+  }
+
   internal TypeSymbol ResolveType(
       ModuleCheckState state,
       TypeSyntax typeSyntax,
@@ -192,6 +251,10 @@ internal sealed partial class CheckerSession {
         return Types.Rune;
       case "string":
         return Types.String;
+      case "TCPListener":
+        return ResourceType.TCPListener;
+      case "TCPStream":
+        return ResourceType.TCPStream;
       case "regex":
         return Types.Regex;
       case "void":

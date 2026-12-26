@@ -1,0 +1,2 @@
+# covers: NET-E1
+fn compare(s TCPStream) bool { return s == s }

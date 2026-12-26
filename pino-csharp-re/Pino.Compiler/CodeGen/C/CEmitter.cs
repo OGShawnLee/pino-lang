@@ -141,6 +141,9 @@ public sealed partial class CEmitter {
     if (_requiredFeatures.HasFlag(CBuildFeatures.Json)) {
       _sb.Append("#include \"pino_json.h\"\n");
     }
+    if (_requiredFeatures.HasFlag(CBuildFeatures.Net)) {
+      _sb.Append("#include \"pino_net.h\"\n");
+    }
     _sb.Append("#include <math.h>\n");
     _sb.Append("#include <stdio.h>\n");
     _sb.Append("#include <stdlib.h>\n");
@@ -305,6 +308,8 @@ public sealed partial class CEmitter {
 
   private CBuildFeatures DetectRequiredFeatures(IrFunction fn, IrInstruction instruction) {
     switch (instruction) {
+      case CallRuntime net when net.Op.IsTcp():
+        return CBuildFeatures.Net;
       case CallRuntime { Op: IrRuntimeOp.JsonParse, Dest: { } result }:
         _jsonParseResult = fn.Temps[result.Index].Type;
         return CBuildFeatures.Json;
@@ -317,6 +322,9 @@ public sealed partial class CEmitter {
   }
 
   private void CollectProgramDependencies() {
+    if (_types.Types.Any(t => t is IrResourceType)) {
+      _requiredFeatures |= CBuildFeatures.Net;
+    }
     // Includes synthetic functions, module initializers and tests.
     foreach (IrFunction fn in _module.Functions) {
       foreach (IrBasicBlock bb in fn.Blocks) {
@@ -352,6 +360,7 @@ public sealed partial class CEmitter {
       IrTypeKind.Handle => "PinoHandle",
       IrTypeKind.String => "PinoString",
       IrTypeKind.Regex => "PinoRegex*",
+      IrTypeKind.Resource => TcpIsListener((IrResourceType) t) ? "PinoTcpListener*" : "PinoTcpStream*",
       IrTypeKind.Struct => StructCName(id),
       IrTypeKind.Tuple => TupleCName(id),
       IrTypeKind.Union => t.IsRecursiveUnion ? $"{UnionCName(id)}*" : UnionCName(id),
@@ -485,7 +494,7 @@ public sealed partial class CEmitter {
     return t.Kind switch {
       IrTypeKind.Bool or IrTypeKind.Byte or IrTypeKind.Int or IrTypeKind.Rune or IrTypeKind.Enum => "0",
       IrTypeKind.Float => "0.0",
-      IrTypeKind.Regex or IrTypeKind.Vector or IrTypeKind.Map or IrTypeKind.Set
+      IrTypeKind.Resource or IrTypeKind.Regex or IrTypeKind.Vector or IrTypeKind.Map or IrTypeKind.Set
           or IrTypeKind.Pool or IrTypeKind.Ptr or IrTypeKind.Cell or IrTypeKind.Env => "NULL",
       IrTypeKind.Union when t.IsRecursiveUnion => "NULL",
       _ => "{0}",

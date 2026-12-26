@@ -100,6 +100,7 @@ public sealed partial class IrLowerer {
     IrPrimitiveType { Kind: IrTypeKind.Rune } => _compilation.Types.Rune,
     IrPrimitiveType { Kind: IrTypeKind.String } => _compilation.Types.String,
     IrPrimitiveType { Kind: IrTypeKind.Regex } => _compilation.Types.Regex,
+    IrResourceType resource => resource.Resource,
     IrPrimitiveType { Kind: IrTypeKind.Void } => _compilation.Types.Void,
     IrPrimitiveType { Kind: IrTypeKind.Never } => _compilation.Types.Never,
     IrEnumType e when e.Definition is not null => _compilation.Types.GetEnum(e.Definition),

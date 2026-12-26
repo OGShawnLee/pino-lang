@@ -12,6 +12,8 @@ public enum StdlibReceiverKind : byte {
   Set,
   Pool,
   Regex,
+  TCPListener,
+  TCPStream,
 }
 
 public enum IntrinsicParamKind : byte {
@@ -45,6 +47,14 @@ public abstract record StdlibTypeSpec {
         IReadOnlyList<string> receiverParamNames,
         IReadOnlyList<string> methodParamNames) =>
         PrimitiveType.FromKind(Kind).DisplayName;
+  }
+
+  public sealed record Resource(ResourceType Type) : StdlibTypeSpec {
+    public override TypeSymbol Resolve(TypeInterner types, PreludeSymbols prelude,
+        ReadOnlySpan<TypeSymbol> receiverArgs, ReadOnlySpan<TypeSymbol> methodArgs) => Type;
+
+    public override string Format(IReadOnlyList<string> receiverParamNames,
+        IReadOnlyList<string> methodParamNames) => Type.DisplayName;
   }
 
   public sealed record Void : StdlibTypeSpec {
@@ -319,12 +329,18 @@ public static class StdlibCatalog {
   public static FrozenDictionary<string, IntrinsicDescriptor> SetMembers { get; }
   public static FrozenDictionary<string, IntrinsicDescriptor> PoolMembers { get; }
   public static FrozenDictionary<string, IntrinsicDescriptor> RegexMembers { get; }
+  public static FrozenDictionary<string, IntrinsicDescriptor> TCPListenerMembers { get; }
+  public static FrozenDictionary<string, IntrinsicDescriptor> TCPStreamMembers { get; }
   public static ImmutableArray<IntrinsicDescriptor> AllDescriptors { get; }
 
   private static readonly FrozenDictionary<IntrinsicId, (IntrinsicDescriptor Descriptor, IntrinsicSignature Signature)> s_byId;
 
   static StdlibCatalog() {
     var all = ImmutableArray.CreateBuilder<IntrinsicDescriptor>();
+
+    var listenerResult = new StdlibTypeSpec.Result(new StdlibTypeSpec.Resource(ResourceType.TCPListener), s_ioError);
+    var streamResult = new StdlibTypeSpec.Result(new StdlibTypeSpec.Resource(ResourceType.TCPStream), s_ioError);
+    var bytes = new StdlibTypeSpec.Vector(s_byte);
 
     Globals = BuildTable(
         all,
@@ -374,6 +390,12 @@ public static class StdlibCatalog {
               "eprintln",
               [Sig(IntrinsicId.Eprintln, [VariadicAny("args")], s_void)],
               "Prints arguments to standard error and flushes the line.", ["BUILTIN-33", "D-199"]),
+          Global(
+              "tcp_listen", [Sig(IntrinsicId.TcpListen, [Fixed("addr", s_string)], listenerResult)],
+              "Listens on a numeric IPv4 address and port.", ["NET-1"]),
+          Global(
+              "tcp_connect", [Sig(IntrinsicId.TcpConnect, [Fixed("addr", s_string)], streamResult)],
+              "Connects to an IPv4 host and port.", ["NET-1"]),
           Global(
               "exec_process",
               [Sig(IntrinsicId.ExecProcess, [Fixed("cmd", s_string), Fixed("argv", new StdlibTypeSpec.Vector(s_string))],
@@ -714,6 +736,17 @@ public static class StdlibCatalog {
           Method(StdlibReceiverKind.Regex, "replace", [Sig(IntrinsicId.RegexReplace, [Fixed("text", s_string), Fixed("repl", s_string)], s_string)], "Replaces every match in text with repl.", ["RGX-7"]),
         ]);
 
+    TCPListenerMembers = BuildTable(all, [
+      Method(StdlibReceiverKind.TCPListener, "local_addr", [Sig(IntrinsicId.TcpLocalAddr, [], new StdlibTypeSpec.Result(s_string, s_ioError))], "Returns the bound IPv4 address and port.", ["NET-2"]),
+      Method(StdlibReceiverKind.TCPListener, "accept", [Sig(IntrinsicId.TcpAccept, [], streamResult)], "Waits for the next connection.", ["NET-2"]),
+      Method(StdlibReceiverKind.TCPListener, "close", [Sig(IntrinsicId.TcpListenerClose, [], s_void)], "Closes the listener for all aliases.", ["NET-4"]),
+    ]);
+    TCPStreamMembers = BuildTable(all, [
+      Method(StdlibReceiverKind.TCPStream, "read", [Sig(IntrinsicId.TcpRead, [Fixed("max_bytes", s_int)], new StdlibTypeSpec.Result(bytes, s_ioError))], "Reads bytes, returning an empty vector at EOF.", ["NET-3"]),
+      Method(StdlibReceiverKind.TCPStream, "write", [Sig(IntrinsicId.TcpWrite, [Fixed("data", bytes)], new StdlibTypeSpec.Result(s_void, s_ioError))], "Writes all bytes or returns an error.", ["NET-3"]),
+      Method(StdlibReceiverKind.TCPStream, "close", [Sig(IntrinsicId.TcpStreamClose, [], s_void)], "Closes the stream for all aliases.", ["NET-4"]),
+    ]);
+
     AllDescriptors = all.ToImmutable();
 
     var byId = new Dictionary<IntrinsicId, (IntrinsicDescriptor, IntrinsicSignature)>();
@@ -741,6 +774,8 @@ public static class StdlibCatalog {
     return receiverType switch {
       PrimitiveType { Kind: PrimitiveKind.String } => StringMembers.TryGetValue(memberName, out descriptor),
       PrimitiveType { Kind: PrimitiveKind.Regex } => RegexMembers.TryGetValue(memberName, out descriptor),
+      ResourceType r when r == ResourceType.TCPListener => TCPListenerMembers.TryGetValue(memberName, out descriptor),
+      ResourceType r when r == ResourceType.TCPStream => TCPStreamMembers.TryGetValue(memberName, out descriptor),
       VectorType => VectorMembers.TryGetValue(memberName, out descriptor),
       MapType => MapMembers.TryGetValue(memberName, out descriptor),
       SetType => SetMembers.TryGetValue(memberName, out descriptor),

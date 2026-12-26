@@ -199,7 +199,7 @@ public static partial class CliApp {
           Voice = DiagnosticVoice.Pino,
           Notes = environment.Notes,
         };
-        return RunOnVm(defaultMain, "main.pino", verifyRc: false, defaultDiagOptions, stdin, stdout, stderr, CancellationToken.None, environment: environment);
+        return RunOnVm(defaultMain, "main.pino", verifyRc: false, defaultDiagOptions, stdin, stdout, stderr, CancellationToken.None, environment: environment, allowNet: true);
       }
 
       stdout.Write(Usage);
@@ -372,7 +372,7 @@ public static partial class CliApp {
     // A flag that does not apply to the chosen engine is ignored: --verify-rc is VM-only, --debug-rc is C-only.
     return useC
         ? RunWithCEngine(file, requestedFile, level, debugRc, diagOptions, stdout, stderr, environment, CancellationToken.None, inline, stats, programArgs: programArgs)
-        : RunOnVm(file, requestedFile, verifyRc, diagOptions, stdin, stdout, stderr, CancellationToken.None, inline, environment: environment, programArgs: programArgs);
+        : RunOnVm(file, requestedFile, verifyRc, diagOptions, stdin, stdout, stderr, CancellationToken.None, inline, environment: environment, programArgs: programArgs, allowNet: true);
   }
 
   private static COptLevel ReadLevel(List<string> args, ref int index) =>
@@ -956,7 +956,7 @@ public static partial class CliApp {
       string[]? programArgs = null,
       bool headless = false,
       int? seed = null,
-      bool allowProcesses = true) {
+      bool allowProcesses = true, bool allowNet = false) {
     Compilation compilation = inline ?? CompileFile(path, requestedDisplayPath);
     SourceText source = compilation.RootModel.Tree.Source;
 
@@ -990,7 +990,9 @@ public static partial class CliApp {
       return 1;
     }
 
-    var host = new ConsoleVmHost(stdout, stderr, stdin, environment, programArgs, headless, seed, allowProcesses);
+    var host = new ConsoleVmHost(stdout, stderr, stdin, environment, programArgs, headless, seed, allowProcesses) {
+      Net = allowNet ? DesktopNet.Instance : NullVmNet.Instance,
+    };
     var vm = new PinoVm(
         module,
         host,
@@ -1155,6 +1157,7 @@ public static partial class CliApp {
       CliEnvironment? environment = null, string[]? programArgs = null,
       bool headless = false, int? seed = null, bool allowProcesses = true) : IVmHost {
     public IVmProcess Process { get; } = allowProcesses ? new DesktopProcess(environment?.WorkingDirectory) : NullVmProcess.Instance;
+    public IVmNet Net { get; init; } = NullVmNet.Instance;
 
     public IReadOnlyList<string> Arguments { get; } = programArgs ?? [];
 

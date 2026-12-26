@@ -1,0 +1,2 @@
+# covers: NET-E1
+fn peek(s TCPStream) { println(s:fd) }

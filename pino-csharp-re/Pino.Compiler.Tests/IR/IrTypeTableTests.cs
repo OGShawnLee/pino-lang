@@ -182,6 +182,15 @@ public sealed class IrTypeTableTests {
     Assert.True(tupleType.IsPointerFree);
     Assert.Equal(16, tupleType.SizeBytes);
 
+    // Both resources share a kind but retain distinct nominal identities.
+    IrTypeId listenerId = table.Intern(ResourceType.TCPListener);
+    IrTypeId streamId = table.Intern(ResourceType.TCPStream);
+    Assert.NotEqual(listenerId, streamId);
+    Assert.Equal(listenerId, table.Intern(ResourceType.TCPListener));
+    Assert.Equal(streamId, table.Intern(ResourceType.TCPStream));
+    Assert.Same(ResourceType.TCPListener, Assert.IsType<IrResourceType>(table.GetType(listenerId)).Resource);
+    Assert.Same(ResourceType.TCPStream, Assert.IsType<IrResourceType>(table.GetType(streamId)).Resource);
+
     // Verify all IrTypeKinds are represented across the table.
     var kinds = table.Types.Select(static t => t.Kind).ToHashSet();
     Assert.Equal(Enum.GetValues<IrTypeKind>().Length, kinds.Count);

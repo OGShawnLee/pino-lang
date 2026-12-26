@@ -39,6 +39,7 @@ public enum IrTypeKind : byte {
   Ptr,
   Cell,
   Env,
+  Resource,
 }
 
 public enum IrParamOwnership : byte {
@@ -87,6 +88,15 @@ public abstract class IrType {
       Kind is IrTypeKind.Vector or IrTypeKind.Map or IrTypeKind.Set or IrTypeKind.Pool or IrTypeKind.Interface;
 
   public override string ToString() => Name;
+}
+
+public sealed class IrResourceType : IrType {
+  internal IrResourceType(IrTypeId id, ResourceType resource) : base(id, IrTypeKind.Resource, resource.DisplayName) {
+    Resource = resource;
+    SizeBytes = AlignBytes = 8;
+  }
+
+  public ResourceType Resource { get; }
 }
 
 public sealed class IrPrimitiveType : IrType {

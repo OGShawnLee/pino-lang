@@ -68,7 +68,7 @@ public sealed class PreludeAndStdlibTests {
 
     string[] expectedGlobals = [
       "sqrt", "floor", "ceil", "round", "pow", "sin", "cos", "log", "abs", "min", "max",
-      "eprintln", "exec_process", "temp_dir",
+      "eprintln", "exec_process", "temp_dir", "tcp_listen", "tcp_connect",
       "println", "readline", "int", "float", "rune", "byte", "str", "type",
       "rand", "rand_seed", "time", "sleep", "clear", "panic", "regex",
       "json_parse", "json_stringify", "read_file", "write_file", "file_exists",

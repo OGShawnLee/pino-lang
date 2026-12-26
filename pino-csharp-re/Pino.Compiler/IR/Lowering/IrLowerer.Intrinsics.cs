@@ -265,6 +265,38 @@ public sealed partial class IrLowerer {
       case IntrinsicId.TempDir:
         return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.TempDir, [], AllocRegion.Heap, span);
 
+      case IntrinsicId.TcpListen:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.TcpListen,
+            [evaluatedArgs[0]], AllocRegion.Heap, span);
+
+      case IntrinsicId.TcpConnect:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.TcpConnect,
+            [evaluatedArgs[0]], AllocRegion.Heap, span);
+
+      case IntrinsicId.TcpLocalAddr:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.TcpLocalAddr,
+            [receiver!.Value], AllocRegion.Heap, span);
+
+      case IntrinsicId.TcpAccept:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.TcpAccept,
+            [receiver!.Value], AllocRegion.Heap, span);
+
+      case IntrinsicId.TcpListenerClose:
+        fb.Emit(new CallRuntime(null, IrRuntimeOp.TcpListenerClose, [receiver!.Value], AllocRegion.Stack, span));
+        return null;
+
+      case IntrinsicId.TcpRead:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.TcpRead,
+            [receiver!.Value, evaluatedArgs[0]], AllocRegion.Heap, span);
+
+      case IntrinsicId.TcpWrite:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.TcpWrite,
+            [receiver!.Value, evaluatedArgs[0]], AllocRegion.Heap, span);
+
+      case IntrinsicId.TcpStreamClose:
+        fb.Emit(new CallRuntime(null, IrRuntimeOp.TcpStreamClose, [receiver!.Value], AllocRegion.Stack, span));
+        return null;
+
       case IntrinsicId.ExecProcess:
         return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.ExecProcess, [evaluatedArgs[0], evaluatedArgs[1]], AllocRegion.Heap, span);
 

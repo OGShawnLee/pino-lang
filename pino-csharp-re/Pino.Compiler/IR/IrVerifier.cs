@@ -1496,6 +1496,46 @@ public static class IrVerifier {
         VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.String, errors);
         break;
 
+      case var op when op.IsTcp(): {
+          bool IsResource(IrType type, ResourceType expected) =>
+              type is IrResourceType resource && resource.Resource == expected;
+          bool IsBytes(IrType type) => type is IrVectorType vector && vector.ElementType == types.Byte;
+          bool two = op is IrRuntimeOp.TcpRead or IrRuntimeOp.TcpWrite;
+          bool valid = call.Arguments.Length == (two ? 2 : 1)
+              && TryGetOperandIrType(fn, types, call.Arguments[0], out var first)
+              && (op switch {
+                IrRuntimeOp.TcpListen or IrRuntimeOp.TcpConnect => first.Id == types.String,
+                IrRuntimeOp.TcpAccept or IrRuntimeOp.TcpLocalAddr or IrRuntimeOp.TcpListenerClose =>
+                    IsResource(first, ResourceType.TCPListener),
+                _ => IsResource(first, ResourceType.TCPStream),
+              });
+          if (valid && two) {
+            valid = TryGetOperandIrType(fn, types, call.Arguments[1], out var second)
+                && (op == IrRuntimeOp.TcpRead ? second.Id == types.Int : IsBytes(second));
+          }
+          if (op is IrRuntimeOp.TcpListenerClose or IrRuntimeOp.TcpStreamClose) {
+            VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.Void, errors);
+          } else {
+            valid = valid && call.Dest is { } netDest && TryGetTempIrType(fn, types, netDest, out var netType)
+                && netType is IrUnionType { TypeArguments: [var ok, var err] } netResult
+                && netResult.Definition == PreludeSymbols.Instance.ResultUnion
+                && types.TryGetType(err, out var netFailure) && netFailure is IrUnionType ioe
+                && ioe.Definition == PreludeSymbols.Instance.IOErrorUnion
+                && types.TryGetType(ok, out var netPayload) && (op switch {
+                  IrRuntimeOp.TcpListen => IsResource(netPayload, ResourceType.TCPListener),
+                  IrRuntimeOp.TcpConnect or IrRuntimeOp.TcpAccept => IsResource(netPayload, ResourceType.TCPStream),
+                  IrRuntimeOp.TcpLocalAddr => ok == types.String,
+                  IrRuntimeOp.TcpRead => IsBytes(netPayload),
+                  IrRuntimeOp.TcpWrite => ok == types.Void,
+                  _ => false,
+                });
+          }
+          if (!valid) {
+            errors.Add(new IrVerificationError("IR-TYPE-03", fn.Name, bb, idx, $"{label} has invalid arguments or result type."));
+          }
+          break;
+        }
+
       case IrRuntimeOp.ExecProcess:
         if (call.Arguments.Length != 2
             || !TryGetOperandIrType(fn, types, call.Arguments[0], out var cmd) || cmd.Id != types.String

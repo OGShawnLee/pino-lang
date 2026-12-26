@@ -110,6 +110,20 @@ public enum IrRuntimeOp : byte {
   MaxFloat,
   JsonParse,
   JsonStringify,
+  TcpListen,
+  TcpConnect,
+  TcpLocalAddr,
+  TcpAccept,
+  TcpListenerClose,
+  TcpRead,
+  TcpWrite,
+  TcpStreamClose,
+}
+
+public static class NetworkRuntimeOps {
+  public static bool IsTcp(this IrRuntimeOp op) => op is
+      IrRuntimeOp.TcpListen or IrRuntimeOp.TcpConnect or IrRuntimeOp.TcpLocalAddr or IrRuntimeOp.TcpAccept
+      or IrRuntimeOp.TcpListenerClose or IrRuntimeOp.TcpRead or IrRuntimeOp.TcpWrite or IrRuntimeOp.TcpStreamClose;
 }
 
 internal static class RuntimeOpEffects {

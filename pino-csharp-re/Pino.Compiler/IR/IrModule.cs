@@ -25,6 +25,7 @@ public enum IrRcDescriptorKind : byte {
   Env,
   Closure,
   Interface,
+  Resource,
 }
 
 public readonly record struct IrRcFieldRef(

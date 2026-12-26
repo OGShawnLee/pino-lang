@@ -417,6 +417,15 @@ public sealed class IrTypeTable {
       case PendingReturnType:
         throw new ArgumentException($"Cannot lower unresolved type '{type.DisplayName}' to IR.", nameof(type));
 
+      case ResourceType resource:
+        // Intern on demand so ordinary programs retain their existing type IDs.
+        if (!_symbolToId.TryGetValue(resource, out IrTypeId resourceId)) {
+          resourceId = new IrTypeId(_types.Count);
+          _types.Add(new IrResourceType(resourceId, resource));
+          _symbolToId.Add(resource, resourceId);
+        }
+        return resourceId;
+
       case PrimitiveType p:
         return p.Kind switch {
           PrimitiveKind.Bool => Bool,

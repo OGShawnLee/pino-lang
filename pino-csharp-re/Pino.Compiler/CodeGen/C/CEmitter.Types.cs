@@ -519,6 +519,10 @@ public sealed partial class CEmitter {
         _sb.Append("  (void)pino_str_retain(v);\n");
         break;
 
+      case IrResourceType resource:
+        _sb.Append("  if (v != NULL) (void)").Append(TcpPrefix(resource)).Append("_retain(v);\n");
+        break;
+
       case IrPrimitiveType { Kind: IrTypeKind.Regex }:
         _sb.Append("  if (v != NULL) pino_rc_inc(&v->hdr);\n");
         break;
@@ -602,6 +606,10 @@ public sealed partial class CEmitter {
     switch (t) {
       case IrPrimitiveType { Kind: IrTypeKind.String }:
         _sb.Append("  pino_str_release(v);\n");
+        break;
+
+      case IrResourceType resource:
+        _sb.Append("  ").Append(TcpPrefix(resource)).Append("_release(v);\n");
         break;
 
       case IrPrimitiveType { Kind: IrTypeKind.Regex }:
@@ -811,6 +819,10 @@ public sealed partial class CEmitter {
         _sb.Append("  return pino_str_eq(a, b);\n");
         break;
 
+      case IrResourceType:
+        _sb.Append("  (void)a; (void)b; pino_panic_cstr_at(\"Sockets cannot be compared.\", PINO_HERE);\n");
+        break;
+
       case IrPrimitiveType { Kind: IrTypeKind.Regex }:
         _sb.Append("  if (a == b) return true;\n");
         _sb.Append("  if (a == NULL || b == NULL) return false;\n");
@@ -958,6 +970,10 @@ public sealed partial class CEmitter {
 
       case IrPrimitiveType { Kind: IrTypeKind.String }:
         _sb.Append("  return pino_str_hash(v);\n");
+        break;
+
+      case IrResourceType:
+        _sb.Append("  (void)v; pino_panic_cstr_at(\"Sockets cannot be hashed.\", PINO_HERE);\n");
         break;
 
       case IrPrimitiveType { Kind: IrTypeKind.Regex }:

@@ -1,0 +1,16 @@
+# covers: NET-1, NET-E2
+fn check(e IOError) {
+  match e {
+    when IOError::PermissionDenied(msg) { println(msg == "Network access is disabled.") }
+    when IOError::Gremlin(msg) { println(msg == "Invalid network address.") }
+    else { panic("unexpected error") }
+  }
+}
+match tcp_listen("127.0.0.1:99999") {
+  when Result::Success(listener) { listener:close() panic("invalid port") }
+  when Result::Failure(e) { check(e) }
+}
+match tcp_connect("127.0.0.1" + str(rune(0)) + ":80") {
+  when Result::Success(stream) { stream:close() panic("embedded NUL") }
+  when Result::Failure(e) { check(e) }
+}

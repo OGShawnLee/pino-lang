@@ -329,6 +329,7 @@ public sealed class PreludeSymbols {
       Dictionary<string, UnionSymbol> unionsByName, TypeInterner types) =>
       spec switch {
         StdlibTypeSpec.Primitive p => PrimitiveType.FromKind(p.Kind),
+        StdlibTypeSpec.Resource r => r.Type,
         StdlibTypeSpec.Void => VoidType.Instance,
         StdlibTypeSpec.Never => NeverType.Instance,
         StdlibTypeSpec.IOError => types.GetUnion(unionsByName["IOError"], []),

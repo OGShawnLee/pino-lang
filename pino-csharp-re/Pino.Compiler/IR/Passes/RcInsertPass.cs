@@ -168,6 +168,10 @@ public static class RcInsertPass {
           descriptors.Add(new IrTypeRcDescriptor(irType.Id, IrRcDescriptorKind.String));
           break;
 
+        case IrResourceType:
+          descriptors.Add(new IrTypeRcDescriptor(irType.Id, IrRcDescriptorKind.Resource));
+          break;
+
         case IrPrimitiveType { Kind: IrTypeKind.Regex }:
           descriptors.Add(new IrTypeRcDescriptor(irType.Id, IrRcDescriptorKind.Regex));
           break;

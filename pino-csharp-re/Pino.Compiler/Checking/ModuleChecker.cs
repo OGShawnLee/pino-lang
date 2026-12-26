@@ -276,16 +276,15 @@ internal sealed partial class CheckerSession {
       return;
     }
 
+    // Keep open substitutions for resource validation across generic calls.
+    // Only fully concrete instantiations belong in the compilation's public list.
+    if (!_instantiationKeys.Add(new InstantiationKey(definition, typeArguments))) return;
     foreach (TypeSymbol arg in typeArguments) {
       if (!Unifier.IsConcreteType(arg)) {
         return;
       }
     }
-
-    var key = new InstantiationKey(definition, typeArguments);
-    if (_instantiationKeys.Add(key)) {
-      _genericInstantiations.Add(new GenericInstantiation(definition, typeArguments));
-    }
+    _genericInstantiations.Add(new GenericInstantiation(definition, typeArguments));
   }
 
   public void RecordInstantiationsInType(TypeSymbol type) {
@@ -371,6 +370,7 @@ internal sealed partial class CheckerSession {
 
     ImmutableArray<GenericInstantiation> genericInstantiations = [.. _genericInstantiations];
     TypeReachabilityGraph reachability = ReachabilityBuilder.Build(_orderedModules, Prelude, Types, genericInstantiations);
+    ValidateResourceUses(reachability);
     FrozenDictionary<Symbol, ModuleStateEffects> moduleStateEffects = ModuleStateEffectAnalyzer.Build(_orderedModules);
 
     var modulesBuilder = new Dictionary<string, ModuleSymbol>(_orderedModules.Count, StringComparer.Ordinal);

@@ -85,6 +85,10 @@ public sealed partial class PinoVm {
           break;
         }
 
+      case IrTypeKind.Resource:
+        sb.Append(type.Name);
+        break;
+
       case IrTypeKind.Regex:
         sb.Append(UseObject((PinoVmRegex) value.Obj!, "regex formatting").Pattern.ToString());
         break;

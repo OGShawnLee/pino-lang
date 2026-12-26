@@ -73,6 +73,8 @@ public sealed class VirtualStdlibStub {
     AppendSection(sb, entries, byId, byMember, "set[T]", StdlibCatalog.SetMembers.Values, ["T"]);
     AppendSection(sb, entries, byId, byMember, "Pool[T]", StdlibCatalog.PoolMembers.Values, ["T"]);
     AppendSection(sb, entries, byId, byMember, "regex", StdlibCatalog.RegexMembers.Values, []);
+    AppendSection(sb, entries, byId, byMember, "TCPListener", StdlibCatalog.TCPListenerMembers.Values, []);
+    AppendSection(sb, entries, byId, byMember, "TCPStream", StdlibCatalog.TCPStreamMembers.Values, []);
 
     var source = new SourceText(sb.ToString(), VirtualPath);
     return new VirtualStdlibStub(

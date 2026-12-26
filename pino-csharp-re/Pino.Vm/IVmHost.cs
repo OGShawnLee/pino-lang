@@ -52,6 +52,40 @@ public interface IVmProcess {
 
 public readonly record struct VmProcessResult(int ExitCode, string Stdout, string Stderr);
 
+/// <summary>TCP capability. The host sees the borrowed UTF-8 address before parsing or resolution.</summary>
+public interface IVmNet {
+  long MonotonicMs { get; }
+  VmFileError? Listen(ReadOnlySpan<byte> address, out IVmTcpListener? listener);
+  VmFileError? Connect(ReadOnlySpan<byte> address, out IVmTcpStream? stream);
+}
+
+public interface IVmTcpListener : IDisposable {
+  VmFileError? LocalAddress(out string address);
+  VmFileError? Accept(out IVmTcpStream? stream);
+}
+
+/// <summary>One transfer per call. Zero bytes read means EOF. Deadlines use IVmNet.MonotonicMs.</summary>
+public interface IVmTcpStream : IDisposable {
+  VmFileError? Read(Span<byte> buffer, long deadlineMs, out int count);
+  VmFileError? Write(ReadOnlySpan<byte> buffer, long deadlineMs, out int count);
+}
+
+public sealed class NullVmNet : IVmNet {
+  public static NullVmNet Instance { get; } = new();
+  private NullVmNet() { }
+  public long MonotonicMs => 0;
+
+  public VmFileError? Listen(ReadOnlySpan<byte> address, out IVmTcpListener? listener) {
+    listener = null;
+    return new(VmFileErrorKind.PermissionDenied, "Network access is disabled.");
+  }
+
+  public VmFileError? Connect(ReadOnlySpan<byte> address, out IVmTcpStream? stream) {
+    stream = null;
+    return new(VmFileErrorKind.PermissionDenied, "Network access is disabled.");
+  }
+}
+
 public sealed class NullVmProcess : IVmProcess {
   public static NullVmProcess Instance { get; } = new();
 
@@ -75,6 +109,8 @@ public interface IVmHost {
   IVmFileSystem Fs { get; }
 
   IVmProcess Process => NullVmProcess.Instance;
+
+  IVmNet Net => NullVmNet.Instance;
 
   IReadOnlyList<string> Arguments => [];
 
@@ -165,6 +201,8 @@ public sealed class BufferedVmHost : IVmHost {
   public TextReader In { get; }
 
   public IVmFileSystem Fs { get; }
+
+  public IVmNet Net { get; init; } = NullVmNet.Instance;
 
   public Func<string, string?>? EnvironmentLookup { get; init; }
 
