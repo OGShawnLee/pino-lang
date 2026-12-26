@@ -792,7 +792,9 @@ public sealed partial class CEmitter {
 
   private void EmitEqBody(IrType t) {
     string cType = CType(t.Id);
-    _sb.Append("static bool ").Append(EqFnName(t.Id)).Append('(').Append(cType).Append(" a, ")
+    bool inlineEq = t is IrPrimitiveType { Kind: IrTypeKind.Bool or IrTypeKind.Byte or IrTypeKind.Int or IrTypeKind.Float or IrTypeKind.Rune or IrTypeKind.String }
+        or IrEnumType or IrHandleType;
+    _sb.Append(inlineEq ? "static inline bool " : "static bool ").Append(EqFnName(t.Id)).Append('(').Append(cType).Append(" a, ")
         .Append(cType).Append(" b) {\n");
 
     switch (t) {
@@ -928,7 +930,9 @@ public sealed partial class CEmitter {
 
   private void EmitHashBody(IrType t) {
     string cType = CType(t.Id);
-    _sb.Append("static uint64_t ").Append(HashFnName(t.Id)).Append('(').Append(cType).Append(" v) {\n");
+    bool inlineHash = t is IrPrimitiveType { Kind: IrTypeKind.Bool or IrTypeKind.Byte or IrTypeKind.Int or IrTypeKind.Float or IrTypeKind.Rune or IrTypeKind.String }
+        or IrEnumType or IrHandleType;
+    _sb.Append(inlineHash ? "static inline uint64_t " : "static uint64_t ").Append(HashFnName(t.Id)).Append('(').Append(cType).Append(" v) {\n");
 
     switch (t) {
       case IrPrimitiveType { Kind: IrTypeKind.Bool }:

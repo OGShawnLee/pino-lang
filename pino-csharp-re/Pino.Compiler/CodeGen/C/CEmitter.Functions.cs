@@ -311,11 +311,42 @@ public sealed partial class CEmitter {
     }
   }
 
+  private enum MapOriginKind : byte {
+    None,
+    Slot,
+    MutParam,
+    Global,
+    Value,
+  }
+
+  private readonly record struct MapOrigin(MapOriginKind Kind, int Index, IrOperand ValueOp = default);
+
+  private enum KeyOriginKind : byte {
+    Operand,
+    Slot,
+  }
+
+  private readonly record struct KeyOrigin(KeyOriginKind Kind, IrOperand Operand, int SlotIndex = -1);
+
+  private sealed record MapProbeInfo(int ProbeId, IrTypeId MapTypeId, IrTypeId KeyTypeId);
+
+  private enum MapFastOpKind : byte {
+    Get,
+    ElemAddr,
+    SetPresent,
+    SetAbsent,
+  }
+
+  private sealed record MapFastOpInfo(int ProbeId, MapFastOpKind Kind, bool CheckPtr);
+
   private readonly Dictionary<IrTempId, string> _byteLiterals = [];
   private readonly Dictionary<int, string> _hoistedStrParamData = [];
   private readonly Dictionary<int, string> _hoistedStrTempData = [];
   private readonly Dictionary<int, string> _hoistedStrSlotData = [];
   private readonly Dictionary<int, int> _hoistedTempToSlot = [];
+  private readonly List<MapProbeInfo> _mapProbes = [];
+  private readonly Dictionary<(int Block, int Instr), MapProbeInfo> _mapContainsProbes = [];
+  private readonly Dictionary<(int Block, int Instr), MapFastOpInfo> _mapFastOps = [];
 
   private void EmitFunctionBody(IrFunction fn) {
     // Substitute literal bytes even in unoptimized TCC builds. Keep the two endpoints
@@ -332,6 +363,7 @@ public sealed partial class CEmitter {
     }
 
     AnalyzeHoistableLoopStringData(fn);
+    AnalyzeMapContainsFastPaths(fn);
 
     SourceText? source = ResolveFunctionSource(fn);
     bool pushFrame = _options.EmitFrames
@@ -398,6 +430,17 @@ public sealed partial class CEmitter {
       _sb.Append("  (void)").Append(ptrVar).Append(";\n");
     }
 
+    // Declare cached single-lookup map probe state for fused `if k in m` fast paths.
+    foreach (MapProbeInfo probe in _mapProbes) {
+      int id = probe.ProbeId;
+      _sb.Append("  ").Append(CType(probe.MapTypeId)).Append(" _mp_").Append(id).Append(" = NULL;\n");
+      _sb.Append("  uint64_t _mh_").Append(id).Append(" = 0;\n");
+      _sb.Append("  int64_t _ms_").Append(id).Append(" = -1;\n");
+      _sb.Append("  int64_t _mb_").Append(id).Append(" = -1;\n");
+      _sb.Append("  (void)_mp_").Append(id).Append("; (void)_mh_").Append(id)
+          .Append("; (void)_ms_").Append(id).Append("; (void)_mb_").Append(id).Append(";\n");
+    }
+
     int lastLine = -1;
     string? lastFile = null;
 
@@ -412,9 +455,10 @@ public sealed partial class CEmitter {
         _sb.Append(BlockLabel(bb.Id)).Append(":;\n");
       }
 
-      foreach (IrInstruction instr in bb.Instructions) {
+      for (int i = 0; i < bb.Instructions.Count; i++) {
+        IrInstruction instr = bb.Instructions[i];
         EmitLineDirectiveIfNeeded(source, instr.Span, ref lastLine, ref lastFile);
-        EmitInstruction(fn, instr, source);
+        EmitInstruction(fn, instr, source, b, i);
         EmitHoistedStrDataUpdateIfNeeded(fn, instr);
       }
 
@@ -681,10 +725,520 @@ public sealed partial class CEmitter {
     return $"&{TempCName(op.TempId)}";
   }
 
+  /// <summary>
+  /// Detects <see cref="MapContains"/> checks that branch directly into single-predecessor
+  /// present/absent blocks operating on the same <c>(map, key)</c> pair (such as
+  /// <c>if k in m { m[k] += v } else { m[k] = init }</c> and <c>if k in m { ... m[k] ... }</c>),
+  /// caching the single hash/probe result so the key is hashed and probed at most once.
+  /// </summary>
+  private void AnalyzeMapContainsFastPaths(IrFunction fn) {
+    _mapProbes.Clear();
+    _mapContainsProbes.Clear();
+    _mapFastOps.Clear();
+
+    bool hasMapContains = false;
+    foreach (IrBasicBlock block in fn.Blocks) {
+      foreach (IrInstruction instr in block.Instructions) {
+        if (instr is MapContains) {
+          hasMapContains = true;
+          break;
+        }
+      }
+
+      if (hasMapContains) {
+        break;
+      }
+    }
+
+    if (!hasMapContains || fn.Blocks.Count == 0) {
+      return;
+    }
+
+    IrCfg cfg = IrCfg.Build(fn);
+    PointerAliasInfo aliases = PointerAliasInfo.Analyze(fn);
+
+    var copySource = new Dictionary<int, IrOperand>();
+    var tempLoadSlot = new Dictionary<int, int>();
+    var tempLoadPtr = new Dictionary<int, IrOperand>();
+
+    for (int b = 0; b < fn.Blocks.Count; b++) {
+      if (!cfg.Reachable[b]) {
+        continue;
+      }
+
+      foreach (IrInstruction instr in fn.Blocks[b].Instructions) {
+        switch (instr) {
+          case Copy cp:
+            copySource[cp.Dest.Index] = cp.Source;
+            break;
+          case Move mv:
+            copySource[mv.Dest.Index] = mv.Source;
+            break;
+          case LoadSlot ls:
+            tempLoadSlot[ls.Dest.Index] = ls.Slot.Index;
+            break;
+          case LoadPtr lp:
+            tempLoadPtr[lp.Dest.Index] = lp.Ptr;
+            break;
+        }
+      }
+    }
+
+    IrOperand Canonicalize(IrOperand op) {
+      int guard = 0;
+      while (op.IsTemp && copySource.TryGetValue(op.Index, out IrOperand next) && guard++ < 16) {
+        op = next;
+      }
+
+      return op;
+    }
+
+    MapOrigin ResolveMapValue(IrOperand mapOp) {
+      IrOperand canon = Canonicalize(mapOp);
+      if (canon.IsTemp) {
+        if (tempLoadSlot.TryGetValue(canon.Index, out int sIdx)) {
+          return new MapOrigin(MapOriginKind.Slot, sIdx);
+        }
+
+        if (tempLoadPtr.TryGetValue(canon.Index, out IrOperand ptrOp)) {
+          MapOrigin ptrOrigin = ResolveMapPtr(ptrOp);
+          if (ptrOrigin.Kind != MapOriginKind.None) {
+            return ptrOrigin;
+          }
+        }
+      }
+
+      return new MapOrigin(MapOriginKind.Value, 0, canon);
+    }
+
+    MapOrigin ResolveMapPtr(IrOperand ptrOp) {
+      IrOperand canon = Canonicalize(ptrOp);
+      if (canon.IsParam && fn.Parameters[canon.Index].Ownership == IrParamOwnership.Mut) {
+        return new MapOrigin(MapOriginKind.MutParam, canon.Index);
+      }
+
+      if (canon.IsTemp) {
+        if (aliases.PtrToDirectSlot.TryGetValue(canon.Index, out int sIdx)) {
+          return new MapOrigin(MapOriginKind.Slot, sIdx);
+        }
+
+        if (aliases.PtrToDirectMutParam.TryGetValue(canon.Index, out int mpIdx)) {
+          return new MapOrigin(MapOriginKind.MutParam, mpIdx);
+        }
+
+        if (aliases.PtrToDirectGlobal.TryGetValue(canon.Index, out IrGlobalId gid)) {
+          return new MapOrigin(MapOriginKind.Global, gid.Index);
+        }
+      }
+
+      return default;
+    }
+
+    KeyOrigin ResolveKey(IrOperand keyOp) {
+      IrOperand canon = Canonicalize(keyOp);
+      if (canon.IsTemp
+          && tempLoadSlot.TryGetValue(canon.Index, out int kSlot)
+          && !aliases.AddressTakenSlots.Contains(kSlot)) {
+        return new KeyOrigin(KeyOriginKind.Slot, canon, kSlot);
+      }
+
+      return new KeyOrigin(KeyOriginKind.Operand, canon);
+    }
+
+    static bool KeysMatch(KeyOrigin a, KeyOrigin b) =>
+        a.Kind == KeyOriginKind.Slot && b.Kind == KeyOriginKind.Slot
+            ? a.SlotIndex == b.SlotIndex
+            : a.Operand == b.Operand;
+
+    bool PtrMayAliasMap(IrOperand ptrOp, MapOrigin origin) {
+      if (origin.Kind is MapOriginKind.None or MapOriginKind.Value) {
+        return false;
+      }
+
+      IrOperand canon = Canonicalize(ptrOp);
+      switch (origin.Kind) {
+        case MapOriginKind.Slot:
+          return canon.IsTemp
+              && aliases.PtrToSlots.TryGetValue(canon.Index, out HashSet<int>? slots)
+              && slots.Contains(origin.Index);
+
+        case MapOriginKind.MutParam:
+          if (canon.IsParam) {
+            return canon.Index == origin.Index;
+          }
+
+          return canon.IsTemp
+              && aliases.PtrToMutParams.TryGetValue(canon.Index, out HashSet<int>? mps)
+              && mps.Contains(origin.Index);
+
+        case MapOriginKind.Global:
+          if (canon.IsTemp && aliases.PtrToDirectGlobal.TryGetValue(canon.Index, out IrGlobalId gid)) {
+            return gid.Index == origin.Index;
+          }
+
+          // Conservatively assume non-local pointers might derive from a global.
+          return !(canon.IsTemp && aliases.PtrToSlots.ContainsKey(canon.Index) && !aliases.PtrToMutParams.ContainsKey(canon.Index));
+
+        default:
+          return true;
+      }
+    }
+
+    bool CanMutate(IrInstruction instr, MapOrigin mapOrigin, KeyOrigin keyOrigin, out bool isEnsureUniqueOnMap) {
+      isEnsureUniqueOnMap = false;
+      if (keyOrigin.Kind == KeyOriginKind.Slot) {
+        if ((instr is StoreSlot kss && kss.Slot.Index == keyOrigin.SlotIndex)
+            || (instr is StrAppendSlot ksas && ksas.Slot.Index == keyOrigin.SlotIndex)) {
+          return true;
+        }
+      }
+
+      switch (instr) {
+        case EnsureUnique eu:
+          if (PtrMayAliasMap(eu.PlacePtr, mapOrigin)) {
+            isEnsureUniqueOnMap = true;
+          }
+          return false;
+
+        case ConstInt:
+        case ConstFloat:
+        case ConstBool:
+        case ConstByte:
+        case ConstRune:
+        case ConstString:
+        case ConstEnum:
+        case Copy:
+        case Move:
+        case LoadSlot:
+        case LoadPtr:
+        case AddrLocal:
+        case AddrGlobal:
+        case FieldGet:
+        case FieldAddr:
+        case TupleField:
+        case UnionTag:
+        case UnionField:
+        case StructNew:
+        case TupleNew:
+        case UnionNew:
+        case Add:
+        case Sub:
+        case Mul:
+        case DivF64:
+        case FloorDiv:
+        case FloorMod:
+        case Neg:
+        case Not:
+        case Cmp:
+        case CastI64ToF64:
+        case CastF64ToI64:
+        case CastI64ToRune:
+        case CastToByte:
+        case WidenByte:
+        case CastRuneToI64:
+        case StructEq:
+        case PtrEq:
+        case StrLen:
+        case StrByteLen:
+        case StrByteAt:
+        case StrEq:
+        case StrCmp:
+        case StrConcat:
+        case StrConcatN:
+        case StrConcatRune:
+        case RuneConcatStr:
+        case VecNew:
+        case VecWithCap:
+        case VecLen:
+        case VecCap:
+        case VecGet:
+        case VecContains:
+        case MapNew:
+        case MapLen:
+        case MapGet:
+        case MapContains:
+        case MapKeys:
+        case MapValues:
+        case MapSlotLen:
+        case MapSlotIsLive:
+        case MapSlotKey:
+        case MapSlotValue:
+        case SetNew:
+        case SetLen:
+        case SetContains:
+        case SetSlotLen:
+        case SetSlotIsLive:
+        case SetSlotElem:
+        case PoolNew:
+        case PoolLen:
+        case PoolGet:
+        case PoolGetOrPanic:
+        case PoolContains:
+        case PoolHandles:
+        case CellNew:
+        case CellGet:
+        case EnvNew:
+        case EnvFieldGet:
+        case ClosureMake:
+        case IfaceBox:
+        case IfaceFieldGet:
+        case RcInc:
+        case RcDec:
+        case Reset:
+        case Reuse:
+          return false;
+
+        case StoreSlot ss:
+          return mapOrigin.Kind == MapOriginKind.Slot && ss.Slot.Index == mapOrigin.Index;
+
+        case StrAppendSlot sas:
+          return mapOrigin.Kind == MapOriginKind.Slot && sas.Slot.Index == mapOrigin.Index;
+
+        case StorePtr sp:
+          return PtrMayAliasMap(sp.Ptr, mapOrigin);
+
+        case StrAppendPtr sap:
+          return PtrMayAliasMap(sap.Ptr, mapOrigin);
+
+        case MapSet ms:
+          return PtrMayAliasMap(ms.MapPtr, mapOrigin);
+
+        case MapRemove mr:
+          return PtrMayAliasMap(mr.MapPtr, mapOrigin);
+
+        case MapElemAddr ma:
+          return PtrMayAliasMap(ma.MapPtr, mapOrigin);
+
+        case VecPush vp:
+          return PtrMayAliasMap(vp.VecPtr, mapOrigin);
+
+        case VecPop vp:
+          return PtrMayAliasMap(vp.VecPtr, mapOrigin);
+
+        case VecSwap vs:
+          return PtrMayAliasMap(vs.VecPtr, mapOrigin);
+
+        case VecElemAddr va:
+          return PtrMayAliasMap(va.VecPtr, mapOrigin);
+
+        case SetAdd sa:
+          return PtrMayAliasMap(sa.SetPtr, mapOrigin);
+
+        case SetRemove sr:
+          return PtrMayAliasMap(sr.SetPtr, mapOrigin);
+
+        case PoolAdd pa:
+          return PtrMayAliasMap(pa.PoolPtr, mapOrigin);
+
+        case PoolRemove pr:
+          return PtrMayAliasMap(pr.PoolPtr, mapOrigin);
+
+        case PoolClear pc:
+          return PtrMayAliasMap(pc.PoolPtr, mapOrigin);
+
+        case PoolElemAddr pa:
+          return PtrMayAliasMap(pa.PoolPtr, mapOrigin);
+
+        case CallRuntime crt:
+          if (mapOrigin.Kind == MapOriginKind.Value) {
+            return false;
+          }
+
+          foreach (IrOperand arg in crt.Arguments) {
+            if (PtrMayAliasMap(arg, mapOrigin)) {
+              return true;
+            }
+          }
+          return false;
+
+        case CallDirect cd:
+          if (mapOrigin.Kind == MapOriginKind.Value) {
+            return false;
+          }
+
+          if (mapOrigin.Kind == MapOriginKind.Global) {
+            return true;
+          }
+
+          foreach (IrOperand arg in cd.Arguments) {
+            if (PtrMayAliasMap(arg, mapOrigin)) {
+              return true;
+            }
+          }
+          return false;
+
+        case CallClosure cc:
+          if (mapOrigin.Kind == MapOriginKind.Value) {
+            return false;
+          }
+
+          if (mapOrigin.Kind == MapOriginKind.Global) {
+            return true;
+          }
+
+          foreach (IrOperand arg in cc.Arguments) {
+            if (PtrMayAliasMap(arg, mapOrigin)) {
+              return true;
+            }
+          }
+          return false;
+
+        case CallIface ci:
+          if (mapOrigin.Kind == MapOriginKind.Value) {
+            return false;
+          }
+
+          if (mapOrigin.Kind == MapOriginKind.Global) {
+            return true;
+          }
+
+          if (PtrMayAliasMap(ci.Receiver, mapOrigin)) {
+            return true;
+          }
+
+          foreach (IrOperand arg in ci.Arguments) {
+            if (PtrMayAliasMap(arg, mapOrigin)) {
+              return true;
+            }
+          }
+          return false;
+
+        default:
+          return true;
+      }
+    }
+
+    for (int bCond = 0; bCond < fn.Blocks.Count; bCond++) {
+      if (!cfg.Reachable[bCond]) {
+        continue;
+      }
+
+      IrBasicBlock condBlock = fn.Blocks[bCond];
+      if (condBlock.Terminator is not BrIf brIf || !brIf.Condition.IsTemp) {
+        continue;
+      }
+
+      // Resolve optional `Not` between MapContains and BrIf.
+      IrTempId targetCondTemp = brIf.Condition.TempId;
+      bool negated = false;
+      int mcIdx = -1;
+      for (int i = condBlock.Instructions.Count - 1; i >= 0; i--) {
+        IrInstruction cur = condBlock.Instructions[i];
+        if (!negated && cur is Not notInstr && notInstr.Dest == targetCondTemp && notInstr.Operand.IsTemp) {
+          targetCondTemp = notInstr.Operand.TempId;
+          negated = true;
+        } else if (cur is MapContains mcCand && mcCand.Dest == targetCondTemp) {
+          mcIdx = i;
+          break;
+        }
+      }
+
+      if (mcIdx < 0) {
+        continue;
+      }
+
+      var mc = (MapContains) condBlock.Instructions[mcIdx];
+      int presentBlock = negated ? brIf.FalseTarget.Index : brIf.TrueTarget.Index;
+      int absentBlock = negated ? brIf.TrueTarget.Index : brIf.FalseTarget.Index;
+      if (presentBlock == absentBlock
+          || (uint) presentBlock >= (uint) fn.Blocks.Count
+          || (uint) absentBlock >= (uint) fn.Blocks.Count) {
+        continue;
+      }
+
+      MapOrigin mapOrigin = ResolveMapValue(mc.Map);
+      KeyOrigin keyOrigin = ResolveKey(mc.Key);
+
+      // Ensure nothing between MapContains and BrIf mutates or clones the map or key.
+      bool condTailSafe = true;
+      for (int i = mcIdx + 1; i < condBlock.Instructions.Count; i++) {
+        if (CanMutate(condBlock.Instructions[i], mapOrigin, keyOrigin, out bool isEu) || isEu) {
+          condTailSafe = false;
+          break;
+        }
+      }
+
+      if (!condTailSafe) {
+        continue;
+      }
+
+      int probeId = _mapProbes.Count;
+      var matchedOps = new List<((int Block, int Instr) Key, MapFastOpInfo Info)>();
+
+      // Scan single-predecessor present branch (`key in map` is true).
+      if (cfg.Preds[presentBlock].Count == 1 && cfg.Preds[presentBlock][0] == bCond) {
+        bool seenEnsureUnique = false;
+        List<IrInstruction> pInstrs = fn.Blocks[presentBlock].Instructions;
+        for (int i = 0; i < pInstrs.Count; i++) {
+          IrInstruction cur = pInstrs[i];
+          if (cur is MapGet mg
+              && ResolveMapValue(mg.Map) == mapOrigin
+              && KeysMatch(ResolveKey(mg.Key), keyOrigin)) {
+            matchedOps.Add(((presentBlock, i), new MapFastOpInfo(probeId, MapFastOpKind.Get, seenEnsureUnique)));
+            continue;
+          }
+
+          if (cur is MapElemAddr mea
+              && ResolveMapPtr(mea.MapPtr) == mapOrigin
+              && KeysMatch(ResolveKey(mea.Key), keyOrigin)) {
+            matchedOps.Add(((presentBlock, i), new MapFastOpInfo(probeId, MapFastOpKind.ElemAddr, seenEnsureUnique)));
+            break;
+          }
+
+          if (cur is MapSet ms
+              && ResolveMapPtr(ms.MapPtr) == mapOrigin
+              && KeysMatch(ResolveKey(ms.Key), keyOrigin)) {
+            matchedOps.Add(((presentBlock, i), new MapFastOpInfo(probeId, MapFastOpKind.SetPresent, CheckPtr: true)));
+            break;
+          }
+
+          if (CanMutate(cur, mapOrigin, keyOrigin, out bool isEu)) {
+            break;
+          }
+
+          if (isEu) {
+            seenEnsureUnique = true;
+          }
+        }
+      }
+
+      // Scan single-predecessor absent branch (`key in map` is false).
+      if (cfg.Preds[absentBlock].Count == 1 && cfg.Preds[absentBlock][0] == bCond) {
+        List<IrInstruction> aInstrs = fn.Blocks[absentBlock].Instructions;
+        for (int i = 0; i < aInstrs.Count; i++) {
+          IrInstruction cur = aInstrs[i];
+          if (cur is MapSet ms
+              && ResolveMapPtr(ms.MapPtr) == mapOrigin
+              && KeysMatch(ResolveKey(ms.Key), keyOrigin)) {
+            matchedOps.Add(((absentBlock, i), new MapFastOpInfo(probeId, MapFastOpKind.SetAbsent, CheckPtr: true)));
+            break;
+          }
+
+          if (CanMutate(cur, mapOrigin, keyOrigin, out _)) {
+            break;
+          }
+        }
+      }
+
+      if (matchedOps.Count == 0) {
+        continue;
+      }
+
+      IrTypeId mapTypeId = GetOperandType(fn, mc.Map);
+      IrTypeId keyTypeId = ((IrMapType) _types.GetType(mapTypeId)).KeyType;
+      var probeInfo = new MapProbeInfo(probeId, mapTypeId, keyTypeId);
+      _mapProbes.Add(probeInfo);
+      _mapContainsProbes[(bCond, mcIdx)] = probeInfo;
+      foreach (((int Block, int Instr) key, MapFastOpInfo info) in matchedOps) {
+        _mapFastOps[key] = info;
+      }
+    }
+  }
+
   private IrTypeId GetOperandType(IrFunction fn, IrOperand op) =>
       op.IsTemp ? fn.Temps[op.Index].Type : fn.Parameters[op.Index].Type;
 
-  private void EmitInstruction(IrFunction fn, IrInstruction instr, SourceText? source) {
+  private void EmitInstruction(IrFunction fn, IrInstruction instr, SourceText? source, int blockIdx, int instrIdx) {
     switch (instr) {
       // -----------------------------------------------------------------------
       // Constants & moves
@@ -1277,26 +1831,77 @@ public sealed partial class CEmitter {
 
       case MapGet mg: {
           IrTypeId mId = GetOperandType(fn, mg.Map);
-          _sb.Append("  ").Append(TempCName(mg.Dest)).Append(" = ").Append(MapGetFnName(mId)).Append('(')
-              .Append(OperandExpr(fn, mg.Map)).Append(", ").Append(OperandExpr(fn, mg.Key))
-              .Append(", ").Append(FormatPinoLoc(source, mg.Span)).Append(");\n");
+          if (_mapFastOps.TryGetValue((blockIdx, instrIdx), out MapFastOpInfo? fastGet)
+              && fastGet.Kind == MapFastOpKind.Get) {
+            int pid = fastGet.ProbeId;
+            if (!fastGet.CheckPtr) {
+              _sb.Append("  ").Append(TempCName(mg.Dest)).Append(" = (_mp_").Append(pid)
+                  .Append(")->entries[_ms_").Append(pid).Append("].value;\n");
+            } else {
+              string mapExpr = OperandExpr(fn, mg.Map);
+              _sb.Append("  ").Append(TempCName(mg.Dest)).Append(" = ((").Append(mapExpr)
+                  .Append(") == _mp_").Append(pid).Append(") ? (_mp_").Append(pid)
+                  .Append(")->entries[_ms_").Append(pid).Append("].value : ")
+                  .Append(MapGetHashedFnName(mId)).Append('(').Append(mapExpr).Append(", ")
+                  .Append(OperandExpr(fn, mg.Key)).Append(", _mh_").Append(pid).Append(", ")
+                  .Append(FormatPinoLoc(source, mg.Span)).Append(");\n");
+            }
+          } else {
+            _sb.Append("  ").Append(TempCName(mg.Dest)).Append(" = ").Append(MapGetFnName(mId)).Append('(')
+                .Append(OperandExpr(fn, mg.Map)).Append(", ").Append(OperandExpr(fn, mg.Key))
+                .Append(", ").Append(FormatPinoLoc(source, mg.Span)).Append(");\n");
+          }
           break;
         }
 
       case MapElemAddr mea: {
           var ptrT = (IrPtrType) _types.GetType(GetOperandType(fn, mea.MapPtr));
-          _sb.Append("  ").Append(TempCName(mea.Dest)).Append(" = ").Append(MapElemAddrFnName(ptrT.TargetType)).Append('(')
-              .Append(OperandExpr(fn, mea.MapPtr)).Append(", ").Append(OperandExpr(fn, mea.Key))
-              .Append(", ").Append(FormatPinoLoc(source, mea.Span)).Append(");\n");
+          if (_mapFastOps.TryGetValue((blockIdx, instrIdx), out MapFastOpInfo? fastAddr)
+              && fastAddr.Kind == MapFastOpKind.ElemAddr) {
+            int pid = fastAddr.ProbeId;
+            string mapPtrExpr = OperandExpr(fn, mea.MapPtr);
+            if (!fastAddr.CheckPtr) {
+              _sb.Append("  ").Append(TempCName(mea.Dest)).Append(" = &(*(").Append(mapPtrExpr)
+                  .Append("))->entries[_ms_").Append(pid).Append("].value;\n");
+            } else {
+              _sb.Append("  ").Append(TempCName(mea.Dest)).Append(" = ((*(").Append(mapPtrExpr)
+                  .Append(")) == _mp_").Append(pid).Append(") ? &(*(").Append(mapPtrExpr)
+                  .Append("))->entries[_ms_").Append(pid).Append("].value : ")
+                  .Append(MapElemAddrHashedFnName(ptrT.TargetType)).Append('(').Append(mapPtrExpr).Append(", ")
+                  .Append(OperandExpr(fn, mea.Key)).Append(", _mh_").Append(pid).Append(", ")
+                  .Append(FormatPinoLoc(source, mea.Span)).Append(");\n");
+            }
+          } else {
+            _sb.Append("  ").Append(TempCName(mea.Dest)).Append(" = ").Append(MapElemAddrFnName(ptrT.TargetType)).Append('(')
+                .Append(OperandExpr(fn, mea.MapPtr)).Append(", ").Append(OperandExpr(fn, mea.Key))
+                .Append(", ").Append(FormatPinoLoc(source, mea.Span)).Append(");\n");
+          }
           break;
         }
 
       case MapSet ms: {
           var ptrT = (IrPtrType) _types.GetType(GetOperandType(fn, ms.MapPtr));
-          _sb.Append("  ").Append(MapSetFnName(ptrT.TargetType)).Append('(')
-              .Append(OperandExpr(fn, ms.MapPtr)).Append(", ")
-              .Append(OperandExpr(fn, ms.Key)).Append(", ")
-              .Append(OperandExpr(fn, ms.Value)).Append(");\n");
+          if (_mapFastOps.TryGetValue((blockIdx, instrIdx), out MapFastOpInfo? fastSet)) {
+            int pid = fastSet.ProbeId;
+            if (fastSet.Kind == MapFastOpKind.SetPresent) {
+              _sb.Append("  ").Append(MapSetAtSlotFnName(ptrT.TargetType)).Append('(')
+                  .Append(OperandExpr(fn, ms.MapPtr)).Append(", _mp_").Append(pid)
+                  .Append(", _ms_").Append(pid).Append(", _mh_").Append(pid).Append(", ")
+                  .Append(OperandExpr(fn, ms.Key)).Append(", ")
+                  .Append(OperandExpr(fn, ms.Value)).Append(");\n");
+            } else {
+              _sb.Append("  ").Append(MapInsertAbsentFnName(ptrT.TargetType)).Append('(')
+                  .Append(OperandExpr(fn, ms.MapPtr)).Append(", _mp_").Append(pid)
+                  .Append(", _mb_").Append(pid).Append(", _mh_").Append(pid).Append(", ")
+                  .Append(OperandExpr(fn, ms.Key)).Append(", ")
+                  .Append(OperandExpr(fn, ms.Value)).Append(");\n");
+            }
+          } else {
+            _sb.Append("  ").Append(MapSetFnName(ptrT.TargetType)).Append('(')
+                .Append(OperandExpr(fn, ms.MapPtr)).Append(", ")
+                .Append(OperandExpr(fn, ms.Key)).Append(", ")
+                .Append(OperandExpr(fn, ms.Value)).Append(");\n");
+          }
           break;
         }
 
@@ -1313,8 +1918,18 @@ public sealed partial class CEmitter {
 
       case MapContains mc: {
           IrTypeId mId = GetOperandType(fn, mc.Map);
-          _sb.Append("  ").Append(TempCName(mc.Dest)).Append(" = (uint8_t)").Append(MapContainsFnName(mId)).Append('(')
-              .Append(OperandExpr(fn, mc.Map)).Append(", ").Append(OperandExpr(fn, mc.Key)).Append(");\n");
+          if (_mapContainsProbes.TryGetValue((blockIdx, instrIdx), out MapProbeInfo? probe)) {
+            int pid = probe.ProbeId;
+            string keyExpr = OperandExpr(fn, mc.Key);
+            _sb.Append("  _mp_").Append(pid).Append(" = ").Append(OperandExpr(fn, mc.Map)).Append(";\n");
+            _sb.Append("  _mh_").Append(pid).Append(" = ").Append(HashFnName(probe.KeyTypeId)).Append('(').Append(keyExpr).Append(");\n");
+            _sb.Append("  _ms_").Append(pid).Append(" = ").Append(MapProbeFnName(mId)).Append("(_mp_").Append(pid)
+                .Append(", ").Append(keyExpr).Append(", _mh_").Append(pid).Append(", &_mb_").Append(pid).Append(");\n");
+            _sb.Append("  ").Append(TempCName(mc.Dest)).Append(" = (uint8_t)(_ms_").Append(pid).Append(" >= 0);\n");
+          } else {
+            _sb.Append("  ").Append(TempCName(mc.Dest)).Append(" = (uint8_t)").Append(MapContainsFnName(mId)).Append('(')
+                .Append(OperandExpr(fn, mc.Map)).Append(", ").Append(OperandExpr(fn, mc.Key)).Append(");\n");
+          }
           break;
         }
 

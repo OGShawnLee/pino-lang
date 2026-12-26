@@ -682,9 +682,10 @@ static void test_strings(void) {
   CHECK(pino_str_cmp(LIT("ab"), LIT("ab")) == 0);
   CHECK(pino_str_cmp(LIT("ab"), LIT("abc")) == -1);
   CHECK(pino_str_cmp(LIT("\xF0\x9F\x8C\xB2"), LIT("z")) == 1); /* code point order */
-  CHECK(pino_str_hash(PINO_STR_EMPTY) == 0xCBF29CE484222325ull);
-  CHECK(pino_str_hash(LIT("a")) == 0xAF63DC4C8601EC8Cull);
-  CHECK(pino_str_hash(pino_str_from_bytes("a", 1)) == 0xAF63DC4C8601EC8Cull);
+  CHECK(pino_str_hash(PINO_STR_EMPTY) == pino_str_hash(LIT("")));
+  CHECK(pino_str_hash(LIT("a")) == pino_str_hash(pino_str_from_bytes("a", 1)));
+  CHECK(pino_str_hash(LIT("a")) != pino_str_hash(LIT("b")));
+  CHECK(pino_str_hash(LIT("a")) != pino_str_hash(PINO_STR_EMPTY));
 
   pino_str_release(long_hw);
   pino_str_release(hw);
@@ -932,6 +933,148 @@ static void test_sso(void) {
   pino_str_release(imin);
   pino_str_release(imax);
   pino_str_release(r4);
+}
+
+static int popcount64(uint64_t x) {
+  int c = 0;
+  while (x != 0) {
+    x &= x - 1u;
+    c++;
+  }
+  return c;
+}
+
+static void test_string_hash(void) {
+  /* 1. Determinism and empty-string representation parity ({0}, PINO_STR_EMPTY, inline empty, heap empty). */
+  PinoString z = {0};
+  PinoString inl0 = pino_str_make_inline("", 0);
+  PinoString inl0_ascii = pino_str_make_inline_ascii("", 0);
+  PinoStrBuf* hbuf0 = pino_strbuf_alloc(0);
+  PinoString heap0 = pino_strbuf_seal(hbuf0, 0);
+  uint64_t empty_h = pino_str_hash(PINO_STR_EMPTY);
+  CHECK(pino_str_hash(z) == empty_h);
+  CHECK(pino_str_hash(inl0) == empty_h);
+  CHECK(pino_str_hash(inl0_ascii) == empty_h);
+  CHECK(pino_str_hash(heap0) == empty_h);
+  CHECK(pino_str_eq(z, inl0) && pino_str_eq(inl0, heap0));
+  pino_str_release(heap0);
+
+  /* 2. Exact SSO-vs-heap-vs-literal hash & equality parity across 1..64 bytes (ASCII and non-ASCII). */
+  char buf[80];
+  for (int pass = 0; pass < 2; pass++) {
+    for (int len = 1; len <= 64; len++) {
+      for (int i = 0; i < len; i++) {
+        buf[i] = pass == 0 ? (char)('a' + ((i * 7 + len) % 26)) : (char)(0x80u + ((unsigned)(i * 13 + len) & 0x7Fu));
+      }
+      buf[len] = '\0';
+
+      PinoString lit = pino_str_make_heap(NULL, buf, len);
+      PinoStrBuf* hb = pino_strbuf_alloc(len);
+      memcpy(hb->data, buf, (size_t)len);
+      PinoString heap_s = pino_strbuf_seal(hb, len);
+      PinoString from_b = pino_str_from_bytes(buf, len);
+
+      uint64_t h_lit = pino_str_hash(lit);
+      uint64_t h_heap = pino_str_hash(heap_s);
+      uint64_t h_from = pino_str_hash(from_b);
+      CHECK(h_lit == h_heap);
+      CHECK(h_lit == h_from);
+      CHECK(pino_str_eq(lit, heap_s));
+      CHECK(pino_str_eq(lit, from_b));
+      CHECK(pino_str_eq(heap_s, from_b));
+
+      if ((uint64_t)len <= PINO_STR_INLINE_MAX) {
+        CHECK(pino_str_is_inline(&from_b));
+        PinoString inl_s = pass == 0 ? pino_str_make_inline_ascii(buf, (size_t)len)
+                                     : pino_str_make_inline(buf, (size_t)len);
+        CHECK(pino_str_hash(inl_s) == h_heap);
+        CHECK(pino_str_hash(inl_s) == h_lit);
+        CHECK(pino_str_eq(inl_s, heap_s));
+        CHECK(pino_str_eq(inl_s, lit));
+        CHECK(pino_str_eq(inl_s, from_b));
+      }
+      pino_str_release(from_b);
+      pino_str_release(heap_s);
+    }
+  }
+
+  /* 3. Length sensitivity on repeated/NUL bytes ("", "\0", "\0\0", ..., "a", "aa", "aaa"). */
+  char zeros[16];
+  memset(zeros, 0, sizeof zeros);
+  uint64_t zero_hashes[10];
+  for (int len = 0; len < 10; len++) {
+    PinoString zs = pino_str_make_heap(NULL, zeros, len);
+    zero_hashes[len] = pino_str_hash(zs);
+    for (int prev = 0; prev < len; prev++) {
+      CHECK(zero_hashes[len] != zero_hashes[prev]);
+    }
+  }
+  CHECK(pino_str_hash(LIT("a")) != pino_str_hash(LIT("aa")));
+  CHECK(pino_str_hash(LIT("aa")) != pino_str_hash(LIT("aaa")));
+  CHECK(pino_str_hash(LIT("a")) != pino_str_hash(LIT("aaa")));
+
+  /* 4. Avalanche sanity across 1..64 bytes: 1-bit flips flip ~32 bits on average. */
+  const int av_lens[] = {1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 22, 23, 24, 25, 31, 32, 48, 64};
+  int total_flips = 0;
+  int total_bits_changed = 0;
+  int min_bits = 64;
+  for (size_t li = 0; li < sizeof(av_lens) / sizeof(av_lens[0]); li++) {
+    int len = av_lens[li];
+    for (int i = 0; i < len; i++) {
+      buf[i] = (char)('!' + ((i * 11 + len * 3) % 90));
+    }
+    PinoString base = pino_str_from_bytes(buf, len);
+    uint64_t h_base = pino_str_hash(base);
+    int positions[3] = {0, len / 2, len - 1};
+    for (int pi = 0; pi < 3; pi++) {
+      int pos = positions[pi];
+      for (int bit = 0; bit < 8; bit++) {
+        buf[pos] ^= (char)(1u << bit);
+        PinoString mut_s = pino_str_from_bytes(buf, len);
+        uint64_t h_mut = pino_str_hash(mut_s);
+        pino_str_release(mut_s);
+        buf[pos] ^= (char)(1u << bit);
+        int diff = popcount64(h_base ^ h_mut);
+        if (diff < min_bits) min_bits = diff;
+        total_bits_changed += diff;
+        total_flips++;
+      }
+    }
+    pino_str_release(base);
+  }
+  CHECK(min_bits >= 12);
+  CHECK(total_bits_changed * 10 >= total_flips * 280); /* avg >= 28.0 bits */
+  CHECK(total_bits_changed * 10 <= total_flips * 360); /* avg <= 36.0 bits */
+
+  /* 5. Collision & low-bit bucket distribution sanity on 2,000 word-count-style ASCII keys. */
+  enum { NWORDS = 2000, NBUCKETS = 4096 };
+  uint64_t* hashes = (uint64_t*)malloc((size_t)NWORDS * sizeof(uint64_t));
+  unsigned char* seen = (unsigned char*)calloc((size_t)NBUCKETS, 1u);
+  CHECK(hashes != NULL && seen != NULL);
+  int distinct_buckets = 0;
+  for (int i = 0; i < NWORDS; i++) {
+    char wbuf[16];
+    int n = snprintf(wbuf, sizeof wbuf, "word%04d", i);
+    PinoString ws = pino_str_from_bytes(wbuf, n);
+    uint64_t h = pino_str_hash(ws);
+    pino_str_release(ws);
+    hashes[i] = h;
+    size_t b = (size_t)(h & (uint64_t)(NBUCKETS - 1));
+    if (!seen[b]) {
+      seen[b] = 1;
+      distinct_buckets++;
+    }
+  }
+  int exact_collisions = 0;
+  for (int i = 0; i < NWORDS; i++) {
+    for (int j = i + 1; j < NWORDS; j++) {
+      if (hashes[i] == hashes[j]) exact_collisions++;
+    }
+  }
+  CHECK(exact_collisions == 0);
+  CHECK(distinct_buckets >= 1450); /* ideal random expectation for 2000 in 4096 is ~1582 */
+  free(seen);
+  free(hashes);
 }
 
 static void test_formatting(void) {
@@ -1323,6 +1466,7 @@ int main(int argc, char** argv) {
   test_strings();
   test_string_append_owned();
   test_sso();
+  test_string_hash();
   test_formatting();
   test_regex();
   test_math();

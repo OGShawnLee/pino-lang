@@ -967,7 +967,7 @@ public static class UniquenessPass {
     // because bypassing `header` on the 0-trip preheader edge would break dominance for that use.
     if (headerDefinedTemps.Count > 0) {
       var readOps = new List<IrOperand>();
-      for (int b = 0; b < fn.Blocks.Count; b++) {
+      for (int b = 0; b < cfg.BlockCount; b++) {
         if (!cfg.Reachable[b] || loop.Body.Contains(b)) {
           continue;
         }
@@ -1075,7 +1075,7 @@ public static class UniquenessPass {
   }
 
   private static bool IsSlotStoredDominatingBlock(IrFunction fn, IrCfg cfg, int slotIdx, int targetBlock) {
-    for (int b = 0; b < fn.Blocks.Count; b++) {
+    for (int b = 0; b < cfg.BlockCount; b++) {
       if (!cfg.Reachable[b] || !cfg.Dominates(b, targetBlock) || b == targetBlock) {
         continue;
       }

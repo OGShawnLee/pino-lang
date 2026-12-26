@@ -20,9 +20,14 @@ public sealed partial class CEmitter {
   private static string MapEnsureUniqueFnName(IrTypeId id) => $"pino_map_t{id.Index}_ensure_unique";
   private static string MapRehashFnName(IrTypeId id) => $"pino_map_t{id.Index}_rehash";
   private static string MapFindSlotFnName(IrTypeId id) => $"pino_map_t{id.Index}_find_slot";
+  private static string MapProbeFnName(IrTypeId id) => $"pino_map_t{id.Index}_probe";
   private static string MapGetFnName(IrTypeId id) => $"pino_map_t{id.Index}_get";
+  private static string MapGetHashedFnName(IrTypeId id) => $"pino_map_t{id.Index}_get_hashed";
   private static string MapElemAddrFnName(IrTypeId id) => $"pino_map_t{id.Index}_elem_addr";
+  private static string MapElemAddrHashedFnName(IrTypeId id) => $"pino_map_t{id.Index}_elem_addr_hashed";
   private static string MapSetFnName(IrTypeId id) => $"pino_map_t{id.Index}_set";
+  private static string MapSetAtSlotFnName(IrTypeId id) => $"pino_map_t{id.Index}_set_at_slot";
+  private static string MapInsertAbsentFnName(IrTypeId id) => $"pino_map_t{id.Index}_insert_absent";
   private static string MapRemoveFnName(IrTypeId id) => $"pino_map_t{id.Index}_remove";
   private static string MapContainsFnName(IrTypeId id) => $"pino_map_t{id.Index}_contains";
   private static string MapKeysFnName(IrTypeId id) => $"pino_map_t{id.Index}_keys";
@@ -74,9 +79,14 @@ public sealed partial class CEmitter {
             _sb.Append("static void ").Append(MapEnsureUniqueFnName(mt.Id)).Append('(').Append(mapPtr).Append("* mp);\n");
             _sb.Append("static void ").Append(MapRehashFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, int64_t new_index_cap);\n");
             _sb.Append("static int64_t ").Append(MapFindSlotFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, ").Append(keyT).Append(" key, uint64_t h);\n");
+            _sb.Append("static int64_t ").Append(MapProbeFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, ").Append(keyT).Append(" key, uint64_t h, int64_t* bucket_out);\n");
             _sb.Append("static ").Append(valT).Append(' ').Append(MapGetFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, ").Append(keyT).Append(" key, PinoLoc loc);\n");
+            _sb.Append("static ").Append(valT).Append(' ').Append(MapGetHashedFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, ").Append(keyT).Append(" key, uint64_t h, PinoLoc loc);\n");
             _sb.Append("static ").Append(valT).Append("* ").Append(MapElemAddrFnName(mt.Id)).Append('(').Append(mapPtr).Append("* mp, ").Append(keyT).Append(" key, PinoLoc loc);\n");
+            _sb.Append("static ").Append(valT).Append("* ").Append(MapElemAddrHashedFnName(mt.Id)).Append('(').Append(mapPtr).Append("* mp, ").Append(keyT).Append(" key, uint64_t h, PinoLoc loc);\n");
             _sb.Append("static void ").Append(MapSetFnName(mt.Id)).Append('(').Append(mapPtr).Append("* mp, ").Append(keyT).Append(" key, ").Append(valT).Append(" val);\n");
+            _sb.Append("static void ").Append(MapSetAtSlotFnName(mt.Id)).Append('(').Append(mapPtr).Append("* mp, ").Append(mapPtr).Append(" m_at_probe, int64_t slot, uint64_t h, ").Append(keyT).Append(" key, ").Append(valT).Append(" val);\n");
+            _sb.Append("static void ").Append(MapInsertAbsentFnName(mt.Id)).Append('(').Append(mapPtr).Append("* mp, ").Append(mapPtr).Append(" m_at_probe, int64_t bucket, uint64_t h, ").Append(keyT).Append(" key, ").Append(valT).Append(" val);\n");
             _sb.Append("static bool ").Append(MapRemoveFnName(mt.Id)).Append('(').Append(mapPtr).Append("* mp, ").Append(keyT).Append(" key, ").Append(valT).Append("* out);\n");
             _sb.Append("static bool ").Append(MapContainsFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, ").Append(keyT).Append(" key);\n");
             if (_vectorByElement.TryGetValue(mt.KeyType, out IrTypeId keysVecId)) {
@@ -347,41 +357,132 @@ public sealed partial class CEmitter {
     _sb.Append("}\n\n");
 
     // find_slot(m, key, h)
-    _sb.Append("static int64_t ").Append(MapFindSlotFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, ").Append(keyT).Append(" key, uint64_t h) {\n");
+    _sb.Append("static inline int64_t ").Append(MapFindSlotFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, ").Append(keyT).Append(" key, uint64_t h) {\n");
     _sb.Append("  if (m->index_cap == 0 || m->count == 0) return -1;\n");
     _sb.Append("  int64_t mask = m->index_cap - 1;\n");
     _sb.Append("  int64_t b = (int64_t)(h & (uint64_t)mask);\n");
     _sb.Append("  for (int64_t probe = 0; probe < m->index_cap; probe++) {\n");
     _sb.Append("    int32_t idx = m->indices[b];\n");
     _sb.Append("    if (idx == -1) return -1;\n");
-    _sb.Append("    if (idx >= 0 && m->entries[idx].state == 1 && m->entries[idx].hash == h && ")
+    _sb.Append("    if (idx >= 0 && m->entries[idx].hash == h && ")
         .Append(EqFnName(mt.KeyType)).Append("(m->entries[idx].key, key)) return idx;\n");
     _sb.Append("    b = (b + 1) & mask;\n");
     _sb.Append("  }\n");
     _sb.Append("  return -1;\n");
     _sb.Append("}\n\n");
 
-    // get(m, key, loc) - borrowed return; panics MAP-E1 on missing key
-    _sb.Append("static ").Append(valT).Append(' ').Append(MapGetFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, ").Append(keyT).Append(" key, PinoLoc loc) {\n");
-    _sb.Append("  int64_t slot = ").Append(MapFindSlotFnName(mt.Id)).Append("(m, key, ").Append(HashFnName(mt.KeyType)).Append("(key));\n");
+    // probe(m, key, h, bucket_out) - single linear probe returning entry slot (>= 0) or -1 + insert bucket
+    _sb.Append("static inline int64_t ").Append(MapProbeFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, ").Append(keyT).Append(" key, uint64_t h, int64_t* bucket_out) {\n");
+    _sb.Append("  if (m->index_cap == 0) {\n");
+    _sb.Append("    *bucket_out = -1;\n");
+    _sb.Append("    return -1;\n");
+    _sb.Append("  }\n");
+    _sb.Append("  int64_t mask = m->index_cap - 1;\n");
+    _sb.Append("  int64_t b = (int64_t)(h & (uint64_t)mask);\n");
+    _sb.Append("  if (m->count == 0) {\n");
+    _sb.Append("    *bucket_out = b;\n");
+    _sb.Append("    return -1;\n");
+    _sb.Append("  }\n");
+    _sb.Append("  int64_t first_tomb = -1;\n");
+    _sb.Append("  for (int64_t probe = 0; probe < m->index_cap; probe++) {\n");
+    _sb.Append("    int32_t idx = m->indices[b];\n");
+    _sb.Append("    if (idx == -1) {\n");
+    _sb.Append("      *bucket_out = first_tomb >= 0 ? first_tomb : b;\n");
+    _sb.Append("      return -1;\n");
+    _sb.Append("    }\n");
+    _sb.Append("    if (idx >= 0) {\n");
+    _sb.Append("      if (m->entries[idx].hash == h && ").Append(EqFnName(mt.KeyType)).Append("(m->entries[idx].key, key)) {\n");
+    _sb.Append("        *bucket_out = b;\n");
+    _sb.Append("        return idx;\n");
+    _sb.Append("      }\n");
+    _sb.Append("    } else if (first_tomb < 0) {\n");
+    _sb.Append("      first_tomb = b;\n");
+    _sb.Append("    }\n");
+    _sb.Append("    b = (b + 1) & mask;\n");
+    _sb.Append("  }\n");
+    _sb.Append("  *bucket_out = first_tomb;\n");
+    _sb.Append("  return -1;\n");
+    _sb.Append("}\n\n");
+
+    // get_hashed(m, key, h, loc) - borrowed return using precomputed hash; panics MAP-E1 on missing key
+    _sb.Append("static inline ").Append(valT).Append(' ').Append(MapGetHashedFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, ").Append(keyT).Append(" key, uint64_t h, PinoLoc loc) {\n");
+    _sb.Append("  int64_t slot = ").Append(MapFindSlotFnName(mt.Id)).Append("(m, key, h);\n");
     _sb.Append("  if (slot < 0) pino_panic_map_key(").Append(ReprFnName(mt.KeyType)).Append("(key), loc);\n");
     _sb.Append("  return m->entries[slot].value;\n");
     _sb.Append("}\n\n");
 
-    // elem_addr(mp, key, loc)
-    _sb.Append("static ").Append(valT).Append("* ").Append(MapElemAddrFnName(mt.Id)).Append('(').Append(mapPtr).Append("* mp, ").Append(keyT).Append(" key, PinoLoc loc) {\n");
+    // get(m, key, loc) - borrowed return; panics MAP-E1 on missing key
+    _sb.Append("static inline ").Append(valT).Append(' ').Append(MapGetFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, ").Append(keyT).Append(" key, PinoLoc loc) {\n");
+    _sb.Append("  return ").Append(MapGetHashedFnName(mt.Id)).Append("(m, key, ").Append(HashFnName(mt.KeyType)).Append("(key), loc);\n");
+    _sb.Append("}\n\n");
+
+    // elem_addr_hashed(mp, key, h, loc)
+    _sb.Append("static inline ").Append(valT).Append("* ").Append(MapElemAddrHashedFnName(mt.Id)).Append('(').Append(mapPtr).Append("* mp, ").Append(keyT).Append(" key, uint64_t h, PinoLoc loc) {\n");
     _sb.Append("  ").Append(mapPtr).Append(" m = *mp;\n");
-    _sb.Append("  int64_t slot = ").Append(MapFindSlotFnName(mt.Id)).Append("(m, key, ").Append(HashFnName(mt.KeyType)).Append("(key));\n");
+    _sb.Append("  int64_t slot = ").Append(MapFindSlotFnName(mt.Id)).Append("(m, key, h);\n");
     _sb.Append("  if (slot < 0) pino_panic_map_key(").Append(ReprFnName(mt.KeyType)).Append("(key), loc);\n");
     _sb.Append("  return &m->entries[slot].value;\n");
     _sb.Append("}\n\n");
 
-    // set(mp, key, val) - consumes key AND val; drops replaced value and duplicate key on update!
+    // elem_addr(mp, key, loc)
+    _sb.Append("static inline ").Append(valT).Append("* ").Append(MapElemAddrFnName(mt.Id)).Append('(').Append(mapPtr).Append("* mp, ").Append(keyT).Append(" key, PinoLoc loc) {\n");
+    _sb.Append("  return ").Append(MapElemAddrHashedFnName(mt.Id)).Append("(mp, key, ").Append(HashFnName(mt.KeyType)).Append("(key), loc);\n");
+    _sb.Append("}\n\n");
+
+    // insert_absent(mp, m_at_probe, bucket, h, key, val) - consumes key & val; inserts key known to be absent
+    _sb.Append("static void ").Append(MapInsertAbsentFnName(mt.Id)).Append('(').Append(mapPtr).Append("* mp, ").Append(mapPtr).Append(" m_at_probe, int64_t bucket, uint64_t h, ").Append(keyT).Append(" key, ").Append(valT).Append(" val) {\n");
+    _sb.Append("  ").Append(MapEnsureUniqueFnName(mt.Id)).Append("(mp);\n");
+    _sb.Append("  ").Append(mapPtr).Append(" m = *mp;\n");
+    _sb.Append("  if (m != m_at_probe) bucket = -1;\n");
+    _sb.Append("  if (m->index_cap == 0) {\n");
+    _sb.Append("    ").Append(MapRehashFnName(mt.Id)).Append("(m, 8);\n");
+    _sb.Append("    bucket = -1;\n");
+    _sb.Append("  } else if ((m->entry_len + 1) * 4 >= m->index_cap * 3 || m->entry_len >= m->entry_cap) {\n");
+    _sb.Append("    int64_t target = (m->count + 1) * 4 >= m->index_cap * 3 ? m->index_cap * 2 : m->index_cap;\n");
+    _sb.Append("    ").Append(MapRehashFnName(mt.Id)).Append("(m, target);\n");
+    _sb.Append("    bucket = -1;\n");
+    _sb.Append("  }\n");
+    _sb.Append("  int64_t slot = m->entry_len++;\n");
+    _sb.Append("  m->entries[slot].state = 1;\n");
+    _sb.Append("  m->entries[slot].hash = h;\n");
+    _sb.Append("  m->entries[slot].key = key;\n");
+    _sb.Append("  m->entries[slot].value = val;\n");
+    _sb.Append("  if (bucket < 0) {\n");
+    _sb.Append("    int64_t mask = m->index_cap - 1;\n");
+    _sb.Append("    bucket = (int64_t)(h & (uint64_t)mask);\n");
+    _sb.Append("    while (m->indices[bucket] >= 0) bucket = (bucket + 1) & mask;\n");
+    _sb.Append("  }\n");
+    _sb.Append("  m->indices[bucket] = (int32_t)slot;\n");
+    _sb.Append("  m->count++;\n");
+    _sb.Append("}\n\n");
+
+    // set_at_slot(mp, m_at_probe, slot, h, key, val) - consumes key & val; updates existing slot directly
+    _sb.Append("static void ").Append(MapSetAtSlotFnName(mt.Id)).Append('(').Append(mapPtr).Append("* mp, ").Append(mapPtr).Append(" m_at_probe, int64_t slot, uint64_t h, ").Append(keyT).Append(" key, ").Append(valT).Append(" val) {\n");
+    _sb.Append("  ").Append(MapEnsureUniqueFnName(mt.Id)).Append("(mp);\n");
+    _sb.Append("  ").Append(mapPtr).Append(" m = *mp;\n");
+    _sb.Append("  if (m != m_at_probe) {\n");
+    _sb.Append("    slot = ").Append(MapFindSlotFnName(mt.Id)).Append("(m, key, h);\n");
+    _sb.Append("  }\n");
+    _sb.Append("  if (slot >= 0) {\n");
+    if (valRc) {
+      _sb.Append("    ").Append(DropFnName(mt.ValueType)).Append("(m->entries[slot].value);\n");
+    }
+    if (keyRc) {
+      _sb.Append("    ").Append(DropFnName(mt.KeyType)).Append("(key);\n");
+    }
+    _sb.Append("    m->entries[slot].value = val;\n");
+    _sb.Append("    return;\n");
+    _sb.Append("  }\n");
+    _sb.Append("  ").Append(MapInsertAbsentFnName(mt.Id)).Append("(mp, NULL, -1, h, key, val);\n");
+    _sb.Append("}\n\n");
+
+    // set(mp, key, val) - consumes key AND val; single-probe update or insert
     _sb.Append("static void ").Append(MapSetFnName(mt.Id)).Append('(').Append(mapPtr).Append("* mp, ").Append(keyT).Append(" key, ").Append(valT).Append(" val) {\n");
     _sb.Append("  ").Append(MapEnsureUniqueFnName(mt.Id)).Append("(mp);\n");
     _sb.Append("  ").Append(mapPtr).Append(" m = *mp;\n");
     _sb.Append("  uint64_t h = ").Append(HashFnName(mt.KeyType)).Append("(key);\n");
-    _sb.Append("  int64_t existing = ").Append(MapFindSlotFnName(mt.Id)).Append("(m, key, h);\n");
+    _sb.Append("  int64_t bucket = -1;\n");
+    _sb.Append("  int64_t existing = ").Append(MapProbeFnName(mt.Id)).Append("(m, key, h, &bucket);\n");
     _sb.Append("  if (existing >= 0) {\n");
     if (valRc) {
       _sb.Append("    ").Append(DropFnName(mt.ValueType)).Append("(m->entries[existing].value);\n");
@@ -394,19 +495,23 @@ public sealed partial class CEmitter {
     _sb.Append("  }\n");
     _sb.Append("  if (m->index_cap == 0) {\n");
     _sb.Append("    ").Append(MapRehashFnName(mt.Id)).Append("(m, 8);\n");
+    _sb.Append("    bucket = -1;\n");
     _sb.Append("  } else if ((m->entry_len + 1) * 4 >= m->index_cap * 3 || m->entry_len >= m->entry_cap) {\n");
     _sb.Append("    int64_t target = (m->count + 1) * 4 >= m->index_cap * 3 ? m->index_cap * 2 : m->index_cap;\n");
     _sb.Append("    ").Append(MapRehashFnName(mt.Id)).Append("(m, target);\n");
+    _sb.Append("    bucket = -1;\n");
     _sb.Append("  }\n");
     _sb.Append("  int64_t slot = m->entry_len++;\n");
     _sb.Append("  m->entries[slot].state = 1;\n");
     _sb.Append("  m->entries[slot].hash = h;\n");
     _sb.Append("  m->entries[slot].key = key;\n");
     _sb.Append("  m->entries[slot].value = val;\n");
-    _sb.Append("  int64_t mask = m->index_cap - 1;\n");
-    _sb.Append("  int64_t b = (int64_t)(h & (uint64_t)mask);\n");
-    _sb.Append("  while (m->indices[b] >= 0) b = (b + 1) & mask;\n");
-    _sb.Append("  m->indices[b] = (int32_t)slot;\n");
+    _sb.Append("  if (bucket < 0) {\n");
+    _sb.Append("    int64_t mask = m->index_cap - 1;\n");
+    _sb.Append("    bucket = (int64_t)(h & (uint64_t)mask);\n");
+    _sb.Append("    while (m->indices[bucket] >= 0) bucket = (bucket + 1) & mask;\n");
+    _sb.Append("  }\n");
+    _sb.Append("  m->indices[bucket] = (int32_t)slot;\n");
     _sb.Append("  m->count++;\n");
     _sb.Append("}\n\n");
 
@@ -421,7 +526,7 @@ public sealed partial class CEmitter {
     _sb.Append("  for (int64_t probe = 0; probe < m->index_cap; probe++) {\n");
     _sb.Append("    int32_t idx = m->indices[b];\n");
     _sb.Append("    if (idx == -1) return false;\n");
-    _sb.Append("    if (idx >= 0 && m->entries[idx].state == 1 && m->entries[idx].hash == h && ")
+    _sb.Append("    if (idx >= 0 && m->entries[idx].hash == h && ")
         .Append(EqFnName(mt.KeyType)).Append("(m->entries[idx].key, key)) {\n");
     _sb.Append("      m->entries[idx].state = 2;\n");
     _sb.Append("      m->indices[b] = -2;\n");
@@ -438,7 +543,7 @@ public sealed partial class CEmitter {
     _sb.Append("}\n\n");
 
     // contains(m, key)
-    _sb.Append("static bool ").Append(MapContainsFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, ").Append(keyT).Append(" key) {\n");
+    _sb.Append("static inline bool ").Append(MapContainsFnName(mt.Id)).Append('(').Append(mapPtr).Append(" m, ").Append(keyT).Append(" key) {\n");
     _sb.Append("  return ").Append(MapFindSlotFnName(mt.Id)).Append("(m, key, ").Append(HashFnName(mt.KeyType)).Append("(key)) >= 0;\n");
     _sb.Append("}\n\n");
 
@@ -553,45 +658,72 @@ public sealed partial class CEmitter {
     _sb.Append("}\n\n");
 
     // find_slot
-    _sb.Append("static int64_t ").Append(SetFindSlotFnName(setT.Id)).Append('(').Append(setPtr).Append(" s, ").Append(elemT).Append(" elem, uint64_t h) {\n");
+    _sb.Append("static inline int64_t ").Append(SetFindSlotFnName(setT.Id)).Append('(').Append(setPtr).Append(" s, ").Append(elemT).Append(" elem, uint64_t h) {\n");
     _sb.Append("  if (s->index_cap == 0 || s->count == 0) return -1;\n");
     _sb.Append("  int64_t mask = s->index_cap - 1;\n");
     _sb.Append("  int64_t b = (int64_t)(h & (uint64_t)mask);\n");
     _sb.Append("  for (int64_t probe = 0; probe < s->index_cap; probe++) {\n");
     _sb.Append("    int32_t idx = s->indices[b];\n");
     _sb.Append("    if (idx == -1) return -1;\n");
-    _sb.Append("    if (idx >= 0 && s->entries[idx].state == 1 && s->entries[idx].hash == h && ")
+    _sb.Append("    if (idx >= 0 && s->entries[idx].hash == h && ")
         .Append(EqFnName(setT.ElementType)).Append("(s->entries[idx].elem, elem)) return idx;\n");
     _sb.Append("    b = (b + 1) & mask;\n");
     _sb.Append("  }\n");
     _sb.Append("  return -1;\n");
     _sb.Append("}\n\n");
 
-    // add(sp, elem) - consumes elem; drops duplicate!
+    // add(sp, elem) - consumes elem; single-probe lookup and insert
     _sb.Append("static void ").Append(SetAddFnName(setT.Id)).Append('(').Append(setPtr).Append("* sp, ").Append(elemT).Append(" elem) {\n");
     _sb.Append("  ").Append(SetEnsureUniqueFnName(setT.Id)).Append("(sp);\n");
     _sb.Append("  ").Append(setPtr).Append(" s = *sp;\n");
     _sb.Append("  uint64_t h = ").Append(HashFnName(setT.ElementType)).Append("(elem);\n");
-    _sb.Append("  if (").Append(SetFindSlotFnName(setT.Id)).Append("(s, elem, h) >= 0) {\n");
+    _sb.Append("  int64_t bucket = -1;\n");
+    _sb.Append("  if (s->index_cap > 0) {\n");
+    _sb.Append("    int64_t mask = s->index_cap - 1;\n");
+    _sb.Append("    int64_t b = (int64_t)(h & (uint64_t)mask);\n");
+    _sb.Append("    if (s->count == 0) {\n");
+    _sb.Append("      bucket = b;\n");
+    _sb.Append("    } else {\n");
+    _sb.Append("      int64_t first_tomb = -1;\n");
+    _sb.Append("      for (int64_t probe = 0; probe < s->index_cap; probe++) {\n");
+    _sb.Append("        int32_t idx = s->indices[b];\n");
+    _sb.Append("        if (idx == -1) {\n");
+    _sb.Append("          bucket = first_tomb >= 0 ? first_tomb : b;\n");
+    _sb.Append("          break;\n");
+    _sb.Append("        }\n");
+    _sb.Append("        if (idx >= 0) {\n");
+    _sb.Append("          if (s->entries[idx].hash == h && ").Append(EqFnName(setT.ElementType)).Append("(s->entries[idx].elem, elem)) {\n");
     if (elemRc) {
-      _sb.Append("    ").Append(DropFnName(setT.ElementType)).Append("(elem);\n");
+      _sb.Append("            ").Append(DropFnName(setT.ElementType)).Append("(elem);\n");
     }
-    _sb.Append("    return;\n");
+    _sb.Append("            return;\n");
+    _sb.Append("          }\n");
+    _sb.Append("        } else if (first_tomb < 0) {\n");
+    _sb.Append("          first_tomb = b;\n");
+    _sb.Append("        }\n");
+    _sb.Append("        b = (b + 1) & mask;\n");
+    _sb.Append("      }\n");
+    _sb.Append("      if (bucket < 0) bucket = first_tomb;\n");
+    _sb.Append("    }\n");
     _sb.Append("  }\n");
     _sb.Append("  if (s->index_cap == 0) {\n");
     _sb.Append("    ").Append(SetRehashFnName(setT.Id)).Append("(s, 8);\n");
+    _sb.Append("    bucket = -1;\n");
     _sb.Append("  } else if ((s->entry_len + 1) * 4 >= s->index_cap * 3 || s->entry_len >= s->entry_cap) {\n");
     _sb.Append("    int64_t target = (s->count + 1) * 4 >= s->index_cap * 3 ? s->index_cap * 2 : s->index_cap;\n");
     _sb.Append("    ").Append(SetRehashFnName(setT.Id)).Append("(s, target);\n");
+    _sb.Append("    bucket = -1;\n");
     _sb.Append("  }\n");
     _sb.Append("  int64_t slot = s->entry_len++;\n");
     _sb.Append("  s->entries[slot].state = 1;\n");
     _sb.Append("  s->entries[slot].hash = h;\n");
     _sb.Append("  s->entries[slot].elem = elem;\n");
-    _sb.Append("  int64_t mask = s->index_cap - 1;\n");
-    _sb.Append("  int64_t b = (int64_t)(h & (uint64_t)mask);\n");
-    _sb.Append("  while (s->indices[b] >= 0) b = (b + 1) & mask;\n");
-    _sb.Append("  s->indices[b] = (int32_t)slot;\n");
+    _sb.Append("  if (bucket < 0) {\n");
+    _sb.Append("    int64_t mask = s->index_cap - 1;\n");
+    _sb.Append("    bucket = (int64_t)(h & (uint64_t)mask);\n");
+    _sb.Append("    while (s->indices[bucket] >= 0) bucket = (bucket + 1) & mask;\n");
+    _sb.Append("  }\n");
+    _sb.Append("  s->indices[bucket] = (int32_t)slot;\n");
     _sb.Append("  s->count++;\n");
     _sb.Append("}\n\n");
 
@@ -606,7 +738,7 @@ public sealed partial class CEmitter {
     _sb.Append("  for (int64_t probe = 0; probe < s->index_cap; probe++) {\n");
     _sb.Append("    int32_t idx = s->indices[b];\n");
     _sb.Append("    if (idx == -1) return;\n");
-    _sb.Append("    if (idx >= 0 && s->entries[idx].state == 1 && s->entries[idx].hash == h && ")
+    _sb.Append("    if (idx >= 0 && s->entries[idx].hash == h && ")
         .Append(EqFnName(setT.ElementType)).Append("(s->entries[idx].elem, elem)) {\n");
     _sb.Append("      s->entries[idx].state = 2;\n");
     _sb.Append("      s->indices[b] = -2;\n");
@@ -621,7 +753,7 @@ public sealed partial class CEmitter {
     _sb.Append("}\n\n");
 
     // contains(s, elem)
-    _sb.Append("static bool ").Append(SetContainsFnName(setT.Id)).Append('(').Append(setPtr).Append(" s, ").Append(elemT).Append(" elem) {\n");
+    _sb.Append("static inline bool ").Append(SetContainsFnName(setT.Id)).Append('(').Append(setPtr).Append(" s, ").Append(elemT).Append(" elem) {\n");
     _sb.Append("  return ").Append(SetFindSlotFnName(setT.Id)).Append("(s, elem, ").Append(HashFnName(setT.ElementType)).Append("(elem)) >= 0;\n");
     _sb.Append("}\n\n");
   }

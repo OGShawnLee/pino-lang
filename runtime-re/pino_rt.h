@@ -582,9 +582,125 @@ int64_t pino_str_index_of(PinoString s, PinoString sub);       /* rune index or 
 int64_t pino_str_last_index_of(PinoString s, PinoString sub);  /* rune index or -1 */
 PinoString pino_str_replace(PinoString s, PinoString old_sub, PinoString new_sub);
 
-bool pino_str_eq(PinoString a, PinoString b);
+/* Slow-path 64-bit hash for strings longer than 24 bytes (defined in pino_str.c). */
+uint64_t pino_str_hash_long(const char* p, size_t len);
+
+static inline uint64_t pino_read_u64_le(const char* p) {
+  uint64_t v = 0;
+  memcpy(&v, p, sizeof v);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  v = ((v & 0x00000000000000FFull) << 56) | ((v & 0x000000000000FF00ull) << 40) |
+      ((v & 0x0000000000FF0000ull) << 24) | ((v & 0x00000000FF000000ull) << 8) |
+      ((v & 0x000000FF00000000ull) >> 8) | ((v & 0x0000FF0000000000ull) >> 24) |
+      ((v & 0x00FF000000000000ull) >> 40) | ((v & 0xFF00000000000000ull) >> 56);
+#endif
+  return v;
+}
+
+static inline uint32_t pino_read_u32_le(const char* p) {
+  uint32_t v = 0;
+  memcpy(&v, p, sizeof v);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  v = ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
+      ((v & 0x00FF0000u) >> 8) | ((v & 0xFF000000u) >> 24);
+#endif
+  return v;
+}
+
+static inline uint64_t pino_str_fmix64(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xBF58476D1CE4E5B9ull;
+  x ^= x >> 27;
+  x *= 0x94D049BB133111EBull;
+  return x ^ (x >> 31);
+}
+
+/* Word-at-a-time 64-bit hash for strings of length 0..24 bytes (covers all SSO strings
+ * as well as short heap/static literals identically). */
+static inline uint64_t pino_str_hash_bytes_short(const char* p, size_t len) {
+  if (len == 0) {
+    return 0x243F6A8885A308D3ull;
+  }
+  if (len <= 8u) {
+    uint64_t w;
+    if (len == 8u) {
+      w = pino_read_u64_le(p);
+    } else if (len >= 4u) {
+      w = (uint64_t)pino_read_u32_le(p) | ((uint64_t)pino_read_u32_le(p + len - 4u) << 32);
+    } else {
+      w = ((uint64_t)(unsigned char)p[0] << 16) |
+          ((uint64_t)(unsigned char)p[len >> 1] << 8) |
+          (uint64_t)(unsigned char)p[len - 1u];
+    }
+    return pino_str_fmix64(w ^ ((uint64_t)len * 0x9E3779B97F4A7C15ull));
+  }
+  if (len <= 16u) {
+    uint64_t w0 = pino_read_u64_le(p);
+    uint64_t w1 = pino_read_u64_le(p + len - 8u);
+    uint64_t h = (w0 ^ ((uint64_t)len * 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
+    return pino_str_fmix64((h ^ (h >> 31)) ^ w1);
+  }
+  uint64_t w0 = pino_read_u64_le(p);
+  uint64_t w1 = pino_read_u64_le(p + 8u);
+  uint64_t w2 = pino_read_u64_le(p + len - 8u);
+  uint64_t h = (w0 ^ ((uint64_t)len * 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
+  h = ((h ^ (h >> 31)) ^ w1) * 0x94D049BB133111EBull;
+  return pino_str_fmix64((h ^ (h >> 31)) ^ w2);
+}
+
+static inline uint64_t pino_str_hash_ptr(const PinoString* s) {
+  if (pino_str_is_inline(s)) {
+    size_t len = (size_t)(s->u.inl.tag & PINO_STR_TAG_LEN_MASK);
+    return pino_str_hash_bytes_short(s->u.inl.buf, len);
+  }
+  int64_t len = s->u.heap.byte_len;
+  if (len <= 0) {
+    return 0x243F6A8885A308D3ull;
+  }
+  const char* p = s->u.heap.ptr != NULL ? s->u.heap.ptr : "";
+  if ((uint64_t)len <= 24u) {
+    return pino_str_hash_bytes_short(p, (size_t)len);
+  }
+  return pino_str_hash_long(p, (size_t)len);
+}
+
+static inline uint64_t pino_str_hash(PinoString s) {
+  return pino_str_hash_ptr(&s);
+}
+
+/* Inline byte equality with SSO fast path (inline tail bytes are always zero-initialized)
+ * and word-level compare for <= 8-byte mixed inline/literal strings. */
+static inline bool pino_str_eq(PinoString a, PinoString b) {
+  if (pino_str_is_inline(&a) && pino_str_is_inline(&b)) {
+    return memcmp(&a, &b, sizeof(PinoString)) == 0;
+  }
+  int64_t la = pino_str_len(&a);
+  int64_t lb = pino_str_len(&b);
+  if (la != lb) {
+    return false;
+  }
+  if (la == 0) {
+    return true;
+  }
+  const char* pa = pino_str_data(&a);
+  const char* pb = pino_str_data(&b);
+  if (pa == pb) {
+    return true;
+  }
+  if ((uint64_t)la <= 8u) {
+    if (la == 8) {
+      return pino_read_u64_le(pa) == pino_read_u64_le(pb);
+    }
+    if (la >= 4) {
+      return pino_read_u32_le(pa) == pino_read_u32_le(pb) &&
+             pino_read_u32_le(pa + la - 4) == pino_read_u32_le(pb + la - 4);
+    }
+    return pa[0] == pb[0] && pa[la >> 1] == pb[la >> 1] && pa[la - 1] == pb[la - 1];
+  }
+  return memcmp(pa, pb, (size_t)la) == 0;
+}
+
 int32_t pino_str_cmp(PinoString a, PinoString b);  /* -1, 0, 1 by code point (STR-10) */
-uint64_t pino_str_hash(PinoString s);              /* FNV-1a 64-bit */
 
 /* Value formatters (D-022, POOL-6). The result is owned unless noted. */
 PinoString pino_i64_to_str(int64_t v);

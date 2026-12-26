@@ -627,20 +627,6 @@ PinoString pino_str_replace(PinoString s, PinoString old_sub, PinoString new_sub
 /* Comparison and hashing                                                     */
 /* ------------------------------------------------------------------------- */
 
-bool pino_str_eq(PinoString a, PinoString b) {
-  int64_t la = pino_str_len(&a);
-  int64_t lb = pino_str_len(&b);
-  if (la != lb) {
-    return false;
-  }
-  if (la == 0) {
-    return true;
-  }
-  const char* pa = pino_str_data(&a);
-  const char* pb = pino_str_data(&b);
-  return pa == pb || memcmp(pa, pb, (size_t)la) == 0;
-}
-
 /* UTF-8 byte order equals code point order, so a byte comparison is enough (STR-10). */
 int32_t pino_str_cmp(PinoString a, PinoString b) {
   int64_t la = pino_str_len(&a);
@@ -654,15 +640,29 @@ int32_t pino_str_cmp(PinoString a, PinoString b) {
   return la < lb ? -1 : 1;
 }
 
-uint64_t pino_str_hash(PinoString s) {
-  const char* p = pino_str_data(&s);
-  int64_t len = pino_str_len(&s);
-  uint64_t h = 0xCBF29CE484222325ull;
-  for (int64_t i = 0; i < len; i++) {
-    h ^= (unsigned char)p[i];
-    h *= 0x100000001B3ull;
+/* Word-at-a-time 64-bit hash for strings longer than 24 bytes (called by inline pino_str_hash). */
+uint64_t pino_str_hash_long(const char* p, size_t len) {
+  uint64_t h0 = ((uint64_t)len * 0x9E3779B97F4A7C15ull) ^ 0x243F6A8885A308D3ull;
+  uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ ((uint64_t)len * 0x94D049BB133111EBull);
+  size_t i = 0;
+  while (i + 16u <= len) {
+    uint64_t w0 = pino_read_u64_le(p + i);
+    uint64_t w1 = pino_read_u64_le(p + i + 8u);
+    h0 = (h0 ^ w0) * 0xBF58476D1CE4E5B9ull;
+    h0 ^= h0 >> 31;
+    h1 = (h1 ^ w1) * 0x94D049BB133111EBull;
+    h1 ^= h1 >> 31;
+    i += 16u;
   }
-  return h;
+  if (i + 8u <= len) {
+    uint64_t w0 = pino_read_u64_le(p + i);
+    h0 = (h0 ^ w0) * 0xBF58476D1CE4E5B9ull;
+    h0 ^= h0 >> 31;
+  }
+  uint64_t tail = pino_read_u64_le(p + len - 8u);
+  h1 = (h1 ^ tail) * 0x94D049BB133111EBull;
+  h1 ^= h1 >> 31;
+  return pino_str_fmix64(h0 ^ (h1 * 0x517CC1B727220A95ull));
 }
 
 /* ------------------------------------------------------------------------- */
