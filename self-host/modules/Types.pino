@@ -1,0 +1,139 @@
+module Types
+
+# IDs are local to one compilation. Zero is the recovery type and may also
+# represent a slot awaiting inference. No type owns another type.
+pub val unknown = 0
+pub val unit_type = 1
+pub val never = 2
+pub val integer = 3
+pub val decimal = 4
+pub val boolean = 5
+pub val octet = 6
+pub val character = 7
+pub val text_type = 8
+pub val regex_type = 9
+pub val tcp_listener = 10
+pub val tcp_stream = 11
+
+pub enum TypeTag {
+  Unknown Primitive Vector Map Set Pool Handle Function Tuple
+  Struct Enum Union Interface Parameter Resource
+}
+
+pub struct TypeInfo {
+  pub kind TypeTag
+  pub name string
+  pub owner int
+  pub start int
+  pub count int
+  pub display string
+}
+
+# owner identifies the declaring symbol for nominal types and parameters.
+# Function signatures store the return type last. Labels hold tuple names
+# or a "mut" marker on each mutable function parameter.
+pub struct TypeTable {
+  pub mut types []TypeInfo
+  pub mut args []int
+  pub mut labels []string
+  mut keys map[string, int]
+
+  pub static fn new() TypeTable {
+    var table = TypeTable { types: []TypeInfo, args: []int, labels: []string, keys: map[string, int] }
+    table:intern(TypeTag::Unknown, "_", -1, []int, []string)
+    for name in ["void", "never", "int", "float", "bool", "byte", "rune", "string", "Regex"] {
+      table:intern(TypeTag::Primitive, name, -1, []int, []string)
+    }
+    for name in ["TCPListener", "TCPStream"] {
+      table:intern(TypeTag::Resource, name, -1, []int, []string)
+    }
+    return table
+  }
+
+  pub fn arg(id int, index int) int {
+    if id < 0 or id >= types:len or index < 0 or index >= types[id]:count { return unknown }
+    return args[types[id]:start + index]
+  }
+
+  pub fn label(id int, index int) string {
+    if id < 0 or id >= types:len or index < 0 or index >= types[id]:count { return "" }
+    return labels[types[id]:start + index]
+  }
+
+  pub fn result(id int) int { return self:arg(id, types[id]:count - 1) }
+
+  pub mut fn intern(kind TypeTag, name string, owner int, parts []int, names []string) int {
+    var key = "$kind/$name/$owner"
+    for i, item in parts {
+      key += "/$item"
+      if i < names:len and names[i] != "" { key += ":$(names[i])" }
+    }
+    if key in keys { return keys[key] }
+    val id = types:len
+    val start = args:len
+    var display = name
+    if kind == TypeTag::Tuple { display = "@(" }
+    else if kind == TypeTag::Function { display = "fn(" }
+    else if kind == TypeTag::Vector { display = "[]" }
+    else if parts:len > 0 { display += "[" }
+    for i, item in parts {
+      val label = if i < names:len then names[i] else ""
+      labels:push(label)
+      args:push(item)
+      if kind == TypeTag::Function and i == parts:len - 1 { display += ") -> " }
+      else if i > 0 { display += ", " }
+      if label != "" { display += "$label " }
+      display += types[item]:display
+    }
+    if kind == TypeTag::Tuple { display += ")" }
+    else if parts:len > 0 and kind != TypeTag::Function and kind != TypeTag::Vector { display += "]" }
+    types:push(TypeInfo { kind: kind, name: name, owner: owner, start: start, count: parts:len, display: display })
+    keys[key] = id
+    return id
+  }
+
+  pub mut fn vector(item int) int {
+    return self:intern(TypeTag::Vector, "[]", -1, [item], []string)
+  }
+
+  pub mut fn apply(base int, parts []int) int {
+    val t = types[base]
+    return self:intern(t:kind, t:name, t:owner, parts, []string)
+  }
+
+  pub mut fn function(params []int, names []string, ret int) int {
+    var parts = params
+    parts:push(ret)
+    return self:intern(TypeTag::Function, "fn", -1, parts, names)
+  }
+}
+
+pub fn type_name(table TypeTable, id int) string { return table:types[id]:display }
+pub fn same_type(left int, right int) bool { return left == right }
+
+pub fn is_copy_scalar(table TypeTable, id int) bool {
+  val kind = table:types[id]:kind
+  return (id >= integer and id <= character) or kind == TypeTag::Enum or kind == TypeTag::Handle
+}
+
+pub fn is_refcounted(table TypeTable, id int) bool {
+  return id > never and not is_copy_scalar(table, id)
+}
+
+pub fn substitute_type_params(mut table TypeTable, id int, replacements map[int, int]) int {
+  if id in replacements { return replacements[id] }
+  val t = table:types[id]
+  if t:count == 0 or replacements:len == 0 { return id }
+  var changed = false
+  var parts = []int
+  var names = []string
+  for i in t:count {
+    val old = table:args[t:start + i]
+    val item = substitute_type_params(mut table, old, replacements)
+    if old != item { changed = true }
+    parts:push(item)
+    names:push(table:labels[t:start + i])
+  }
+  if not changed { return id }
+  return table:intern(t:kind, t:name, t:owner, parts, names)
+}

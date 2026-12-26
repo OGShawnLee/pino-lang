@@ -1,0 +1,122 @@
+module Modules
+
+from Ast import DeclKind, StmtKind
+from Source import SourceFile, Diagnostic, Severity
+from Parser import parse, ParseResult
+
+# IDs in links, order and diagnostic_files index files. A dependency
+# precedes its importer in order. File zero is always the entry point.
+pub struct ModuleFile {
+  pub tree ParseResult
+  pub mut links map[string, int]
+}
+
+pub struct CompiledUnit {
+  pub mut files []ModuleFile
+  pub mut order []int
+  pub mut diagnostics []Diagnostic
+  pub mut diagnostic_files []int
+
+  mut fn add(source SourceFile) int {
+    val id = files:len
+    val tree = parse(source)
+    for d in tree:diagnostics {
+      diagnostics:push(d)
+      diagnostic_files:push(id)
+    }
+    files:push(ModuleFile { tree: tree, links: map[string, int] })
+    return id
+  }
+
+  mut fn report(file int, token int, code string, message string) {
+    val span = files[file]:tree:arena:span(token, token + 1)
+    diagnostics:push(Diagnostic { code: code, message: message, severity: Severity::Error, span: span })
+    diagnostic_files:push(file)
+  }
+}
+
+fn directory(path string) string {
+  val i = path:last_index_of("/")
+  if i < 0 { return "" }
+  return path:substring(0, i)
+}
+
+# An overlay allows in-memory projects to use exactly the disk lookup rules.
+fn locate(importer string, name string, overlay map[string, SourceFile]) string {
+  var dir = directory(importer:replace("\\", "/"))
+  val lower = name:lower()
+  for {
+    val prefix = if dir == "" then "modules/" else "$dir/modules/"
+    val exact = "$prefix$name.pino"
+    if exact in overlay or file_exists(exact) { return exact }
+    val fallback = "$prefix$lower.pino"
+    if lower != name and (fallback in overlay or file_exists(fallback)) { return fallback }
+    if dir == "" { break }
+    dir = directory(dir)
+  }
+  return ""
+}
+
+pub fn load(source SourceFile) CompiledUnit {
+  return load_with(source, []SourceFile)
+}
+
+pub fn load_with(source SourceFile, sources []SourceFile) CompiledUnit {
+  var overlay = map[string, SourceFile]
+  for file in sources { overlay[file:path:replace("\\", "/")] = file }
+  var unit = CompiledUnit { files: []ModuleFile, order: []int, diagnostics: []Diagnostic, diagnostic_files: []int }
+  var visited = map[string, int]
+  visited[source:path:replace("\\", "/")] = unit:add(source)
+  var active = [true]
+  var stack = [0]
+  var next = [0]
+  # Iterative depth-first traversal also bounds the native call stack on
+  # large import chains. Keep a separate cursor for each discovered file.
+  for stack:len > 0 {
+    val id = stack[stack:len - 1]
+    val tree = unit:files[id]:tree
+    val items = tree:program:items
+    if next[id] == items:count {
+      unit:order:push(id)
+      stack:pop()
+      active[id] = false
+      continue
+    }
+    val index = items:start + next[id]
+    next[id] += 1
+    val a = tree:arena
+    val s = a:stmts[a:int_lists[index]]
+    if s:kind != StmtKind::Decl or s:decl < 0 { continue }
+    val d = a:decls[s:decl]
+    if d:name < 0 or (d:kind != DeclKind::Import and d:kind != DeclKind::From) { continue }
+    val name = a:spelling(d:name)
+    if name in unit:files[id]:links { continue }
+    val path = locate(a:source:path, name, overlay)
+    if path == "" {
+      unit:report(id, d:name, "PN3004", "Cannot find module '$name'.")
+      continue
+    }
+    if path in visited {
+      val dep = visited[path]
+      if active[dep] {
+        unit:report(id, d:name, "PN3005", "Importing '$name' would create a cycle.")
+      } else { unit:files[id]:links[name] = dep }
+      continue
+    }
+    var dep = -1
+    if path in overlay { dep = unit:add(overlay[path]) }
+    else {
+      val content = read_file(path) or {
+        unit:report(id, d:name, "PN3004", "Cannot read module '$name'.")
+        yield ""
+      }
+      dep = unit:add(SourceFile::new(path, content))
+    }
+    visited[path] = dep
+    unit:files[id]:links[name] = dep
+    active:push(true)
+    next:push(0)
+    stack:push(dep)
+  }
+  return unit
+}
