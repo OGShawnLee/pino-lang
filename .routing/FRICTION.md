@@ -12,6 +12,7 @@ Rolling log of workflow, tooling, test, and doc friction reported by workers (`#
 - **Ticket `122`:** `benchmarks/data/` is gitignored and absent in fresh worktrees, so standalone runs of `benchmarks/{lexer,word-count,regex}/main.pino` need `benchmarks/data/` generated (`benchmarks/run.py`) or copied from the main checkout first.
 - **Ticket `132`:** `tools/verify.ps1 -Format -ChangedOnly` calls `git status --porcelain` without `-uall`, omitting new `.cs` files inside untracked subdirectories until staged.
 - **Ticket `136`:** `pino check` writes diagnostics to `stdout` while `pino run` writes diagnostics to `stderr` (inconsistent stream convention across CLI subcommands).
+- **Ticket `137`:** `tools\verify.ps1 -Quick -Filter "SpecLintTests"` cold-built the full .NET solution (~1m 22s) in a fresh worktree for a 1s docs-only lint check.
 
 ## Resolved (recent)
 
