@@ -78,14 +78,14 @@ Central routing directory for all agents. Read this first.
   - **The compiler router** owns the compiler, `runtime-re/`, `spec/`, `conformance/`, `games/` and the **content** of `docs/guide/`. It tracks work in PROGRESS.md and numbers tickets `NNN`.
   - **The site router** ([skill](../.claude/skills/site-router/SKILL.md)) owns `pino-site-next/**` and `README.md`. Its workers are Opus for UI and Neon Low for side tasks. It tracks work in [SITE.md](SITE.md) and numbers tickets `S<NN>`. The site renders `docs/guide/` at build time and never copies it.
   - Neither router edits the other's files.
-- **Compiler router:** Claude Opus 5.5 (or Gemini Neon). Keeps [PROGRESS.md](PROGRESS.md), answers architecture questions, writes tickets in `.tickets/` (untracked: they exist only in the main checkout, so say so in every brief), verifies every deliverable by running the tests itself, and integrates. Never writes compiler code. Instructions: [router skill](../.claude/skills/router/SKILL.md).
-- **Workers** (owner, 2026-12-23):
+- **Compiler router & planner:** **Gemini 4 Neon (High)** (or Claude Opus 5.5). Keeps [PROGRESS.md](PROGRESS.md), answers architecture questions, writes tickets in `.tickets/` (untracked: they exist only in the main checkout, so say so in every brief), verifies every deliverable by running the tests itself, and integrates. Never writes compiler code. Instructions: [router skill](../.claude/skills/router/SKILL.md).
+- **Workers** (owner, 2026-12-26 — Neon plans; Astra High & Helium High execute):
 
   | Work | Model |
   | :--- | :--- |
-  | Hardest compiler work (IR passes, emitters, RC, concurrency, designs) | **Gemini 4 Neon (High)** (`antigravity`) or **GPT-6.3 Astra (High)** (`codex`) |
-  | Mid-sized, well-specified features & refactors | **GPT-6.3 Astra (Medium)** (`codex`) or **Gemini 4 Neon (Medium)** (`antigravity`) |
-  | Small, mechanical tickets & quick audits | **Gemini Helium (Low/Medium)** (`antigravity`, `gemini-helium`) |
+  | Hardest compiler/runtime/self-host work (IR passes, emitters, RC, concurrency, designs) | **GPT-6.3 Astra (High)** (`codex`) interleaved with **Gemini Helium (High)** (`antigravity`, faster than Neon with near-Astra efficiency) |
+  | Mid-sized, well-specified features & refactors | **GPT-6.3 Astra (Medium)** (`codex`) or **Gemini Helium (High/Medium)** (`antigravity`) |
+  | Small, mechanical tickets, docs, spec & quick audits | **Gemini Helium (Low/Medium)** (`antigravity`, `gemini-helium`) |
   | When the owner picks it (or Claude is re-enabled) | **Claude Sonnet 5.5** (`claudeAgent`), reviewed extra carefully |
 
   Gemini workers sometimes end their turn early: check the branch, and nudge them on the same thread.

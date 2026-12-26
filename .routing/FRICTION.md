@@ -6,7 +6,13 @@ Rolling log of workflow, tooling, test, and doc friction (`## Friction (max 2)`)
 
 ## Perf Opportunities (Open)
 
-- *(Active perf wave `145`–`148` targeting `sort` loop/div/vec-hoist, `lexer` switch/string-match + inline SSO substring, and `regex` inner-literal `memchr` prefilter + `re:count(text)`. Workers will append newly spotted opportunities here.)*
+- **Ticket `145` — Unlock Sibling/Tail-Call Optimization (TCO) blocked by `PINO_FRAME_POP()`** (`CEmitter.Functions.cs` `EmitFunctionBody`/`EmitTerminator`): `PINO_FRAME_POP()` sits after direct tail calls (e.g. `quicksort` right-partition recursion), blocking GCC/Clang from turning tail calls into `jmp` loops (`sub rsp, 184` + 8 callee-saved pushes per frame). Repro: `gcc -O3 -S` on `benchmarks/sort/main.pino`. Est. gain: **15–25%** on `sort`, `fib`, `binary-trees`.
+- **Ticket `145` — Skip redundant `rc != 1` CoW check on proven-unique `VecSwap`** (`IrLowerer.Intrinsics.cs`, `UniquenessPass.cs`, `CEmitter.Functions.cs`): `VecSwap` carries no `Unique` flag so proven-unique `quicksort` still reloads `*(pl_p0_arr)` and branches on `rc != 1` every swap. Est. gain: **5–10%** on `sort`.
+- **Ticket `145` — Fuse `VecGet` + `FieldGet` for struct-element vectors** (`CEmitter.Functions.cs`): `bodies[i]:x` copies the full 56-byte `Body` struct into a stack temp 8× per iteration (`448 B`/iter) instead of `_vec_data_0[idx].pfld_K`. Repro: `pino compile benchmarks/nbody/main.pino`. Est. gain: **10–25%** on struct-heavy vector loops in TCC/`-O2`.
+- **Ticket `145` — Eliminate duplicate division-by-zero checks on dynamic divisors** (`IrLowerer.Expressions.cs`, `CEmitter.Functions.cs`): IR emits `if (rhs == 0) panic`, then `CEmitter` calls `pino_div_f64`/`pino_floordiv_i64` which checks `b == 0` a second time and materializes a 16-byte `PinoLoc`. Repro: `pino compile benchmarks/nbody/main.pino`. Est. gain: **5–10%** in division-heavy loops under TCC/`-O2`.
+- **Ticket `147` — Reuse scratch buffers across `run_pike_vm` calls** (`runtime-re/pino_regex.c`): allocates 2 thread lists, visited array, and stack per invocation (4 allocs + 4 frees per call on `\b`/Pike paths).
+- **Ticket `147` — Reuse scratch block in `dfa_compute_trans` / `dfa_epsilon_closure`** (`runtime-re/pino_regex.c`): allocates up to 4 temporary buffers per cold nonempty DFA transition.
+- **Ticket `148` — Mirror `C+ literal` prefilter & single-candidate retry in VM regex** (`Pino.Vm/Regex/RegexEngine.cs` `FindFrom`): retries anchored prefix searches per occurrence and runs up to 3,920 Pike VM passes on multi-byte email matches on `benchmarks/regex/main.pino`.
 
 ## Open
 
