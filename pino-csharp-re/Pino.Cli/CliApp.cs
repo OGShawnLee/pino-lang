@@ -45,6 +45,8 @@ public static partial class CliApp {
   private const string OptStrict = "--strict";
   private const string OptFilter = "--filter";
   private const string OptCheck = "--check";
+  private const string OptHeadless = "--headless";
+  private const string OptSeed = "--seed";
   private const string OptNoRcOpt = "--no-rc-opt";
 
   private static readonly AsyncLocal<bool> s_noRcOpt = new();
@@ -108,7 +110,10 @@ public static partial class CliApp {
     new CliCommandSpec("pino repl [opts]", "Start an interactive Pino session.", [
       new CliOptionSpec(OptCheckMemory, null, "Report memory that is never freed on :quit (slower; for finding bugs)."),
     ]),
-    new CliCommandSpec("pino play [game]", "Play a game from ./games/ or the installed games folder.", []),
+    new CliCommandSpec("pino play [opts] [game]", "Play a game from ./games/ or the installed games folder.", [
+      new CliOptionSpec(OptHeadless, null, "Skip sleep delays and screen clears (for piped input and scripts)."),
+      new CliOptionSpec(OptSeed, "<int>", "Seed the random number generator for reproducible runs."),
+    ]),
     new CliCommandSpec("pino play update", "Download the official Pino games for this version.", []),
     new CliCommandSpec("pino test [opts] [path]", "Run test blocks in a file or folder (defaults to the current folder).", [
       new CliOptionSpec(OptVm, null, "Run with Pino's built-in runner (the default)."),
@@ -948,7 +953,9 @@ public static partial class CliApp {
       Compilation? inline = null,
       int maxSteps = 0,
       CliEnvironment? environment = null,
-      string[]? programArgs = null) {
+      string[]? programArgs = null,
+      bool headless = false,
+      int? seed = null) {
     Compilation compilation = inline ?? CompileFile(path, requestedDisplayPath);
     SourceText source = compilation.RootModel.Tree.Source;
 
@@ -982,7 +989,7 @@ public static partial class CliApp {
       return 1;
     }
 
-    var host = new ConsoleVmHost(stdout, stderr, stdin, environment, programArgs);
+    var host = new ConsoleVmHost(stdout, stderr, stdin, environment, programArgs, headless, seed);
     var vm = new PinoVm(
         module,
         host,
@@ -1144,7 +1151,8 @@ public static partial class CliApp {
   }
 
   private sealed class ConsoleVmHost(TextWriter stdout, TextWriter stderr, TextReader? stdin = null,
-      CliEnvironment? environment = null, string[]? programArgs = null) : IVmHost {
+      CliEnvironment? environment = null, string[]? programArgs = null,
+      bool headless = false, int? seed = null) : IVmHost {
     public IReadOnlyList<string> Arguments { get; } = programArgs ?? [];
 
     public string? GetEnvironmentVariable(string key) =>
@@ -1158,13 +1166,21 @@ public static partial class CliApp {
 
     public IVmFileSystem Fs { get; } = new DiskVmFileSystem(environment?.WorkingDirectory);
 
-    public Random Random { get; } = new();
+    public Random Random { get; } = seed.HasValue ? new Random(seed.Value) : new Random();
 
     public double ClockMs() => IVmHost.UtcNowMs();
 
-    public void Sleep(int milliseconds) => Thread.Sleep(milliseconds);
+    public void Sleep(int milliseconds) {
+      if (!headless) {
+        Thread.Sleep(milliseconds);
+      }
+    }
 
-    public void Clear() => Out.Write("\u001b[2J\u001b[H");
+    public void Clear() {
+      if (!headless) {
+        Out.Write("\u001b[2J\u001b[H");
+      }
+    }
   }
 
   private sealed partial class DiskVmFileSystem(string? workingDirectory) : IVmFileSystem {

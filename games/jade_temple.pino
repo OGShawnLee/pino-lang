@@ -6,11 +6,11 @@ struct Player {
   max_chi int
   mut focus int
   max_focus int
-  mut alignment int         # 100 is neutral. >100 Open Palm, <100 Closed Fist
+  mut alignment int # 100 is neutral. >100 Open Palm, <100 Closed Fist
   reason int
   intimidation int
   charm int
-  mut style_idx int         # 0: Iron Fist, 1: Spirit Palm, 2: Tiger Claw, 3: Dire Viper
+  mut style_idx int # 0: Iron Fist, 1: Spirit Palm, 2: Tiger Claw, 3: Dire Viper
   mut has_dire_viper bool
   mut credits int
 
@@ -76,7 +76,7 @@ struct Enemy {
   max_focus int
 }
 
-fn get_style(idx int) {
+fn get_style(idx int) Style {
   if idx == 0 {
     return Style { name: "Iron Fist", dmg_base: 22, chi_cost: 0, focus_cost: 10 }
   }
@@ -88,8 +88,6 @@ fn get_style(idx int) {
   }
   return Style { name: "Dire Viper", dmg_base: 32, chi_cost: 15, focus_cost: 0 }
 }
-
-
 
 fn combat_loop(mut player Player, enemy Enemy) {
   clear()
@@ -164,7 +162,7 @@ fn combat_loop(mut player Player, enemy Enemy) {
         }
 
         var base_dmg = style:dmg_base - 3 + rand(7)
-        if chi_strike_active == true {
+        if chi_strike_active {
           base_dmg = base_dmg + 12
         }
 
@@ -173,7 +171,7 @@ fn combat_loop(mut player Player, enemy Enemy) {
           println("💥 CRITICAL STRIKE! Style $(style:name) exploits $(enemy:name)'s weakness!")
         }
 
-        if e_defending == true {
+        if e_defending {
           base_dmg = base_dmg // 2
           e_defending = false
           println("$(enemy:name) blocks, reducing incoming damage!")
@@ -184,38 +182,23 @@ fn combat_loop(mut player Player, enemy Enemy) {
 
         # Special Style Perks
         if player:style_idx == 2 {
-          p_chi = p_chi + 10
-          if p_chi > player:max_chi {
-            p_chi = player:max_chi
-          }
-          p_focus = p_focus + 10
-          if p_focus > player:max_focus {
-            p_focus = player:max_focus
-          }
+          p_chi = min(p_chi + 10, player:max_chi)
+          p_focus = min(p_focus + 10, player:max_focus)
           player_used_tiger_claw = true
           println("✨ Tiger Claw absorbs +10 Chi and +10 Focus!")
         }
 
         # Dire Viper Perk
         if player:style_idx == 3 {
-          p_chi = p_chi + 6
-          if p_chi > player:max_chi {
-            p_chi = player:max_chi
-          }
+          p_chi = min(p_chi + 6, player:max_chi)
           player_used_dire_viper = true
           println("✨ Dire Viper drains +6 Chi from target!")
         }
       }
     } else if act == "2" {
       defending = true
-      p_chi = p_chi + 12
-      if p_chi > player:max_chi {
-        p_chi = player:max_chi
-      }
-      p_focus = p_focus + 12
-      if p_focus > player:max_focus {
-        p_focus = player:max_focus
-      }
+      p_chi = min(p_chi + 12, player:max_chi)
+      p_focus = min(p_focus + 12, player:max_focus)
       println("You take a defensive stance. +12 Focus/Chi.")
     } else if act == "3" {
       println("Select Martial Style:")
@@ -242,10 +225,7 @@ fn combat_loop(mut player Player, enemy Enemy) {
     } else if act == "4" {
       if p_chi >= 15 {
         p_chi = p_chi - 15
-        p_hp = p_hp + 30
-        if p_hp > player:max_hp {
-          p_hp = player:max_hp
-        }
+        p_hp = min(p_hp + 30, player:max_hp)
         println("💚 You focus your Chi and restore 30 HP!")
       } else {
         println("❌ Not enough Chi to heal!")
@@ -255,10 +235,7 @@ fn combat_loop(mut player Player, enemy Enemy) {
       if p_focus >= 15 and p_chi >= 15 {
         p_focus = p_focus - 15
         p_chi = p_chi - 15
-        p_hp = p_hp + 30
-        if p_hp > player:max_hp {
-          p_hp = player:max_hp
-        }
+        p_hp = min(p_hp + 30, player:max_hp)
         println("🛡️  FOCUS EVADE! You dodge time and channel Chi. Restore 30 HP unharmed!")
         println("$(enemy:name) strikes blindly where you stood, but misses completely!")
       } else {
@@ -299,35 +276,26 @@ fn combat_loop(mut player Player, enemy Enemy) {
           if act == "1" {
             e_hp = pre_strike_e_hp + 25
             println("💨 $(enemy:name) completely evades your $(style:name) strike, negating your damage and style gains!")
-            if player_chi_strike_used == true {
+            if player_chi_strike_used {
               p_chi = p_chi + 8
             }
-            if player_used_tiger_claw == true {
+            if player_used_tiger_claw {
               p_chi = p_chi - 10
               p_focus = p_focus - 10
             }
-            if player_used_dire_viper == true {
+            if player_used_dire_viper {
               p_chi = p_chi - 6
             }
-            if p_chi < 0 {
-              p_chi = 0
-            }
-            if p_focus < 0 {
-              p_focus = 0
-            }
+            p_chi = max(p_chi, 0)
+            p_focus = max(p_focus, 0)
           } else {
             e_hp = e_hp + 25
           }
-          if e_hp > enemy:max_hp {
-            e_hp = enemy:max_hp
-          }
+          e_hp = min(e_hp, enemy:max_hp)
           enemy_acted = true
         } else if e_chi >= 15 {
           e_chi = e_chi - 15
-          e_hp = e_hp + 25
-          if e_hp > enemy:max_hp {
-            e_hp = enemy:max_hp
-          }
+          e_hp = min(e_hp + 25, enemy:max_hp)
           println("💚 $(enemy:name) focuses their Chi and restores 25 HP!")
           enemy_acted = true
         }
@@ -336,7 +304,7 @@ fn combat_loop(mut player Player, enemy Enemy) {
       if enemy_acted == false {
         # AI Tactical Decision: Defend if player is defending or if low on resources
         var choose_defend = false
-        if defending == true {
+        if defending {
           val roll_def = rand(100)
           if roll_def < 75 {
             choose_defend = true
@@ -349,15 +317,9 @@ fn combat_loop(mut player Player, enemy Enemy) {
           }
         }
 
-        if choose_defend == true {
-          e_chi = e_chi + 12
-          if e_chi > enemy:max_chi {
-            e_chi = enemy:max_chi
-          }
-          e_focus = e_focus + 12
-          if e_focus > enemy:max_focus {
-            e_focus = enemy:max_focus
-          }
+        if choose_defend {
+          e_chi = min(e_chi + 12, enemy:max_chi)
+          e_focus = min(e_focus + 12, enemy:max_focus)
           e_defending = true
           println("🛡️  $(enemy:name) takes a defensive stance to recover resources!")
           enemy_acted = true
@@ -376,13 +338,13 @@ fn combat_loop(mut player Player, enemy Enemy) {
         }
 
         var e_dmg = enemy:dmg - 2 + rand(5)
-        if defending == true {
+        if defending {
           e_dmg = e_dmg // 2
           defending = false
           println("You block, reducing incoming damage!")
         }
 
-        if enemy_chi_strike == true {
+        if enemy_chi_strike {
           # Player Prediction via Focus
           var block_chi_strike = false
           if p_focus >= 10 {
@@ -493,14 +455,14 @@ fn plaza_district(mut player Player) {
             println("Master Radiant retired... or went missing. Who cares? Only the strong")
             println("survive under my guidance. The Inquisitors of Jade pay well for real soldiers.\"")
             println("")
-            if knows_murder == true {
+            if knows_murder {
               println("Special options available:")
               println(" 5. [Open Palm] Accuse Jiang publicly using Master Radiant's spirit evidence!")
               println(" 6. [Closed Fist] Confront Jiang privately and blackmail him for the forbidden style!")
             }
 
             val jiang_opt = ask("> ")
-            if jiang_opt == "5" and knows_murder == true {
+            if jiang_opt == "5" and knows_murder {
               clear()
               println("You step forward and address the students:")
               println("\"Listen! Maestro Jiang poisoned Master Radiant to usurp the academy!")
@@ -521,16 +483,13 @@ fn plaza_district(mut player Player) {
                 println("\"Thank you, young warrior. Peace is restored. Take this Imperial Seal.\"")
                 println("You gained the Imperial Seal of Access!")
                 println("You gained +35 Open Palm alignment!")
-                player:alignment = player:alignment + 35
-                if player:alignment > 200 {
-                  player:alignment = 200
-                }
+                player:alignment = min(player:alignment + 35, 200)
                 has_seal = true
                 academy_resolved = 1
                 loop_academy = false
                 ask("Press Enter to continue...")
               }
-            } else if jiang_opt == "6" and knows_murder == true {
+            } else if jiang_opt == "6" and knows_murder {
               clear()
               println("You pull Jiang aside, speaking in a low whisper:")
               println("\"I know you poisoned Master Radiant. Teach me the forbidden 'Dire Viper' style")
@@ -579,10 +538,7 @@ fn plaza_district(mut player Player) {
                 player:has_dire_viper = true
                 has_seal = true
                 academy_resolved = 2
-                player:alignment = player:alignment - 35
-                if player:alignment < 0 {
-                  player:alignment = 0
-                }
+                player:alignment = max(player:alignment - 35, 0)
                 println("You gained +35 Closed Fist alignment!")
                 loop_academy = false
                 ask("Press Enter to continue...")
@@ -594,10 +550,7 @@ fn plaza_district(mut player Player) {
           } else if ac_choice == "2" {
             clear()
             println("You spar with a training dummy and local students. +5 HP.")
-            player:hp = player:hp + 5
-            if player:hp > player:max_hp {
-              player:hp = player:max_hp
-            }
+            player:hp = min(player:hp + 5, player:max_hp)
             ask("Press Enter to continue...")
           } else if ac_choice == "3" {
             clear()
@@ -826,13 +779,10 @@ fn main {
     reason: reason_lvl,
     intimidation: intimidate_lvl,
     charm: charm_lvl,
-    style_idx: 0,   # Starts with Iron Fist
+    style_idx: 0, # Starts with Iron Fist
     has_dire_viper: false,
-    credits: 0
+    credits: 30 # Starting credits for tea house
   }
-
-  # Add starting credits for tea house
-  player:credits = 30
 
   plaza_district(mut player)
 }

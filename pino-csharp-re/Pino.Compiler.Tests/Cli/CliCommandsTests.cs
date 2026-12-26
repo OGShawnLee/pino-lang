@@ -376,6 +376,69 @@ public sealed class CliCommandsTests : IDisposable {
   }
 
   [Fact]
+  public void Play_HeadlessSeedRunsJadeTempleDeterministicallyWithoutClearCodes() {
+    string repoRoot = Parsing.ParserTestHelpers.FindRepositoryRoot();
+    string input = string.Join("\n", [
+      "Tester", "2",
+      "1", // academy
+      "3", "", // garden: learn about the murder
+      "1", // talk to Maestro Jiang
+      "5", // accuse Jiang publicly
+      "", // begin combat
+      "1", "n", "", // strike, no infusion, continue
+      "1", "n", "",
+      "1", "n", "",
+    ]) + "\n";
+
+    CliResult first = Run(["play", "--headless", "--seed", "12345", "jade_temple"], stdinText: input, workingDirectory: repoRoot);
+    CliResult second = Run(["play", "--headless", "--seed", "12345", "jade_temple"], stdinText: input, workingDirectory: repoRoot);
+
+    Assert.Equal(0, first.ExitCode);
+    Assert.Equal(string.Empty, first.Stderr);
+    Assert.Equal(first.Stdout, second.Stdout);
+    Assert.DoesNotContain("\u001b[2J\u001b[H", first.Stdout, StringComparison.Ordinal);
+    Assert.Contains("JADE TEMPLE: PATH OF THE SPIRIT FIST", first.Stdout, StringComparison.Ordinal);
+    Assert.Contains("You hit Maestro Jiang with Iron Fist for", first.Stdout, StringComparison.Ordinal);
+  }
+
+  [Fact]
+  public void Play_HeadlessSeedRunsSableWithoutSleepingOrClearing() {
+    string repoRoot = Parsing.ParserTestHelpers.FindRepositoryRoot();
+    string[] lines = [
+      "", "1",
+      "2", "2", "2", "2", "2",
+      "3", "3", "3", "3", "4",
+      "", "1", "",
+      .. Enumerable.Repeat("0", 40),
+    ];
+    string input = string.Join("\n", lines) + "\n";
+
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    CliResult result = Run(["play", "--headless", "--seed", "12345", "sable"], stdinText: input, workingDirectory: repoRoot);
+    sw.Stop();
+
+    Assert.Equal(0, result.ExitCode);
+    Assert.Equal(string.Empty, result.Stderr);
+    Assert.DoesNotContain("\u001b[2J\u001b[H", result.Stdout, StringComparison.Ordinal);
+    Assert.Contains("[FINAL: DETONACIÓN CINÉTICA Y SILENCIO]", result.Stdout, StringComparison.Ordinal);
+    Assert.True(sw.Elapsed < TimeSpan.FromSeconds(15), $"Expected headless run to skip sleep delays, took {sw.Elapsed}.");
+  }
+
+  [Theory]
+  [InlineData("play --seed")]
+  [InlineData("play --seed notanint jade_temple")]
+  [InlineData("play --seed 1 --seed 2 jade_temple")]
+  [InlineData("play --headless update")]
+  [InlineData("play --seed 42 update")]
+  [InlineData("play --bogus jade_temple")]
+  [InlineData("play jade_temple sable")]
+  public void Play_RejectsInvalidHeadlessAndSeedUsage(string command) {
+    CliResult result = Run(command.Split(' '));
+    Assert.Equal(2, result.ExitCode);
+    Assert.StartsWith("pino: ", result.Stderr, StringComparison.Ordinal);
+  }
+
+  [Fact]
   public void ModulePanic_ReportsImportedModuleFileAndLine_OnBothVmAndCEngines() {
     WriteFile(Path.Combine("modules", "boom.pino"), """
         module boom

@@ -23,32 +23,47 @@ struct Ship {
   mut charisma_skill int
   mut charisma_xp int
   mut emergency_siphons int
+
+  fn show_status(current_sector_name string) {
+    println("----------------------------------------")
+    println("          🌌 SHIP STATUS SYSTEM 🌌")
+    println("----------------------------------------")
+    println(" Sector       : $current_sector_name")
+    println(" Hull         : $hull/100")
+    println(" Shield       : $shield/$max_shield")
+    println(" Fuel         : $fuel/$max_fuel")
+    println(" Credits      : $credits CR")
+    println(" Cargo Bay    : $(ore + water)/$max_cargo units")
+    println("   - Ore      : $ore units")
+    println("   - Water    : $water units")
+    if is_pirate == 1 {
+      println(" Alignment    : OUTLAW (Syndicate Member)")
+    } else {
+      println(" Alignment    : LAWFUL CITIZEN")
+    }
+    println(" Intimidation : $pirates_destroyed ships destroyed")
+    println(" Mining Skill : Lvl $mining_skill ($mining_xp/100 XP)")
+    println(" Charisma     : Lvl $charisma_skill ($charisma_xp/100 XP)")
+    println("----------------------------------------")
+  }
 }
 
 struct GameState {
-  ship Ship
-  current_sector_idx int
-  special_sector_idx int
-  special_sector_boost int
+  mut ship Ship
+  mut current_sector_idx int
+  mut special_sector_idx int
+  mut special_sector_boost int
 }
 
-fn get_sector(sectors []Sector, idx int) {
-  var result = Sector { name: "", danger: 0, price_ore: 0, price_fuel: 0, price_water: 0 }
-  var current = 0
-  for s in sectors {
-    if current == idx {
-      result = s
-    }
-    current = current + 1
-  }
-  return result
+fn get_sector(sectors []Sector, idx int) Sector {
+  return sectors[idx]
 }
 
 fn ask(prompt string) string {
   return readline(prompt) or { yield "" }
 }
 
-fn get_int(msg string) {
+fn get_int(msg string) int {
   for {
     val input = ask(msg)
     match int(input) {
@@ -62,31 +77,7 @@ fn get_int(msg string) {
   }
 }
 
-fn show_status(ship Ship, current_sector_name string) {
-  println("----------------------------------------")
-  println("          🌌 SHIP STATUS SYSTEM 🌌")
-  println("----------------------------------------")
-  println(" Sector       : $current_sector_name")
-  println(" Hull         : $(ship:hull)/100")
-  println(" Shield       : $(ship:shield)/$(ship:max_shield)")
-  println(" Fuel         : $(ship:fuel)/$(ship:max_fuel)")
-  println(" Credits      : $(ship:credits) CR")
-  println(" Cargo Bay    : $(ship:ore + ship:water)/$(ship:max_cargo) units")
-  println("   - Ore      : $(ship:ore) units")
-  println("   - Water    : $(ship:water) units")
-  if ship:is_pirate == 1 {
-    println(" Alignment    : OUTLAW (Syndicate Member)")
-  } else {
-    println(" Alignment    : LAWFUL CITIZEN")
-  }
-  println(" Intimidation : $(ship:pirates_destroyed) ships destroyed")
-  println(" Mining Skill : Lvl $(ship:mining_skill) ($(ship:mining_xp)/100 XP)")
-  println(" Charisma     : Lvl $(ship:charisma_skill) ($(ship:charisma_xp)/100 XP)")
-  println("----------------------------------------")
-}
-
-fn handle_military_encounter(ship_in Ship) {
-  var ship = ship_in
+fn handle_military_encounter(mut ship Ship) {
   clear()
   println("----------------------------------------")
   println("          🚨 MILITARY INTERVENTION 🚨   ")
@@ -115,7 +106,7 @@ fn handle_military_encounter(ship_in Ship) {
       val dmg = 15 + rand(11)
       mil_hp = mil_hp - dmg
       println("You deal $dmg damage to the Federation cruiser!")
-      
+
       if mil_hp > 0 {
         val p_dmg = 18 + rand(20)
         println("The battlecruiser heavy turrets fire back dealing $p_dmg damage!")
@@ -130,12 +121,9 @@ fn handle_military_encounter(ship_in Ship) {
       ask("Press Enter to continue...")
       clear()
     } else if choice == "2" {
-      ship:shield = ship:shield + 25
-      if ship:shield > ship:max_shield {
-        ship:shield = ship:max_shield
-      }
+      ship:shield = min(ship:shield + 25, ship:max_shield)
       println("Shields boosted to $(ship:shield)!")
-      
+
       val p_dmg = 18 + rand(20)
       println("The battlecruiser heavy turrets fire back dealing $p_dmg damage!")
       if ship:shield >= p_dmg {
@@ -189,14 +177,11 @@ fn handle_military_encounter(ship_in Ship) {
     println("💥 Incredible! You disabled the Federation Battlecruiser. You escape into deep space.")
     ask("Press Enter to continue...")
   }
-
-  return ship
 }
 
-fn handle_pirate_encounter(ship_in Ship) {
-  var ship = ship_in
+fn handle_pirate_encounter(mut ship Ship) {
   clear()
-  
+
   if ship:is_pirate == 1 {
     println("----------------------------------------")
     println("          🤝 PIRATE COMMUNION 🤝        ")
@@ -223,41 +208,26 @@ fn handle_pirate_encounter(ship_in Ship) {
         println("Not enough credits.")
       }
     } else if p_choice == "2" {
-      var traded = false
       if ship:ore > 0 {
         ship:ore = ship:ore - 1
-        ship:fuel = ship:fuel + 20
-        if ship:fuel > ship:max_fuel {
-          ship:fuel = ship:max_fuel
-        }
+        ship:fuel = min(ship:fuel + 20, ship:max_fuel)
         println("Traded 1 Ore for 20 fuel.")
-        traded = true
       } else if ship:water > 0 {
         ship:water = ship:water - 1
-        ship:fuel = ship:fuel + 20
-        if ship:fuel > ship:max_fuel {
-          ship:fuel = ship:max_fuel
-        }
+        ship:fuel = min(ship:fuel + 20, ship:max_fuel)
         println("Traded 1 Water for 20 fuel.")
-        traded = true
       } else {
         println("❌ You have no Ore or Water cargo to barter!")
       }
     } else if p_choice == "3" {
-      var eff_charisma = ship:charisma_skill
-      if eff_charisma > 4 {
-        eff_charisma = 4
-      }
+      val eff_charisma = min(ship:charisma_skill, 4)
       val max_siphons = 2 + eff_charisma
       val yield_amount = 8 + eff_charisma * 2
 
       if ship:emergency_siphons < max_siphons {
         ship:emergency_siphons = ship:emergency_siphons + 1
-        ship:fuel = ship:fuel + yield_amount
-        if ship:fuel > ship:max_fuel {
-          ship:fuel = ship:max_fuel
-        }
-        
+        ship:fuel = min(ship:fuel + yield_amount, ship:max_fuel)
+
         if ship:charisma_skill == 1 {
           println("\"Begging for fuel? Real pathetic. Siphoning $yield_amount units of low-grade sludge into your tanks.\"")
         } else if ship:charisma_skill < 4 {
@@ -273,9 +243,9 @@ fn handle_pirate_encounter(ship_in Ship) {
     } else {
       println("You wave them off. They warp away wishing you good hunting.")
     }
-    
+
     ask("Press Enter to continue...")
-    return ship
+    return
   }
 
   if ship:pirates_destroyed >= 3 and ship:is_pirate == 0 {
@@ -295,7 +265,7 @@ fn handle_pirate_encounter(ship_in Ship) {
       ship:is_pirate = 1
       println("🎉 You are now an OUTLAW! You can raid civilians, but you are barred from station docks.")
       ask("Press Enter to continue...")
-      return ship
+      return
     } else {
       println("\"Too proud, huh? Then prepare to join your victims in the void!\"")
       ask("Press Enter to prepare for combat...")
@@ -331,7 +301,7 @@ fn handle_pirate_encounter(ship_in Ship) {
       val dmg = 15 + rand(11)
       pirate_hp = pirate_hp - dmg
       println("You deal $dmg damage to the pirate cruiser!")
-      
+
       if pirate_hp > 0 {
         val p_dmg = 12 + rand(18)
         println("The pirate fires back dealing $p_dmg damage!")
@@ -346,12 +316,9 @@ fn handle_pirate_encounter(ship_in Ship) {
       ask("Press Enter to continue...")
       clear()
     } else if choice == "2" {
-      ship:shield = ship:shield + 25
-      if ship:shield > ship:max_shield {
-        ship:shield = ship:max_shield
-      }
+      ship:shield = min(ship:shield + 25, ship:max_shield)
       println("Shields boosted to $(ship:shield)!")
-      
+
       val p_dmg = 12 + rand(18)
       println("The pirate attacks dealing $p_dmg damage!")
       if ship:shield >= p_dmg {
@@ -426,39 +393,34 @@ fn handle_pirate_encounter(ship_in Ship) {
     println("💥 The pirate ship explodes! You salvage $reward credits. Your intimidation grows!")
     ask("Press Enter to continue...")
   }
-
-  return ship
 }
 
-fn travel_to_sector(sectors []Sector, state GameState, target_idx int) {
-  var ship = state:ship
-  var current_sector_idx = state:current_sector_idx
-
-  if current_sector_idx == target_idx {
+fn travel_to_sector(sectors []Sector, mut state GameState, target_idx int) {
+  if state:current_sector_idx == target_idx {
     println("You are already in that sector.")
     ask("Press Enter to continue...")
-    return state
+    return
   }
 
   val target = get_sector(sectors, target_idx)
   val fuel_cost = 10 + target:danger * 2
 
-  if ship:fuel < fuel_cost {
-    println("❌ Not enough fuel to travel to $(target:name)! Needs $fuel_cost fuel, you have $(ship:fuel).")
+  if state:ship:fuel < fuel_cost {
+    println("❌ Not enough fuel to travel to $(target:name)! Needs $fuel_cost fuel, you have $(state:ship:fuel).")
     ask("Press Enter to continue...")
-    return state
+    return
   }
 
-  ship:fuel = ship:fuel - fuel_cost
+  state:ship:fuel = state:ship:fuel - fuel_cost
   println("Micro-jumping to $(target:name)... consumed $fuel_cost fuel.")
   sleep(1500)
 
   val roll = rand(100)
   if roll < target:danger * 15 {
-    ship = handle_pirate_encounter(ship)
+    handle_pirate_encounter(mut state:ship)
   } else if roll < target:danger * 15 + 20 {
     val credits_found = 30 + rand(41)
-    ship:credits = ship:credits + credits_found
+    state:ship:credits = state:ship:credits + credits_found
     println("🛰️  You scan some drifting space junk and recover $credits_found credits!")
     ask("Press Enter to continue...")
   } else if roll < target:danger * 15 + 35 {
@@ -468,15 +430,15 @@ fn travel_to_sector(sectors []Sector, state GameState, target_idx int) {
     println(" 2. Speed through (30% chance of hull damage)")
     val ast_choice = ask("> ")
     if ast_choice == "1" {
-      if ship:fuel >= 5 {
-        ship:fuel = ship:fuel - 5
+      if state:ship:fuel >= 5 {
+        state:ship:fuel = state:ship:fuel - 5
         println("You navigate safely but consumed 5 extra fuel.")
       } else {
         println("Not enough fuel to go slow! You are forced to speed through.")
         val roll2 = rand(100)
         if roll2 < 30 {
           val hull_loss = 20 + rand(16)
-          ship:hull = ship:hull - hull_loss
+          state:ship:hull = state:ship:hull - hull_loss
           println("💥 Ouch! An asteroid hit your ship, dealing $hull_loss hull damage.")
         } else {
           println("You got lucky and navigated through safely!")
@@ -486,7 +448,7 @@ fn travel_to_sector(sectors []Sector, state GameState, target_idx int) {
       val roll2 = rand(100)
       if roll2 < 30 {
         val hull_loss = 20 + rand(16)
-        ship:hull = ship:hull - hull_loss
+        state:ship:hull = state:ship:hull - hull_loss
         println("💥 Ouch! An asteroid hit your ship, dealing $hull_loss hull damage.")
       } else {
         println("You got lucky and navigated through safely!")
@@ -498,46 +460,45 @@ fn travel_to_sector(sectors []Sector, state GameState, target_idx int) {
     ask("Press Enter to continue...")
   }
 
-  return GameState { ship: ship, current_sector_idx: target_idx, special_sector_idx: state:special_sector_idx, special_sector_boost: state:special_sector_boost }
+  state:current_sector_idx = target_idx
 }
 
-fn mine_sector(sectors []Sector, state GameState) {
-  var ship = state:ship
+fn mine_sector(sectors []Sector, mut state GameState) {
   val sector = get_sector(sectors, state:current_sector_idx)
-  
+
   if sector:danger == 0 {
     println("Mining is prohibited in Sol Station's safe zone.")
     ask("Press Enter to continue...")
-    return state
+    return
   }
 
-  if ship:fuel < 5 {
+  if state:ship:fuel < 5 {
     println("❌ Not enough fuel to operate the mining drills! Needs 5 fuel.")
     ask("Press Enter to continue...")
-    return state
+    return
   }
 
-  var cargo_size = ship:ore + ship:water
-  if cargo_size >= ship:max_cargo {
+  var cargo_size = state:ship:ore + state:ship:water
+  if cargo_size >= state:ship:max_cargo {
     println("❌ Cargo bay is full! Sell resources first.")
     ask("Press Enter to continue...")
-    return state
+    return
   }
   # Check for pirate encounter while heading to mines
   val encounter_roll = rand(100)
   if encounter_roll < sector:danger * 10 {
     println("🚨 WARNING: A pirate interceptor locks onto you while heading to the asteroid field!")
     ask("Press Enter to prepare weapons...")
-    ship = handle_pirate_encounter(ship)
-    if ship:hull <= 0 {
-      return GameState { ship: ship, current_sector_idx: state:current_sector_idx, special_sector_idx: state:special_sector_idx, special_sector_boost: state:special_sector_boost }
+    handle_pirate_encounter(mut state:ship)
+    if state:ship:hull <= 0 {
+      return
     }
     clear()
     println("With the pirates dealt with, you reach the asteroid coordinates.")
     println("")
   }
 
-  ship:fuel = ship:fuel - 5
+  state:ship:fuel = state:ship:fuel - 5
   println("Deploying mining drills in $(sector:name)...")
   sleep(1000)
 
@@ -561,15 +522,12 @@ fn mine_sector(sectors []Sector, state GameState) {
   }
 
   # Apply mining skill risk reduction (minimum 5%)
-  risk = risk - (ship:mining_skill - 1) * 6
-  if risk < 5 {
-    risk = 5
-  }
+  risk = max(risk - (state:ship:mining_skill - 1) * 6, 5)
 
   val trap_roll = rand(100)
   if trap_roll < risk {
     val dmg = 15 + rand(16)
-    ship:hull = ship:hull - dmg
+    state:ship:hull = state:ship:hull - dmg
     println("💥 A pocket of volatile gas exploded! You take $dmg hull damage.")
   } else {
     var ore_yield = 0
@@ -587,7 +545,7 @@ fn mine_sector(sectors []Sector, state GameState) {
     }
 
     # Apply mining skill yield bonus
-    var skill_bonus = rand(ship:mining_skill // 2 + 1)
+    var skill_bonus = rand(state:ship:mining_skill // 2 + 1)
     if skill_bonus > 0 {
       if ore_yield > 0 {
         ore_yield = ore_yield + skill_bonus
@@ -605,7 +563,7 @@ fn mine_sector(sectors []Sector, state GameState) {
       is_rich = 1
     }
 
-    var space_left = ship:max_cargo - (ship:ore + ship:water)
+    var space_left = state:ship:max_cargo - (state:ship:ore + state:ship:water)
     if ore_yield + water_yield > space_left {
       if ore_yield > space_left {
         ore_yield = space_left
@@ -616,8 +574,8 @@ fn mine_sector(sectors []Sector, state GameState) {
       }
     }
 
-    ship:ore = ship:ore + ore_yield
-    ship:water = ship:water + water_yield
+    state:ship:ore = state:ship:ore + ore_yield
+    state:ship:water = state:ship:water + water_yield
 
     if is_rich == 1 {
       println("⛏️  You are mining in the RICH VEIN! Yields are doubled!")
@@ -628,46 +586,38 @@ fn mine_sector(sectors []Sector, state GameState) {
   }
 
   # Gain XP and handle Level Up
-  ship:mining_xp = ship:mining_xp + xp_gained
-  if ship:mining_xp >= 100 {
-    ship:mining_xp = ship:mining_xp - 100
-    ship:mining_skill = ship:mining_skill + 1
+  state:ship:mining_xp = state:ship:mining_xp + xp_gained
+  if state:ship:mining_xp >= 100 {
+    state:ship:mining_xp = state:ship:mining_xp - 100
+    state:ship:mining_skill = state:ship:mining_skill + 1
     println("")
-    println("✨ LEVEL UP! Your Mining Skill increased to $(ship:mining_skill)!")
+    println("✨ LEVEL UP! Your Mining Skill increased to $(state:ship:mining_skill)!")
   }
 
-  var special_idx = state:special_sector_idx
   if state:special_sector_idx == state:current_sector_idx {
     # Deplete rich vein
-    special_idx = 999
+    state:special_sector_idx = 999
   }
 
   ask("Press Enter to continue...")
-  return GameState {
-    ship: ship,
-    current_sector_idx: state:current_sector_idx,
-    special_sector_idx: special_idx,
-    special_sector_boost: state:special_sector_boost
-  }
 }
 
-fn raid_civilians(sectors []Sector, state GameState) {
-  var ship = state:ship
+fn raid_civilians(sectors []Sector, mut state GameState) {
   val sector = get_sector(sectors, state:current_sector_idx)
 
   if sector:danger == 0 {
     println("Sol Station Safe Zone is too heavily guarded to raid!")
     ask("Press Enter to continue...")
-    return state
+    return
   }
 
-  if ship:fuel < 10 {
+  if state:ship:fuel < 10 {
     println("❌ Not enough fuel to hunt civilian targets! Needs 10 fuel.")
     ask("Press Enter to continue...")
-    return state
+    return
   }
 
-  ship:fuel = ship:fuel - 10
+  state:ship:fuel = state:ship:fuel - 10
   println("Tracking civilian cargo vessels in $(sector:name)...")
   sleep(1500)
 
@@ -675,13 +625,13 @@ fn raid_civilians(sectors []Sector, state GameState) {
   if ambush_roll < 40 {
     println("🚨 AMBUSH! A military patrol cruiser drops out of hyperspace to defend the civilians!")
     ask("Press Enter to fight...")
-    ship = handle_military_encounter(ship)
+    handle_military_encounter(mut state:ship)
   } else {
     val loot_credits = 150 + rand(151)
     val loot_ore = 2 + rand(4)
     val loot_water = 2 + rand(4)
 
-    var space_left = ship:max_cargo - (ship:ore + ship:water)
+    var space_left = state:ship:max_cargo - (state:ship:ore + state:ship:water)
     var active_ore = loot_ore
     var active_water = loot_water
     if active_ore + active_water > space_left {
@@ -694,32 +644,27 @@ fn raid_civilians(sectors []Sector, state GameState) {
       }
     }
 
-    ship:credits = ship:credits + loot_credits
-    ship:ore = ship:ore + active_ore
-    ship:water = ship:water + active_water
+    state:ship:credits = state:ship:credits + loot_credits
+    state:ship:ore = state:ship:ore + active_ore
+    state:ship:water = state:ship:water + active_water
 
     println("💰 SUCCESS! You raided a civilian cargo vessel!")
     println("  Recovered: $loot_credits CR")
     println("  Stole: $active_ore Ore, $active_water Water")
     ask("Press Enter to continue...")
   }
-
-  return GameState { ship: ship, current_sector_idx: state:current_sector_idx, special_sector_idx: state:special_sector_idx, special_sector_boost: state:special_sector_boost }
 }
 
-fn trade_menu(sectors []Sector, state GameState) {
-  var ship = state:ship
+fn trade_menu(sectors []Sector, mut state GameState) {
   val sector = get_sector(sectors, state:current_sector_idx)
-  var special_idx = state:special_sector_idx
-  var special_boost = state:special_sector_boost
-  
+
   for {
     clear()
     println("----------------------------------------")
     println("          🏪 DOCKED AT STATION 🏪       ")
     println("----------------------------------------")
-    println(" Credits : $(ship:credits) CR  |  Fuel: $(ship:fuel)/$(ship:max_fuel)")
-    println(" Ore     : $(ship:ore) units   |  Water: $(ship:water) units")
+    println(" Credits : $(state:ship:credits) CR  |  Fuel: $(state:ship:fuel)/$(state:ship:max_fuel)")
+    println(" Ore     : $(state:ship:ore) units   |  Water: $(state:ship:water) units")
     println("")
     println(" Station Prices:")
     println("  - Fuel : Buy for $(sector:price_fuel) CR / unit")
@@ -738,18 +683,18 @@ fn trade_menu(sectors []Sector, state GameState) {
     val choice = ask("> ")
 
     if choice == "1" {
-      println("How much fuel do you want to buy? (Max capacity is $(ship:max_fuel - ship:fuel))")
+      println("How much fuel do you want to buy? (Max capacity is $(state:ship:max_fuel - state:ship:fuel))")
       val amt = get_int("Amount: ")
 
       if amt <= 0 {
         println("Invalid amount.")
-      } else if ship:fuel + amt > ship:max_fuel {
+      } else if state:ship:fuel + amt > state:ship:max_fuel {
         println("Cannot buy more than ship capacity.")
       } else {
         val cost = amt * sector:price_fuel
-        if ship:credits >= cost {
-          ship:credits = ship:credits - cost
-          ship:fuel = ship:fuel + amt
+        if state:ship:credits >= cost {
+          state:ship:credits = state:ship:credits - cost
+          state:ship:fuel = state:ship:fuel + amt
           println("Bought $amt fuel for $cost CR.")
         } else {
           println("Not enough credits! Needs $cost CR.")
@@ -757,44 +702,44 @@ fn trade_menu(sectors []Sector, state GameState) {
       }
       ask("Press Enter to continue...")
     } else if choice == "2" {
-      if ship:ore > 0 {
-        val gain = ship:ore * sector:price_ore
-        ship:credits = ship:credits + gain
-        println("Sold $(ship:ore) ore units for $gain CR.")
-        ship:ore = 0
+      if state:ship:ore > 0 {
+        val gain = state:ship:ore * sector:price_ore
+        state:ship:credits = state:ship:credits + gain
+        println("Sold $(state:ship:ore) ore units for $gain CR.")
+        state:ship:ore = 0
       } else {
         println("No ore to sell.")
       }
       ask("Press Enter to continue...")
     } else if choice == "3" {
-      if ship:water > 0 {
-        val gain = ship:water * sector:price_water
-        ship:credits = ship:credits + gain
-        println("Sold $(ship:water) water units for $gain CR.")
-        ship:water = 0
+      if state:ship:water > 0 {
+        val gain = state:ship:water * sector:price_water
+        state:ship:credits = state:ship:credits + gain
+        println("Sold $(state:ship:water) water units for $gain CR.")
+        state:ship:water = 0
       } else {
         println("No water to sell.")
       }
       ask("Press Enter to continue...")
     } else if choice == "4" {
-      if ship:hull >= 100 {
+      if state:ship:hull >= 100 {
         println("Hull is already at 100%.")
       } else {
-        val needed = 100 - ship:hull
+        val needed = 100 - state:ship:hull
         println("Hull needed: $needed points. Cost: $(needed * 2) CR. Repaired to full? (y/n)")
         val yesno = ask("> ")
         if yesno == "y" or yesno == "yes" {
           val cost = needed * 2
-          if ship:credits >= cost {
-            ship:credits = ship:credits - cost
-            ship:hull = 100
+          if state:ship:credits >= cost {
+            state:ship:credits = state:ship:credits - cost
+            state:ship:hull = 100
             println("Repaired hull to 100%.")
           } else {
-            val afford = ship:credits // 2
+            val afford = state:ship:credits // 2
             if afford > 0 {
-              ship:credits = ship:credits - (afford * 2)
-              ship:hull = ship:hull + afford
-              println("Repaired $afford points of hull. Current hull: $(ship:hull)%.")
+              state:ship:credits = state:ship:credits - (afford * 2)
+              state:ship:hull = state:ship:hull + afford
+              println("Repaired $afford points of hull. Current hull: $(state:ship:hull)%.")
             } else {
               println("Cannot afford repairs.")
             }
@@ -806,21 +751,21 @@ fn trade_menu(sectors []Sector, state GameState) {
       if sector:name != "Sol Station" {
         println("❌ The Hyper-Warp Core is regulated military tech and is only sold at Sol Station!")
       } else {
-        if ship:credits >= 2000 {
-          ship:credits = ship:credits - 2000
-          ship:max_cargo = 999999
+        if state:ship:credits >= 2000 {
+          state:ship:credits = state:ship:credits - 2000
+          state:ship:max_cargo = 999999
           println("🎉 Hyper-Warp Core purchased! Ready to make the jump to Earth!")
           ask("Press Enter to continue...")
-          return GameState { ship: ship, current_sector_idx: state:current_sector_idx, special_sector_idx: special_idx, special_sector_boost: special_boost }
+          return
         } else {
           println("❌ Insufficient credits! The Hyper-Warp Core is the most premium technology in the sector.")
         }
       }
       ask("Press Enter to continue...")
     } else if choice == "6" {
-      if ship:credits >= 15 {
-        ship:credits = ship:credits - 15
-        
+      if state:ship:credits >= 15 {
+        state:ship:credits = state:ship:credits - 15
+
         clear()
         println("----------------------------------------")
         println("          🍻 THE MINERS' LOUNGE 🍻      ")
@@ -830,26 +775,20 @@ fn trade_menu(sectors []Sector, state GameState) {
         if blackout_roll < 25 {
           println("🍻 You buy a round of space beers for 15 CR.")
           println("🥴 Oh no! You had one too many space beers and blacked out!")
-          var loss = 20 + rand(31)
-          if ship:credits < loss {
-            loss = ship:credits
-          }
-          ship:credits = ship:credits - loss
+          val loss = min(20 + rand(31), state:ship:credits)
+          state:ship:credits = state:ship:credits - loss
           println("You wake up with a massive headache and realize someone stole $loss credits from your pockets!")
-          
+
           println("")
           println("Gained +10 Charisma XP and +5 Mining XP!")
-          ship:charisma_xp = ship:charisma_xp + 10
-          ship:mining_xp = ship:mining_xp + 5
+          state:ship:charisma_xp = state:ship:charisma_xp + 10
+          state:ship:mining_xp = state:ship:mining_xp + 5
         } else {
-          ship:charisma_xp = ship:charisma_xp + 20
-          ship:mining_xp = ship:mining_xp + 15
+          state:ship:charisma_xp = state:ship:charisma_xp + 20
+          state:ship:mining_xp = state:ship:mining_xp + 15
 
-          var chance = 20 + ship:charisma_skill * 15
-          if chance > 90 {
-            chance = 90
-          }
-          
+          val chance = min(20 + state:ship:charisma_skill * 15, 90)
+
           val roll = rand(100)
           if roll < chance {
             val r_idx = 1 + rand(3)
@@ -861,9 +800,9 @@ fn trade_menu(sectors []Sector, state GameState) {
             } else {
               s_name = "Gliese Icefield"
             }
-            special_idx = r_idx
-            special_boost = 2
-            
+            state:special_sector_idx = r_idx
+            state:special_sector_boost = 2
+
             println("🍻 You buy a round of space beers for 15 CR. The miners raise their glasses!")
             println("A weathered veteran pulls you aside:")
             println("\"Listen closely... We found an incredibly rich mineral vein in $s_name.")
@@ -886,16 +825,16 @@ fn trade_menu(sectors []Sector, state GameState) {
           println("")
           println("Gained +20 Charisma XP and +15 Mining XP!")
         }
-        
-        if ship:charisma_xp >= 100 {
-          ship:charisma_xp = ship:charisma_xp - 100
-          ship:charisma_skill = ship:charisma_skill + 1
-          println("✨ LEVEL UP! Your Charisma Skill increased to $(ship:charisma_skill)!")
+
+        if state:ship:charisma_xp >= 100 {
+          state:ship:charisma_xp = state:ship:charisma_xp - 100
+          state:ship:charisma_skill = state:ship:charisma_skill + 1
+          println("✨ LEVEL UP! Your Charisma Skill increased to $(state:ship:charisma_skill)!")
         }
-        if ship:mining_xp >= 100 {
-          ship:mining_xp = ship:mining_xp - 100
-          ship:mining_skill = ship:mining_skill + 1
-          println("✨ LEVEL UP! Your Mining Skill increased to $(ship:mining_skill)!")
+        if state:ship:mining_xp >= 100 {
+          state:ship:mining_xp = state:ship:mining_xp - 100
+          state:ship:mining_skill = state:ship:mining_skill + 1
+          println("✨ LEVEL UP! Your Mining Skill increased to $(state:ship:mining_skill)!")
         }
       } else {
         println("❌ You need at least 15 credits to buy a round of drinks!")
@@ -905,8 +844,6 @@ fn trade_menu(sectors []Sector, state GameState) {
       break
     }
   }
-
-  return GameState { ship: ship, current_sector_idx: state:current_sector_idx, special_sector_idx: special_idx, special_sector_boost: special_boost }
 }
 
 fn main {
@@ -917,7 +854,7 @@ fn main {
 
   val sectors = [s1, s2, s3, s4]
 
-  var ship = Ship {
+  val ship = Ship {
     credits: 100,
     fuel: 60,
     max_fuel: 100,
@@ -937,7 +874,7 @@ fn main {
   }
 
   var state = GameState { ship: ship, current_sector_idx: 0, special_sector_idx: 999, special_sector_boost: 1 }
-  
+
   clear()
   println("================================================")
   println("          🚀 STARPINO ODYSSEY v1.3 🚀           ")
@@ -956,19 +893,18 @@ fn main {
 
   for {
     clear()
-    var current_ship = state:ship
-    
-    if current_ship:hull <= 0 {
+
+    if state:ship:hull <= 0 {
       println("💥 CRITICAL DAMAGE: Your ship has been destroyed! Game Over.")
       break
     }
 
-    if current_ship:fuel <= 0 and current_ship:ore == 0 and current_ship:water == 0 and current_ship:credits < 5 {
+    if state:ship:fuel <= 0 and state:ship:ore == 0 and state:ship:water == 0 and state:ship:credits < 5 {
       println("🌌 DRIFTING IN DEEP SPACE: You are out of fuel, cargo, and credits. Game Over.")
       break
     }
 
-    if current_ship:max_cargo == 999999 {
+    if state:ship:max_cargo == 999999 {
       println("================================================")
       println("🎉 CONGRATULATIONS CAPTAIN! 🎉")
       println("================================================")
@@ -980,11 +916,11 @@ fn main {
 
     val current_sector = get_sector(sectors, state:current_sector_idx)
 
-    show_status(current_ship, current_sector:name)
+    state:ship:show_status(current_sector:name)
     println("Main Menu:")
     println(" 1. Travel to another sector")
     println(" 2. Mine current sector")
-    if current_ship:is_pirate == 1 {
+    if state:ship:is_pirate == 1 {
       println(" 3. Dock at Space Station (Bribe required)")
       println(" 4. Raid Civilian Cargo Ships (Outlaw option)")
     } else {
@@ -1008,25 +944,22 @@ fn main {
         println("Invalid sector selection.")
         ask("Press Enter to continue...")
       } else {
-        state = travel_to_sector(sectors, state, target_idx)
+        travel_to_sector(sectors, mut state, target_idx)
       }
     } else if menu_choice == "2" {
       clear()
-      state = mine_sector(sectors, state)
+      mine_sector(sectors, mut state)
     } else if menu_choice == "3" {
       val sector = get_sector(sectors, state:current_sector_idx)
       var allowed_dock = true
-      
+
       # Check for pirate encounter while trying to dock
       val dock_roll = rand(100)
       if dock_roll < sector:danger * 8 {
         println("🚨 ALERT: Pirates are patrolling near the space station docking gates!")
         ask("Press Enter to prepare for combat...")
-        var active_ship = state:ship
-        active_ship = handle_pirate_encounter(active_ship)
-        state = GameState { ship: active_ship, current_sector_idx: state:current_sector_idx, special_sector_idx: state:special_sector_idx, special_sector_boost: state:special_sector_boost }
-        current_ship = active_ship
-        if active_ship:hull <= 0 {
+        handle_pirate_encounter(mut state:ship)
+        if state:ship:hull <= 0 {
           allowed_dock = false
         } else {
           clear()
@@ -1036,7 +969,7 @@ fn main {
       }
 
       if allowed_dock {
-        if current_ship:is_pirate == 1 {
+        if state:ship:is_pirate == 1 {
           var bribe = 50
           if sector:name == "Sol Station" {
             bribe = 500
@@ -1056,11 +989,9 @@ fn main {
 
             val doc_opt = ask("> ")
             if doc_opt == "1" {
-              var active_ship = state:ship
-              if active_ship:credits >= bribe {
-                active_ship:credits = active_ship:credits - bribe
+              if state:ship:credits >= bribe {
+                state:ship:credits = state:ship:credits - bribe
                 println("Bribe accepted! Docking bay open.")
-                state = GameState { ship: active_ship, current_sector_idx: state:current_sector_idx, special_sector_idx: state:special_sector_idx, special_sector_boost: state:special_sector_boost }
                 ask("Press Enter to dock...")
               } else {
                 println("Insufficient credits to pay the bribe! The guards threaten you with automated turrets.")
@@ -1074,23 +1005,18 @@ fn main {
         }
 
         if allowed_dock {
-          state = trade_menu(sectors, state)
+          trade_menu(sectors, mut state)
         }
       }
-    } else if menu_choice == "4" and current_ship:is_pirate == 1 {
+    } else if menu_choice == "4" and state:ship:is_pirate == 1 {
       clear()
-      state = raid_civilians(sectors, state)
+      raid_civilians(sectors, mut state)
     } else if menu_choice == "5" {
       clear()
-      var active_ship = state:ship
-      if active_ship:fuel >= 3 {
-        active_ship:fuel = active_ship:fuel - 3
-        active_ship:shield = active_ship:shield + 15
-        if active_ship:shield > active_ship:max_shield {
-          active_ship:shield = active_ship:max_shield
-        }
-        println("Shields recharged to $(active_ship:shield)!")
-        state = GameState { ship: active_ship, current_sector_idx: state:current_sector_idx, special_sector_idx: state:special_sector_idx, special_sector_boost: state:special_sector_boost }
+      if state:ship:fuel >= 3 {
+        state:ship:fuel = state:ship:fuel - 3
+        state:ship:shield = min(state:ship:shield + 15, state:ship:max_shield)
+        println("Shields recharged to $(state:ship:shield)!")
       } else {
         println("❌ Not enough fuel to recharge shields!")
       }

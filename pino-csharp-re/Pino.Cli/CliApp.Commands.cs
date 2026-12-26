@@ -378,7 +378,7 @@ public static partial class CliApp {
   }
 
   // ---------------------------------------------------------------------------
-  // `play [game]` and `play update`
+  // `play [opts] [game]` and `play update`
   // ---------------------------------------------------------------------------
 
   private static int RunPlay(
@@ -388,19 +388,44 @@ public static partial class CliApp {
       TextWriter stdout,
       TextWriter stderr,
       CliEnvironment environment) {
-    foreach (string arg in args) {
-      if (arg.StartsWith('-')) {
+    bool headless = false;
+    int? seed = null;
+    string? target = null;
+
+    for (int i = 0; i < args.Count; i++) {
+      string arg = args[i];
+      if (arg == OptHeadless) {
+        headless = true;
+      } else if (arg == OptSeed) {
+        if (seed.HasValue) {
+          throw new CliUsageException("provide only one '--seed' value");
+        }
+
+        string rawSeed = ReadAnyOptionValue(args, ref i);
+        if (!int.TryParse(rawSeed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedSeed)) {
+          throw new CliUsageException($"invalid integer value '{rawSeed}' for '{OptSeed}'");
+        }
+
+        seed = parsedSeed;
+      } else if (arg.StartsWith('-')) {
         throw new CliUsageException($"unknown option '{arg}'");
+      } else if (target is not null) {
+        throw new CliUsageException("'play' takes at most one game name or 'update'");
+      } else {
+        target = arg;
       }
     }
 
-    if (args.Count > 1) {
-      throw new CliUsageException("'play' takes at most one game name or 'update'");
-    }
-
-    string? target = args.Count == 1 ? args[0] : null;
     string exeGamesDir = Path.Combine(environment.EffectiveExecutableDirectory, "games");
     if (string.Equals(target, "update", StringComparison.Ordinal)) {
+      if (headless) {
+        throw new CliUsageException($"cannot combine '{OptHeadless}' with 'play update'");
+      }
+
+      if (seed.HasValue) {
+        throw new CliUsageException($"cannot combine '{OptSeed}' with 'play update'");
+      }
+
       return DownloadOfficialGames(exeGamesDir, stdout, stderr, environment);
     }
 
@@ -431,7 +456,7 @@ public static partial class CliApp {
         return 1;
       }
 
-      return RunGameOnVm(gamePath, fileName, diagOptions, stdin, stdout, stderr);
+      return RunGameOnVm(gamePath, fileName, diagOptions, stdin, stdout, stderr, headless, seed);
     }
 
     string[] files = Directory.GetFiles(gamesDir, "*.pino")
@@ -461,7 +486,7 @@ public static partial class CliApp {
           && choice >= 1
           && choice <= files.Length) {
         string chosen = files[choice - 1];
-        return RunGameOnVm(chosen, Path.GetFileName(chosen), diagOptions, stdin, stdout, stderr);
+        return RunGameOnVm(chosen, Path.GetFileName(chosen), diagOptions, stdin, stdout, stderr, headless, seed);
       }
 
       stdout.Write(string.Create(
@@ -476,11 +501,13 @@ public static partial class CliApp {
       DiagnosticRenderOptions diagOptions,
       TextReader stdin,
       TextWriter stdout,
-      TextWriter stderr) {
+      TextWriter stderr,
+      bool headless = false,
+      int? seed = null) {
     using var eofCts = new CancellationTokenSource();
     using var guardedIn = new EofCancellingTextReader(stdin, eofCts);
     try {
-      return RunOnVm(gamePath, displayName, verifyRc: false, diagOptions, guardedIn, stdout, stderr, eofCts.Token);
+      return RunOnVm(gamePath, displayName, verifyRc: false, diagOptions, guardedIn, stdout, stderr, eofCts.Token, headless: headless, seed: seed);
     } catch (OperationCanceledException) when (eofCts.IsCancellationRequested) {
       stdout.Flush();
       return 0;

@@ -25,7 +25,7 @@ fn ask(prompt string) string {
   return readline(prompt) or { yield "" }
 }
 
-fn get_int(msg string) {
+fn get_int(msg string) int {
   for {
     val input = ask(msg)
     match int(input) {
@@ -39,15 +39,15 @@ fn get_int(msg string) {
   }
 }
 
-fn corrupt_text(text string, level int) {
+fn corrupt_text(text string, level int) string {
   if level < 15 {
     return text
   }
-  
+
   var result = ""
   val length = text:len
   val symbols = ["▒", "░", "█", "Ø", "▲", "§", "æ", "▰", "▱", "▮", "▯", "◊", "♦", "#", "@", "?", "*", "!", "%", "&"]
-  
+
   for i in length {
     val roll = rand(100)
     if roll < (level // 2) {
@@ -58,7 +58,7 @@ fn corrupt_text(text string, level int) {
       result = result + text[i]
     }
   }
-  
+
   return result
 }
 
@@ -74,7 +74,7 @@ fn draw_sable(fragmentation int) {
   } else if fragmentation >= 40 {
     eye = "x"
   }
-  
+
   println("      /\\___/\\ ")
   println("     /  $eye   $eye  \\    [SABLE: Zorro de Obsidiana]")
   println("    (  = ^ =  )         [Fragmentación: $fragmentation%]")
@@ -92,7 +92,7 @@ fn show_hud(sable SableState, sectors []Sector) {
   print_glitched("                       \"Semillas de Obsidiana\"", f)
   print_glitched("==========================================================================", f)
   println("")
-  
+
   draw_sable(f)
   println("")
   print_glitched(" ESTADO DE SABLE:", f)
@@ -103,18 +103,18 @@ fn show_hud(sable SableState, sectors []Sector) {
   print_glitched("   - Semillas en Safe : $(sable:seeds_archived)/4 descargadas", f)
   print_glitched("--------------------------------------------------------------------------", f)
   print_glitched(" ESTADO DE LOS SECTORES:", f)
-  
+
   for i in 4 {
     val s = sectors[i]
     if s:danger >= 100 {
-      print_glitched("  $(i+1). [CALCINADO] $(s:name) | 🟥 Peligro: 100% | Semilla: DESTRUIDA", f)
+      print_glitched("  $(i + 1). [CALCINADO] $(s:name) | 🟥 Peligro: 100% | Semilla: DESTRUIDA", f)
     } else {
       val remaining = s:civilians - s:evacuated
       var seed_status = "Descargando ($(s:seed_progress)/$(s:seed_size))"
       if s:seed_archived {
         seed_status = "💾 ARCHIVADA"
       }
-      print_glitched("  $(i+1). $(s:name)", f)
+      print_glitched("  $(i + 1). $(s:name)", f)
       print_glitched("     - Civiles  : $remaining restantes (Evacuados: $(s:evacuated)/$(s:civilians))", f)
       print_glitched("     - Peligro  : $(s:danger)%", f)
       print_glitched("     - Semilla  : $(s:seed_name) [$seed_status]", f)
@@ -173,16 +173,16 @@ fn run_antigravity_minigame() {
   var player_shield = 100
   var player_hull = 50
   var player_energy = 100
-  
+
   var enemy_hp = 100
   var enemy_name = "Crucero Covenant 'Seeker of Truth'"
   var cruisers_destroyed = 0
-  
+
   for {
     if player_hull <= 0 {
       break
     }
-    
+
     clear()
     println("==========================================================================")
     println("              ESTACIÓN DE DEFENSA MAC - ESTADO DE COMBATE")
@@ -196,12 +196,11 @@ fn run_antigravity_minigame() {
     println(" 2. Sobrecargar Escudos (Cuesta 20% Capacitor | +30 Escudo)")
     println(" 3. Redirigir Basura Espacial (Daño: 10-15 | Mitiga mitad del daño Covenant)")
     println(" 4. Recargar Capacitor (+40% Energía)")
-    
+
     val action = ask("> ")
     var damage_to_enemy = 0
-    var shield_boost = 0
     var defense_active = false
-    
+
     if action == "1" {
       if player_energy >= 40 {
         player_energy = player_energy - 40
@@ -216,10 +215,7 @@ fn run_antigravity_minigame() {
     } else if action == "2" {
       if player_energy >= 20 {
         player_energy = player_energy - 20
-        player_shield = player_shield + 30
-        if player_shield > 100 {
-          player_shield = 100
-        }
+        player_shield = min(player_shield + 30, 100)
         println("")
         println("⚡ Sobrecargando campos magnéticos... Escudos aumentados a $player_shield.")
       } else {
@@ -233,17 +229,14 @@ fn run_antigravity_minigame() {
       println("☄️ Desvías chatarra espacial hacia el crucero y bloqueas sus lentes de disparo.")
       println("Haces $damage_to_enemy de daño secundario.")
     } else if action == "4" {
-      player_energy = player_energy + 40
-      if player_energy > 100 {
-        player_energy = 100
-      }
+      player_energy = min(player_energy + 40, 100)
       println("")
       println("🔌 Canalizando reactores del satélite... Capacitor recargado.")
     } else {
       println("")
       println("⚠️ Dudas en el cálculo de trayectoria. Pierdes el turno.")
     }
-    
+
     # Aplicar daño al enemigo
     if damage_to_enemy > 0 {
       enemy_hp = enemy_hp - damage_to_enemy
@@ -252,16 +245,13 @@ fn run_antigravity_minigame() {
         println("")
         println("💥 ¡El $enemy_name explota en una bola de fuego termonuclear!")
         ask("Presiona Enter para el siguiente enemigo...")
-        
+
         enemy_hp = 120 + cruisers_destroyed * 20
         enemy_name = "Crucero Covenant 'Shadow of Intent' [Fase $(cruisers_destroyed + 1)]"
-        player_shield = player_shield + 20
-        if player_shield > 100 {
-          player_shield = 100
-        }
+        player_shield = min(player_shield + 20, 100)
       }
     }
-    
+
     # Contraataque Covenant
     if enemy_hp > 0 {
       var enemy_dmg = 15 + rand(16)
@@ -270,7 +260,7 @@ fn run_antigravity_minigame() {
         println("🛡️ Tu enjambre de basura espacial mitiga el impacto.")
       }
       println("🚨 El crucero Covenant responde con una ráfaga de torpedos de plasma: -$enemy_dmg Escudo.")
-      
+
       if player_shield >= enemy_dmg {
         player_shield = player_shield - enemy_dmg
       } else {
@@ -280,10 +270,10 @@ fn run_antigravity_minigame() {
         println("💥 ¡Los escudos han caído! Daño directo a la estructura: -$leak.")
       }
     }
-    
+
     ask("Presiona Enter para continuar...")
   }
-  
+
   # 50% de probabilidad de captar la transmisión del Pillar of Autumn
   if rand(100) < 50 {
     clear()
@@ -383,7 +373,7 @@ fn trigger_event(turn int, mut sable SableState, mut sectors []Sector) {
   print_glitched("           🚨 REPORTE DE ANOMALÍA - COMUNICADO ENTRANTE 🚨", sable:fragmentation)
   println("--------------------------------------------------------------------------")
   println("")
-  
+
   if turn == 1 {
     println("ANTIGRAVITY se comunica desde la órbita baja de Reach:")
     println("\"SABLE. Tres corbetas del Covenant se posicionan para bombardear Quezon.")
@@ -394,15 +384,12 @@ fn trigger_event(turn int, mut sable SableState, mut sectors []Sector) {
     println("¿Qué decides, hermano?")
     println(" 1. [AUTORIZAR ENLACE] (+15% Fragmentación | -20% Peligro en todos los sectores)")
     println(" 2. [RECHAZAR ENLACE]  (+15% Peligro global | Mantener estabilidad del núcleo)")
-    
+
     val choice = ask("> ")
     if choice == "1" {
       sable:fragmentation = sable:fragmentation + 15
       for i in 4 {
-        sectors[i]:danger = sectors[i]:danger - 20
-        if sectors[i]:danger < 0 {
-          sectors[i]:danger = 0
-        }
+        sectors[i]:danger = max(sectors[i]:danger - 20, 0)
       }
       println("")
       println("ANTIGRAVITY: \"Enlace establecido. Disparando MAC. Aguanta la sobrecarga, SABLE.\"")
@@ -425,15 +412,12 @@ fn trigger_event(turn int, mut sable SableState, mut sectors []Sector) {
     println("¿Qué decides?")
     println(" 1. [RECALIBRAR ESCUDO] (Consume 3 CPU este turno | Salva a 1500 civiles en Quezon de inmediato)")
     println(" 2. [PRIORIZAR RUTAS]   (+10% Fragmentación por estrés | Quezon recibe +25% Peligro)")
-    
+
     val choice = ask("> ")
     if choice == "1" {
       sable:cpu_pool = sable:cpu_pool - 3
       if sectors[0]:danger < 100 {
-        var evac = sectors[0]:evacuated + 1500
-        if evac > sectors[0]:civilians {
-          evac = sectors[0]:civilians
-        }
+        val evac = min(sectors[0]:evacuated + 1500, sectors[0]:civilians)
         sable:civilians_saved = sable:civilians_saved + (evac - sectors[0]:evacuated)
         sectors[0]:evacuated = evac
         println("")
@@ -456,7 +440,7 @@ fn trigger_event(turn int, mut sable SableState, mut sectors []Sector) {
     println("¿Qué decides?")
     println(" 1. [FORZAR DESCARGA] (+15% Fragmentación | La semilla de Nueva Alejandría se completa de inmediato)")
     println(" 2. [DEJAR QUE ARDA]   (La Semilla de Nueva Alejandría se destruye y no podrá ser recuperada)")
-    
+
     val choice = ask("> ")
     if choice == "1" {
       sable:fragmentation = sable:fragmentation + 15
@@ -482,15 +466,12 @@ fn trigger_event(turn int, mut sable SableState, mut sectors []Sector) {
     println("¿Qué decides?")
     println(" 1. [DESVIAR TRANSPORTE] (Salva a 2000 civiles | Peligro en Aszod aumenta +20% por congestión)")
     println(" 2. [MANTENER RUTA]      (El hospital es superado. +15% Fragmentación por luto digital)")
-    
+
     val choice = ask("> ")
     if choice == "1" {
       if sectors[2]:danger < 100 {
         sectors[2]:danger = sectors[2]:danger + 20
-        var evac = sectors[2]:evacuated + 2000
-        if evac > sectors[2]:civilians {
-          evac = sectors[2]:civilians
-        }
+        val evac = min(sectors[2]:evacuated + 2000, sectors[2]:civilians)
         sable:civilians_saved = sable:civilians_saved + (evac - sectors[2]:evacuated)
         sectors[2]:evacuated = evac
         println("")
@@ -509,13 +490,10 @@ fn trigger_event(turn int, mut sable SableState, mut sectors []Sector) {
     println("¿Qué decides?")
     println(" 1. [PURGAR MEMORIA]    (-25% Fragmentación | RAM máxima reducida permanentemente a 12 GB)")
     println(" 2. [AGUANTAR EL CALOR] (+15% Fragmentación | Mantener capacidad de RAM de 16 GB)")
-    
+
     val choice = ask("> ")
     if choice == "1" {
-      sable:fragmentation = sable:fragmentation - 25
-      if sable:fragmentation < 0 {
-        sable:fragmentation = 0
-      }
+      sable:fragmentation = max(sable:fragmentation - 25, 0)
       sable:ram_max = 12
       sable:ram_pool = 12
       println("")
@@ -531,7 +509,7 @@ fn trigger_event(turn int, mut sable SableState, mut sectors []Sector) {
     println("Haré caer la estructura orbital para aplastar el cuadrante de invasión.")
     println("Prepárate para el impacto de metralla espacial.\"")
   }
-  
+
   println("")
   ask("Presiona Enter para continuar...")
 }
@@ -561,7 +539,7 @@ fn main {
   println("==========================================================================")
   println("")
   ask("Presiona Enter para iniciar la simulación de evacuación...")
-  
+
   # Inicializar sectores
   val s1 = Sector {
     name: "Campo de Quezon (Base Militar A-1)",
@@ -603,9 +581,9 @@ fn main {
     seed_progress: 0,
     seed_archived: false
   }
-  
+
   var sectors = [s1, s2, s3, s4]
-  
+
   var sable = SableState {
     fragmentation: 0,
     civilians_saved: 0,
@@ -617,17 +595,17 @@ fn main {
     turn: 1,
     zero_allocation_count: 0
   }
-  
+
   # Bucle principal de juego (7 turnos)
   for {
     if sable:fragmentation >= 100 or sable:turn > 7 {
       break
     }
-    
+
     # Restaurar CPU y RAM máxima según estado
     sable:cpu_pool = 10
     sable:ram_pool = sable:ram_max
-    
+
     var showing_menu = true
     for {
       if showing_menu == false {
@@ -650,12 +628,12 @@ fn main {
         showing_menu = false
       }
     }
-    
+
     # Asignaciones de CPU
     var cpu_left = sable:cpu_pool
     var alloc_cpu_evac = [0, 0, 0, 0]
     var alloc_cpu_seed = [0, 0, 0, 0]
-    
+
     print_glitched("--- ASIGNACIÓN DE RECURSOS DE CPU (Disponibles: $cpu_left ciclos) ---", sable:fragmentation)
     for i in 4 {
       val s = sectors[i]
@@ -698,12 +676,12 @@ fn main {
         }
       }
     }
-    
+
     # Asignaciones de RAM
     var ram_left = sable:ram_pool
     var alloc_ram_def = [0, 0, 0, 0]
     var ram_orbital = 0
-    
+
     println("")
     print_glitched("--- ASIGNACIÓN DE MEMORIA RAM (Disponibles: $ram_left GB) ---", sable:fragmentation)
     for i in 4 {
@@ -728,7 +706,7 @@ fn main {
         }
       }
     }
-    
+
     # RAM Orbital para ANTIGRAVITY
     if ram_left > 0 {
       for {
@@ -747,8 +725,8 @@ fn main {
         print_glitched("  Asignación inválida. Ingresa un valor de 0 a $ram_left.", sable:fragmentation)
       }
     }
-    
-     # Verificar asignación cero
+
+    # Verificar asignación cero
     var total_allocated = 0
     for i in 4 {
       total_allocated = total_allocated + alloc_cpu_evac[i]
@@ -756,7 +734,7 @@ fn main {
       total_allocated = total_allocated + alloc_ram_def[i]
     }
     total_allocated = total_allocated + ram_orbital
-    
+
     if total_allocated == 0 {
       if sable:zero_allocation_count >= 1 {
         clear()
@@ -829,13 +807,13 @@ fn main {
         println("==========================================================================")
         println("")
         ask("Presiona Enter para salir del simulador...")
-        
+
         if rand(100) < 25 {
           run_antigravity_minigame()
         }
         return
       }
-      
+
       clear()
       println("--------------------------------------------------------------------------")
       print_glitched("             ⚠️ ADVERTENCIA: DESVIACIÓN DE PROTOCOLO DETECTADA ⚠️", sable:fragmentation)
@@ -868,17 +846,14 @@ fn main {
     print_glitched("                     PROCESANDO CÁLCULOS DEL CICLO...", sable:fragmentation)
     print_glitched("--------------------------------------------------------------------------", sable:fragmentation)
     sleep(1000)
-    
+
     # 1. Evacuaciones
     var total_evacuated_this_turn = 0
     for i in 4 {
       val alloc = alloc_cpu_evac[i]
       if alloc > 0 {
-        var base_evac = alloc * (600 + rand(400))
-        var remaining = sectors[i]:civilians - sectors[i]:evacuated
-        if base_evac > remaining {
-          base_evac = remaining
-        }
+        val remaining = sectors[i]:civilians - sectors[i]:evacuated
+        val base_evac = min(alloc * (600 + rand(400)), remaining)
         sectors[i]:evacuated = sectors[i]:evacuated + base_evac
         sable:civilians_saved = sable:civilians_saved + base_evac
         total_evacuated_this_turn = total_evacuated_this_turn + base_evac
@@ -886,7 +861,7 @@ fn main {
         print_glitched("🟢 [EVACUACIÓN] Se evacuaron $base_evac civiles de '$(s:name)'.", sable:fragmentation)
       }
     }
-    
+
     # 2. Descargas de Semillas
     for i in 4 {
       val alloc = alloc_cpu_seed[i]
@@ -903,7 +878,7 @@ fn main {
         }
       }
     }
-    
+
     # 3. Incremento de Peligro y Pérdida de Civiles
     var total_lost_this_turn = 0
     for i in 4 {
@@ -913,12 +888,9 @@ fn main {
         val def_reduction = alloc_ram_def[i] * 5
         # Reducción por interferencia orbital
         val orb_reduction = ram_orbital * 3
-        
-        var net_danger = base_danger - def_reduction - orb_reduction
-        if net_danger < 0 {
-          net_danger = 0
-        }
-        
+
+        val net_danger = max(base_danger - def_reduction - orb_reduction, 0)
+
         sectors[i]:danger = sectors[i]:danger + net_danger
         if sectors[i]:danger >= 100 {
           sectors[i]:danger = 100
@@ -935,39 +907,39 @@ fn main {
         }
       }
     }
-    
+
     # 4. Cálculo de Fragmentación neural
     # Base de fragmentación por turno
     var frag_inc = 5
-    
+
     # Penalización por civiles perdidos
     if total_lost_this_turn > 0 {
       val lost_penalty = total_lost_this_turn // 500
       frag_inc = frag_inc + lost_penalty
     }
-    
+
     # Penalización por sobrecarga (no usar toda la RAM/CPU)
     sable:fragmentation = sable:fragmentation + frag_inc
     print_glitched("🧠 [SISTEMA] Estabilidad disminuida. Fragmentación neural aumentó en +$(frag_inc)%.", sable:fragmentation)
-    
+
     println("")
     ask(corrupt_text("Presiona Enter para continuar...", sable:fragmentation))
-    
+
     # Eventos narrativos (Ciclos 1 a 5)
     if sable:fragmentation < 100 and sable:turn <= 5 {
       trigger_event(sable:turn, mut sable, mut sectors)
     }
-    
+
     sable:turn = sable:turn + 1
   }
-  
+
   # Fin del juego
   clear()
   println("==========================================================================")
   println("                     CONCLUSIÓN DE LA SIMULACIÓN")
   println("==========================================================================")
   println("")
-  
+
   if sable:fragmentation >= 100 {
     if sable:zero_allocation_count > 0 or sable:civilians_saved < 3000 {
       println(" 🟥 ERROR CRÍTICO: SABLE ha colapsado bajo una anomalía conductual destructiva.")
@@ -1051,7 +1023,7 @@ fn main {
     println("   - Civiles perdidos   : $(sable:civilians_lost)")
     println("   - Semillas archivadas: $(sable:seeds_archived)/4")
     println("")
-    
+
     if sable:civilians_saved >= 15000 and sable:seeds_archived >= 3 {
       println(" 🎉 [VICTORIA TÁCTICA Y DE PROTOCOLO]")
       println(" Has salvado suficientes almas y has resguardado los núcleos del Protocolo Semilla.")
@@ -1064,7 +1036,7 @@ fn main {
       println(" El alma de Reach se ha perdido para siempre en el cristal volcánico del Covenant.")
     }
   }
-  
+
   println("")
   println("==========================================================================")
   println("                                CRÉDITOS")

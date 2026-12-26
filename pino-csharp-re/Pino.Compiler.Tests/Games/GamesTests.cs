@@ -1,6 +1,9 @@
+using Pino.Cli;
 using Pino.Compiler.Checking;
+using Pino.Compiler.CodeGen.C;
 using Pino.Compiler.Diagnostics;
 using Pino.Compiler.IR;
+using Pino.Compiler.IR.Passes;
 using Pino.Compiler.Parsing;
 using Pino.Compiler.Tests.Vm;
 using Pino.Compiler.Text;
@@ -44,6 +47,38 @@ public sealed class GamesTests {
 
     Assert.Empty(parsed.Diagnostics.Where(static d => d.Severity != DiagnosticSeverity.Hint));
     Assert.Empty(compilation.Diagnostics.Where(static d => d.Severity != DiagnosticSeverity.Hint));
+  }
+
+  [Theory]
+  [InlineData("jade_temple")]
+  [InlineData("sable")]
+  [InlineData("star_pino")]
+  public void Game_CompilesToC99WithTcc(string name) {
+    string path = GamePath(name);
+    string source = File.ReadAllText(path);
+    Compilation compilation = VmTestHarness.Compile(source, path, useFileSystemModules: false);
+    IrModule module = IrLowerer.Lower(compilation);
+    IrPassPipeline.Run(module);
+    string cSource = CEmitter.Emit(module, compilation);
+
+    string tempDir = Path.Combine(Path.GetTempPath(), "pino-game-c-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(tempDir);
+    try {
+      string exePath = Path.Combine(tempDir, OperatingSystem.IsWindows() ? name + ".exe" : name);
+      CBuildResult build = CCompilerDriver.Build(new CBuildOptions(
+          CSource: cSource,
+          OutputExecutablePath: exePath,
+          OptLevel: COptLevel.Low,
+          DebugRc: false));
+      Assert.True(build.Succeeded, build.Stderr + build.Stdout);
+      Assert.True(File.Exists(exePath));
+    } finally {
+      try {
+        Directory.Delete(tempDir, recursive: true);
+      } catch (IOException) {
+      } catch (UnauthorizedAccessException) {
+      }
+    }
   }
 
   [Fact]

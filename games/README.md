@@ -11,12 +11,18 @@ Three text games written in Pino, ported to the new compiler (0.4 and later).
 ## Run
 
 ```
-pino run --vm games/jade_temple.pino
-pino run --vm games/sable.pino
-pino run --vm games/star_pino.pino
+pino play jade_temple
+pino play sable
+pino play star_pino
 ```
 
-Use `--c` instead of `--vm` to compile through C99 and run the native program. Check a game without running it with `pino check games/<name>.pino`.
+Pass `--headless` to skip `sleep()` delays and terminal `clear()` escape codes (useful for piped input, CI, and scripts), and `--seed <int>` for a reproducible random number sequence:
+
+```
+pino play --headless --seed 12345 jade_temple
+```
+
+You can also run a file directly with `pino run --vm games/<name>.pino` or compile through C99 with `pino run --c games/<name>.pino`. Check a game without running it with `pino check games/<name>.pino`.
 
 ## Legacy copy
 
