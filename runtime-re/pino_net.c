@@ -1,0 +1,469 @@
+/* Blocking IPv4 TCP over nonblocking sockets (D-195, D-197). */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE /* Keep SO_NOSIGPIPE visible alongside POSIX interfaces. */
+#endif
+#endif
+#include "pino_net.h"
+
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef __TINYC__
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#endif
+#include "pino_winsock_tcc.h"
+
+typedef SOCKET NetSocket;
+typedef int NetSockLen;
+#define NET_INVALID INVALID_SOCKET
+#define NET_ERROR(name) WSA##name
+#define NET_SEND_FLAGS 0
+static int last_error(void) { return WSAGetLastError(); }
+static void close_socket(NetSocket fd) { closesocket(fd); }
+
+static void net_cleanup(void) { WSACleanup(); }
+
+/* The current runtime is single-threaded. Remember a failed startup too. */
+static int net_start(void) {
+  static bool started;
+  static int error;
+  if (!started) {
+    WSADATA data;
+    started = true;
+    error = WSAStartup(0x0202, &data);
+    if (error == 0 && atexit(net_cleanup) != 0) {
+      WSACleanup();
+      error = WSAENOBUFS;
+    }
+  }
+  return error;
+}
+
+int64_t pino_net_now_ms(void) {
+#ifdef __TINYC__
+  /* The bundled kernel32.def predates GetTickCount64. */
+  typedef ULONGLONG (WINAPI *TickFn)(void);
+  static TickFn ticks;
+  if (ticks == NULL) {
+    ticks = (TickFn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetTickCount64");
+    if (ticks == NULL) pino_panic_cstr_at("The monotonic clock is unavailable.", PINO_HERE);
+  }
+  return (int64_t)ticks();
+#else
+  return (int64_t)GetTickCount64();
+#endif
+}
+
+static int nonblocking(NetSocket fd) {
+  unsigned long on = 1;
+  return ioctlsocket(fd, FIONBIO, &on) == SOCKET_ERROR ? last_error() : 0;
+}
+
+#else
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef int NetSocket;
+typedef socklen_t NetSockLen;
+#define NET_INVALID (-1)
+#define NET_ERROR(name) name
+#ifdef SO_NOSIGPIPE
+#define NET_SEND_FLAGS 0
+#else
+#define NET_SEND_FLAGS MSG_NOSIGNAL
+#endif
+static int last_error(void) { return errno; }
+static void close_socket(NetSocket fd) { close(fd); }
+static int net_start(void) { return 0; }
+
+int64_t pino_net_now_ms(void) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+    pino_panic_cstr_at("The monotonic clock is unavailable.", PINO_HERE);
+  }
+  return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int nonblocking(NetSocket fd) {
+  int flags = fcntl(fd, F_GETFL);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return errno;
+#ifdef SO_NOSIGPIPE
+  int on = 1;
+  if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on) < 0) return errno;
+#endif
+  return 0;
+}
+#endif
+
+struct PinoTcpListener {
+  PinoRcHeader hdr;
+  NetSocket fd;
+};
+
+struct PinoTcpStream {
+  PinoRcHeader hdr;
+  NetSocket fd;
+};
+
+static void close_once(NetSocket* slot) {
+  NetSocket fd = *slot;
+  if (fd != NET_INVALID) {
+    *slot = NET_INVALID;
+    close_socket(fd); /* Never retry, even after EINTR. The number may have been reused. */
+  }
+}
+
+void pino_tcp_listener_close(PinoTcpListener* listener) { close_once(&listener->fd); }
+void pino_tcp_stream_close(PinoTcpStream* stream) { close_once(&stream->fd); }
+
+PinoTcpListener* pino_tcp_listener_retain(PinoTcpListener* listener) {
+  pino_rc_inc(&listener->hdr);
+  return listener;
+}
+
+void pino_tcp_listener_release(PinoTcpListener* listener) {
+  if (listener != NULL && pino_rc_dec(&listener->hdr)) {
+    pino_tcp_listener_close(listener);
+    pino_dealloc(pino_cur_alloc, listener, sizeof *listener);
+  }
+}
+
+PinoTcpStream* pino_tcp_stream_retain(PinoTcpStream* stream) {
+  pino_rc_inc(&stream->hdr);
+  return stream;
+}
+
+void pino_tcp_stream_release(PinoTcpStream* stream) {
+  if (stream != NULL && pino_rc_dec(&stream->hdr)) {
+    pino_tcp_stream_close(stream);
+    pino_dealloc(pino_cur_alloc, stream, sizeof *stream);
+  }
+}
+
+#define INVALID_ADDRESS "Invalid network address."
+#define CLOSED_SOCKET "This socket is closed."
+#define WRITE_FAILED "Could not write to the connection."
+
+/* All messages, including the operation-specific fallbacks, are static literals. */
+static PinoNetResult failure(int error, const char* message) {
+  int32_t kind = PINO_IOERR_GREMLIN;
+  switch (error) {
+#ifndef _WIN32
+    case EPERM:
+#endif
+    case NET_ERROR(EACCES):
+      kind = PINO_IOERR_PERMISSION_DENIED;
+      message = "Network access was denied.";
+      break;
+    case NET_ERROR(ETIMEDOUT): message = "The connection timed out."; break;
+    case NET_ERROR(ECONNREFUSED): message = "The connection was refused."; break;
+    case NET_ERROR(ECONNRESET): message = "The connection was reset."; break;
+    case NET_ERROR(EADDRINUSE): message = "This address is already in use."; break;
+  }
+  return (PinoNetResult){kind, PINO_STR_STATIC(message, (int64_t)strlen(message))};
+}
+
+static bool would_block(int error) {
+#ifndef _WIN32
+  if (error == EAGAIN) return true;
+#endif
+  return error == NET_ERROR(EWOULDBLOCK);
+}
+
+/* Wait for one descriptor. The caller retries the operation to distinguish
+ * data, EOF and errors. Connect checks SO_ERROR even on writable sockets. */
+static int wait_socket(NetSocket fd, bool writing, int64_t deadline) {
+  for (;;) {
+    int ms = -1; /* accept has no deadline */
+    if (deadline != INT64_MAX) {
+      int64_t now = pino_net_now_ms();
+      if (now >= deadline) return NET_ERROR(ETIMEDOUT);
+      ms = deadline - now > INT_MAX ? INT_MAX : (int)(deadline - now);
+    }
+#ifdef _WIN32
+    fd_set ready, errors;
+    ready.fd_count = errors.fd_count = 1;
+    ready.fd_array[0] = errors.fd_array[0] = fd;
+    struct timeval timeout = {ms / 1000, (ms % 1000) * 1000};
+    int n = select(0, writing ? NULL : &ready, writing ? &ready : NULL,
+                   writing ? &errors : NULL, ms < 0 ? NULL : &timeout);
+#else
+    struct pollfd poll_fd = {fd, writing ? POLLOUT : POLLIN, 0};
+    int n = poll(&poll_fd, 1, ms);
+#endif
+    if (n > 0) return 0;
+    if (n < 0) {
+      int error = last_error();
+      if (error != NET_ERROR(EINTR) && !would_block(error)) return error;
+    }
+  }
+}
+
+/* Consume the OS error immediately after a failed accept, recv or send.
+ * A zero result means retry the operation against the original deadline. */
+static int retry_io(NetSocket fd, bool writing, int64_t deadline) {
+  int error = last_error();
+  if (error == NET_ERROR(EINTR)) return 0;
+  if (would_block(error)) return wait_socket(fd, writing, deadline);
+  return error;
+}
+
+/* Split a borrowed span before constructing a C string for DNS. */
+static bool split_address(const char* text, int64_t len, int64_t* host_len, uint16_t* port) {
+  int64_t i = 0;
+  while (i < len && text[i] != ':') {
+    if ((unsigned char)text[i] <= ' ' || text[i] == 127) return false;
+    i++;
+  }
+  if (i == 0 || i >= len - 1) return false;
+  *host_len = i;
+  unsigned value = 0;
+  for (i++; i < len; i++) {
+    if (text[i] < '0' || text[i] > '9') return false;
+    value = value * 10 + (unsigned)(text[i] - '0');
+    if (value > 65535) return false;
+  }
+  *port = (uint16_t)value;
+  return true;
+}
+
+/* Require four decimal octets. In particular, do not let a resolver turn
+ * shorthand such as "0" into a wildcard bind. */
+static bool parse_ipv4(const char* host, int64_t len, uint32_t* ip) {
+  int64_t i = 0;
+  uint32_t value = 0;
+  for (int part = 0; part < 4; part++) {
+    if (part && (i == len || host[i++] != '.')) return false;
+    int64_t start = i;
+    unsigned octet = 0;
+    while (i < len && host[i] >= '0' && host[i] <= '9') {
+      octet = 10 * octet + (unsigned)(host[i++] - '0');
+      if (octet > 255) return false;
+    }
+    if (i == start || (i - start > 1 && host[start] == '0')) return false;
+    value = (value << 8) | octet;
+  }
+  *ip = value;
+  return i == len;
+}
+
+static PinoTcpListenerResult listen_failure(int error, const char* message) {
+  PinoNetResult e = failure(error, message);
+  return (PinoTcpListenerResult){e.err_kind, e.err_msg, NULL};
+}
+
+PinoTcpListenerResult pino_net_listen(PinoString addr) {
+  const char* text = pino_str_data(&addr);
+  int64_t host_len;
+  uint16_t port;
+  uint32_t ip;
+  if (!split_address(text, pino_str_len(&addr), &host_len, &port) || !parse_ipv4(text, host_len, &ip)) {
+    return listen_failure(0, INVALID_ADDRESS);
+  }
+  int error = net_start();
+  if (error) return listen_failure(error, "Could not start networking.");
+  struct sockaddr_in local = {0};
+  local.sin_family = AF_INET;
+  local.sin_port = htons(port);
+  local.sin_addr.s_addr = htonl(ip);
+  NetSocket fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd == NET_INVALID) return listen_failure(last_error(), "Could not create a socket.");
+
+  error = nonblocking(fd);
+  int on = 1;
+#ifdef _WIN32
+  /* Windows SO_REUSEADDR would let another listener take over a live port. */
+  int option = SO_EXCLUSIVEADDRUSE;
+#else
+  int option = SO_REUSEADDR;
+#endif
+  if (!error && (setsockopt(fd, SOL_SOCKET, option, (const char*)&on, sizeof on) != 0 ||
+                 bind(fd, (const struct sockaddr*)&local, sizeof local) != 0 || listen(fd, SOMAXCONN) != 0)) {
+    error = last_error();
+  }
+  if (error) {
+    close_socket(fd);
+    return listen_failure(error, "Could not listen on this address.");
+  }
+  PinoTcpListener* listener = PINO_RC_ALLOC(pino_cur_alloc, sizeof *listener, 0, 0, "TCP listener");
+  listener->fd = fd;
+  return (PinoTcpListenerResult){0, PINO_STR_EMPTY, listener};
+}
+
+PinoNetAddrResult pino_tcp_listener_local_addr(PinoTcpListener* listener) {
+  struct sockaddr_in local;
+  NetSockLen len = sizeof local;
+  if (listener->fd == NET_INVALID || getsockname(listener->fd, (struct sockaddr*)&local, &len) != 0) {
+    PinoNetResult e = listener->fd == NET_INVALID ? failure(0, CLOSED_SOCKET)
+                                                 : failure(last_error(), "Could not get the local address.");
+    return (PinoNetAddrResult){e.err_kind, e.err_msg, PINO_STR_EMPTY};
+  }
+  unsigned ip = ntohl(local.sin_addr.s_addr);
+  char buf[sizeof "255.255.255.255:65535"];
+  int n = snprintf(buf, sizeof buf, "%u.%u.%u.%u:%u", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255,
+                   ip & 255, (unsigned)ntohs(local.sin_port));
+  return (PinoNetAddrResult){0, PINO_STR_EMPTY, pino_str_from_bytes(buf, n)};
+}
+
+static PinoTcpStreamResult stream_failure(int error, const char* message) {
+  PinoNetResult e = failure(error, message);
+  return (PinoTcpStreamResult){e.err_kind, e.err_msg, NULL};
+}
+
+static PinoTcpStreamResult new_stream(NetSocket fd) {
+  PinoTcpStream* stream = PINO_RC_ALLOC(pino_cur_alloc, sizeof *stream, 0, 0, "TCP stream");
+  stream->fd = fd;
+  return (PinoTcpStreamResult){0, PINO_STR_EMPTY, stream};
+}
+
+PinoTcpStreamResult pino_tcp_listener_accept(PinoTcpListener* listener) {
+  if (listener->fd == NET_INVALID) return stream_failure(0, CLOSED_SOCKET);
+  for (;;) {
+    NetSocket fd = accept(listener->fd, NULL, NULL);
+    if (fd != NET_INVALID) {
+      int error = nonblocking(fd); /* Socket mode inheritance differs across hosts. */
+      if (!error) return new_stream(fd);
+      close_socket(fd);
+      return stream_failure(error, "Could not configure the connection.");
+    }
+    int error = retry_io(listener->fd, false, INT64_MAX);
+    if (error) return stream_failure(error, "Could not accept a connection.");
+  }
+}
+
+static int connect_to(NetSocket fd, const struct sockaddr* addr, NetSockLen len, int64_t deadline) {
+  int error = nonblocking(fd);
+  if (error) return error;
+  if (connect(fd, addr, len) == 0) return 0;
+  error = last_error();
+  if (!would_block(error) && error != NET_ERROR(EINPROGRESS) && error != NET_ERROR(EINTR)) return error;
+
+  for (;;) {
+    error = wait_socket(fd, true, deadline);
+    if (error) return error;
+    int pending = 0;
+    NetSockLen size = sizeof pending;
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&pending, &size) == 0) return pending;
+    error = last_error();
+    if (error != NET_ERROR(EINTR) && !would_block(error)) return error;
+  }
+}
+
+PinoTcpStreamResult pino_net_connect(PinoString addr) {
+  const char* text = pino_str_data(&addr);
+  int64_t host_len;
+  uint16_t port;
+  if (!split_address(text, pino_str_len(&addr), &host_len, &port) || port == 0) {
+    return stream_failure(0, INVALID_ADDRESS);
+  }
+  int error = net_start();
+  if (error) return stream_failure(error, "Could not start networking.");
+
+  PinoString host = pino_str_from_bytes(text, host_len);
+  char service[sizeof "65535"];
+  snprintf(service, sizeof service, "%u", (unsigned)port);
+  struct addrinfo hints = {0};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo* addresses = NULL;
+  error = getaddrinfo(pino_str_data(&host), service, &hints, &addresses);
+#ifndef _WIN32
+  error = error == EAI_SYSTEM ? errno : (error != 0 ? -1 : 0);
+#endif
+  pino_str_release(host);
+  if (error) return stream_failure(error, "Could not resolve the host name.");
+
+  /* System DNS may block. All candidates share one deadline after resolution. */
+  int64_t deadline = pino_net_now_ms() + PINO_NET_TIMEOUT_MS;
+  NetSocket fd = NET_INVALID;
+  for (struct addrinfo* ai = addresses; ai != NULL; ai = ai->ai_next) {
+    if (pino_net_now_ms() >= deadline) {
+      error = NET_ERROR(ETIMEDOUT);
+      break;
+    }
+    fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd == NET_INVALID) {
+      error = last_error();
+      continue;
+    }
+    error = connect_to(fd, ai->ai_addr, (NetSockLen)ai->ai_addrlen, deadline);
+    if (!error) break;
+    close_once(&fd);
+  }
+  freeaddrinfo(addresses);
+  if (fd == NET_INVALID) return stream_failure(error, "Could not connect to the host.");
+  return new_stream(fd);
+}
+
+static PinoNetReadResult read_failure(int error, const char* message) {
+  PinoNetResult e = failure(error, message);
+  return (PinoNetReadResult){e.err_kind, e.err_msg, NULL, 0};
+}
+
+PinoNetReadResult pino_tcp_stream_read_deadline(PinoTcpStream* stream, int64_t max_bytes, int64_t deadline_ms) {
+  if (stream->fd == NET_INVALID) return read_failure(0, CLOSED_SOCKET);
+  if (max_bytes < 1 || max_bytes > 1048576) {
+    return read_failure(0, "The read size must be between 1 and 1048576 bytes.");
+  }
+  size_t cap = (size_t)max_bytes;
+  uint8_t* data = PINO_ALLOC(pino_cur_alloc, cap, "TCP read buffer");
+  int error = 0;
+  for (;;) {
+    if (pino_net_now_ms() >= deadline_ms) {
+      error = NET_ERROR(ETIMEDOUT);
+      break;
+    }
+    int n = (int)recv(stream->fd, (char*)data, (int)max_bytes, 0);
+    if (n > 0) {
+      if ((size_t)n < cap) data = PINO_REALLOC(pino_cur_alloc, data, cap, (size_t)n, "TCP read buffer");
+      return (PinoNetReadResult){0, PINO_STR_EMPTY, data, n};
+    }
+    if (n == 0) break;
+    error = retry_io(stream->fd, false, deadline_ms);
+    if (error) break;
+  }
+  pino_dealloc(pino_cur_alloc, data, cap);
+  if (error) return read_failure(error, "Could not read from the connection.");
+  return (PinoNetReadResult){0, PINO_STR_EMPTY, NULL, 0};
+}
+
+PinoNetReadResult pino_tcp_stream_read(PinoTcpStream* stream, int64_t max_bytes) {
+  return pino_tcp_stream_read_deadline(stream, max_bytes, pino_net_now_ms() + PINO_NET_TIMEOUT_MS);
+}
+
+PinoNetResult pino_tcp_stream_write_deadline(PinoTcpStream* stream, const uint8_t* data, int64_t len,
+                                             int64_t deadline_ms) {
+  if (stream->fd == NET_INVALID) return failure(0, CLOSED_SOCKET);
+  if (len < 0 || (len > 0 && data == NULL)) return failure(0, "Invalid write buffer.");
+  while (len > 0) {
+    if (pino_net_now_ms() >= deadline_ms) return failure(NET_ERROR(ETIMEDOUT), WRITE_FAILED);
+    int chunk = len > INT_MAX ? INT_MAX : (int)len;
+    int n = (int)send(stream->fd, (const char*)data, chunk, NET_SEND_FLAGS);
+    if (n > 0) {
+      data += n;
+      len -= n;
+      continue;
+    }
+    if (n == 0) return failure(0, WRITE_FAILED);
+    int error = retry_io(stream->fd, true, deadline_ms);
+    if (error) return failure(error, WRITE_FAILED);
+  }
+  return (PinoNetResult){0, PINO_STR_EMPTY};
+}
+
+PinoNetResult pino_tcp_stream_write(PinoTcpStream* stream, const uint8_t* data, int64_t len) {
+  return pino_tcp_stream_write_deadline(stream, data, len, pino_net_now_ms() + PINO_NET_TIMEOUT_MS);
+}

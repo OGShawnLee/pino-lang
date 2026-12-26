@@ -5,7 +5,7 @@ Packages the Windows x64 release archive (pino-windows-x64.zip) for Pino Lang.
 .DESCRIPTION
 Publishes Pino.Cli as a NativeAOT binary (or a self-contained single-file binary
 when -NoAot is passed), assembles the release folder layout (pino.exe,
-runtime-re/*.c|*.h, tooling/tcc/, games/*.pino, LICENSE, THIRD_PARTY_NOTICES.md),
+runtime-re/*.c|*.h|*.def, tooling/tcc/, games/*.pino, LICENSE, THIRD_PARTY_NOTICES.md),
 and compresses it into pino-windows-x64.zip.
 #>
 param(
@@ -95,12 +95,12 @@ try {
 
     Copy-Item -Path $PublishedExe -Destination (Join-Path $StageRoot "pino.exe")
 
-    # runtime-re/*.c and *.h (excluding runtime-re/tests/)
+    # C runtime sources, headers and TCC imports (excluding runtime-re/tests/)
     $StageRuntimeRe = Join-Path $StageRoot "runtime-re"
     New-Item -ItemType Directory -Force -Path $StageRuntimeRe | Out-Null
-    $RuntimeReFiles = Get-ChildItem -Path (Join-Path $RepoRoot "runtime-re") -File | Where-Object { $_.Extension -in @(".c", ".h") }
+    $RuntimeReFiles = Get-ChildItem -Path (Join-Path $RepoRoot "runtime-re") -File | Where-Object { $_.Extension -in @(".c", ".h", ".def") }
     if ($RuntimeReFiles.Count -eq 0) {
-        throw "No .c/.h files found under runtime-re/."
+        throw "No .c/.h/.def files found under runtime-re/."
     }
     foreach ($File in $RuntimeReFiles) {
         Copy-Item -Path $File.FullName -Destination (Join-Path $StageRuntimeRe $File.Name)
