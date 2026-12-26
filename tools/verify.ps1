@@ -143,15 +143,16 @@ try {
 
       # 4. Build and run runtime-re/tests/test_runtime.c in all 4 modes.
       $allCArgs = (@('runtime-re/tests/test_runtime.c') + ($cFiles | ForEach-Object { "runtime-re/$($_.Name)" })) -join ' '
+      $jsonTestFlag = if (Test-Path 'runtime-re\pino_json.c') { '-DPINO_TEST_JSON ' } else { '' }
 
       # Mode 1: TCC default
       $exe1 = Join-Path $tmpDir 'test_runtime_tcc.exe'
-      Invoke-CmdClosedStdin -CommandLine "`"$tcc`" -Iruntime-re $allCArgs -o `"$exe1`"" -Description 'Build test_runtime (TCC default)'
+      Invoke-CmdClosedStdin -CommandLine "`"$tcc`" ${jsonTestFlag}-Iruntime-re $allCArgs -o `"$exe1`"" -Description 'Build test_runtime (TCC default)'
       Invoke-CmdClosedStdin -CommandLine "`"$exe1`"" -Description 'Run test_runtime (TCC default)'
 
       # Mode 2: TCC -DPINO_DEBUG_RC with PINO_FAIL_ON_LEAK=1
       $exe2 = Join-Path $tmpDir 'test_runtime_tcc_debug.exe'
-      Invoke-CmdClosedStdin -CommandLine "`"$tcc`" -DPINO_DEBUG_RC -Iruntime-re $allCArgs -o `"$exe2`"" -Description 'Build test_runtime (TCC -DPINO_DEBUG_RC)'
+      Invoke-CmdClosedStdin -CommandLine "`"$tcc`" -DPINO_DEBUG_RC ${jsonTestFlag}-Iruntime-re $allCArgs -o `"$exe2`"" -Description 'Build test_runtime (TCC -DPINO_DEBUG_RC)'
       $prevFailOnLeak = $env:PINO_FAIL_ON_LEAK
       try {
         $env:PINO_FAIL_ON_LEAK = '1'
@@ -166,7 +167,7 @@ try {
 
       # Mode 3: GCC -O2 -std=c99 -pedantic-errors -Wall -Wextra -Werror -DPINO_DEBUG_RC with PINO_FAIL_ON_LEAK=1
       $exe3 = Join-Path $tmpDir 'test_runtime_gcc_debug.exe'
-      Invoke-CmdClosedStdin -CommandLine "gcc -O2 -std=c99 -pedantic-errors -Wall -Wextra -Werror -DPINO_DEBUG_RC -Iruntime-re $allCArgs -lm -o `"$exe3`"" -Description 'Build test_runtime (GCC -O2 -DPINO_DEBUG_RC)'
+      Invoke-CmdClosedStdin -CommandLine "gcc -O2 -std=c99 -pedantic-errors -Wall -Wextra -Werror -DPINO_DEBUG_RC ${jsonTestFlag}-Iruntime-re $allCArgs -lm -o `"$exe3`"" -Description 'Build test_runtime (GCC -O2 -DPINO_DEBUG_RC)'
       $prevFailOnLeak = $env:PINO_FAIL_ON_LEAK
       try {
         $env:PINO_FAIL_ON_LEAK = '1'
@@ -181,7 +182,7 @@ try {
 
       # Mode 4: GCC -O3 -std=c99 -pedantic-errors -Wall -Wextra -Werror -DPINO_STATS asserting allocs == frees
       $exe4 = Join-Path $tmpDir 'test_runtime_gcc_stats.exe'
-      Invoke-CmdClosedStdin -CommandLine "gcc -O3 -std=c99 -pedantic-errors -Wall -Wextra -Werror -DPINO_STATS -Iruntime-re $allCArgs -lm -o `"$exe4`"" -Description 'Build test_runtime (GCC -O3 -DPINO_STATS)'
+      Invoke-CmdClosedStdin -CommandLine "gcc -O3 -std=c99 -pedantic-errors -Wall -Wextra -Werror -DPINO_STATS ${jsonTestFlag}-Iruntime-re $allCArgs -lm -o `"$exe4`"" -Description 'Build test_runtime (GCC -O3 -DPINO_STATS)'
       Write-Host '==> Run test_runtime (GCC -O3 -DPINO_STATS, assert allocs == frees)'
       $statsErr = Join-Path $tmpDir 'stats.err'
       cmd /c "`"$exe4`" < NUL 2> `"$statsErr`""

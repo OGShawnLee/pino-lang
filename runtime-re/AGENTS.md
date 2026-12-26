@@ -7,6 +7,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - `pino_alloc.c`: default allocator (`pino_sys_alloc`), 6-class slab free list, `-DPINO_DEBUG_RC` poisoning/quarantine/leak tracker, `-DPINO_STATS` telemetry, and `pino_frame_top`/`pino_test_mode`.
 - `pino_str.c`: UTF-8 decoding, `PinoStrBuf` allocation/sealing, `PinoString` helpers, and `PinoVec_string`.
 - `pino_io.c`: file/console I/O helpers returning `PinoFileResult`.
+- `pino_json.h` / `pino_json.c`: strict RFC 8259 / D-196 UTF-8 JSON parser (explicit depth-64 stack, typed `PinoJsonCallbacks`, locale-invariant exact binary64 parsing) and streaming `PinoJsonWriter` sealing into `PinoString`.
 - `pino_regex.h` / `pino_regex.c` / `pino_casefold.h`: linear-time Thompson NFA regex engine and Unicode casefolding table.
 - `tests/test_runtime.c`: standalone C test suite verifying allocation, RC, debug checks, strings, I/O, and regex.
 
