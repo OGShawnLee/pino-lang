@@ -556,7 +556,21 @@ PinoString pino_str_from_bytes(const char* bytes, int64_t len); /* owned (inline
 
 int64_t pino_str_rune_len(PinoString s);                              /* STRLIB-1 */
 int32_t pino_str_get_rune(PinoString s, int64_t index, PinoLoc loc);  /* STRLIB-19, RUNE-8 */
-PinoString pino_str_substring(PinoString s, int64_t start, int64_t len, PinoLoc loc); /* STRLIB-18, E1 */
+PinoString pino_str_substring_slow(PinoString s, int64_t start, int64_t len, PinoLoc loc); /* STRLIB-18, E1 */
+
+static inline PinoString pino_str_substring(PinoString s, int64_t start, int64_t len, PinoLoc loc) {
+  if (pino_str_is_ascii(&s)) {
+    int64_t slen = pino_str_len(&s);
+    if ((uint64_t)start <= (uint64_t)slen && (uint64_t)len <= (uint64_t)(slen - start) &&
+        (uint64_t)len <= PINO_STR_INLINE_MAX) {
+      if (len == 0) {
+        return PINO_STR_EMPTY;
+      }
+      return pino_str_make_inline_ascii(pino_str_data(&s) + start, (size_t)len);
+    }
+  }
+  return pino_str_substring_slow(s, start, len, loc);
+}
 int32_t pino_str_first_rune(PinoString s);                            /* 0 for the empty string */
 
 PinoString pino_str_to_owned(PinoString s);   /* STRLIB-9 */

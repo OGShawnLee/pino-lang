@@ -366,6 +366,24 @@ public sealed partial class CEmitter {
       HashSet<int> LoopBody,
       bool NeedsMutableData);
 
+  private enum MatchSwitchKind : byte {
+    Scalar,
+    String,
+  }
+
+  private readonly record struct ScalarMatchCase(long Value, IrBlockId Target);
+
+  private readonly record struct StringMatchCase(int StringPoolId, int ByteLength, IrBlockId Target);
+
+  private sealed class MatchSwitchPlan {
+    public required MatchSwitchKind Kind { get; init; }
+    public required IrOperand Scrutinee { get; init; }
+    public required IrTypeId ScrutineeType { get; init; }
+    public required IrBlockId DefaultTarget { get; init; }
+    public required List<ScalarMatchCase> ScalarCases { get; init; }
+    public required List<StringMatchCase> StringCases { get; init; }
+  }
+
   private readonly Dictionary<IrTempId, string> _byteLiterals = [];
   private readonly Dictionary<int, long> _constIntTemps = [];
   private readonly Dictionary<int, string> _hoistedStrParamData = [];
@@ -379,6 +397,9 @@ public sealed partial class CEmitter {
   private readonly List<MapProbeInfo> _mapProbes = [];
   private readonly Dictionary<(int Block, int Instr), MapProbeInfo> _mapContainsProbes = [];
   private readonly Dictionary<(int Block, int Instr), MapFastOpInfo> _mapFastOps = [];
+  private readonly Dictionary<int, MatchSwitchPlan> _matchChains = [];
+  private readonly HashSet<int> _skippedMatchChainBlocks = [];
+  private readonly HashSet<(int Block, int Instr)> _skippedMatchChainInstrs = [];
 
   private void EmitFunctionBody(IrFunction fn) {
     // Substitute literal bytes even in unoptimized TCC builds. Keep the two endpoints
@@ -398,6 +419,7 @@ public sealed partial class CEmitter {
     AnalyzeHoistableLoopStringData(fn);
     AnalyzeHoistableLoopVecData(fn);
     AnalyzeMapContainsFastPaths(fn);
+    AnalyzeMatchSwitchChains(fn);
 
     SourceText? source = ResolveFunctionSource(fn);
     bool pushFrame = _options.EmitFrames
@@ -488,17 +510,43 @@ public sealed partial class CEmitter {
     string? lastFile = null;
 
     var targets = new List<IrBlockId>();
-    foreach (IrBasicBlock block in fn.Blocks) {
-      block.Terminator?.CollectTargets(targets);
+    for (int b = 0; b < fn.Blocks.Count; b++) {
+      if (_skippedMatchChainBlocks.Contains(b)) {
+        continue;
+      }
+
+      if (_matchChains.TryGetValue(b, out MatchSwitchPlan? matchPlan)) {
+        if (matchPlan.Kind == MatchSwitchKind.Scalar) {
+          foreach (ScalarMatchCase c in matchPlan.ScalarCases) {
+            targets.Add(c.Target);
+          }
+        } else {
+          foreach (StringMatchCase c in matchPlan.StringCases) {
+            targets.Add(c.Target);
+          }
+        }
+
+        targets.Add(matchPlan.DefaultTarget);
+      } else {
+        fn.Blocks[b].Terminator?.CollectTargets(targets);
+      }
     }
     var labels = targets.ToHashSet();
     for (int b = 0; b < fn.Blocks.Count; b++) {
+      if (_skippedMatchChainBlocks.Contains(b)) {
+        continue;
+      }
+
       IrBasicBlock bb = fn.Blocks[b];
       if (labels.Contains(bb.Id)) {
         _sb.Append(BlockLabel(bb.Id)).Append(":;\n");
       }
 
       for (int i = 0; i < bb.Instructions.Count; i++) {
+        if (_skippedMatchChainInstrs.Contains((b, i))) {
+          continue;
+        }
+
         IrInstruction instr = bb.Instructions[i];
         EmitLineDirectiveIfNeeded(source, instr.Span, ref lastLine, ref lastFile);
         EmitInstruction(fn, instr, source, b, i);
@@ -3804,6 +3852,11 @@ public sealed partial class CEmitter {
         break;
 
       case BrIf brIf: {
+          if (_matchChains.TryGetValue(blockIdx, out MatchSwitchPlan? matchPlan)) {
+            EmitMatchSwitch(fn, blockIdx, matchPlan);
+            break;
+          }
+
           bool trueInits = EdgeHasHoistedVecInits(blockIdx, brIf.TrueTarget.Index);
           bool falseInits = EdgeHasHoistedVecInits(blockIdx, brIf.FalseTarget.Index);
           if (!trueInits && !falseInits) {
@@ -3881,6 +3934,591 @@ public sealed partial class CEmitter {
       default:
         throw new InvalidOperationException($"Unsupported IR terminator '{term.GetType().Name}'.");
     }
+  }
+
+  /// <summary>
+  /// Detects sequential <c>match</c> (or equivalent <c>if / else if</c>) chains over a single
+  /// scalar/enum scrutinee (<c>int</c>, <c>byte</c>, <c>rune</c>, <c>enum</c>) or <c>string</c>
+  /// scrutinee and records a C99 <c>switch</c> lowering plan preserving exact first-match order,
+  /// duplicate-pattern semantics, and <c>else</c> fallthrough.
+  /// </summary>
+  private void AnalyzeMatchSwitchChains(IrFunction fn) {
+    _matchChains.Clear();
+    _skippedMatchChainBlocks.Clear();
+    _skippedMatchChainInstrs.Clear();
+
+    if (fn.Blocks.Count < 3) {
+      return;
+    }
+
+    int blockCount = fn.Blocks.Count;
+    var predCounts = new int[blockCount];
+    var targets = new List<IrBlockId>();
+    for (int b = 0; b < blockCount; b++) {
+      targets.Clear();
+      fn.Blocks[b].Terminator?.CollectTargets(targets);
+      foreach (IrBlockId t in targets) {
+        if ((uint) t.Index < (uint) blockCount) {
+          predCounts[t.Index]++;
+        }
+      }
+    }
+
+    // Collect single-def scalar constants and string-literal temps across the function.
+    var constInts = new Dictionary<int, (long Value, IrTypeId Type)>();
+    var constStrings = new Dictionary<int, int>();
+    var tempDefCount = new int[fn.Temps.Count];
+    var tempUseCount = new int[fn.Temps.Count];
+    var readOps = new List<IrOperand>();
+
+    foreach (IrBasicBlock block in fn.Blocks) {
+      foreach (IrInstruction instr in block.Instructions) {
+        if (instr.DefinedTemp is { } d) {
+          tempDefCount[d.Index]++;
+        }
+
+        readOps.Clear();
+        instr.CollectReadOperands(readOps);
+        foreach (IrOperand op in readOps) {
+          if (op.IsTemp) {
+            tempUseCount[op.Index]++;
+          }
+        }
+      }
+
+      if (block.Terminator is { } term) {
+        readOps.Clear();
+        term.CollectReadOperands(readOps);
+        foreach (IrOperand op in readOps) {
+          if (op.IsTemp) {
+            tempUseCount[op.Index]++;
+          }
+        }
+      }
+    }
+
+    for (int b = 0; b < blockCount; b++) {
+      foreach (IrInstruction instr in fn.Blocks[b].Instructions) {
+        switch (instr) {
+          case ConstInt ci when tempDefCount[ci.Dest.Index] == 1:
+            constInts[ci.Dest.Index] = (ci.Value, _types.Int);
+            break;
+          case ConstByte cb when tempDefCount[cb.Dest.Index] == 1:
+            constInts[cb.Dest.Index] = (cb.Value, _types.Byte);
+            break;
+          case ConstRune cr when tempDefCount[cr.Dest.Index] == 1:
+            constInts[cr.Dest.Index] = (cr.Value, _types.Rune);
+            break;
+          case ConstEnum ce when tempDefCount[ce.Dest.Index] == 1:
+            constInts[ce.Dest.Index] = (ce.Ordinal, ce.EnumType);
+            break;
+          case ConstString cs when tempDefCount[cs.Dest.Index] == 1:
+            constStrings[cs.Dest.Index] = cs.StringPoolId;
+            break;
+        }
+      }
+    }
+
+    // Resolve `Neg` of constant `int` temps (used for negative literal patterns such as `when -1`).
+    bool changed = true;
+    int pass = 0;
+    while (changed && pass++ < 4) {
+      changed = false;
+      for (int b = 0; b < blockCount; b++) {
+        foreach (IrInstruction instr in fn.Blocks[b].Instructions) {
+          if (instr is Neg neg
+              && tempDefCount[neg.Dest.Index] == 1
+              && fn.Temps[neg.Dest.Index].Type == _types.Int
+              && neg.Operand.IsTemp
+              && !constInts.ContainsKey(neg.Dest.Index)
+              && constInts.TryGetValue(neg.Operand.Index, out (long Value, IrTypeId Type) src)
+              && src.Type == _types.Int) {
+            constInts[neg.Dest.Index] = (unchecked(-src.Value), _types.Int);
+            changed = true;
+          }
+        }
+      }
+    }
+
+    for (int headIdx = 0; headIdx < blockCount; headIdx++) {
+      if (_skippedMatchChainBlocks.Contains(headIdx)) {
+        continue;
+      }
+
+      if (!TryMatchCheckBlock(
+              fn,
+              headIdx,
+              isContinuation: false,
+              constInts,
+              constStrings,
+              tempDefCount,
+              out MatchCheckStep headStep)) {
+        continue;
+      }
+
+      // If the head's condition temp is read anywhere other than the head BrIf, we cannot skip it.
+      if (tempUseCount[headStep.CondTempIndex] != 1) {
+        continue;
+      }
+
+      var chainSteps = new List<MatchCheckStep> { headStep };
+      var chainBlockSet = new HashSet<int> { headIdx };
+      int prevIdx = headIdx;
+      IrBlockId nextId = headStep.FalseTarget;
+
+      while (true) {
+        int candIdx = nextId.Index;
+        if (candIdx == 0
+            || (uint) candIdx >= (uint) blockCount
+            || predCounts[candIdx] != 1
+            || chainBlockSet.Contains(candIdx)
+            || _skippedMatchChainBlocks.Contains(candIdx)
+            || _matchChains.ContainsKey(candIdx)
+            || EdgeHasHoistedVecInits(prevIdx, candIdx)) {
+          break;
+        }
+
+        if (!TryMatchCheckBlock(
+                fn,
+                candIdx,
+                isContinuation: true,
+                constInts,
+                constStrings,
+                tempDefCount,
+                out MatchCheckStep step)) {
+          break;
+        }
+
+        if (step.Kind != headStep.Kind
+            || step.Scrutinee != headStep.Scrutinee
+            || step.ScrutineeType != headStep.ScrutineeType
+            || EdgeHasHoistedVecInits(candIdx, step.TrueTarget.Index)) {
+          break;
+        }
+
+        // Reject continuation blocks whose defined temps escape outside this block.
+        if (!AreContinuationTempsLocal(fn.Blocks[candIdx], tempUseCount)) {
+          break;
+        }
+
+        chainSteps.Add(step);
+        chainBlockSet.Add(candIdx);
+        prevIdx = candIdx;
+        nextId = step.FalseTarget;
+      }
+
+      if (chainSteps.Count < 3) {
+        continue;
+      }
+
+      IrBlockId defaultTarget = chainSteps[^1].FalseTarget;
+      if (EdgeHasHoistedVecInits(prevIdx, defaultTarget.Index)) {
+        continue;
+      }
+
+      // Build deduplicated case list preserving exact first-match order.
+      var scalarCases = new List<ScalarMatchCase>();
+      var stringCases = new List<StringMatchCase>();
+      if (headStep.Kind == MatchSwitchKind.Scalar) {
+        var seenScalars = new HashSet<long>();
+        foreach (MatchCheckStep step in chainSteps) {
+          if (seenScalars.Add(step.ScalarValue)) {
+            scalarCases.Add(new ScalarMatchCase(step.ScalarValue, step.TrueTarget));
+          }
+        }
+      } else {
+        var seenStrings = new HashSet<string>(StringComparer.Ordinal);
+        foreach (MatchCheckStep step in chainSteps) {
+          string text = _module.StringPool[step.StringPoolId];
+          if (seenStrings.Add(text)) {
+            int byteLen = s_utf8NoBom.GetByteCount(text);
+            stringCases.Add(new StringMatchCase(step.StringPoolId, byteLen, step.TrueTarget));
+          }
+        }
+      }
+
+      _matchChains[headIdx] = new MatchSwitchPlan {
+        Kind = headStep.Kind,
+        Scrutinee = headStep.Scrutinee,
+        ScrutineeType = headStep.ScrutineeType,
+        DefaultTarget = defaultTarget,
+        ScalarCases = scalarCases,
+        StringCases = stringCases,
+      };
+
+      for (int s = 1; s < chainSteps.Count; s++) {
+        _skippedMatchChainBlocks.Add(chainSteps[s].BlockIndex);
+      }
+
+      foreach (int skipInstrIdx in headStep.SkipInstrIndices) {
+        _skippedMatchChainInstrs.Add((headIdx, skipInstrIdx));
+      }
+
+      // Also skip pure constant defs in the head block if only read inside the absorbed chain.
+      SkipUnusedHeadConstantDefs(fn, headIdx, headStep, chainBlockSet, tempUseCount);
+    }
+  }
+
+  private readonly record struct MatchCheckStep(
+      int BlockIndex,
+      MatchSwitchKind Kind,
+      IrOperand Scrutinee,
+      IrTypeId ScrutineeType,
+      long ScalarValue,
+      int StringPoolId,
+      IrBlockId TrueTarget,
+      IrBlockId FalseTarget,
+      int CondTempIndex,
+      int[] SkipInstrIndices);
+
+  private bool TryMatchCheckBlock(
+      IrFunction fn,
+      int blockIdx,
+      bool isContinuation,
+      Dictionary<int, (long Value, IrTypeId Type)> constInts,
+      Dictionary<int, int> constStrings,
+      int[] tempDefCount,
+      out MatchCheckStep step) {
+    step = default;
+    IrBasicBlock block = fn.Blocks[blockIdx];
+    if (block.Terminator is not BrIf brIf
+        || !brIf.Condition.IsTemp
+        || brIf.TrueTarget == brIf.FalseTarget
+        || block.Instructions.Count == 0) {
+      return false;
+    }
+
+    int condTempIdx = brIf.Condition.Index;
+    int lastIdx = block.Instructions.Count - 1;
+
+    // String match check: StrEq followed optionally by RcDec of the constant string temp.
+    int strEqIdx = -1;
+    int rcDecIdx = -1;
+    if (block.Instructions[lastIdx] is StrEq lastStrEq && lastStrEq.Dest.Index == condTempIdx) {
+      strEqIdx = lastIdx;
+    } else if (lastIdx >= 1
+        && block.Instructions[lastIdx] is RcDec rd
+        && rd.Value.IsTemp
+        && constStrings.ContainsKey(rd.Value.Index)
+        && block.Instructions[lastIdx - 1] is StrEq prevStrEq
+        && prevStrEq.Dest.Index == condTempIdx) {
+      strEqIdx = lastIdx - 1;
+      rcDecIdx = lastIdx;
+    }
+
+    if (strEqIdx >= 0) {
+      var seq = (StrEq) block.Instructions[strEqIdx];
+      IrOperand scrutinee;
+      int poolId;
+      if (seq.Right.IsTemp && constStrings.TryGetValue(seq.Right.Index, out int rPool)) {
+        scrutinee = seq.Left;
+        poolId = rPool;
+      } else if (seq.Left.IsTemp && constStrings.TryGetValue(seq.Left.Index, out int lPool)) {
+        scrutinee = seq.Right;
+        poolId = lPool;
+      } else {
+        return false;
+      }
+
+      if (GetOperandType(fn, scrutinee) != _types.String) {
+        return false;
+      }
+
+      if (isContinuation) {
+        for (int i = 0; i < strEqIdx; i++) {
+          if (block.Instructions[i] is not ConstString cs || tempDefCount[cs.Dest.Index] != 1) {
+            return false;
+          }
+        }
+      }
+
+      int[] skips = rcDecIdx >= 0 ? [strEqIdx, rcDecIdx] : [strEqIdx];
+      step = new MatchCheckStep(
+          blockIdx,
+          MatchSwitchKind.String,
+          scrutinee,
+          _types.String,
+          0,
+          poolId,
+          brIf.TrueTarget,
+          brIf.FalseTarget,
+          condTempIdx,
+          skips);
+      return true;
+    }
+
+    // Scalar/enum match check: Cmp(Eq, scrutinee, constVal).
+    if (block.Instructions[lastIdx] is Cmp cmp
+        && cmp.Op == IrCmpOp.Eq
+        && cmp.Dest.Index == condTempIdx) {
+      IrOperand scrutinee;
+      long value;
+      IrTypeId constType;
+      if (cmp.Right.IsTemp && constInts.TryGetValue(cmp.Right.Index, out (long Value, IrTypeId Type) rc)) {
+        scrutinee = cmp.Left;
+        value = rc.Value;
+        constType = rc.Type;
+      } else if (cmp.Left.IsTemp && constInts.TryGetValue(cmp.Left.Index, out (long Value, IrTypeId Type) lc)) {
+        scrutinee = cmp.Right;
+        value = lc.Value;
+        constType = lc.Type;
+      } else {
+        return false;
+      }
+
+      IrTypeId scrutType = GetOperandType(fn, scrutinee);
+      if (scrutType != constType) {
+        return false;
+      }
+
+      IrTypeKind kind = _types.GetType(scrutType).Kind;
+      if (kind is not (IrTypeKind.Int or IrTypeKind.Byte or IrTypeKind.Rune or IrTypeKind.Enum)) {
+        return false;
+      }
+
+      if ((kind == IrTypeKind.Byte && (value < 0 || value > 255))
+          || (kind is IrTypeKind.Rune or IrTypeKind.Enum && (value < int.MinValue || value > int.MaxValue))) {
+        return false;
+      }
+
+      if (isContinuation) {
+        for (int i = 0; i < lastIdx; i++) {
+          IrInstruction glue = block.Instructions[i];
+          bool allowed = glue is ConstInt or ConstByte or ConstRune or ConstEnum
+              || (glue is Neg neg
+                  && fn.Temps[neg.Dest.Index].Type == _types.Int
+                  && neg.Operand.IsTemp
+                  && constInts.TryGetValue(neg.Operand.Index, out (long Value, IrTypeId Type) src)
+                  && src.Type == _types.Int);
+          if (!allowed || glue.DefinedTemp is not { } d || tempDefCount[d.Index] != 1) {
+            return false;
+          }
+        }
+      }
+
+      step = new MatchCheckStep(
+          blockIdx,
+          MatchSwitchKind.Scalar,
+          scrutinee,
+          scrutType,
+          value,
+          -1,
+          brIf.TrueTarget,
+          brIf.FalseTarget,
+          condTempIdx,
+          [lastIdx]);
+      return true;
+    }
+
+    return false;
+  }
+
+  private static bool AreContinuationTempsLocal(IrBasicBlock block, int[] totalTempUses) {
+    var localUses = new Dictionary<int, int>();
+    var readOps = new List<IrOperand>();
+
+    foreach (IrInstruction instr in block.Instructions) {
+      readOps.Clear();
+      instr.CollectReadOperands(readOps);
+      foreach (IrOperand op in readOps) {
+        if (op.IsTemp) {
+          localUses[op.Index] = localUses.GetValueOrDefault(op.Index) + 1;
+        }
+      }
+    }
+
+    if (block.Terminator is { } term) {
+      readOps.Clear();
+      term.CollectReadOperands(readOps);
+      foreach (IrOperand op in readOps) {
+        if (op.IsTemp) {
+          localUses[op.Index] = localUses.GetValueOrDefault(op.Index) + 1;
+        }
+      }
+    }
+
+    foreach (IrInstruction instr in block.Instructions) {
+      if (instr.DefinedTemp is { } d) {
+        if (totalTempUses[d.Index] != localUses.GetValueOrDefault(d.Index)) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  }
+
+  private void SkipUnusedHeadConstantDefs(
+      IrFunction fn,
+      int headIdx,
+      MatchCheckStep headStep,
+      HashSet<int> chainBlockSet,
+      int[] totalTempUses) {
+    List<IrInstruction> instrs = fn.Blocks[headIdx].Instructions;
+    var skipSet = headStep.SkipInstrIndices.ToHashSet();
+    var readOps = new List<IrOperand>();
+
+    // Walk backwards so a skipped `Neg` frees its source `ConstInt` as well.
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (int i = instrs.Count - 1; i >= 0; i--) {
+        if (skipSet.Contains(i)) {
+          continue;
+        }
+
+        IrInstruction instr = instrs[i];
+        if (instr is not (ConstInt or ConstByte or ConstRune or ConstEnum or ConstString or Neg)) {
+          continue;
+        }
+
+        if (instr.DefinedTemp is not { } d) {
+          continue;
+        }
+
+        int usesInSkipped = 0;
+        foreach (int si in skipSet) {
+          readOps.Clear();
+          instrs[si].CollectReadOperands(readOps);
+          foreach (IrOperand op in readOps) {
+            if (op.IsTemp && op.Index == d.Index) {
+              usesInSkipped++;
+            }
+          }
+        }
+
+        foreach (int cb in chainBlockSet) {
+          if (cb == headIdx) {
+            continue;
+          }
+
+          foreach (IrInstruction ci in fn.Blocks[cb].Instructions) {
+            readOps.Clear();
+            ci.CollectReadOperands(readOps);
+            foreach (IrOperand op in readOps) {
+              if (op.IsTemp && op.Index == d.Index) {
+                usesInSkipped++;
+              }
+            }
+          }
+        }
+
+        if (totalTempUses[d.Index] == usesInSkipped) {
+          skipSet.Add(i);
+          _skippedMatchChainInstrs.Add((headIdx, i));
+          changed = true;
+        }
+      }
+    }
+  }
+
+  private void EmitMatchSwitch(IrFunction fn, int blockIdx, MatchSwitchPlan plan) {
+    if (plan.Kind == MatchSwitchKind.Scalar) {
+      IrTypeKind kind = _types.GetType(plan.ScrutineeType).Kind;
+      _sb.Append("  switch (").Append(OperandExpr(fn, plan.Scrutinee)).Append(") {\n");
+      foreach (ScalarMatchCase c in plan.ScalarCases) {
+        _sb.Append("    case ");
+        if (kind == IrTypeKind.Int) {
+          _sb.Append(FormatCInt64Literal(c.Value));
+        } else {
+          _sb.Append(c.Value);
+        }
+
+        EmitMatchSwitchGoto(fn, blockIdx, c.Target, ": ");
+      }
+
+      _sb.Append("    default");
+      EmitMatchSwitchGoto(fn, blockIdx, plan.DefaultTarget, ": ");
+      _sb.Append("  }\n");
+      return;
+    }
+
+    // String literal match: switch on UTF-8 byte length, then inline memcmp within each bucket.
+    string ptrVar = $"_sw_p_{blockIdx}";
+    string dataVar = $"_sw_d_{blockIdx}";
+    string scrutPtrExpr = FormatStringSwitchPtrExpr(fn, plan.Scrutinee);
+
+    _sb.Append("  {\n");
+    _sb.Append("    const PinoString* ").Append(ptrVar).Append(" = ").Append(scrutPtrExpr).Append(";\n");
+    _sb.Append("    const char* ").Append(dataVar).Append(" = pino_str_data(").Append(ptrVar).Append(");\n");
+    _sb.Append("    switch (pino_str_len(").Append(ptrVar).Append(")) {\n");
+
+    foreach (IGrouping<int, StringMatchCase> group in plan.StringCases
+        .GroupBy(static c => c.ByteLength)
+        .OrderBy(static g => g.Key)) {
+      int byteLen = group.Key;
+      _sb.Append("      case ").Append(FormatCInt64Literal(byteLen)).Append(':');
+      if (byteLen == 0) {
+        StringMatchCase emptyCase = group.First();
+        if (EdgeHasHoistedVecInits(blockIdx, emptyCase.Target.Index)) {
+          _sb.Append(" {\n");
+          EmitHoistedVecEdgeInits(fn, blockIdx, emptyCase.Target.Index, "        ");
+          _sb.Append("        goto ").Append(BlockLabel(emptyCase.Target)).Append(";\n");
+          _sb.Append("      }\n");
+        } else {
+          _sb.Append(" goto ").Append(BlockLabel(emptyCase.Target)).Append(";\n");
+        }
+
+        continue;
+      }
+
+      _sb.Append('\n');
+      foreach (StringMatchCase c in group) {
+        _sb.Append("        if (memcmp(").Append(dataVar).Append(", pstr_").Append(c.StringPoolId)
+            .Append(", ").Append(byteLen).Append("u) == 0)");
+        if (EdgeHasHoistedVecInits(blockIdx, c.Target.Index)) {
+          _sb.Append(" {\n");
+          EmitHoistedVecEdgeInits(fn, blockIdx, c.Target.Index, "          ");
+          _sb.Append("          goto ").Append(BlockLabel(c.Target)).Append(";\n");
+          _sb.Append("        }\n");
+        } else {
+          _sb.Append(" goto ").Append(BlockLabel(c.Target)).Append(";\n");
+        }
+      }
+
+      if (EdgeHasHoistedVecInits(blockIdx, plan.DefaultTarget.Index)) {
+        _sb.Append("        {\n");
+        EmitHoistedVecEdgeInits(fn, blockIdx, plan.DefaultTarget.Index, "          ");
+        _sb.Append("          goto ").Append(BlockLabel(plan.DefaultTarget)).Append(";\n");
+        _sb.Append("        }\n");
+      } else {
+        _sb.Append("        goto ").Append(BlockLabel(plan.DefaultTarget)).Append(";\n");
+      }
+    }
+
+    if (EdgeHasHoistedVecInits(blockIdx, plan.DefaultTarget.Index)) {
+      _sb.Append("      default: {\n");
+      EmitHoistedVecEdgeInits(fn, blockIdx, plan.DefaultTarget.Index, "        ");
+      _sb.Append("        goto ").Append(BlockLabel(plan.DefaultTarget)).Append(";\n");
+      _sb.Append("      }\n");
+    } else {
+      _sb.Append("      default: goto ").Append(BlockLabel(plan.DefaultTarget)).Append(";\n");
+    }
+
+    _sb.Append("    }\n");
+    _sb.Append("  }\n");
+  }
+
+  private void EmitMatchSwitchGoto(IrFunction fn, int blockIdx, IrBlockId target, string sep) {
+    if (EdgeHasHoistedVecInits(blockIdx, target.Index)) {
+      _sb.Append(sep).Append("{\n");
+      EmitHoistedVecEdgeInits(fn, blockIdx, target.Index, "      ");
+      _sb.Append("      goto ").Append(BlockLabel(target)).Append(";\n");
+      _sb.Append("    }\n");
+    } else {
+      _sb.Append(sep).Append("goto ").Append(BlockLabel(target)).Append(";\n");
+    }
+  }
+
+  private string FormatStringSwitchPtrExpr(IrFunction fn, IrOperand scrutinee) {
+    if (scrutinee.IsParam) {
+      IrParam param = fn.Parameters[scrutinee.Index];
+      return IsPassByConstPtr(param.Type, param.Ownership)
+          ? ParamCName(fn, scrutinee.Index)
+          : $"&{ParamCName(fn, scrutinee.Index)}";
+    }
+
+    return $"&{TempCName(scrutinee.TempId)}";
   }
 
   private void EmitMainEntrypoint() {

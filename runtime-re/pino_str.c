@@ -187,7 +187,7 @@ int32_t pino_str_get_rune(PinoString s, int64_t index, PinoLoc loc) {
   return pino_utf8_decode(data + off, data + slen, &used);
 }
 
-PinoString pino_str_substring(PinoString s, int64_t start, int64_t len, PinoLoc loc) {
+PinoString pino_str_substring_slow(PinoString s, int64_t start, int64_t len, PinoLoc loc) {
   int64_t n = pino_str_rune_len(s);
   if (start < 0 || len < 0 || start > n || len > n - start) {
     char msg[200];
