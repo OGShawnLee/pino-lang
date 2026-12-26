@@ -1,0 +1,342 @@
+name: FTLC Experiment (Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ftlc_version:
+        description: 'FTLC version to test (leave empty for latest.txt)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ftlc-linux:
+    name: FTLC vs GCC (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+      FTLC_BIN: /tmp/ftlc-bin/ftlc
+      PINO_CLI: pino-csharp-re/Pino.Cli/bin/Release/net11.0/pino
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Download and verify ftlc-x64-linux
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.ftlc_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ftlc-bin /tmp/ftlc-dl
+
+          VER="${INPUT_VERSION}"
+          VER="${VER#"${VER%%[![:space:]]*}"}"
+          VER="${VER%"${VER##*[![:space:]]}"}"
+          if [[ -z "$VER" ]]; then
+            VER="$(curl --fail --silent --show-error --location --retry 5 --retry-delay 5 https://rysana.com/ftlc/latest.txt | tr -d '[:space:]')"
+          fi
+          if [[ -z "$VER" ]]; then
+            echo "ERROR: Could not resolve FTLC version." >&2
+            exit 1
+          fi
+          echo "Resolved FTLC version: $VER"
+          echo "FTLC_VERSION=$VER" >> "$GITHUB_ENV"
+
+          BASE_URL="https://rysana.com/ftlc/releases/${VER}"
+          CHECKSUMS_FILE="/tmp/ftlc-dl/checksums.txt"
+          ARCHIVE_BIN="/tmp/ftlc-dl/ftlc-x64-linux"
+
+          curl --fail --silent --show-error --location --retry 5 --retry-delay 5 \
+            --output "$CHECKSUMS_FILE" "${BASE_URL}/checksums.txt"
+          curl --fail --silent --show-error --location --retry 5 --retry-delay 5 \
+            --output "$ARCHIVE_BIN" "${BASE_URL}/ftlc-x64-linux"
+
+          EXPECTED_SHA="$(awk '$2 == "ftlc-x64-linux" || $2 == "*ftlc-x64-linux" { print $1; exit }' "$CHECKSUMS_FILE")"
+          if [[ -z "$EXPECTED_SHA" ]]; then
+            echo "ERROR: ftlc-x64-linux entry not found in checksums.txt:" >&2
+            cat "$CHECKSUMS_FILE" >&2
+            exit 1
+          fi
+          ACTUAL_SHA="$(sha256sum "$ARCHIVE_BIN" | awk '{ print $1 }')"
+          if [[ "${ACTUAL_SHA,,}" != "${EXPECTED_SHA,,}" ]]; then
+            echo "ERROR: SHA-256 mismatch for ftlc-x64-linux" >&2
+            echo "  expected: $EXPECTED_SHA" >&2
+            echo "  actual:   $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          echo "SHA-256 verified: $ACTUAL_SHA"
+
+          mv "$ARCHIVE_BIN" "$FTLC_BIN"
+          chmod +x "$FTLC_BIN"
+          echo "/tmp/ftlc-bin" >> "$GITHUB_PATH"
+
+          echo "=== gcc --version ==="
+          gcc --version
+          echo "=== ftlc --version ==="
+          "$FTLC_BIN" --version || "$FTLC_BIN" -v || true
+          echo "=== ftlc --help ==="
+          "$FTLC_BIN" --help || true
+
+      - name: Build Pino.Cli (Release) and generate benchmark data
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build pino-csharp-re/Pino.Cli/Pino.Cli.csproj -c Release -warnaserror
+          python3 -c "import sys; sys.path.insert(0, 'benchmarks'); import run; run.generate_data(quick=False)"
+
+      - name: Run FTLC vs GCC runtime test and benchmarks
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          import re
+          import statistics
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("benchmarks").resolve()))
+          import run as bench_run
+
+          FTLC_BIN = os.environ["FTLC_BIN"]
+          PINO_CLI = os.environ["PINO_CLI"]
+          FTLC_VERSION = os.environ.get("FTLC_VERSION", "unknown")
+          SUMMARY_PATH = os.environ.get("GITHUB_STEP_SUMMARY")
+
+          WORK_DIR = Path("/tmp/pino-ftlc")
+          WORK_DIR.mkdir(parents=True, exist_ok=True)
+
+          RUNTIME_SRCS = [
+              "runtime-re/pino_alloc.c",
+              "runtime-re/pino_io.c",
+              "runtime-re/pino_regex.c",
+              "runtime-re/pino_str.c",
+          ]
+
+          BENCHMARKS = [
+              "nbody",
+              "spectral-norm",
+              "lexer",
+              "word-count",
+              "binary-trees",
+              "sort",
+          ]
+
+          WARMUP_RUNS = 1
+          TIMED_RUNS = 5
+          TIMEOUT_SEC = 120
+
+
+          def run_timed_cmd(cmd: list[str], timeout: int = TIMEOUT_SEC) -> tuple[int, float, str, str]:
+              start = time.perf_counter()
+              try:
+                  proc = subprocess.run(
+                      cmd,
+                      stdin=subprocess.DEVNULL,
+                      capture_output=True,
+                      text=True,
+                      timeout=timeout,
+                  )
+                  elapsed_ms = (time.perf_counter() - start) * 1000.0
+                  return proc.returncode, elapsed_ms, proc.stdout, proc.stderr
+              except subprocess.TimeoutExpired:
+                  elapsed_ms = (time.perf_counter() - start) * 1000.0
+                  return -1, elapsed_ms, "", f"timeout after {timeout}s"
+              except Exception as exc:
+                  elapsed_ms = (time.perf_counter() - start) * 1000.0
+                  return -2, elapsed_ms, "", str(exc)
+
+
+          def short_err(text: str) -> str:
+              lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+              if not lines:
+                  return ""
+              return lines[0][:160]
+
+
+          def extract_check_summary(stdout: str, stderr: str) -> str:
+              combined = (stdout + "\n" + stderr).strip()
+              for line in reversed(combined.splitlines()):
+                  if re.search(r"(check|pass|fail|assert|ok)", line, re.IGNORECASE):
+                      return line.strip()[:120]
+              return short_err(combined) or "n/a"
+
+
+          def fmt_ms(val: float | None) -> str:
+              return f"{val:.1f}" if val is not None else "-"
+
+
+          def fmt_kb(path: Path | None) -> str:
+              if path is None or not path.exists():
+                  return "-"
+              return f"{path.stat().st_size / 1024.0:.1f}"
+
+
+          def run_runtime_test() -> list[dict[str, str]]:
+              results: list[dict[str, str]] = []
+              variants = [
+                  ("gcc -O2", ["gcc", "-std=c99", "-O2", "-Iruntime-re", "runtime-re/tests/test_runtime.c", *RUNTIME_SRCS, "-lm", "-o", str(WORK_DIR / "test_runtime_gcc")], WORK_DIR / "test_runtime_gcc"),
+                  ("ftlc", [FTLC_BIN, "-Iruntime-re", "runtime-re/tests/test_runtime.c", *RUNTIME_SRCS, "-lm", "-o", str(WORK_DIR / "test_runtime_ftlc")], WORK_DIR / "test_runtime_ftlc"),
+              ]
+              for label, compile_cmd, bin_path in variants:
+                  if bin_path.exists():
+                      bin_path.unlink()
+                  rc, comp_ms, c_out, c_err = run_timed_cmd(compile_cmd)
+                  if rc != 0:
+                      print(f"[runtime-test] {label} COMPILE FAIL (rc={rc}): {short_err(c_err or c_out)}")
+                      results.append({
+                          "compiler": label,
+                          "compile_ms": fmt_ms(comp_ms),
+                          "exit_code": str(rc),
+                          "checks": "-",
+                          "status": f"compile fail: {short_err(c_err or c_out)}",
+                      })
+                      continue
+                  run_rc, run_ms, r_out, r_err = run_timed_cmd([str(bin_path)])
+                  checks = extract_check_summary(r_out, r_err)
+                  status = "PASS" if run_rc == 0 else f"run fail (rc={run_rc})"
+                  print(f"[runtime-test] {label} {status} compile={comp_ms:.1f}ms run={run_ms:.1f}ms checks={checks}")
+                  results.append({
+                      "compiler": label,
+                      "compile_ms": fmt_ms(comp_ms),
+                      "exit_code": str(run_rc),
+                      "checks": checks,
+                      "status": status,
+                  })
+              return results
+
+
+          def compile_and_bench(
+              compiler_label: str,
+              compile_cmd: list[str],
+              bin_path: Path,
+              expected: str | None,
+          ) -> tuple[float | None, float | None, Path | None, str]:
+              if bin_path.exists():
+                  bin_path.unlink()
+              rc, comp_ms, c_out, c_err = run_timed_cmd(compile_cmd)
+              if rc != 0:
+                  print(f"  [{compiler_label}] compile fail (rc={rc}): {c_err or c_out}")
+                  return comp_ms, None, None, f"compile fail (rc={rc})"
+
+              for i in range(WARMUP_RUNS):
+                  w_rc, _, w_out, w_err = run_timed_cmd([str(bin_path)])
+                  if w_rc != 0:
+                      print(f"  [{compiler_label}] warmup {i+1} fail (rc={w_rc}): {short_err(w_err or w_out)}")
+                      return comp_ms, None, bin_path, f"run fail (rc={w_rc})"
+                  actual, _ = bench_run.parse_bench_output(w_out)
+                  if expected is not None and actual != expected:
+                      print(f"  [{compiler_label}] output mismatch on warmup {i+1}")
+                      print(f"    expected: {expected!r}")
+                      print(f"    actual:   {actual!r}")
+                      return comp_ms, None, bin_path, "output mismatch"
+
+              work_samples: list[float] = []
+              for i in range(TIMED_RUNS):
+                  t_rc, wall_ms, t_out, t_err = run_timed_cmd([str(bin_path)])
+                  if t_rc != 0:
+                      print(f"  [{compiler_label}] run {i+1} fail (rc={t_rc}): {short_err(t_err or t_out)}")
+                      return comp_ms, None, bin_path, f"run fail (rc={t_rc})"
+                  actual, work_ms = bench_run.parse_bench_output(t_out)
+                  if expected is not None and actual != expected:
+                      print(f"  [{compiler_label}] output mismatch on run {i+1}")
+                      return comp_ms, None, bin_path, "output mismatch"
+                  work_samples.append(work_ms if work_ms is not None else wall_ms)
+
+              med_ms = statistics.median(work_samples)
+              return comp_ms, med_ms, bin_path, "PASS"
+
+
+          def main() -> None:
+              lines: list[str] = []
+              lines.append(f"# FTLC vs GCC Experiment (Linux, ftlc `{FTLC_VERSION}`)")
+              lines.append("")
+
+              print("=== Test 1: runtime-re/tests/test_runtime.c ===")
+              rt_results = run_runtime_test()
+              lines.append("## Test 1: `runtime-re/tests/test_runtime.c`")
+              lines.append("")
+              lines.append("| Compiler | Compile ms | Exit code | Checks | Status |")
+              lines.append("| :--- | ---: | ---: | :--- | :--- |")
+              for r in rt_results:
+                  lines.append(
+                      f"| `{r['compiler']}` | {r['compile_ms']} | {r['exit_code']} | {r['checks']} | {r['status']} |"
+                  )
+              lines.append("")
+
+              print("=== Test 2: Pino C99 Benchmarks ===")
+              lines.append("## Test 2: Pino C99 Benchmarks (`gcc -O3 -flto` vs `ftlc -O3`)")
+              lines.append("")
+              lines.append("| Benchmark | GCC compile ms | FTLC compile ms | GCC work ms | FTLC work ms | Ratio | GCC KB | FTLC KB | Status |")
+              lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
+
+              for bench in BENCHMARKS:
+                  print(f"\n--- Benchmark: {bench} ---")
+                  src_pino = Path("benchmarks") / bench / "main.pino"
+                  c_file = WORK_DIR / f"{bench}.c"
+                  expected = bench_run.load_expected(bench, quick=False)
+
+                  emit_rc, emit_ms, emit_out, emit_err = run_timed_cmd([PINO_CLI, "compile", str(src_pino), str(c_file)])
+                  if emit_rc != 0:
+                      print(f"  [pino compile] fail (rc={emit_rc}): {short_err(emit_err or emit_out)}")
+                      lines.append(f"| `{bench}` | - | - | - | - | - | - | - | pino compile fail (rc={emit_rc}) |")
+                      continue
+                  print(f"  [pino compile] ok ({emit_ms:.1f}ms) -> {c_file}")
+
+                  gcc_bin = WORK_DIR / f"{bench}_gcc"
+                  gcc_cmd = ["gcc", "-std=c99", "-O3", "-flto", "-Iruntime-re", str(c_file), *RUNTIME_SRCS, "-lm", "-o", str(gcc_bin)]
+                  gcc_comp_ms, gcc_work_ms, gcc_path, gcc_status = compile_and_bench("gcc -O3 -flto", gcc_cmd, gcc_bin, expected)
+
+                  ftlc_bin = WORK_DIR / f"{bench}_ftlc"
+                  ftlc_cmd = [FTLC_BIN, "-O3", "-Iruntime-re", str(c_file), *RUNTIME_SRCS, "-lm", "-o", str(ftlc_bin)]
+                  ftlc_comp_ms, ftlc_work_ms, ftlc_path, ftlc_status = compile_and_bench("ftlc -O3", ftlc_cmd, ftlc_bin, expected)
+                  ftlc_note = ""
+
+                  if ftlc_status.startswith("compile fail"):
+                      ftlc_default_cmd = [FTLC_BIN, "-Iruntime-re", str(c_file), *RUNTIME_SRCS, "-lm", "-o", str(ftlc_bin)]
+                      d_comp_ms, d_work_ms, d_path, d_status = compile_and_bench("ftlc (default)", ftlc_default_cmd, ftlc_bin, expected)
+                      if d_status == "PASS":
+                          ftlc_comp_ms, ftlc_work_ms, ftlc_path, ftlc_status = d_comp_ms, d_work_ms, d_path, d_status
+                          ftlc_note = " (ftlc default; -O3 failed)"
+
+                  if gcc_work_ms is not None and ftlc_work_ms is not None and gcc_work_ms > 0:
+                      ratio = f"{ftlc_work_ms / gcc_work_ms:.2f}x"
+                  else:
+                      ratio = "-"
+
+                  if gcc_status == "PASS" and ftlc_status == "PASS":
+                      status = f"PASS{ftlc_note}"
+                  else:
+                      status = f"GCC: {gcc_status}; FTLC: {ftlc_status}{ftlc_note}"
+
+                  lines.append(
+                      f"| `{bench}` | {fmt_ms(gcc_comp_ms)} | {fmt_ms(ftlc_comp_ms)} | "
+                      f"{fmt_ms(gcc_work_ms)} | {fmt_ms(ftlc_work_ms)} | {ratio} | "
+                      f"{fmt_kb(gcc_path)} | {fmt_kb(ftlc_path)} | {status} |"
+                  )
+
+              lines.append("")
+              lines.append("_Ratio = FTLC work ms / GCC work ms (lower is faster; `1.00x` = parity)._")
+              lines.append("")
+
+              report = "\n".join(lines)
+              print("\n" + report)
+              if SUMMARY_PATH:
+                  with open(SUMMARY_PATH, "a", encoding="utf-8") as f:
+                      f.write(report)
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
