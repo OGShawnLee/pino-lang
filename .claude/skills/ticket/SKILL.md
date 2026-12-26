@@ -40,8 +40,9 @@ Use this exact structure:
 6. **Task:** numbered imperative steps (`Create`, `Extract`, `Update`, `Run`). One action per step.
 7. **Verification:** one line pointing to `spec.md`.
 8. **Change log:** instruct the worker to write `changelog.md` in the ticket folder (main checkout) listing:
-   - files touched, verification outputs, warnings observed, and any blockers (stop and log instead of guessing), AND
+   - files touched, verification outputs, warnings observed, and any blockers (stop and log instead of guessing),
    - a **`## Friction (max 2)`** section: complain about at most the **2 worst things** that slowed the worker down (flaky tests, broken scripts, stale docs, confusing APIs, slow build/test steps). For each complaint, state **what happened**, **how to reproduce it**, and **what it cost** — and **do NOT fix out-of-scope friction inside the ticket**. Write `None` if nothing slowed the worker down.
+   - a **`## Perf Opportunities (max 4)`** section: report up to **4 concrete optimization opportunities** spotted while inspecting IR, emitted C, VM, or `runtime-re/` (exact file/pass/function, what redundant work or allocation happens, how to verify/repro it, and estimated speedup/memory gain) — and **do NOT implement out-of-scope optimizations inside the ticket**. Write `None` if none stood out.
 
 ## `spec.md`
 

@@ -13,7 +13,7 @@ Pino is a statically typed, expression-oriented language for Go-like services an
 3. **Split verification (low machine load):**
    - Workers iterate with `tools\verify.ps1 -Quick -Filter "<Area>"` (~3–14 s), then verify `tools\verify.ps1 -Format -ChangedOnly`, `dotnet build pino-csharp-re/Pino.sln -warnaserror -m:1 -nr:false`, targeted tests (plus `tools\verify.ps1 -CRuntime` whenever `runtime-re/` changes), and make one Conventional Commit.
    - Router runs the single full `tools\verify.ps1 -Gate` (or `-All`) before merging onto `main`, and regenerates `spec/rules.json` (`PINO_UPDATE_SPEC_INDEX=1`) / `conformance/STATUS.md` (`PINO_CONFORMANCE_STATUS=1`) when affected.
-4. Every ticket `changelog.md` must end with **`## Friction (max 2)`**: report at most the 2 worst workflow/tooling/test slowdowns (what happened, repro, cost — or `None`); never fix out-of-scope friction inside the ticket.
+4. Every ticket `changelog.md` must end with **`## Friction (max 2)`** (report at most the 2 worst workflow/tooling/test slowdowns: what happened, repro, cost — or `None`) and **`## Perf Opportunities (max 4)`** (report up to 4 concrete compiler/IR/C/runtime optimization opportunities spotted while reading code: exact file/function, redundant work, repro/probe, estimated gain — or `None`); never fix out-of-scope friction or perf opportunities inside the ticket.
 
 ## Agent CLI Probes
 - `pino ir <file> [--pass pre-rc|inline|rc|moves|reuse|borrows|fusion|drop-spec|uniqueness|bce|all] [--fn <name>] [--stdin]`

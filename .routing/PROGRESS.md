@@ -8,8 +8,8 @@ Full history is archived in [archive/PROGRESS-2026-11-19-to-2026-11-23.md](archi
 
 ## Where we are (2026-12-25)
 
-- **Branch:** `main` at **`dc8c967`** (`v0.5.0` tagged at `6ae5b53`, site v0.5.0 S12 at `9d9b025`, Pino 0.6 Wave 1A `137`+`138` at `0a7d13b`..`dc8c967`; `069` remains parked on `archive/069-re-ir-arenas` at `147496e`). Canonical repo path is `C:\dev\Systems Programming\Pino`.
-- **Tests:** **6,293 / 6,293 passing** (`0` warnings, `0` format diffs), including 717 conformance cases (`0` known failures), **618** spec rules (`spec/rules.json`), 4 `.ir.snap` golden snapshots, `PinoFormatter` 734-file idempotency sweep, 20+ `pino lsp` tests, MCP server tests, differential suite, fuzzer, games (VM + C99/TCC + headless CLI), regex fuzzer, plus `projects/pino-compiler/` (**265/265** `--strict` tests & VM/C `--check-memory` `main.pino` passing with 0 leaks).
+- **Branch:** `main` at **`e37377a`** (`v0.5.0` tagged at `6ae5b53`, site v0.5.0 S12 at `9d9b025`, Pino 0.6 Wave 1 JSON Pillar `137`..`140` COMPLETE at `0a7d13b`..`e37377a`; `069` remains parked on `archive/069-re-ir-arenas` at `147496e`). Canonical repo path is `C:\dev\Systems Programming\Pino`.
+- **Tests:** **6,381 / 6,381 passing** (`0` warnings, `0` format diffs), including 727 conformance cases (`0` known failures), **630** spec rules (`spec/rules.json`), 4 `.ir.snap` golden snapshots, `PinoFormatter` 734-file idempotency sweep, 20+ `pino lsp` tests, MCP server tests, differential suite, fuzzer, games (VM + C99/TCC + headless CLI), regex fuzzer, plus `projects/pino-compiler/` (**265/265** `--strict` tests & VM/C `--check-memory` `main.pino` passing with 0 leaks).
 - **Memory & perf model (0.5 stack COMPLETE):** non-atomic Perceus RC (moves, Tarjan SCC borrow inference, dup/drop fusion + borrowed loop-element iteration, uniqueness, drop specialization, FBIP `reset`/`reuse`, Pre-RC small-function/callback inlining) + 6-class reclaimed small-object free list (`16–128 B` in `pino_alloc.c`) + 22-byte Small String Optimization (`sizeof(PinoString) == 24`) + `BoundsCheckElimPass` & `PINO_RESTRICT`. Automatic intraprocedural arenas (`069`) remain parked on `archive/069-re-ir-arenas`. Legacy `pino-csharp/` and `runtime/` are deleted.
 
 ## Architecture decisions (accepted)
@@ -26,6 +26,10 @@ Full history is archived in [archive/PROGRESS-2026-11-19-to-2026-11-23.md](archi
 - **Owner direction:** Go-like microservices and games. Goals: VM within 1.5–3× Python, native (`--release`) within 1–2× Rust.
 
 ## Done (recent — 0.5 memory stack & 0.6 kickoff)
+
+- **140 `JSON` prelude union, `json_parse`, and `json_stringify` across VM & C (`D-196`)** (`e37377a`, GPT-6.3 Astra High, warm reuse of `138` thread; one pass). Implemented two-pass prelude binding + canonical prelude `TypeInterner` seeding for `pub union JSON` (`IsRecursiveUnion == false`), `json_parse`/`json_stringify` across Checker, Callbacks, PIR, `CEmitter.Json.cs` (feature-flagged `CBuildFeatures.Json`, default C byte-identical), and NativeAOT-safe `PinoVm.Json.cs`, wired `PINO_TEST_JSON` into `CRuntimeTests.cs` & `.github/workflows/ci.yml` ASan/UBSan and feature-aware batching in `ConformanceRunner.cs`, added `spec/stdlib/json.md` (`JSON-1`..`JSON-10`, `JSON-E1`..`JSON-E2`, `spec/rules.json`) and 10 `conformance/stdlib-json/` cases. Router: full `dotnet format` + `-All` (`-CRuntime` 4 modes `17,120–17,141` checks `allocs == frees` + `6,381/6,381`, 0 warnings) + `PINO_CONFORMANCE_STATUS=1` clean; 2-ticket worktree pruned.
+
+- **139 Strict C99 JSON codec (`runtime-re/pino_json.{c,h}`)** (`a202123`, Gemini 4 Neon High, fresh worktree; one pass). Implemented iterative length-bounded RFC 8259 / `D-196` JSON parser (64-level stack, strict UTF-8 + UTF-16 surrogate pair combining + `\u0000` by length, exact locale-invariant IEEE-754 binary64 parser without `strtod`, clean error-path free) and streaming `PinoJsonWriter` (SSO fast path + `pino_strbuf_seal`, `pino_f64_to_str`, non-finite rejection), plus `test_json()` in `test_runtime.c` (guarded by `PINO_TEST_JSON`, enabled in `verify.ps1 -CRuntime`) and `runtime-re/AGENTS.md`. Router: full `dotnet format` + `-All` (`-CRuntime` 4 modes `17,120–17,141` checks `allocs=15,946 == frees=15,946`, 0 warnings + `6,293/6,293`) clean; worktree pruned.
 
 - **138 Feature-aware C build selection (`CEmitter`, `CCompilerDriver`, `RuntimeObjectCache`)** (`dc8c967`, GPT-6.3 Astra High, fresh worktree rebased cleanly onto `137`; one pass). Added `CBuildFeatures` (`Json`/`Net`/`Http`/`Threads`), versioned first-line `/* pino-features: v1 ... */` manifest (omitted on default builds, byte-for-byte identical default C verified via SHA-256), feature-aware source/define/trailing-link-lib selection (`ws2_32.def`, `-lws2_32`, `-pthread`, `-DPINO_THREADS`), feature-keyed object cache & safe fallback, and 46 targeted tests. Router: combined `137+138` full `dotnet format` + `-Gate` (`6,293/6,293`, 0 warnings) clean; warm worktree kept alive for `140`.
 - **137 Pino 0.6 accepted spec decisions (`D-195`..`D-198`)** (`0a7d13b`, Gemini Helium Medium, fresh worktree; one pass). Recorded accepted decisions `D-195` (ALL-CAPS acronym type names + opaque resources), `D-196` (`JSON`), `D-197` (TCP/HTTP/1.1), and `D-198` (snapshot tasks & bounded channels) under `spec/decisions/` + `README.md` (`7/7` `SpecLintTests`). Router: combined `137+138` `-Gate` clean; worktree pruned.
@@ -77,10 +81,11 @@ Full history is archived in [archive/PROGRESS-2026-11-19-to-2026-11-23.md](archi
 
 ## Active & Next
 
-- **Dispatched (Pino 0.6 Wave 1B):**
-  - **`139-runtime-json-codec`** (Gemini 4 Neon High, fresh worktree — strict C99 `runtime-re/pino_json.{c,h}` + `test_runtime.c`).
-- **Queued (Pino 0.6 Wave 1C):**
-  - **`140-json-stdlib-two-engine`** (GPT-6.3 Astra High, warm reuse of `138` thread — `pub union JSON`, `json_parse`, `json_stringify` in VM & C + `spec/stdlib/json.md` + `conformance/stdlib-json/`).
+- **Dispatched (Perf Wave — "10/10 vs Rust", core compiler & regex runtime):**
+  - **`145-perf-const-div-vec-hoist-inline-bce`** (Gemini 4 Neon High, fresh worktree — constant-divisor folding, natural-loop `[]T` `(data, len)` hoisting, inline `PINO_UNLIKELY` unsigned bounds check targeting `sort`).
+  - **`147-perf-regex-memchr-prefilter-and-count`** (GPT-6.3 Astra High, fresh worktree — `runtime-re/pino_regex.{c,h}` inner-literal `memchr` prefilter, start-byte skip, `pino_regex_count`, fast SSO `find_all`).
+- **Queued (Perf Wave Part 2):** `146-perf-match-switch-and-inline-sso-slice` (`switch` / string-len `memcmp` `match` + inline ASCII SSO `pino_str_substring`, targeting `lexer`), `148-stdlib-regex-count-two-engine` (`re:count(text)` VM+C+spec+conformance).
+- **Drafted (Pino 0.6 Wave 2 — TCP & HTTP/1.1, paused during Perf Wave):** `141` native TCP (`pino_net.{c,h}` + `pino_winsock_tcc.h` + `ws2_32.def`) → `142` `TCPListener`/`TCPStream` → `143` HTTP client → `144` HTTP server.
 1. **`v0.5.0` tagged & pushed (`6ae5b53` on `origin/main`, plus `7c382ec` closing Issue #13; `6,275/6,275` tests, `717/717` conformance, `618` spec rules):**
    - Local `~/.pino/` updated with fresh NativeAOT `pino.exe`, `runtime-re/`, and 0.5 `games/`.
    - 3-platform GitHub CI triggered on push; ready to run **Actions → FTLC Experiment** (`ftlc-experiment.yml`) and cut the `v0.5.0` version bump + tag whenever ready.

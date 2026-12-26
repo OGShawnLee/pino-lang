@@ -1,8 +1,12 @@
 # FRICTION
 
-Rolling log of workflow, tooling, test, and doc friction reported by workers (`## Friction (max 2)` in ticket `changelog.md` files).
+Rolling log of workflow, tooling, test, and doc friction (`## Friction (max 2)`) plus compiler/runtime performance opportunities (`## Perf Opportunities (max 4)`) reported by workers in ticket `changelog.md` files.
 
-**Rule:** Workers report at most 2 complaints per ticket (what happened, exact repro, time/effort cost) and do **not** fix out-of-scope friction inside their ticket. The router logs real/recurring items here and batches them into small cleanup tickets every few runs.
+**Rule:** Workers report at most 2 workflow complaints and up to 4 concrete perf opportunities per ticket (what happened / exact file & redundant work, repro/probe, cost or estimated gain) and do **not** fix out-of-scope items inside their ticket. The router logs real/high-leverage items here and batches them into dedicated cleanup or optimization tickets.
+
+## Perf Opportunities (Open)
+
+- *(Active perf wave `145`–`148` targeting `sort` loop/div/vec-hoist, `lexer` switch/string-match + inline SSO substring, and `regex` inner-literal `memchr` prefilter + `re:count(text)`. Workers will append newly spotted opportunities here.)*
 
 ## Open
 
