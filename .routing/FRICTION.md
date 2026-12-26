@@ -8,9 +8,16 @@ Rolling log of workflow, tooling, test, and doc friction reported by workers (`#
 
 - **Ticket `113`:** `spec/rules.json` had no `borrow` keyword matches (minor test-spec wording mismatch; tests use `vector` instead).
 - **Ticket `117`:** New `.cs` files created on Windows default to CRLF, tripping `dotnet format whitespace` until converted to LF (consider adding `end_of_line = lf` reminder in worker setup or `.gitattributes`).
+- **Ticket `119`:** `SpecLintTests.EveryDecisionHasAValidStatus` requires lowercase `Status: accepted` (tickets should always spell it lowercase).
+- **Ticket `122`:** `benchmarks/data/` is gitignored and absent in fresh worktrees, so standalone runs of `benchmarks/{lexer,word-count,regex}/main.pino` need `benchmarks/data/` generated (`benchmarks/run.py`) or copied from the main checkout first.
+- **Ticket `132`:** `tools/verify.ps1 -Format -ChangedOnly` calls `git status --porcelain` without `-uall`, omitting new `.cs` files inside untracked subdirectories until staged.
 
 ## Resolved (recent)
 
+- `.gitignore:31:*.out` hid new `conformance/**/*.out` files from `git status` → added `!conformance/**/*.out` in `127` (`34e96be`).
+- Workers running redundant full `dotnet format pino-csharp-re/Pino.sln --verify-no-changes` (~1–2.5 min per ticket on top of `-Format -ChangedOnly` + router's full format) → removed from worker `spec.md` checklists (`122`/`123`/`129`/`130`/`132`); router runs the single full format check.
+- `benchmarks/run.py` forced NativeAOT rebuild on every run (`~80–98 s`) → added `--no-rebuild` in `121` (`75ded2e`).
+- `PINO_CONFORMANCE_STATUS=1` unbatched conformance status generation (`2m 16s`) → batched across 8 parallel shards via `BatchedCRunner` (`16 s` test duration, 8.5× faster) in `121` (`75ded2e`).
 - `setup-worktree.ps1` `gcc --version | Select-Object -First 1` early-pipe-close exit `-1` → fixed in `110` (`f04293b`).
 - `verify.ps1` `DOTNET_gcServer=0` slowing `dotnet build` (`51 s → 28 s`) → fixed in `110` (`f04293b`).
 - `spec/rules.json` raw-byte CRLF mismatch on Windows `core.autocrlf=true` → fixed in `112` (`1ae4416`).
