@@ -41,6 +41,18 @@ try {
     Write-Host "tooling\tcc\tcc.exe already present at '$destTccExe'."
   }
 
+  $srcBenchDataDir = Join-Path $MainRepo 'benchmarks\data'
+  $destBenchDataDir = Join-Path $WorktreeRoot 'benchmarks\data'
+  if ((Test-Path $srcBenchDataDir) -and (-not (Test-Path $destBenchDataDir))) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $WorktreeRoot 'benchmarks') | Out-Null
+    Copy-Item -Path $srcBenchDataDir -Destination $destBenchDataDir -Recurse -Force
+    Write-Host "Copied benchmarks\data from '$srcBenchDataDir' to '$destBenchDataDir'."
+  } elseif (Test-Path $destBenchDataDir) {
+    Write-Host "benchmarks\data already present at '$destBenchDataDir'."
+  } else {
+    Write-Host "benchmarks\data not found in main checkout ('$srcBenchDataDir'); skipping."
+  }
+
   # Verify tcc.exe is runnable.
   Write-Host '==> Checking tcc.exe'
   cmd /c "`"$destTccExe`" -v < NUL"

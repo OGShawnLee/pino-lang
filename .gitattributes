@@ -1,3 +1,29 @@
-# C# sources always use LF, matching .editorconfig and `dotnet format --verify-no-changes`,
-# regardless of core.autocrlf on the machine that checks them out.
-*.cs text eol=lf
+# Source, spec, test, workflow, and script files always use LF, matching .editorconfig
+# and `dotnet format --verify-no-changes`, regardless of core.autocrlf on checkout.
+*.cs text=auto eol=lf
+*.c text=auto eol=lf
+*.h text=auto eol=lf
+*.def text=auto eol=lf
+*.pino text=auto eol=lf
+*.out text=auto eol=lf
+*.err text=auto eol=lf
+*.ir.snap text=auto eol=lf
+*.md text=auto eol=lf
+*.json text=auto eol=lf
+*.toml text=auto eol=lf
+*.yml text=auto eol=lf
+*.yaml text=auto eol=lf
+*.js text=auto eol=lf
+*.ts text=auto eol=lf
+*.scm text=auto eol=lf
+*.sh text=auto eol=lf
+*.ps1 text=auto eol=lf
+*.ebnf text=auto eol=lf
+
+# Binary assets
+*.exe binary
+*.dll binary
+*.png binary
+*.woff2 binary
+*.zip binary
+*.tar.gz binary

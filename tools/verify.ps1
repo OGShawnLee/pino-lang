@@ -249,7 +249,7 @@ try {
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $result = New-Object 'System.Collections.Generic.List[string]'
 
-    $statusLines = @(git status --porcelain -- pino-csharp-re)
+    $statusLines = @(git status --porcelain -uall -- pino-csharp-re)
     if ($LASTEXITCODE -ne 0) {
       throw 'git status --porcelain failed.'
     }
