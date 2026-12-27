@@ -1,0 +1,477 @@
+from Lsp import LspServer, frame_message, feed_framed, uri_to_path, path_to_uri
+
+val uri = "file:///project%20one/main.pino"
+val library = "file:///project%20one/modules/Math.pino"
+
+fn get(value JSON, key string) JSON {
+  if value is JSON::Object(obj) {
+    if key in obj { return obj[key] }
+  }
+  panic("Missing $key in $(json_stringify(value))")
+}
+
+fn items(value JSON) []JSON {
+  if value is JSON::Array(xs) { return xs }
+  panic("Expected array in $(json_stringify(value))")
+}
+
+fn text(value JSON) string {
+  if value is JSON::String(s) { return s }
+  panic("Expected string in $(json_stringify(value))")
+}
+
+fn num(value JSON) int {
+  if value is JSON::Number(n) { return int(n) }
+  panic("Expected number in $(json_stringify(value))")
+}
+
+fn quote(s string) string { return json_stringify(JSON::String(s)) }
+
+fn unpack(frame string) JSON {
+  val start = frame:index_of("\r\n\r\n") + 4
+  assert start >= 4
+  val body = frame:substring(start, frame:len - start)
+  assert frame == "Content-Length: $(body:byte_len)\r\n\r\n" + body
+  val result = json_parse(body) or { panic("Invalid JSON in $frame") }
+  assert text(get(result, "jsonrpc")) == "2.0"
+  return result
+}
+
+fn notification(method string, params string) string {
+  return frame_message("{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}")
+}
+
+fn request(method string, params string) string {
+  return frame_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":$params}")
+}
+
+fn send(mut server LspServer, frame string) JSON {
+  val out = feed_framed(mut server, frame)
+  assert out:len == 1
+  return unpack(out[0])
+}
+
+fn at(line int, col int) string { return "{\"line\":$line,\"character\":$col}" }
+
+fn range(line int, col int, end_line int, end_col int) string {
+  return "{\"start\":$(at(line, col)),\"end\":$(at(end_line, end_col))}"
+}
+
+fn query(mut server LspServer, method string, line int, col int) JSON {
+  val params = "{\"textDocument\":{\"uri\":\"$uri\"},\"position\":$(at(line, col))}"
+  val result = send(mut server, request("textDocument/" + method, params))
+  assert num(get(result, "id")) == 7
+  return get(result, "result")
+}
+
+fn opened(path string, source string) string {
+  return notification("textDocument/didOpen", "{\"textDocument\":{\"uri\":\"$path\",\"text\":$(quote(source))}}")
+}
+
+fn changed(path string, source string) string {
+  return notification("textDocument/didChange", "{\"textDocument\":{\"uri\":\"$path\"},\"contentChanges\":[{\"text\":$(quote(source))}]}")
+}
+
+fn closed(path string) string {
+  return notification("textDocument/didClose", "{\"textDocument\":{\"uri\":\"$path\"}}")
+}
+
+fn diagnostics(message JSON, path string) []JSON {
+  assert text(get(message, "method")) == "textDocument/publishDiagnostics"
+  val params = get(message, "params")
+  assert text(get(params, "uri")) == path
+  return items(get(params, "diagnostics"))
+}
+
+fn clean(mut server LspServer, source string) {
+  val ds = diagnostics(send(mut server, opened(uri, source)), uri)
+  if ds:len != 0 { panic("Unexpected diagnostics $(json_stringify(JSON::Array(ds)))") }
+}
+
+fn check_position(pos JSON, line int, column int) {
+  if num(get(pos, "line")) != line or num(get(pos, "character")) != column {
+    panic("Expected $line,$column in $(json_stringify(pos))")
+  }
+}
+
+fn check_location(loc JSON, path string, row int, first int, end int) {
+  assert text(get(loc, "uri")) == path
+  check_position(get(get(loc, "range"), "start"), row, first)
+  check_position(get(get(loc, "range"), "end"), row, end)
+}
+
+fn hover(mut server LspServer, line int, col int) string {
+  val result = query(mut server, "hover", line, col)
+  val contents = get(result, "contents")
+  assert text(get(contents, "kind")) == "markdown"
+  return text(get(contents, "value"))
+}
+
+fn labels(mut server LspServer, line int, col int) []string {
+  var names = []string
+  for item in items(query(mut server, "completion", line, col)) { names:push(text(get(item, "label"))) }
+  return names
+}
+
+test "framing batches UTF-8 and retains split headers and bodies" {
+  assert frame_message("é🌲") == "Content-Length: 6\r\n\r\né🌲"
+  var server = LspServer::new()
+  val init = """{"jsonrpc":"2.0","method":"initialize","id":"é🌲"}"""
+  val partial = "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncontent-LENG"
+  assert feed_framed(mut server, partial):len == 0
+  assert feed_framed(mut server, "TH: $(init:byte_len)\r\n\r\n" + init:substring(0, 15)):len == 0
+  val batch = init:substring(15, init:len - 15) + notification("initialized", "{}") + opened(uri, "# Ñ🌲") + request("shutdown", "{}") + request("unknown", "{}") + notification("exit", "{}") + request("initialize", "{}")
+  val out = feed_framed(mut server, batch)
+  assert out:len == 4
+  val reply = unpack(out[0])
+  assert text(get(reply, "id")) == "é🌲"
+  val caps = get(get(reply, "result"), "capabilities")
+  assert text(get(caps, "positionEncoding")) == "utf-16"
+  assert num(get(get(caps, "textDocumentSync"), "change")) == 1
+  assert json_stringify(get(get(caps, "textDocumentSync"), "openClose")) == "true"
+  for key in ["hoverProvider", "definitionProvider", "documentSymbolProvider", "documentFormattingProvider", "inlayHintProvider"] {
+    assert json_stringify(get(caps, key)) == "true"
+  }
+  assert json_stringify(get(get(caps, "completionProvider"), "triggerCharacters")) == "[\":\"]"
+  assert json_stringify(get(get(caps, "signatureHelpProvider"), "triggerCharacters")) == "[\"(\",\",\"]"
+  assert diagnostics(unpack(out[1]), uri):len == 0
+  assert get(unpack(out[2]), "result") is JSON::Null
+  assert num(get(get(unpack(out[3]), "error"), "code")) == -32600
+  assert server:initialized and server:shutdown_requested and server:should_exit and server:exit_code == 0
+}
+
+test "malformed input and unknown requests produce JSON-RPC errors" {
+  var server = LspServer::new()
+  for frame in ["Content-Length: -1\r\n\r\n", "Other: 42\r\n\r\n", frame_message("{")] {
+    val obj = send(mut server, frame)
+    assert num(get(get(obj, "error"), "code")) == -32700
+  }
+  val batch = request("wat", "{}") + request("textDocument/definition", "{}") + notification("wat", "{}") + notification("exit", "{}")
+  val out = feed_framed(mut server, batch)
+  assert out:len == 2
+  assert num(get(get(unpack(out[0]), "error"), "code")) == -32601
+  assert num(get(get(unpack(out[1]), "error"), "code")) == -32602
+  assert server:should_exit and server:exit_code == 1
+}
+
+test "file URIs normalize drives, dot segments, spaces, Unicode and UNC" {
+  assert uri_to_path("file:///c%3A/dir%20one/./src/../x.pino") == "C:/dir one/x.pino"
+  assert path_to_uri("C:\\dir one\\x.pino") == "file:///C:/dir%20one/x.pino"
+  assert uri_to_path("file://localhost/project%20one/main.pino") == "/project one/main.pino"
+  assert path_to_uri("/é/🌲.pino") == "file:///%C3%A9/%F0%9F%8C%B2.pino"
+  for path in ["/é/🌲.pino", "//host/project one/x.pino", "/tmp/a#b.pino"] {
+    assert uri_to_path(path_to_uri(path)) == path
+  }
+}
+
+test "diagnostics and sequential ranged edits use UTF-16 columns and CRLF" {
+  var server = LspServer::new()
+  val src = "fn main {\r\n  println(\"🌲é\", oops)\r\n  val x = 1\r\n}\r\n"
+  val ds = diagnostics(send(mut server, opened(uri, src)), uri)
+  assert ds:len == 1 and text(get(ds[0], "code")) == "PN3001"
+  assert num(get(ds[0], "severity")) == 1 and text(get(ds[0], "source")) == "pino"
+  check_position(get(get(ds[0], "range"), "start"), 1, 17)
+  check_position(get(get(ds[0], "range"), "end"), 1, 21)
+  val edits = "[{\"range\":$(range(1, 17, 1, 21)),\"text\":\"42\"},{\"range\":$(range(1, 20, 2, 11)),\"text\":\"\\r\\n  val y = 3\"}]"
+  val change = notification("textDocument/didChange", "{\"textDocument\":{\"uri\":\"$uri\"},\"contentChanges\":$edits}")
+  assert diagnostics(send(mut server, change), uri):len == 0
+  assert hover(mut server, 2, 6):contains("val y int")
+  assert hover(mut server, 1, 17):contains("int")
+  val bad = diagnostics(send(mut server, changed(uri, "val a int = \"bad\"")), uri)
+  assert bad:len == 1 and text(get(bad[0], "code")) == "PN3102"
+  val mixed = diagnostics(send(mut server, changed(uri, "val a = 1;\nfn broken(\n")), uri)
+  assert mixed:len >= 2
+  assert text(get(mixed[0], "code")) == "PN1018" and num(get(mixed[0], "severity")) == 4
+  assert text(get(mixed[1], "code")) == "PN2001"
+  assert diagnostics(send(mut server, closed(uri)), uri):len == 0
+  assert query(mut server, "hover", 0, 4) is JSON::Null
+}
+
+test "unsaved imports refresh dependents and preserve definition URIs" {
+  var server = LspServer::new()
+  val main = "from Math import triple as times\nval answer = times(14)"
+  val missing = diagnostics(send(mut server, opened(uri, main)), uri)
+  assert text(get(missing[0], "code")) == "PN3004"
+  val source = "module Math\npub fn triple(n int) int { return n * 3 }\nfn hidden() {}"
+  val out = feed_framed(mut server, opened(library, source))
+  assert out:len == 2
+  assert diagnostics(unpack(out[0]), library):len == 0
+  assert diagnostics(unpack(out[1]), uri):len == 0
+  check_location(query(mut server, "definition", 0, 19), library, 1, 7, 13)
+  check_location(query(mut server, "definition", 1, 14), library, 1, 7, 13)
+  assert hover(mut server, 1, 14):contains("pub fn triple(n int) int")
+  val qualified = "import Math\nval result = Math::triple(7)"
+  val updated = feed_framed(mut server, changed(uri, qualified))
+  assert diagnostics(unpack(updated[0]), uri):len == 0
+  check_location(query(mut server, "definition", 1, 14), library, 0, 7, 11)
+  check_location(query(mut server, "definition", 1, 21), library, 1, 7, 13)
+  val options = labels(mut server, 1, 19)
+  assert "triple" in options and "hidden" not in options
+  val removed = feed_framed(mut server, changed(library, "module Math\npub fn other() {}"))
+  val errors = diagnostics(unpack(removed[1]), uri)
+  assert text(get(errors[0], "code")) == "PN3006"
+  val restored = feed_framed(mut server, changed(library, source))
+  assert diagnostics(unpack(restored[1]), uri):len == 0
+  val gone = feed_framed(mut server, closed(library))
+  assert diagnostics(unpack(gone[0]), library):len == 0
+  assert text(get(diagnostics(unpack(gone[1]), uri)[0], "code")) == "PN3004"
+}
+
+test "hover and definition follow declarations, uses, members and prelude" {
+  var server = LspServer::new()
+  clean(mut server, """struct Point {
+  pub mut x int
+  pub mut fn shift(dx int) { self:x += dx }
+  pub static fn origin() Point { return Point { x: 0 } }
+}
+enum Color { Red Green }
+union Shape { Circle(radius float) Empty }
+fn bump(mut p Point, amount int) int {
+  p:shift(amount)
+  return p:x
+}
+fn main {
+  val mut pt = Point::origin()
+  var total = bump(mut pt, 1)
+  val c = Color::Red
+  val s = Shape::Circle(2.0)
+  println(total, c, s)
+  # comment
+}
+""")
+  assert hover(mut server, 12, 10):contains("val mut pt Point")
+  assert hover(mut server, 13, 6):contains("var total int")
+  assert hover(mut server, 8, 2):contains("mut p Point")
+  assert hover(mut server, 13, 16):contains("fn bump(mut p Point, amount int) int")
+  assert hover(mut server, 12, 17):contains("struct Point")
+  assert hover(mut server, 12, 17):contains("pub mut x int")
+  assert hover(mut server, 12, 24):contains("pub static fn origin() Point")
+  assert hover(mut server, 8, 5):contains("pub mut fn shift(dx int) void")
+  assert hover(mut server, 9, 11):contains("pub mut x int")
+  assert hover(mut server, 9, 11):contains("Field of struct")
+  assert hover(mut server, 14, 11):contains("enum Color")
+  assert hover(mut server, 14, 18):contains("Color::Red")
+  assert hover(mut server, 15, 11):contains("union Shape")
+  assert hover(mut server, 15, 18):contains("Shape::Circle(radius float)")
+  assert hover(mut server, 16, 3):contains("fn println(...args any) void")
+  assert query(mut server, "hover", 17, 5) is JSON::Null
+  assert query(mut server, "hover", 12, 0) is JSON::Null
+  check_location(query(mut server, "definition", 12, 18), uri, 0, 7, 12)
+  check_location(query(mut server, "definition", 13, 24), uri, 12, 10, 12)
+  check_location(query(mut server, "definition", 8, 5), uri, 2, 13, 18)
+  check_location(query(mut server, "definition", 9, 11), uri, 1, 10, 11)
+  check_location(query(mut server, "definition", 8, 12), uri, 7, 21, 27)
+  check_location(query(mut server, "definition", 13, 15), uri, 7, 3, 7)
+  assert query(mut server, "definition", 16, 3) is JSON::Null
+}
+
+test "document symbols have child declarations and selection ranges" {
+  var server = LspServer::new()
+  clean(mut server, """val Version = 1
+var count = 0
+struct Vec {
+  pub x int
+  pub fn get() int { return self:x }
+}
+enum Axis { X Y }
+union Reply { Ok(int) Err(string) }
+interface Drawable {
+  label string
+  fn draw()
+}
+fn helper(n int) int { return n }
+test "sample" { assert true }
+""")
+  val syms = items(query(mut server, "documentSymbol", 0, 0))
+  val names = ["Version", "count", "Vec", "Axis", "Reply", "Drawable", "helper", "test \"sample\""]
+  val kinds = [14, 13, 23, 10, 10, 11, 12, 12]
+  assert syms:len == names:len
+  for i, node in syms {
+    assert text(get(node, "name")) == names[i]
+    assert num(get(node, "kind")) == kinds[i]
+  }
+  check_position(get(get(syms[2], "range"), "start"), 2, 0)
+  check_position(get(get(syms[2], "range"), "end"), 5, 1)
+  check_position(get(get(syms[2], "selectionRange"), "start"), 2, 7)
+  check_position(get(get(syms[2], "selectionRange"), "end"), 2, 10)
+  for i, expected in ["x,get", "X,Y", "Ok,Err", "label,draw"] {
+    var children = []string
+    for child in items(get(syms[i + 2], "children")) { children:push(text(get(child, "name"))) }
+    assert children:join(",") == expected
+  }
+}
+
+test "formatting replaces the entire dirty document and skips clean or broken input" {
+  var server = LspServer::new()
+  clean(mut server, "fn main{\nval x=1\nprintln(x)\n}")
+  val edits = items(query(mut server, "formatting", 0, 0))
+  assert edits:len == 1
+  val formatted = text(get(edits[0], "newText"))
+  assert formatted == "fn main {\n  val x = 1\n  println(x)\n}\n"
+  check_position(get(get(edits[0], "range"), "start"), 0, 0)
+  check_position(get(get(edits[0], "range"), "end"), 3, 1)
+  send(mut server, changed(uri, formatted))
+  assert items(query(mut server, "formatting", 0, 0)):len == 0
+  send(mut server, changed(uri, "fn   broken("))
+  assert items(query(mut server, "formatting", 0, 0)):len == 0
+}
+
+test "completion separates instance, static, variant, and standard library members" {
+  var server = LspServer::new()
+  val prefix = "struct Pet { pub name string pub fn speak() {} pub static fn make() Pet { return Pet { name: \"\" } } }\nval pet = Pet::make()\n"
+  send(mut server, opened(uri, prefix + "pet:"))
+  val instance = labels(mut server, 2, 4)
+  assert "name" in instance and "speak" in instance and "make" not in instance
+  send(mut server, changed(uri, prefix + "Pet::"))
+  val shared = labels(mut server, 2, 5)
+  assert "make" in shared and "name" not in shared and "speak" not in shared
+  send(mut server, changed(uri, "union Msg { Text(string) End }\nMsg::"))
+  val variants = labels(mut server, 1, 5)
+  assert "Text" in variants and "End" in variants
+  send(mut server, changed(uri, "enum Color { Red Green }\nColor::Gr"))
+  val colors = labels(mut server, 1, 9)
+  assert colors:len == 1 and colors[0] == "Green"
+  send(mut server, changed(uri, prefix + "pet:name:"))
+  val strings = labels(mut server, 2, 9)
+  assert "substring" in strings and "byte_len" in strings
+  send(mut server, changed(uri, "var xs = [1]\nxs:push(2)"))
+  assert "push" in labels(mut server, 1, 3)
+  assert hover(mut server, 1, 4):contains("mut fn push(item int) void")
+}
+
+test "lexical completion respects block scope, prefix, comments and strings" {
+  var server = LspServer::new()
+  clean(mut server, """fn helper(arg int) {
+  val local = arg
+  if true { val hidden = 2 }
+  println("a # word", local)
+  # println
+  val later = 4
+}
+fn another() { val other = 0 }
+""")
+  val names = labels(mut server, 3, 2)
+  for name in ["local", "arg", "println", "return", "helper", "another"] { assert name in names }
+  for name in ["hidden", "later", "other"] { assert name not in names }
+  val filtered = labels(mut server, 3, 6)
+  assert "println" in filtered and "local" not in filtered
+  assert labels(mut server, 3, 15):len == 0
+  assert labels(mut server, 4, 10):len == 0
+}
+
+test "signature help counts only outer commas and recovers unfinished calls" {
+  var server = LspServer::new()
+  val prefix = "fn add(left int, right int) int { return left + right }\n"
+  clean(mut server, prefix + "val v = add(max(1, 2), 3)")
+  val help = query(mut server, "signatureHelp", 1, 23)
+  assert num(get(help, "activeSignature")) == 0 and num(get(help, "activeParameter")) == 1
+  val sig = items(get(help, "signatures"))[0]
+  assert text(get(sig, "label")) == "fn add(left int, right int) int"
+  assert text(get(items(get(sig, "parameters"))[1], "label")) == "right int"
+  val inside = query(mut server, "signatureHelp", 1, 19)
+  assert text(get(items(get(inside, "signatures"))[0], "label")):contains("max(")
+  assert query(mut server, "signatureHelp", 1, 0) is JSON::Null
+  send(mut server, changed(uri, prefix + "val x = add(1, "))
+  assert num(get(query(mut server, "signatureHelp", 1, 15), "activeParameter")) == 1
+  send(mut server, changed(uri, prefix + "val x = add("))
+  assert num(get(query(mut server, "signatureHelp", 1, 12), "activeParameter")) == 0
+}
+
+test "inlay hints filter by range and omit annotated or unknown bindings" {
+  var server = LspServer::new()
+  val source = "val outside = 0\nfn main {\n  val n = 1\n  var flag = true\n  val mut xs = [n]\n  val typed int = 2\n  val bad = missing\n}"
+  send(mut server, opened(uri, source))
+  val params = "{\"textDocument\":{\"uri\":\"$uri\"},\"range\":$(range(2, 0, 7, 1))}"
+  val result = items(get(send(mut server, request("textDocument/inlayHint", params)), "result"))
+  assert result:len == 3
+  val columns = [7, 10, 12]
+  for i, expected in [": int", ": bool", ": []int"] {
+    assert text(get(result[i], "label")) == expected
+    assert num(get(result[i], "kind")) == 1
+    check_position(get(result[i], "position"), i + 2, columns[i])
+  }
+}
+
+test "integer wire fields preserve decimal-looking text in edits" {
+  var server = LspServer::new()
+  val out = feed_framed(mut server, opened(uri, "val amount=1.0") + request("textDocument/formatting", "{\"textDocument\":{\"uri\":\"$uri\"}}"))
+  assert out:len == 2
+  assert not out[1]:contains("\"id\":7.0")
+  assert not out[1]:contains("\"line\":0.0")
+  assert text(get(items(get(unpack(out[1]), "result"))[0], "newText")) == "val amount = 1.0\n"
+}
+
+test "disk imports resolve again after closing an unsaved overlay" {
+  var server = LspServer::new()
+  val path = path_to_uri("self-host/modules/Tokens.pino")
+  val entry = path_to_uri("self-host/test/client.pino")
+  val source = "import Tokens\nval kind = Tokens::TokenKind::Ident"
+  val initial = send(mut server, opened(entry, source))
+  assert diagnostics(initial, entry):len == 0
+  val params = "{\"textDocument\":{\"uri\":\"$entry\"},\"position\":$(at(1, 20))}"
+  val result = get(send(mut server, request("textDocument/definition", params)), "result")
+  assert text(get(result, "uri")) == path
+  val edited = feed_framed(mut server, opened(path, "module Tokens\npub enum Other { A }"))
+  assert diagnostics(unpack(edited[1]), entry):len > 0
+  val restored = feed_framed(mut server, closed(path))
+  assert diagnostics(unpack(restored[1]), entry):len == 0
+}
+
+test "self-host LSP analysis" {
+  var server = LspServer::new()
+  val path = path_to_uri("self-host/modules/Lsp.pino")
+  val src = read_file("self-host/modules/Lsp.pino") or { panic("Missing module") }
+  val issues = diagnostics(send(mut server, opened(path, src)), path)
+  for d in issues { println(json_stringify(d)) }
+  assert issues:len == 0
+  val params = "{\"textDocument\":{\"uri\":\"$path\"}}"
+  val edits = get(send(mut server, request("textDocument/formatting", params)), "result")
+  assert items(edits):len == 0
+}
+
+test "generic calls, interface properties and pattern bindings use checked symbols" {
+  var server = LspServer::new()
+  clean(mut server, """interface Named {
+  label string
+}
+union Msg { Text(string) Quit }
+@@Generic[T]
+fn identity(x T) T { return x }
+fn inspect(n Named, m Msg) string {
+  val mut nums = [1, 2]
+  nums:push(identity(3))
+  val count = nums:len
+  for idx, elem in nums {
+    println(idx, elem, count)
+  }
+  match m {
+    when Msg::Text(body) { return body }
+    when Msg::Quit { return n:label }
+  }
+}
+""")
+  assert hover(mut server, 8, 14):contains("@@Generic[T]\nfn identity(x T) T")
+  assert hover(mut server, 9, 20):contains("len int")
+  assert hover(mut server, 11, 18):contains("val elem int")
+  assert hover(mut server, 15, 32):contains("Property of interface")
+  check_location(query(mut server, "definition", 15, 32), uri, 1, 2, 7)
+  check_location(query(mut server, "definition", 14, 36), uri, 14, 19, 23)
+  check_location(query(mut server, "definition", 14, 15), uri, 3, 12, 16)
+  check_location(query(mut server, "definition", 11, 13), uri, 10, 6, 9)
+  assert "body" in labels(mut server, 14, 27)
+  assert "body" not in labels(mut server, 15, 21)
+}
+
+test "root-level overlay imports and members declared below an unfinished expression" {
+  var server = LspServer::new()
+  val root = "file:///entry.pino"
+  val dep = "file:///modules/RootLib.pino"
+  val batch = opened(dep, "module RootLib\npub fn answer() int { return 42 }") + opened(root, "import RootLib\nval n = RootLib::answer()")
+  val out = feed_framed(mut server, batch)
+  assert diagnostics(unpack(out[1]), root):len == 0
+  val params = "{\"textDocument\":{\"uri\":\"$root\"},\"position\":$(at(1, 19))}"
+  check_location(get(send(mut server, request("textDocument/definition", params)), "result"), dep, 1, 7, 13)
+  var other = LspServer::new()
+  send(mut other, opened(uri, "fn inspect(p Point) {\n  p:\n}\nstruct Point { pub x int }"))
+  assert "x" in labels(mut other, 1, 4)
+}
