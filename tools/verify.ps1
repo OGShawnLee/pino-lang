@@ -144,6 +144,7 @@ try {
       # 4. Build and run runtime-re/tests/test_runtime.c in all 4 modes.
       $allCArgs = (@('runtime-re/tests/test_runtime.c') + ($cFiles | ForEach-Object { "runtime-re/$($_.Name)" })) -join ' '
       $testFlags = if (Test-Path 'runtime-re\pino_json.c') { '-DPINO_TEST_JSON ' } else { '' }
+      $testFlags += '-DPINO_THREADS -DPINO_TEST_THREADS '
       if (Test-Path 'runtime-re\pino_http.c') { $testFlags += '-DPINO_TEST_HTTP ' }
       $tccLink = ''
       $gccLink = ''

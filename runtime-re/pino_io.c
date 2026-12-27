@@ -60,7 +60,12 @@ void pino_panic_at(PinoString msg, PinoLoc loc) {
     pino_emit_test_failure("panic", msg, loc, 101);
   }
   fflush(stdout);
+#ifdef PINO_THREADS
+  fprintf(stderr, "thread '%s' panicked at '%.*s'\n", pino_thread_state()->worker ? "worker" : "main",
+          (int)pino_str_len(&msg), pino_str_data(&msg));
+#else
   fprintf(stderr, "thread 'main' panicked at '%.*s'\n", (int)pino_str_len(&msg), pino_str_data(&msg));
+#endif
   fprintf(stderr, "  at %s:%d:%d\n", loc.file != NULL ? loc.file : "<unknown>", (int)loc.line, (int)loc.col);
   int n = 0;
   for (const PinoFrame* f = pino_frame_top; f != NULL; f = f->prev) {
@@ -877,8 +882,13 @@ double pino_time(void) {
 #endif
 }
 
+#ifdef PINO_THREADS
+#define g_rand_state (pino_thread_state()->rng)
+#define g_rand_seeded (pino_thread_state()->seeded)
+#else
 static uint64_t g_rand_state[4];
 static bool g_rand_seeded = false;
+#endif
 
 static uint64_t splitmix64(uint64_t* x) {
   uint64_t z = (*x += 0x9E3779B97F4A7C15ull);

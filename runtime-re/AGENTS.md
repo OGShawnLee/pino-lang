@@ -8,6 +8,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - `pino_str.c`: UTF-8 decoding, `PinoStrBuf` allocation/sealing, `PinoString` helpers, and `PinoVec_string`.
   - `pino_str_byte_slice` checks both UTF-8 endpoints in constant time and copies the half-open byte range into an owned string (inline through 22 bytes).
 - `pino_io.c`: file/console I/O. For binary framing, `pino_read_stdin_bytes` reads up to the requested count through EOF and `pino_write_stdout_raw` flushes exact bytes. On Windows use these before text I/O on the same stream because each switches its stream to binary mode once.
+- `pino_threads.h` / `pino_threads.c` implement D-198 OS tasks and bounded FIFO channels. Define `PINO_THREADS` consistently for every translation unit and use `-pthread` on POSIX. Enable the stress suite with `PINO_TEST_THREADS`.
 - `pino_net.h` / `pino_net.c` implement blocking IPv4 TCP with opaque RC handles and monotonic deadlines. Enable the loopback suite with `-DPINO_TEST_NET`.
 - `pino_http.h` / `pino_http.c` implement the plain HTTP/1.1 client and request/response codec over TCP. Enable shared framing tests with `-DPINO_TEST_HTTP`.
 - `pino_winsock_tcc.h` and `ws2_32.def` supply the private Win64 Winsock declarations and imports for bundled TCC. Link the absolute `.def` path with TCC or append `-lws2_32` with Windows GCC/Clang. POSIX needs neither.
@@ -27,6 +28,13 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
   - Slab size: `8192` bytes (`PINO_FL_SLAB_BYTES`) with `64`-byte header (`PINO_FL_HDR_BYTES`), portable C99 over-allocation + alignment.
   - Retention cap: `PINO_FL_MAX_IDLE_SLABS = 2` idle slabs per class; excess idle slabs are returned via `free()`.
 - `pino_dealloc` / `pino_realloc_at` require `size` to match the original allocation size.
+
+## Thread ownership (D-198)
+
+- The default build retains ordinary global state. With `PINO_THREADS`, main initializes the TLS key before spawning. Each worker owns its frames, RNG, current allocator, slabs, debug list and quarantine. It flushes these before returning. Join publishes its counters to the parent.
+- Only task and channel controls have shared atomic pins. Hold a pin through each wait. Call `pino_task_join` once and release the handle. The last release also reaps an unjoined native worker.
+- Result and channel slots move process-owned packets. Never send raw local RC values, slab pointers or borrowed environments. For strings, pack on the sender, release the local string, then unpack on the receiver. A rejected send leaves ownership with the caller. Drop callbacks receive the slot address.
+- An entry can return an owned diagnostic via `out_panic`. Fatal runtime panics print the worker's own frames and terminate with code 101.
 
 ## Debug, Stats & Sanitizer Modes
 - **`-DPINO_DEBUG_RC`**: disables the slab free list; uses direct `malloc`/`free` with a 64-byte `PinoDebugNode` prefix, `0xDD` poisoning + `0xDEADFACE` magic + quarantine ring, and leak reporting (`PINO_FAIL_ON_LEAK=1` fails on leaks; `pino_debug_reset_leaks()` clears leak tracking).

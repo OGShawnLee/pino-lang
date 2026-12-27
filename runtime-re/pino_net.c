@@ -381,7 +381,11 @@ PinoTcpStreamResult pino_net_connect(PinoString addr) {
   struct addrinfo* addresses = NULL;
   error = getaddrinfo(pino_str_data(&host), service, &hints, &addresses);
 #ifndef _WIN32
+#ifdef EAI_SYSTEM
   error = error == EAI_SYSTEM ? errno : (error != 0 ? -1 : 0);
+#else
+  error = error != 0 ? -1 : 0;
+#endif
 #endif
   pino_str_release(host);
   if (error) return stream_failure(error, "Could not resolve the host name.");

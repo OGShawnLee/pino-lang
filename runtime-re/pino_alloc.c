@@ -24,68 +24,6 @@
 #include <unistd.h>
 #endif
 
-PinoFrame* pino_frame_top = NULL;
-bool pino_test_mode = false;
-
-uint64_t pino_stat_alloc_count = 0;
-uint64_t pino_stat_dealloc_count = 0;
-uint64_t pino_stat_alloc_bytes = 0;
-
-#ifdef PINO_STATS
-uint64_t pino_stat_realloc_count = 0;
-uint64_t pino_stat_live_bytes = 0;
-uint64_t pino_stat_peak_live_bytes = 0;
-uint64_t pino_stat_rc_inc_count = 0;
-uint64_t pino_stat_rc_dec_count = 0;
-
-static bool g_stats_registered = false;
-
-static void pino_stats_report(void) {
-  fflush(stdout);
-  fprintf(stderr,
-          "PINO_STATS allocs=%llu reallocs=%llu frees=%llu alloc_bytes=%llu peak_live_bytes=%llu rc_inc=%llu rc_dec=%llu\n",
-          (unsigned long long)pino_stat_alloc_count, (unsigned long long)pino_stat_realloc_count,
-          (unsigned long long)pino_stat_dealloc_count, (unsigned long long)pino_stat_alloc_bytes,
-          (unsigned long long)pino_stat_peak_live_bytes, (unsigned long long)pino_stat_rc_inc_count,
-          (unsigned long long)pino_stat_rc_dec_count);
-  fflush(stderr);
-}
-
-static void stats_registered_once(void) {
-  if (!g_stats_registered) {
-    g_stats_registered = true;
-    atexit(pino_stats_report);
-  }
-}
-
-static void stats_on_alloc(size_t size) {
-  stats_registered_once();
-  pino_stat_live_bytes += (uint64_t)size;
-  if (pino_stat_live_bytes > pino_stat_peak_live_bytes) {
-    pino_stat_peak_live_bytes = pino_stat_live_bytes;
-  }
-}
-
-static void stats_on_dealloc(size_t size) {
-  if ((uint64_t)size <= pino_stat_live_bytes) {
-    pino_stat_live_bytes -= (uint64_t)size;
-  } else {
-    pino_stat_live_bytes = 0;
-  }
-}
-#endif
-
-static void pino_out_of_memory(size_t size) {
-  fflush(stdout);
-  fprintf(stderr, "Out of memory: the program could not allocate %llu bytes.\n", (unsigned long long)size);
-  exit(101);
-}
-
-/*
- * Small-object size-classed free-list allocator (design 056 section 9.2, ticket 068).
- * Active in non-debug, non-ASan builds so -DPINO_DEBUG_RC keeps direct malloc/free +
- * 0xDD poisoning + quarantine and ASan keeps full per-object redzones & leak checking.
- */
 #if defined(__SANITIZE_ADDRESS__)
 #define PINO_HAS_ASAN 1
 #elif defined(__has_feature)
@@ -103,7 +41,177 @@ static void pino_out_of_memory(size_t size) {
 #define PINO_FL_SLAB_BYTES 8192u
 #define PINO_FL_HDR_BYTES 64u
 #define PINO_FL_MAX_IDLE_SLABS 2u
+#endif
+#ifdef PINO_DEBUG_RC
+#define PINO_DEBUG_QUARANTINE 256
+#endif
 
+#ifndef PINO_THREADS
+PinoFrame* pino_frame_top = NULL;
+#endif
+bool pino_test_mode = false;
+
+#ifdef PINO_THREADS
+#include "pino_threads.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+static DWORD pino_tls_key;
+#ifdef PINO_STATS
+static CRITICAL_SECTION pino_stats_mutex;
+#define STATS_LOCK() EnterCriticalSection(&pino_stats_mutex)
+#define STATS_UNLOCK() LeaveCriticalSection(&pino_stats_mutex)
+#endif
+#else
+#include <pthread.h>
+static pthread_key_t pino_tls_key;
+#ifdef PINO_STATS
+static pthread_mutex_t pino_stats_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define STATS_LOCK() pthread_mutex_lock(&pino_stats_mutex)
+#define STATS_UNLOCK() pthread_mutex_unlock(&pino_stats_mutex)
+#endif
+#endif
+
+typedef struct PinoLocalHeap {
+  PinoThreadState state;
+#ifdef PINO_USE_FREELIST
+  struct PinoFlSlab* partial[PINO_FL_CLASSES];
+  struct PinoFlSlab* idle[PINO_FL_CLASSES];
+  size_t idle_count[PINO_FL_CLASSES], live_slabs;
+#endif
+#ifdef PINO_DEBUG_RC
+  struct PinoDebugNode* head;
+  int64_t live_count;
+  bool aborting;
+  struct PinoDebugNode* quarantine[PINO_DEBUG_QUARANTINE];
+  int quarantine_next;
+#endif
+} PinoLocalHeap;
+
+static PinoLocalHeap pino_main_heap;
+static bool pino_tls_ready;
+
+static void pino_main_finish(void);
+
+static void pino_set_heap(PinoLocalHeap* heap) {
+#ifdef _WIN32
+  if (!TlsSetValue(pino_tls_key, heap)) abort();
+#else
+  if (pthread_setspecific(pino_tls_key, heap) != 0) abort();
+#endif
+}
+
+/* Only main can be running until spawn has forced initialization. The key
+ * and the initialized flag are then immutable until all workers are joined. */
+static PinoLocalHeap* pino_local_heap(void) {
+  if (!pino_tls_ready) {
+#ifdef _WIN32
+    pino_tls_key = TlsAlloc();
+    if (pino_tls_key == TLS_OUT_OF_INDEXES) abort();
+#ifdef PINO_STATS
+    InitializeCriticalSection(&pino_stats_mutex);
+#endif
+#else
+    if (pthread_key_create(&pino_tls_key, NULL) != 0) abort();
+#endif
+    pino_main_heap.state.alloc = &pino_sys_alloc;
+    pino_set_heap(&pino_main_heap);
+    if (atexit(pino_main_finish) != 0) abort();
+    pino_tls_ready = true;
+  }
+#ifdef _WIN32
+  return TlsGetValue(pino_tls_key);
+#else
+  return pthread_getspecific(pino_tls_key);
+#endif
+}
+
+PinoThreadState* pino_thread_state(void) { return &pino_local_heap()->state; }
+#else
+uint64_t pino_stat_alloc_count = 0;
+uint64_t pino_stat_dealloc_count = 0;
+uint64_t pino_stat_alloc_bytes = 0;
+
+#ifdef PINO_STATS
+uint64_t pino_stat_realloc_count = 0;
+uint64_t pino_stat_rc_inc_count = 0;
+uint64_t pino_stat_rc_dec_count = 0;
+
+static bool g_stats_registered = false;
+#endif
+#endif
+
+#ifdef PINO_STATS
+uint64_t pino_stat_live_bytes = 0;
+uint64_t pino_stat_peak_live_bytes = 0;
+
+static void pino_stats_report(void) {
+  fflush(stdout);
+  fprintf(stderr,
+          "PINO_STATS allocs=%llu reallocs=%llu frees=%llu alloc_bytes=%llu peak_live_bytes=%llu rc_inc=%llu rc_dec=%llu\n",
+          (unsigned long long)pino_stat_alloc_count, (unsigned long long)pino_stat_realloc_count,
+          (unsigned long long)pino_stat_dealloc_count, (unsigned long long)pino_stat_alloc_bytes,
+          (unsigned long long)pino_stat_peak_live_bytes, (unsigned long long)pino_stat_rc_inc_count,
+          (unsigned long long)pino_stat_rc_dec_count);
+  fflush(stderr);
+}
+
+#ifndef PINO_THREADS
+static void stats_registered_once(void) {
+  if (!g_stats_registered) {
+    g_stats_registered = true;
+    atexit(pino_stats_report);
+  }
+}
+#endif
+
+static void stats_on_alloc(size_t size) {
+#ifdef PINO_THREADS
+  STATS_LOCK();
+#else
+  stats_registered_once();
+#endif
+  pino_stat_live_bytes += (uint64_t)size;
+  if (pino_stat_live_bytes > pino_stat_peak_live_bytes) {
+    pino_stat_peak_live_bytes = pino_stat_live_bytes;
+  }
+#ifdef PINO_THREADS
+  STATS_UNLOCK();
+#endif
+}
+
+static void stats_on_dealloc(size_t size) {
+#ifdef PINO_THREADS
+  STATS_LOCK();
+#endif
+  if ((uint64_t)size <= pino_stat_live_bytes) {
+    pino_stat_live_bytes -= (uint64_t)size;
+  } else {
+    pino_stat_live_bytes = 0;
+  }
+#ifdef PINO_THREADS
+  STATS_UNLOCK();
+#endif
+}
+#endif
+
+static void pino_out_of_memory(size_t size) {
+  fflush(stdout);
+  fprintf(stderr, "Out of memory: the program could not allocate %llu bytes.\n", (unsigned long long)size);
+#ifdef PINO_THREADS
+  fflush(stderr);
+  _exit(101);
+#else
+  exit(101);
+#endif
+}
+
+/*
+ * Small-object size-classed free-list allocator (design 056 section 9.2, ticket 068).
+ * Active in non-debug, non-ASan builds so -DPINO_DEBUG_RC keeps direct malloc/free +
+ * 0xDD poisoning + quarantine and ASan keeps full per-object redzones & leak checking.
+ */
+#ifdef PINO_USE_FREELIST
 enum {
   PINO_FL_STATE_FULL = 0,
   PINO_FL_STATE_PARTIAL = 1,
@@ -128,10 +236,17 @@ typedef struct PinoFlSlab {
 typedef char pino_assert_fl_slab_fits[(sizeof(PinoFlSlab) <= PINO_FL_HDR_BYTES) ? 1 : -1];
 
 static const size_t pino_fl_class_sizes[PINO_FL_CLASSES] = {16u, 32u, 48u, 64u, 96u, 128u};
+#ifdef PINO_THREADS
+#define pino_fl_partial (pino_local_heap()->partial)
+#define pino_fl_idle (pino_local_heap()->idle)
+#define pino_fl_idle_count (pino_local_heap()->idle_count)
+#define pino_fl_live_slabs (pino_local_heap()->live_slabs)
+#else
 static PinoFlSlab* pino_fl_partial[PINO_FL_CLASSES];
 static PinoFlSlab* pino_fl_idle[PINO_FL_CLASSES];
 static size_t pino_fl_idle_count[PINO_FL_CLASSES];
 static size_t pino_fl_live_slabs = 0;
+#endif
 
 size_t pino_fl_live_slab_count(void);
 size_t pino_fl_live_slab_count(void) { return pino_fl_live_slabs; }
@@ -343,7 +458,40 @@ static void sys_dealloc(void* ctx, void* ptr, size_t size) {
 #endif
 
 PinoAlloc pino_sys_alloc = {sys_alloc, sys_realloc, sys_dealloc, NULL};
+#ifndef PINO_THREADS
 PinoAlloc* pino_cur_alloc = &pino_sys_alloc;
+#else
+/* Process storage for packets and controls, never a local slab. A packet can
+ * be allocated and freed by different threads, so only totals span joins. */
+void* pino_packet_alloc(size_t size) {
+  void* ptr = malloc(size);
+  if (ptr != NULL) {
+    pino_stat_alloc_count++;
+    pino_stat_alloc_bytes += size;
+#ifdef PINO_DEBUG_RC
+    pino_thread_state()->counts.packets++;
+#endif
+#ifdef PINO_STATS
+    stats_on_alloc(size);
+#endif
+  }
+  return ptr;
+}
+
+void pino_packet_free(void* ptr, size_t size) {
+  if (ptr == NULL) return;
+  pino_stat_dealloc_count++;
+#ifdef PINO_DEBUG_RC
+  pino_thread_state()->counts.packets--;
+#endif
+#ifdef PINO_STATS
+  stats_on_dealloc(size);
+#else
+  (void)size;
+#endif
+  free(ptr);
+}
+#endif
 
 #ifndef PINO_DEBUG_RC
 /* ------------------------------------------------------------------------- */
@@ -374,6 +522,11 @@ void* pino_realloc_at(PinoAlloc* a, void* p, size_t old_size, size_t new_size, c
     pino_stat_alloc_bytes += new_size - old_size;
   }
 #ifdef PINO_STATS
+#ifdef PINO_THREADS
+  pino_stat_realloc_count++;
+  if (new_size >= old_size) stats_on_alloc(new_size - old_size);
+  else stats_on_dealloc(old_size - new_size);
+#else
   stats_registered_once();
   pino_stat_realloc_count++;
   if (new_size >= old_size) {
@@ -384,6 +537,7 @@ void* pino_realloc_at(PinoAlloc* a, void* p, size_t old_size, size_t new_size, c
   } else {
     stats_on_dealloc(old_size - new_size);
   }
+#endif
 #endif
   return a->realloc(a->ctx, p, old_size, new_size);
 }
@@ -418,7 +572,6 @@ void pino_rc_mark_cycle_candidate(PinoRcHeader* h) { h->flags |= PINO_FLAG_CYCLE
 #define PINO_DEBUG_MAGIC 0x50494E4Fu
 #define PINO_DEBUG_FREED_MAGIC 0xDEADFACEu
 #define PINO_DEBUG_PREFIX 64
-#define PINO_DEBUG_QUARANTINE 256
 #define PINO_DEBUG_ALLOC_FILL 0xCD
 #define PINO_DEBUG_POISON 0xDD
 
@@ -437,12 +590,20 @@ typedef struct PinoDebugNode {
 
 typedef char pino_assert_debug_node_fits[(sizeof(PinoDebugNode) <= PINO_DEBUG_PREFIX) ? 1 : -1];
 
+#ifdef PINO_THREADS
+#define g_live_head (pino_local_heap()->head)
+#define g_live_count (pino_local_heap()->live_count)
+#define g_aborting (pino_local_heap()->aborting)
+#define g_quarantine (pino_local_heap()->quarantine)
+#define g_quarantine_next (pino_local_heap()->quarantine_next)
+#else
 static PinoDebugNode* g_live_head = NULL;
 static int64_t g_live_count = 0;
 static bool g_report_registered = false;
 static bool g_aborting = false;
 static PinoDebugNode* g_quarantine[PINO_DEBUG_QUARANTINE];
 static int g_quarantine_next = 0;
+#endif
 
 static PinoDebugNode* node_of(const void* payload) {
   return (PinoDebugNode*)((char*)payload - PINO_DEBUG_PREFIX);
@@ -458,7 +619,11 @@ static void debug_fatal(const char* what, const void* payload, const char* op) {
     fprintf(stderr, "  while running '%s'.\n", pino_frame_top->name);
   }
   fflush(stderr);
+#ifdef PINO_THREADS
+  _exit(103);
+#else
   exit(103);
+#endif
 }
 
 void pino_debug_check_rc(const PinoRcHeader* h, const char* op) {
@@ -475,10 +640,14 @@ void pino_debug_check_rc(const PinoRcHeader* h, const char* op) {
   }
 }
 
+#ifndef PINO_THREADS
 static void report_registered_once(void);
+#endif
 
 void* pino_alloc_at(PinoAlloc* a, size_t size, const char* type_name, const char* file, int line) {
+#ifndef PINO_THREADS
   report_registered_once();
+#endif
   pino_stat_alloc_count++;
   pino_stat_alloc_bytes += size;
 #ifdef PINO_STATS
@@ -693,11 +862,73 @@ void pino_debug_reset_leaks(void) {
   g_quarantine_next = 0;
 }
 
+#ifndef PINO_THREADS
 static void report_registered_once(void) {
   if (!g_report_registered) {
     g_report_registered = true;
     atexit(pino_debug_leak_report);
   }
 }
-
+#endif
 #endif /* PINO_DEBUG_RC */
+
+#ifdef PINO_THREADS
+static void pino_flush_heap(void) {
+#ifdef PINO_DEBUG_RC
+  pino_debug_leak_report();
+  pino_debug_reset_leaks();
+#elif defined(PINO_USE_FREELIST)
+  /* All local objects must be dropped before handoff. No packet can keep
+   * even a partially occupied slab alive after the owner exits. */
+  for (int cls = 0; cls < PINO_FL_CLASSES; cls++) {
+    while (pino_fl_idle[cls] != NULL) {
+      PinoFlSlab* slab = pino_fl_idle[cls];
+      pino_fl_idle[cls] = slab->next;
+      pino_fl_idle_count[cls]--;
+      pino_fl_live_slabs--;
+      pino_fl_free_slab_mem(slab);
+    }
+  }
+#ifdef PINO_TEST_THREADS
+  if (pino_fl_live_slabs != 0) abort();
+#endif
+#endif
+}
+
+void pino_thread_run(void (*run)(void*), void* arg, PinoThreadCounts* counts) {
+  PinoLocalHeap heap = {0};
+  heap.state.alloc = &pino_sys_alloc;
+  heap.state.worker = true;
+  pino_set_heap(&heap);
+  run(arg);
+  pino_flush_heap();
+  *counts = heap.state.counts;
+  pino_set_heap(NULL);
+}
+
+static void pino_main_finish(void) {
+#ifdef PINO_STATS
+  pino_stats_report();
+#endif
+#ifdef PINO_DEBUG_RC
+  /* Unlike local RC objects, packets can be freed by a different worker.
+   * Only the main thread has a complete count after every join. */
+  int64_t packets = pino_thread_state()->counts.packets;
+  if (packets != 0 && !pino_test_mode) {
+    fprintf(stderr, "LEAK: %lld task or channel allocation(s) remain at exit.\n", (long long)packets);
+    fflush(stderr);
+    const char* fail = getenv("PINO_FAIL_ON_LEAK");
+    if (fail != NULL && strcmp(fail, "1") == 0) _exit(102);
+  }
+#endif
+  pino_flush_heap();
+#ifdef _WIN32
+#ifdef PINO_STATS
+  DeleteCriticalSection(&pino_stats_mutex);
+#endif
+  TlsFree(pino_tls_key);
+#else
+  pthread_key_delete(pino_tls_key);
+#endif
+}
+#endif

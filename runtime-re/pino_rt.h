@@ -48,6 +48,38 @@ extern PinoAlloc pino_sys_alloc;
 
 /* The allocator the runtime itself (strings, regex, io) uses. Starts as
  * &pino_sys_alloc. Tests and arena-aware programs may swap it. */
+#ifdef PINO_THREADS
+/* Each worker publishes its counts at join. Only simultaneous live/peak
+ * bytes need synchronization on the allocation path (PINO_STATS). */
+typedef struct PinoThreadCounts {
+  uint64_t allocs, frees, bytes;
+#ifdef PINO_DEBUG_RC
+  int64_t packets; /* net process allocations, possibly negative before join */
+#endif
+#ifdef PINO_STATS
+  uint64_t reallocs, inc, dec;
+#endif
+} PinoThreadCounts;
+
+typedef struct PinoThreadState {
+  PinoAlloc* alloc;
+  struct PinoFrame* frame;
+  uint64_t rng[4];
+  bool seeded, worker;
+  PinoThreadCounts counts;
+} PinoThreadState;
+
+PinoThreadState* pino_thread_state(void);
+#define pino_cur_alloc (pino_thread_state()->alloc)
+#define pino_stat_alloc_count (pino_thread_state()->counts.allocs)
+#define pino_stat_dealloc_count (pino_thread_state()->counts.frees)
+#define pino_stat_alloc_bytes (pino_thread_state()->counts.bytes)
+#ifdef PINO_STATS
+#define pino_stat_realloc_count (pino_thread_state()->counts.reallocs)
+#define pino_stat_rc_inc_count (pino_thread_state()->counts.inc)
+#define pino_stat_rc_dec_count (pino_thread_state()->counts.dec)
+#endif
+#else
 extern PinoAlloc* pino_cur_alloc;
 
 /* Allocation statistics, kept in every build mode. */
@@ -58,10 +90,13 @@ extern uint64_t pino_stat_alloc_bytes;
 #ifdef PINO_STATS
 /* Opt-in deterministic memory & RC telemetry (-DPINO_STATS). */
 extern uint64_t pino_stat_realloc_count;
-extern uint64_t pino_stat_live_bytes;
-extern uint64_t pino_stat_peak_live_bytes;
 extern uint64_t pino_stat_rc_inc_count;
 extern uint64_t pino_stat_rc_dec_count;
+#endif
+#endif
+#ifdef PINO_STATS
+extern uint64_t pino_stat_live_bytes;
+extern uint64_t pino_stat_peak_live_bytes;
 #endif
 
 /* Allocate / reallocate / release through `a`. `type_name`, `file` and `line`
@@ -217,7 +252,11 @@ typedef struct PinoFrame {
   const char* name;
 } PinoFrame;
 
+#ifdef PINO_THREADS
+#define pino_frame_top (pino_thread_state()->frame)
+#else
 extern PinoFrame* pino_frame_top;
+#endif
 
 /* Use once per function: PINO_FRAME_PUSH("name"); ... PINO_FRAME_POP(); on every return. */
 #define PINO_FRAME_PUSH(fn_name)                          \
