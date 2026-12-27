@@ -79,14 +79,13 @@ Central routing directory for all agents. Read this first.
   - **The site router** ([skill](../.claude/skills/site-router/SKILL.md)) owns `pino-site-next/**` and `README.md`. Its workers are Opus for UI and Neon Low for side tasks. It tracks work in [SITE.md](SITE.md) and numbers tickets `S<NN>`. The site renders `docs/guide/` at build time and never copies it.
   - Neither router edits the other's files.
 - **Compiler router & planner:** **Gemini 4 Neon (High)** (or Claude Opus 5.5). Keeps [PROGRESS.md](PROGRESS.md), answers architecture questions, writes tickets in `.tickets/` (untracked: they exist only in the main checkout, so say so in every brief), verifies every deliverable by running the tests itself, and integrates. Never writes compiler code. Instructions: [router skill](../.claude/skills/router/SKILL.md).
-- **Workers** (owner, 2026-12-26 — Neon plans; Astra High & Helium High execute):
+- **Workers** (owner, 2026-12-26 — reserve Gemini weekly quota strictly for the planner/router; **ALL workers run on Codex `gpt-6.3-astra`**):
 
   | Work | Model |
   | :--- | :--- |
-  | Hardest compiler/runtime/self-host work (IR passes, emitters, RC, concurrency, designs) | **GPT-6.3 Astra (High)** (`codex`) interleaved with **Gemini Helium (High)** (`antigravity`, faster than Neon with near-Astra efficiency) |
-  | Mid-sized, well-specified features & refactors | **GPT-6.3 Astra (Medium)** (`codex`) or **Gemini Helium (High/Medium)** (`antigravity`) |
-  | Small, mechanical tickets, docs, spec & quick audits | **Gemini Helium (Low/Medium)** (`antigravity`, `gemini-helium`) |
+  | Hardest compiler, runtime, and `self-host/` work (IR passes, emitters, RC, concurrency, designs) | **GPT-6.3 Astra (High)** (`codex`, `reasoningEffort: "high"`) |
+  | Mid-sized, well-specified features, `self-host/` stages & refactors | **GPT-6.3 Astra (Medium)** (`codex`, `reasoningEffort: "medium"`) |
+  | Small, mechanical tickets, docs, spec & quick audits | **GPT-6.3 Astra (Low)** (`codex`, `reasoningEffort: "low"`) |
+  | **Gemini (`antigravity`) workers** | **DISABLED** until owner lifts quota rule (reserve Gemini exclusively for this planner/router) |
   | When the owner picks it (or Claude is re-enabled) | **Claude Sonnet 5.5** (`claudeAgent`), reviewed extra carefully |
-
-  Gemini workers sometimes end their turn early: check the branch, and nudge them on the same thread.
 - **Reviewer:** the owner. Approves plans and owns architecture and language decisions.
