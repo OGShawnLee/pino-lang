@@ -16,7 +16,7 @@ if (-not ($CRuntime -or $Format -or $Gate -or $Quick -or $All)) {
   Write-Host 'Usage: .\tools\verify.ps1 [-CRuntime] [-Format [-ChangedOnly]] [-Gate [-ChangedOnly]] [-Quick [-Filter <pattern>]] [-All]'
   Write-Host ''
   Write-Host 'Switches:'
-  Write-Host '  -CRuntime            Check runtime-re/ encoding/LF, GCC 3-mode syntax, TCC -c, and 4x test_runtime.c modes.'
+  Write-Host '  -CRuntime            Check runtime-re/ encoding/LF, GCC 4-mode syntax, TCC -c, and parallel 4x test_runtime.c modes.'
   Write-Host '  -Format              Run dotnet format whitespace --verify-no-changes on pino-csharp-re/Pino.sln.'
   Write-Host '  -ChangedOnly         Scope -Format (or -Gate format step) to changed/untracked *.cs files under pino-csharp-re/.'
   Write-Host '  -Gate                Run dotnet format whitespace, dotnet build -warnaserror -m:1 -nr:false, build-server shutdown, and full dotnet vstest.'
@@ -59,16 +59,19 @@ try {
   function Invoke-ParallelProcesses {
     param(
       [Parameter(Mandatory = $true)][object[]]$Jobs,
-      [int]$MaxConcurrency = [Math]::Min([Math]::Max([Environment]::ProcessorCount, 1), 8)
+      [int]$MaxConcurrency = [Math]::Min([Math]::Max([Environment]::ProcessorCount, 1), 8),
+      [string]$Label = 'compile check(s)',
+      [switch]$ReturnResults
     )
     if ($Jobs.Count -eq 0) {
+      if ($ReturnResults) { return @() }
       return
     }
     if ($MaxConcurrency -lt 1) {
       $MaxConcurrency = 1
     }
 
-    Write-Host "==> Running $($Jobs.Count) compile checks (concurrency=$MaxConcurrency)"
+    Write-Host "==> Running $($Jobs.Count) $Label (concurrency=$MaxConcurrency)"
     $results = New-Object 'System.Collections.Generic.List[object]'
     $running = New-Object 'System.Collections.Generic.List[object]'
     $nextIndex = 0
@@ -89,6 +92,12 @@ try {
           $psi.RedirectStandardInput = $true
           $psi.RedirectStandardOutput = $true
           $psi.RedirectStandardError = $true
+
+          if ($null -ne $job.PSObject.Properties['EnvVars'] -and $null -ne $job.EnvVars) {
+            foreach ($k in $job.EnvVars.Keys) {
+              $psi.EnvironmentVariables[[string]$k] = [string]$job.EnvVars[$k]
+            }
+          }
 
           $proc = New-Object System.Diagnostics.Process
           $proc.StartInfo = $psi
@@ -168,7 +177,7 @@ try {
 
     if ($failures.Count -gt 0) {
       $lines = New-Object 'System.Collections.Generic.List[string]'
-      [void]$lines.Add("$($failures.Count) parallel compile check(s) failed:")
+      [void]$lines.Add("$($failures.Count) parallel $Label failed:")
       foreach ($f in $failures) {
         [void]$lines.Add("  FAILED (exit $($f.ExitCode)): $($f.Description)")
         if ($f.StdOut.Length -gt 0) {
@@ -179,6 +188,10 @@ try {
         }
       }
       throw ($lines -join "`n")
+    }
+
+    if ($ReturnResults) {
+      return ,$sorted
     }
   }
 
@@ -246,12 +259,13 @@ try {
     New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 
     try {
-      # 2 & 3. GCC 3-mode strict C99 syntax checks + TCC -c compile checks in bounded parallel batches.
+      # 2 & 3. GCC 4-mode strict C99 syntax checks + TCC -c compile checks in bounded parallel batches.
       $gccExe = $gccCmd.Source
       $modes = @(
         @{ Name = 'default'; Flag = '' },
         @{ Name = '-DPINO_DEBUG_RC'; Flag = '-DPINO_DEBUG_RC' },
-        @{ Name = '-DPINO_STATS'; Flag = '-DPINO_STATS' }
+        @{ Name = '-DPINO_STATS'; Flag = '-DPINO_STATS' },
+        @{ Name = '-DPINO_THREADS'; Flag = '-DPINO_THREADS' }
       )
       $compileJobs = New-Object 'System.Collections.Generic.List[object]'
       foreach ($mode in $modes) {
@@ -276,9 +290,9 @@ try {
           Description = "TCC compile check: $relC"
         })
       }
-      Invoke-ParallelProcesses -Jobs $compileJobs.ToArray()
+      Invoke-ParallelProcesses -Jobs $compileJobs.ToArray() -Label 'compile check(s)'
 
-      # 4. Build and run runtime-re/tests/test_runtime.c in all 4 modes.
+      # 4. Build and run runtime-re/tests/test_runtime.c in all 4 modes concurrently.
       $allCArgs = (@('runtime-re/tests/test_runtime.c') + ($cFiles | ForEach-Object { "runtime-re/$($_.Name)" })) -join ' '
       $testFlags = if (Test-Path 'runtime-re\pino_json.c') { '-DPINO_TEST_JSON ' } else { '' }
       $testFlags += '-DPINO_THREADS -DPINO_TEST_THREADS -DPINO_TEST_ENCODING '
@@ -291,53 +305,61 @@ try {
         $gccLink = ' -lws2_32'
       }
 
-      # Mode 1: TCC default
       $exe1 = Join-Path $tmpDir 'test_runtime_tcc.exe'
-      Invoke-CmdClosedStdin -CommandLine "`"$tcc`" ${testFlags}-Iruntime-re $allCArgs$tccLink -o `"$exe1`"" -Description 'Build test_runtime (TCC default)'
-      Invoke-CmdClosedStdin -CommandLine "`"$exe1`"" -Description 'Run test_runtime (TCC default)'
-
-      # Mode 2: TCC -DPINO_DEBUG_RC with PINO_FAIL_ON_LEAK=1
       $exe2 = Join-Path $tmpDir 'test_runtime_tcc_debug.exe'
-      Invoke-CmdClosedStdin -CommandLine "`"$tcc`" -DPINO_DEBUG_RC ${testFlags}-Iruntime-re $allCArgs$tccLink -o `"$exe2`"" -Description 'Build test_runtime (TCC -DPINO_DEBUG_RC)'
-      $prevFailOnLeak = $env:PINO_FAIL_ON_LEAK
-      try {
-        $env:PINO_FAIL_ON_LEAK = '1'
-        Invoke-CmdClosedStdin -CommandLine "`"$exe2`"" -Description 'Run test_runtime (TCC -DPINO_DEBUG_RC, PINO_FAIL_ON_LEAK=1)'
-      } finally {
-        if ($null -eq $prevFailOnLeak) {
-          Remove-Item Env:PINO_FAIL_ON_LEAK -ErrorAction SilentlyContinue
-        } else {
-          $env:PINO_FAIL_ON_LEAK = $prevFailOnLeak
-        }
-      }
-
-      # Mode 3: GCC -O2 -std=c99 -pedantic-errors -Wall -Wextra -Werror -DPINO_DEBUG_RC with PINO_FAIL_ON_LEAK=1
       $exe3 = Join-Path $tmpDir 'test_runtime_gcc_debug.exe'
-      Invoke-CmdClosedStdin -CommandLine "gcc -O2 -std=c99 -pedantic-errors -Wall -Wextra -Werror -DPINO_DEBUG_RC ${testFlags}-Iruntime-re $allCArgs -lm$gccLink -o `"$exe3`"" -Description 'Build test_runtime (GCC -O2 -DPINO_DEBUG_RC)'
-      $prevFailOnLeak = $env:PINO_FAIL_ON_LEAK
-      try {
-        $env:PINO_FAIL_ON_LEAK = '1'
-        Invoke-CmdClosedStdin -CommandLine "`"$exe3`"" -Description 'Run test_runtime (GCC -O2 -DPINO_DEBUG_RC, PINO_FAIL_ON_LEAK=1)'
-      } finally {
-        if ($null -eq $prevFailOnLeak) {
-          Remove-Item Env:PINO_FAIL_ON_LEAK -ErrorAction SilentlyContinue
-        } else {
-          $env:PINO_FAIL_ON_LEAK = $prevFailOnLeak
-        }
-      }
-
-      # Mode 4: GCC -O3 -std=c99 -pedantic-errors -Wall -Wextra -Werror -DPINO_STATS asserting allocs == frees
       $exe4 = Join-Path $tmpDir 'test_runtime_gcc_stats.exe'
-      Invoke-CmdClosedStdin -CommandLine "gcc -O3 -std=c99 -pedantic-errors -Wall -Wextra -Werror -DPINO_STATS ${testFlags}-Iruntime-re $allCArgs -lm$gccLink -o `"$exe4`"" -Description 'Build test_runtime (GCC -O3 -DPINO_STATS)'
-      Write-Host '==> Run test_runtime (GCC -O3 -DPINO_STATS, assert allocs == frees)'
-      $statsErr = Join-Path $tmpDir 'stats.err'
-      cmd /c "`"$exe4`" < NUL 2> `"$statsErr`""
-      if ($LASTEXITCODE -ne 0) {
-        $errText = if (Test-Path $statsErr) { Get-Content $statsErr -Raw } else { '' }
-        throw "test_runtime (GCC -O3 -DPINO_STATS) failed with exit code $LASTEXITCODE.`n$errText"
-      }
-      $statsText = Get-Content $statsErr -Raw
-      Write-Host "    $($statsText.Trim())"
+
+      $buildJobs = @(
+        [pscustomobject]@{
+          FileName = $tcc
+          Arguments = "${testFlags}-Iruntime-re $allCArgs$tccLink -o `"$exe1`""
+          Description = 'Build test_runtime (TCC default)'
+        },
+        [pscustomobject]@{
+          FileName = $tcc
+          Arguments = "-DPINO_DEBUG_RC ${testFlags}-Iruntime-re $allCArgs$tccLink -o `"$exe2`""
+          Description = 'Build test_runtime (TCC -DPINO_DEBUG_RC)'
+        },
+        [pscustomobject]@{
+          FileName = $gccExe
+          Arguments = "-O2 -std=c99 -pedantic-errors -Wall -Wextra -Werror -DPINO_DEBUG_RC ${testFlags}-Iruntime-re $allCArgs -lm$gccLink -o `"$exe3`""
+          Description = 'Build test_runtime (GCC -O2 -DPINO_DEBUG_RC)'
+        },
+        [pscustomobject]@{
+          FileName = $gccExe
+          Arguments = "-O3 -std=c99 -pedantic-errors -Wall -Wextra -Werror -DPINO_STATS ${testFlags}-Iruntime-re $allCArgs -lm$gccLink -o `"$exe4`""
+          Description = 'Build test_runtime (GCC -O3 -DPINO_STATS)'
+        }
+      )
+      Invoke-ParallelProcesses -Jobs $buildJobs -MaxConcurrency 4 -Label 'test_runtime build(s)'
+
+      $runJobs = @(
+        [pscustomobject]@{
+          FileName = $exe1
+          Arguments = ''
+          Description = 'Run test_runtime (TCC default)'
+        },
+        [pscustomobject]@{
+          FileName = $exe2
+          Arguments = ''
+          EnvVars = @{ PINO_FAIL_ON_LEAK = '1' }
+          Description = 'Run test_runtime (TCC -DPINO_DEBUG_RC, PINO_FAIL_ON_LEAK=1)'
+        },
+        [pscustomobject]@{
+          FileName = $exe3
+          Arguments = ''
+          EnvVars = @{ PINO_FAIL_ON_LEAK = '1' }
+          Description = 'Run test_runtime (GCC -O2 -DPINO_DEBUG_RC, PINO_FAIL_ON_LEAK=1)'
+        },
+        [pscustomobject]@{
+          FileName = $exe4
+          Arguments = ''
+          Description = 'Run test_runtime (GCC -O3 -DPINO_STATS, assert allocs == frees)'
+        }
+      )
+      $runResults = Invoke-ParallelProcesses -Jobs $runJobs -MaxConcurrency 4 -Label 'test_runtime run(s)' -ReturnResults
+      $statsText = $runResults[3].StdErr
       if ($statsText -notmatch 'PINO_STATS\s+allocs=(\d+)\s+reallocs=(\d+)\s+frees=(\d+)') {
         throw "Did not find PINO_STATS summary line in stderr: $statsText"
       }

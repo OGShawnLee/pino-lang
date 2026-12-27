@@ -502,10 +502,11 @@ PinoAlloc* pino_cur_alloc = &pino_sys_alloc;
 void* pino_packet_alloc(size_t size) {
   void* ptr = malloc(size);
   if (ptr != NULL) {
-    pino_stat_alloc_count++;
-    pino_stat_alloc_bytes += size;
+    PinoThreadState* ts = pino_thread_state();
+    ts->counts.allocs++;
+    ts->counts.bytes += size;
 #ifdef PINO_DEBUG_RC
-    pino_thread_state()->counts.packets++;
+    ts->counts.packets++;
 #endif
 #ifdef PINO_STATS
     stats_on_alloc(size);
@@ -516,9 +517,10 @@ void* pino_packet_alloc(size_t size) {
 
 void pino_packet_free(void* ptr, size_t size) {
   if (ptr == NULL) return;
-  pino_stat_dealloc_count++;
+  PinoThreadState* ts = pino_thread_state();
+  ts->counts.frees++;
 #ifdef PINO_DEBUG_RC
-  pino_thread_state()->counts.packets--;
+  ts->counts.packets--;
 #endif
 #ifdef PINO_STATS
   stats_on_dealloc(size);

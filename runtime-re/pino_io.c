@@ -389,12 +389,16 @@ static PinoFileResult file_failure(int err, PinoString path) {
 struct PinoFile {
   PinoRcHeader hdr;
   FILE* stream;
+  char* rbuf;
   size_t rbuf_pos;
   size_t rbuf_len;
   bool readable, writable;
   enum { FILE_IDLE, FILE_READING, FILE_WRITING } last;
-  char rbuf[PINO_FILE_BUF_SIZE];
 };
+
+static size_t file_alloc_size(bool readable) {
+  return sizeof(PinoFile) + (readable ? PINO_FILE_BUF_SIZE : 0u);
+}
 
 PinoFileHandleResult pino_file_open(PinoString path, PinoString mode) {
   PinoFileHandleResult result = {0};
@@ -418,12 +422,15 @@ PinoFileHandleResult pino_file_open(PinoString path, PinoString mode) {
     result.err_msg = failure.value;
     return result;
   }
-  PinoFile* f = PINO_RC_ALLOC(pino_cur_alloc, sizeof *f, 0, 0, "file");
+  bool readable = flags[0] == 'r';
+  bool writable = flags[0] != 'r' || flags[1] == '+';
+  PinoFile* f = PINO_RC_ALLOC(pino_cur_alloc, file_alloc_size(readable), 0, 0, "file");
   f->stream = stream;
+  f->rbuf = readable ? (char*)(f + 1) : NULL;
   f->rbuf_pos = 0;
   f->rbuf_len = 0;
-  f->readable = flags[0] == 'r';
-  f->writable = flags[0] != 'r' || flags[1] == '+';
+  f->readable = readable;
+  f->writable = writable;
   f->last = FILE_IDLE;
   result.ok = true;
   result.value = f;
@@ -447,7 +454,7 @@ void pino_file_close(PinoFile* f) {
 void pino_file_release(PinoFile* f) {
   if (f != NULL && pino_rc_dec(&f->hdr)) {
     pino_file_close(f);
-    pino_dealloc(pino_cur_alloc, f, sizeof *f);
+    pino_dealloc(pino_cur_alloc, f, file_alloc_size(f->readable));
   }
 }
 
@@ -773,17 +780,39 @@ PinoString pino_temp_dir(void) {
   return pino_str_from_bytes(path, (int64_t)len);
 }
 
-static bool append_output(PinoStrBuf** bp, const char* data, size_t n) {
+typedef struct PinoProcBuf {
+  PinoStrBuf* heap;
+  size_t inline_len;
+  char inline_data[PINO_STR_INLINE_CAP];
+} PinoProcBuf;
+
+static bool append_output(PinoProcBuf* pb, const char* data, size_t n) {
   if (n == 0) return true;
-  PinoStrBuf* b = *bp;
-  int64_t used = b != NULL ? b->used : 0;
+  if (pb->heap == NULL) {
+    if (n <= PINO_STR_INLINE_MAX - pb->inline_len) {
+      memcpy(pb->inline_data + pb->inline_len, data, n);
+      pb->inline_len += n;
+      return true;
+    }
+    if ((int64_t)n > PINO_STR_MAX_BYTES - (int64_t)pb->inline_len) return false;
+    int64_t needed = (int64_t)pb->inline_len + (int64_t)n;
+    int64_t cap = needed < 4096 ? 4096 : needed;
+    PinoStrBuf* b = pino_strbuf_alloc(cap);
+    if (pb->inline_len > 0) {
+      memcpy(b->data, pb->inline_data, pb->inline_len);
+    }
+    memcpy(b->data + pb->inline_len, data, n);
+    b->used = needed;
+    b->data[needed] = '\0';
+    pb->heap = b;
+    pb->inline_len = 0;
+    return true;
+  }
+  PinoStrBuf* b = pb->heap;
+  int64_t used = b->used;
   if ((int64_t)n > PINO_STR_MAX_BYTES - used) return false;
   int64_t needed = used + (int64_t)n;
-  if (b == NULL) {
-    int64_t cap = needed < 4096 ? 4096 : needed;
-    b = pino_strbuf_alloc(cap);
-    *bp = b;
-  } else if (needed > b->cap) {
+  if (needed > b->cap) {
     int64_t old_cap = b->cap;
     int64_t new_cap = old_cap < 4096 ? 4096 : (old_cap > PINO_STR_MAX_BYTES / 2 ? PINO_STR_MAX_BYTES : old_cap * 2);
     while (new_cap < needed) {
@@ -791,7 +820,7 @@ static bool append_output(PinoStrBuf** bp, const char* data, size_t n) {
     }
     b = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, b, strbuf_size(old_cap), strbuf_size(new_cap), "string buffer");
     b->cap = new_cap;
-    *bp = b;
+    pb->heap = b;
   }
   memcpy(b->data + used, data, n);
   b->used = needed;
@@ -799,8 +828,23 @@ static bool append_output(PinoStrBuf** bp, const char* data, size_t n) {
   return true;
 }
 
-static void drop_output_buf(PinoStrBuf* b) {
-  if (b != NULL && pino_rc_dec(&b->hdr)) pino_str_free_buf(b);
+static void drop_output_buf(PinoProcBuf* pb) {
+  if (pb->heap != NULL && pino_rc_dec(&pb->heap->hdr)) pino_str_free_buf(pb->heap);
+  pb->heap = NULL;
+  pb->inline_len = 0;
+}
+
+static PinoString finish_proc_buf(PinoProcBuf* pb) {
+  if (pb->heap != NULL) {
+    PinoStrBuf* b = pb->heap;
+    pb->heap = NULL;
+    pb->inline_len = 0;
+    return finish_strbuf(b);
+  }
+  if (pb->inline_len == 0) return PINO_STR_EMPTY;
+  PinoString s = pino_str_make_inline(pb->inline_data, pb->inline_len);
+  pb->inline_len = 0;
+  return s;
 }
 
 #ifdef _WIN32
@@ -841,7 +885,7 @@ static int run_process(PinoString cmd, const PinoVec_string* args, PinoProcessRe
   STARTUPINFOA si = {0};
   PROCESS_INFORMATION pi = {0};
   HANDLE reads[2] = {NULL, NULL}, writes[2] = {NULL, NULL};
-  PinoStrBuf* bufs[2] = {NULL, NULL};
+  PinoProcBuf bufs[2] = {{NULL, 0, {0}}, {NULL, 0, {0}}};
   HANDLE input = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
   int err = EIO;
@@ -936,11 +980,11 @@ cleanup:
     if (writes[i]) CloseHandle(writes[i]);
   }
   if (err) {
-    drop_output_buf(bufs[0]);
-    drop_output_buf(bufs[1]);
+    drop_output_buf(&bufs[0]);
+    drop_output_buf(&bufs[1]);
   } else {
-    out->out_text = finish_strbuf(bufs[0]);
-    out->err_text = finish_strbuf(bufs[1]);
+    out->out_text = finish_proc_buf(&bufs[0]);
+    out->err_text = finish_proc_buf(&bufs[1]);
   }
   pino_dealloc(pino_cur_alloc, line, cap);
   return err;
@@ -968,7 +1012,7 @@ static int process_pipe(int fds[2]) {
 
 static int capture_pipes(int output, int errors, PinoProcessResult* out) {
   struct pollfd streams[2] = {{output, POLLIN, 0}, {errors, POLLIN, 0}};
-  PinoStrBuf* bufs[2] = {NULL, NULL};
+  PinoProcBuf bufs[2] = {{NULL, 0, {0}}, {NULL, 0, {0}}};
   int err = 0;
   while (streams[0].fd >= 0 || streams[1].fd >= 0) {
     if (poll(streams, 2, -1) < 0) {
@@ -994,12 +1038,12 @@ static int capture_pipes(int output, int errors, PinoProcessResult* out) {
     if (err) break;
   }
   if (err) {
-    drop_output_buf(bufs[0]);
-    drop_output_buf(bufs[1]);
+    drop_output_buf(&bufs[0]);
+    drop_output_buf(&bufs[1]);
     return err;
   }
-  out->out_text = finish_strbuf(bufs[0]);
-  out->err_text = finish_strbuf(bufs[1]);
+  out->out_text = finish_proc_buf(&bufs[0]);
+  out->err_text = finish_proc_buf(&bufs[1]);
   return 0;
 }
 

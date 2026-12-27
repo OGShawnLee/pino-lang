@@ -72,8 +72,13 @@ static int run_child(const char* name, char* err_text, size_t err_cap) {
   const char* tmp = getenv("TEMP");
   if (tmp == NULL) tmp = getenv("TMPDIR");
   if (tmp == NULL) tmp = "/tmp";
+#ifdef _WIN32
+  int pid = _getpid();
+#else
+  int pid = (int)getpid();
+#endif
   char err_path[512];
-  snprintf(err_path, sizeof err_path, "%s/pino_rt_child_%s.txt", tmp, name);
+  snprintf(err_path, sizeof err_path, "%s/pino_rt_child_%d_%s.txt", tmp, pid, name);
   char cmd[1536];
 #ifdef _WIN32
   /* cmd.exe strips the outer pair of quotes, so wrap the whole command once more. */
@@ -1052,6 +1057,52 @@ static void test_sso(void) {
     pino_str_release(sealed);
   }
   CHECK(pino_stat_alloc_count - seal_allocs == pino_stat_dealloc_count - seal_frees);
+
+  /* 8. SWAR bytes_are_ascii boundary tests: offsets 0..15, 23, 31, and tail bytes (1..7 mod 8). */
+  {
+    uint64_t ascii_allocs = pino_stat_alloc_count;
+    uint64_t ascii_frees = pino_stat_dealloc_count;
+    const int offsets[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 23, 31};
+    char buf[48];
+    /* Heap strings (> 22 B) go through pino_strbuf_seal -> bytes_are_ascii. */
+    for (int len = 32; len <= 39; len++) {
+      memset(buf, 'a', (size_t)len);
+      PinoString clean = pino_str_from_bytes(buf, len);
+      CHECK(!pino_str_is_inline(&clean) && pino_str_is_ascii(&clean));
+      pino_str_release(clean);
+      /* Non-ASCII at every tail byte for lengths 33..39 (1..7 mod 8). */
+      for (int pos = 32; pos < len; pos++) {
+        memset(buf, 'a', (size_t)len);
+        buf[pos] = (char)0x80u;
+        PinoString bad = pino_str_from_bytes(buf, len);
+        CHECK(!pino_str_is_inline(&bad) && !pino_str_is_ascii(&bad));
+        pino_str_release(bad);
+      }
+    }
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+      int pos = offsets[i];
+      memset(buf, 'z', 32);
+      buf[pos] = (char)0x80u;
+      PinoString bad = pino_str_from_bytes(buf, 32);
+      CHECK(!pino_str_is_inline(&bad) && !pino_str_is_ascii(&bad));
+      pino_str_release(bad);
+    }
+    /* pino_str_append_owned calls bytes_are_ascii directly on non-flagged static slices of length 1..39. */
+    memset(buf, 'm', sizeof buf);
+    PinoString base24 = pino_str_from_bytes(buf, 24);
+    for (int len = 1; len <= 39; len++) {
+      memset(buf, 'x', (size_t)len);
+      PinoString a_ok = pino_str_append_owned(pino_str_retain(base24), PINO_STR_STATIC(buf, len));
+      CHECK(pino_str_is_ascii(&a_ok));
+      pino_str_release(a_ok);
+      buf[len - 1] = (char)0xC3u;
+      PinoString a_bad = pino_str_append_owned(pino_str_retain(base24), PINO_STR_STATIC(buf, len));
+      CHECK(!pino_str_is_ascii(&a_bad));
+      pino_str_release(a_bad);
+    }
+    pino_str_release(base24);
+    CHECK(pino_stat_alloc_count - ascii_allocs == pino_stat_dealloc_count - ascii_frees);
+  }
 }
 
 static int popcount64(uint64_t x) {
@@ -1618,6 +1669,37 @@ static void test_process_and_temp(void) {
   CHECK(!status.ok && status.err_tag == PINO_IOERR_GREMLIN);
   pino_str_release(status.value);
   pino_vec_string_release(args);
+
+  /* Tiny outputs (<= 22 B) stay inline with zero PinoStrBuf heap allocations. */
+  PinoVec_string* tiny_args = pino_vec_string_new(1);
+  pino_vec_string_push(&tiny_args, LIT("--process-tiny"));
+  uint64_t tiny_allocs = pino_stat_alloc_count;
+  uint64_t tiny_frees = pino_stat_dealloc_count;
+  status = pino_exec_process(command, tiny_args, &result);
+  uint64_t tiny_used_allocs = pino_stat_alloc_count - tiny_allocs;
+  CHECK(status.ok);
+  if (status.ok) {
+    bool cmd_ascii = true;
+    for (int64_t i = 0; i < pino_str_len(&command); i++) {
+      if ((unsigned char)pino_str_data(&command)[i] >= 0x80u) {
+        cmd_ascii = false;
+        break;
+      }
+    }
+    CHECK(result.exit_code == 19);
+    CHECK(pino_str_is_inline(&result.out_text) && pino_str_len(&result.out_text) == 5 &&
+          memcmp(pino_str_data(&result.out_text), "a\0b\xc3\xa9", 5) == 0);
+    CHECK(!pino_str_is_ascii(&result.out_text));
+    CHECK(pino_str_is_inline(&result.err_text) && str_is(result.err_text, "tiny-err-22-bytes-ok!!"));
+    CHECK(pino_str_is_ascii(&result.err_text));
+    CHECK(tiny_used_allocs == (cmd_ascii ? 1u : 2u));
+    pino_str_release(result.out_text);
+    pino_str_release(result.err_text);
+  }
+  CHECK(pino_stat_alloc_count - tiny_allocs == pino_stat_dealloc_count - tiny_frees);
+  pino_str_release(status.value);
+  pino_vec_string_release(tiny_args);
+
   pino_str_release(command);
 }
 
@@ -1672,8 +1754,13 @@ static void test_files(void) {
   const char* tmp = getenv("TEMP");
   if (tmp == NULL) tmp = getenv("TMPDIR");
   if (tmp == NULL) tmp = "/tmp";
+#ifdef _WIN32
+  int pid = _getpid();
+#else
+  int pid = (int)getpid();
+#endif
   char path[512];
-  snprintf(path, sizeof path, "%s/pino_rt_file_test.txt", tmp);
+  snprintf(path, sizeof path, "%s/pino_rt_file_test_%d.txt", tmp, pid);
   PinoString p = pino_str_from_bytes(path, (int64_t)strlen(path));
 
   PinoFileResult w = pino_write_file(p, LIT("line one\nh\xC3\xA9llo \xF0\x9F\x8C\xB2\n"));
@@ -1763,6 +1850,9 @@ static void test_file_stream(void) {
     pino_str_release(path);
     return;
   }
+#ifdef PINO_STATS
+  CHECK(pino_stat_live_bytes < 1024u); /* write-only handle omits 4 KiB read-ahead buffer */
+#endif
   PinoFile* alias = pino_file_retain(r.value);
   pino_file_release(r.value);
   check_byte_error(pino_file_read(alias, 1), "This file is not open for reading.");
@@ -1781,6 +1871,9 @@ static void test_file_stream(void) {
   r = pino_file_open(path, LIT("a"));
   CHECK(r.ok);
   if (r.ok) {
+#ifdef PINO_STATS
+    CHECK(pino_stat_live_bytes < 1024u); /* append handle omits 4 KiB read-ahead buffer */
+#endif
     check_file_status(pino_file_write_str(r.value, LIT("\r")), NULL);
     pino_file_release(r.value);
   }
@@ -1790,6 +1883,9 @@ static void test_file_stream(void) {
   CHECK(r.ok);
   if (r.ok) {
     PinoFile* f = r.value;
+#ifdef PINO_STATS
+    CHECK(pino_stat_live_bytes >= 4096u); /* readable handle allocates 4 KiB read-ahead buffer */
+#endif
     check_file_status(pino_file_write_str(f, LIT("no")), "This file is not open for writing.");
     check_byte_error(pino_file_read(f, 0), "Read between 1 and 1048576 bytes.");
     check_byte_error(pino_file_read(f, 1048577), "Read between 1 and 1048576 bytes.");
@@ -3468,6 +3564,11 @@ static void test_threads(void) {
 
 int main(int argc, char** argv) {
   g_argv0 = argv[0];
+  if (argc >= 2 && strcmp(argv[1], "--process-tiny") == 0) {
+    fwrite("a\0b\xc3\xa9", 1, 5, stdout);
+    fwrite("tiny-err-22-bytes-ok!!", 1, 22, stderr);
+    return 19;
+  }
   if (argc >= 2 && strcmp(argv[1], "--process-child") == 0) {
     if (argc != 7 || strcmp(argv[2], "two words") || strcmp(argv[3], "") ||
         strcmp(argv[4], "a\\\"b") || strcmp(argv[5], "ends with \\") ||

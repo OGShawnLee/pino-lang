@@ -34,7 +34,15 @@ PinoStrBuf* pino_strbuf_alloc(int64_t cap) {
 
 static bool bytes_are_ascii(const char* bytes, int64_t len) {
   const unsigned char* p = (const unsigned char*)bytes;
-  for (int64_t i = 0; i < len; i++) {
+  int64_t i = 0;
+  for (; i + 8 <= len; i += 8) {
+    uint64_t word;
+    memcpy(&word, p + i, 8);
+    if ((word & 0x8080808080808080ull) != 0) {
+      return false;
+    }
+  }
+  for (; i < len; i++) {
     if (p[i] >= 0x80) {
       return false;
     }
