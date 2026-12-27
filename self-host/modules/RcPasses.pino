@@ -1,0 +1,310 @@
+module RcPasses
+
+from Ir import IrModule, IrFunc, IrInst, IrTerm, Role, End, Op, inst, term, successors, address, consumes
+from Types import unit_type
+
+# Negative liveness keys denote slots. Positive and zero keys denote
+# managed SSA values. The two namespaces share one backwards fixed point.
+struct Facts {
+  mut uses set[int]
+  mut kills set[int]
+  mut incoming set[int]
+  mut outgoing set[int]
+  mut preds []int
+}
+
+fn facts() Facts {
+  return Facts { uses: set[int], kills: set[int], incoming: set[int], outgoing: set[int], preds: []int }
+}
+
+fn key(slot int) int { return -1 - slot }
+
+fn use(mut data Facts, v int) {
+  if v not in data:kills { data:uses:add(v) }
+}
+
+fn liveness(f IrFunc, managed []bool) []Facts {
+  var data = []Facts { len: f:blocks:len, init: facts() }
+  var todo = []int
+  for b, block in f:blocks {
+    var item = facts()
+    for n in block:code {
+      val x = f:insts[n]
+      for v in x:args { if managed[v] { use(mut item, v) } }
+      if managed[n] { item:kills:add(n) }
+      if x:op == Op::Store { item:kills:add(key(x:aux)) }
+      if x:op == Op::Load or x:op == Op::Addr { use(mut item, key(x:aux)) }
+    }
+    if block:exit:value >= 0 and managed[block:exit:value] { use(mut item, block:exit:value) }
+    item:preds = data[b]:preds
+    data[b] = item
+    for dst in successors(block:exit) { data[dst]:preds:push(b) }
+    todo:push(b)
+  }
+  for todo:len > 0 {
+    val b = todo[todo:len - 1]
+    todo:pop()
+    var incoming = data[b]:uses
+    var outgoing = set[int]
+    for dst in successors(f:blocks[b]:exit) {
+      for v in data[dst]:incoming {
+        outgoing:add(v)
+        if v not in data[b]:kills { incoming:add(v) }
+      }
+    }
+    data[b]:outgoing = outgoing
+    if incoming != data[b]:incoming {
+      data[b]:incoming = incoming
+      for p in data[b]:preds { todo:push(p) }
+    }
+  }
+  return data
+}
+
+fn dec(mut f IrFunc, v int) int {
+  val line = f:insts[v]:line
+  return f:add(inst(Op::Dec, unit_type, "", -1, [v], line))
+}
+
+# A branch can end a lifetime on just one edge. Split that edge rather
+# than dropping at a shared successor or retaining through a loop.
+fn split(mut f IrFunc, dst int, outgoing set[int], incoming set[int]) int {
+  var edge = -1
+  for v in outgoing {
+    if v < 0 or v in incoming { continue }
+    if edge < 0 { edge = f:block() }
+    val drop = dec(mut f, v)
+    f:blocks[edge]:code:push(drop)
+  }
+  if edge < 0 { return dst }
+  f:blocks[edge]:exit = term(End::Jump, -1, dst, -1)
+  return edge
+}
+
+# Every result initially owns a reference. Loads retain, stores consume,
+# and calls borrow operands (owned parameters retain at function entry).
+# Inc returns a separate owned copy. A replacement atomically drops the
+# initialized old contents. DropSlot clears the slot's initialization bit.
+fn insert(mut f IrFunc, managed []bool, slots []bool, data []Facts) set[int] {
+  var moves = set[int]
+  for b in data:len {
+    val block = f:blocks[b]
+    val t = block:exit
+    var live = set[int]
+    for v in data[b]:outgoing { live:add(v) }
+    if t:value >= 0 and managed[t:value] { live:add(t:value) }
+    var reversed = []int
+    if t:kind == End::Return {
+      for i, s in f:slots {
+        if not slots[i] or s:borrowed { continue }
+        val drop = f:add(inst(Op::DropSlot, unit_type, "", i, []int, 0))
+        reversed:push(drop)
+      }
+    }
+    for j in block:code:len {
+      val n = block:code[block:code:len - j - 1]
+      val x = f:insts[n]
+      if managed[n] {
+        if n not in live {
+          val drop = dec(mut f, n)
+          reversed:push(drop)
+        } else { live:remove(n) }
+      }
+      if x:op == Op::Store { live:remove(key(x:aux)) }
+      if x:op == Op::Addr or x:op == Op::Load {
+        val id = key(x:aux)
+        if x:op == Op::Load and managed[n] and id not in live { moves:add(n) }
+        live:add(id)
+      }
+      for v in x:args {
+        if not managed[v] or v in live { continue }
+        live:add(v)
+        val drop = dec(mut f, v)
+        reversed:push(drop)
+      }
+      reversed:push(n)
+      if consumes(x:op) {
+        val index = x:args:len - 1
+        val v = x:args[index]
+        if managed[v] {
+          val typ = f:insts[v]:typ
+          val copy = f:add(inst(Op::Inc, typ, "", -1, [v], x:line))
+          f:insts[n]:args[index] = copy
+          reversed:push(copy)
+        }
+      }
+    }
+    var order = []int
+    order:reserve(reversed:len)
+    for i in reversed:len { order:push(reversed[reversed:len - 1 - i]) }
+    f:blocks[b]:code = order
+    if t:kind == End::Branch {
+      val yes = split(mut f, t:yes, data[b]:outgoing, data[t:yes]:incoming)
+      val no = split(mut f, t:no, data[b]:outgoing, data[t:no]:incoming)
+      f:blocks[b]:exit = term(End::Branch, t:value, yes, no)
+    }
+  }
+  return moves
+}
+
+fn move_last(mut f IrFunc, candidates set[int], pinned set[int]) {
+  for id in candidates {
+    val idx = f:insts[id]:aux
+    val s = f:slots[idx]
+    if idx not in pinned and s:role == Role::Local and not s:cell { f:insts[id]:op = Op::Move }
+  }
+}
+
+# Parameter loads make self-contained snapshots. With no address escape
+# or rebinding, even mutually recursive callees can borrow the entry slot.
+fn borrow(mut f IrFunc, pinned set[int], slots []bool) {
+  for i, s in f:slots {
+    if slots[i] and s:role == Role::Param and i not in pinned and not s:cell { f:slots[i]:borrowed = true }
+  }
+}
+
+fn pure(op Op) bool {
+  return op == Op::Field or op == Op::Index or op == Op::Tag or op == Op::Payload or op == Op::Binary or op == Op::HasNext
+}
+
+fn fuse(mut f IrFunc) {
+  for b in f:blocks:len {
+    val code = f:blocks[b]:code
+    var out = []int
+    var i = 0
+    for i < code:len {
+      val n = code[i]
+      val x = f:insts[n]
+      if x:op == Op::DropSlot and f:slots[x:aux]:borrowed { i += 1 continue }
+      if i + 2 < code:len and (x:op == Op::Inc or x:op == Op::Load) {
+        val mid = code[i + 1]
+        val use_inst = f:insts[mid]
+        val last = f:insts[code[i + 2]]
+        if last:op == Op::Dec {
+          if x:op == Op::Inc and consumes(use_inst:op) and last:args[0] == x:args[0] {
+            f:insts[mid]:args[use_inst:args:len - 1] = x:args[0]
+            out:push(mid)
+            i += 3
+            continue
+          }
+          if x:op == Op::Load and pure(use_inst:op) and last:args[0] == n {
+            f:insts[n]:op = Op::Borrow
+            out:push(n)
+            out:push(mid)
+            i += 3
+            continue
+          }
+        }
+      }
+      out:push(n)
+      i += 1
+    }
+    f:blocks[b]:code = out
+  }
+}
+
+# A fresh constructor transferred into a local starts unique. Reading
+# through that slot can publish a copy. Unknown calls and writes through
+# addresses invalidate the proof. No facts are assumed at a block join.
+fn uniqueness(mut f IrFunc) {
+  for b in f:blocks:len {
+    var unique = set[int]
+    for n in f:blocks[b]:code {
+      val x = f:insts[n]
+      if x:op == Op::Store {
+        unique:remove(x:aux)
+        val source = f:insts[x:args[0]]:op
+        if source == Op::Vector or source == Op::VectorInit or source == Op::Map or source == Op::Set or source == Op::Pool {
+          if not f:slots[x:aux]:cell { unique:add(x:aux) }
+        }
+      } else if x:op == Op::Load or x:op == Op::Move or x:op == Op::Borrow { unique:remove(x:aux) }
+      else if x:op == Op::Method {
+        val obj = f:insts[x:args[0]]
+        if obj:op == Op::Addr {
+          if obj:aux in unique { f:insts[n]:unique = true }
+          if x:text != "push" and x:text != "add" { unique:remove(obj:aux) }
+        } else { unique = set[int] }
+      } else if x:op == Op::Call or x:op == Op::Invoke or x:op == Op::Dispatch or x:op == Op::Write or x:op == Op::Closure or x:op == Op::Read {
+        unique = set[int]
+      }
+    }
+  }
+}
+
+# HasNext checks the exact immutable snapshot and ordinal used by Index.
+# Only the true edge proves the bounds, and no other predecessor may enter.
+fn bounds(mut f IrFunc) {
+  var preds = []int { len: f:blocks:len, init: 0 }
+  for block in f:blocks { for dst in successors(block:exit) { preds[dst] += 1 } }
+  for b in f:blocks:len {
+    val t = f:blocks[b]:exit
+    if t:kind != End::Branch or preds[t:yes] != 1 { continue }
+    val guard = f:insts[t:value]
+    if guard:op != Op::HasNext { continue }
+    for n in f:blocks[t:yes]:code {
+      val x = f:insts[n]
+      if x:op == Op::Index and x:args == guard:args { f:insts[n]:unchecked = true }
+    }
+  }
+}
+
+# Remove eliminated instructions and remap all operands once, preserving
+# the original relative order of surviving SSA definitions.
+fn compact(mut f IrFunc) {
+  var ids = []int { len: f:insts:len, init: -1 }
+  for block in f:blocks { for n in block:code { ids[n] = 0 } }
+  var out = []IrInst
+  for i, x in f:insts {
+    if ids[i] < 0 { continue }
+    ids[i] = out:len
+    out:push(x)
+  }
+  for i in out:len {
+    for j in out[i]:args:len {
+      val old = out[i]:args[j]
+      out[i]:args[j] = ids[old]
+    }
+  }
+  for b in f:blocks:len {
+    for i in f:blocks[b]:code:len {
+      val old = f:blocks[b]:code[i]
+      f:blocks[b]:code[i] = ids[old]
+    }
+    val t = f:blocks[b]:exit
+    if t:value >= 0 { f:blocks[b]:exit = term(t:kind, ids[t:value], t:yes, t:no) }
+  }
+  f:insts = out
+}
+
+fn optimize(mut f IrFunc, m IrModule) {
+  var managed = []bool
+  var slots = []bool
+  var pinned = set[int]
+  for s in f:slots { slots:push(m:defs[s:typ]:managed or s:cell) }
+  for x in f:insts {
+    managed:push(m:defs[x:typ]:managed and not address(x:op))
+    if x:op == Op::Addr { pinned:add(x:aux) }
+  }
+  val data = liveness(f, managed)
+  val moves = insert(mut f, managed, slots, data)
+  move_last(mut f, moves, pinned)
+  borrow(mut f, pinned, slots)
+  fuse(mut f)
+  uniqueness(mut f)
+  bounds(mut f)
+  compact(mut f)
+}
+
+pub fn run_passes(mut m IrModule) {
+  if m:rc { return }
+  for i in m:funcs:len {
+    var f = m:funcs[i]
+    optimize(mut f, m)
+    m:funcs[i] = f
+  }
+  for i in m:globals:len {
+    val id = m:globals:len - i - 1
+    if m:defs[m:globals[id]:typ]:managed { m:shutdown:push(id) }
+  }
+  m:rc = true
+}

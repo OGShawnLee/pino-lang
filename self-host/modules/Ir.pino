@@ -1,0 +1,468 @@
+module Ir
+
+from Types import TypeTag, TypeTable, is_refcounted, boolean, unit_type, never, integer
+
+# Types and functions are module-relative. All other IDs are relative to a
+# function, except Global and GlobalAddr. An instruction ID is also its SSA
+# result. Blocks store execution order separately so insertions never renumber
+# operands. Negative IDs mean absent. No edge owns its destination.
+pub enum Op {
+  Literal Unary Binary Convert Interpolate
+  Load Store Move Borrow Addr Global GlobalAddr SetGlobal FieldAddr IndexAddr Read Write
+  Field Index Struct Tuple Variant Tag Payload Vector VectorInit Map Set Pool Handle
+  Call Intrinsic Method Closure Invoke Box Dispatch
+  HasNext IterKey IterValue Assert
+  Inc Dec DropSlot Keep
+}
+
+pub enum End { Open Jump Branch Return Trap }
+pub enum Role { Local Param Inout Capture }
+pub enum MemberKind { Field Variant Method }
+
+pub struct IrMember {
+  pub kind MemberKind
+  pub name string
+  pub typ int
+  pub mutable bool
+  pub symbol int
+  pub target int
+}
+
+pub struct IrTypeDef {
+  pub managed bool
+  pub members []IrMember
+}
+
+pub struct IrSlot {
+  pub name string
+  pub typ int
+  pub role Role
+  pub mut borrowed bool
+  pub mut cell bool
+}
+
+pub fn slot(name string, typ int, role Role) IrSlot {
+  return IrSlot { name: name, typ: typ, role: role, borrowed: role == Role::Capture or role == Role::Inout, cell: false }
+}
+
+# aux is a slot, global or function ID as selected by op. text is a
+# literal spelling, operator, member or intrinsic name. labels are in
+# operand order. Address recipes defer CoW and pointer formation until
+# their consuming write or call, after argument evaluation.
+pub struct IrInst {
+  pub mut op Op
+  pub typ int
+  pub text string
+  pub aux int
+  pub mut args []int
+  pub mut labels []string
+  pub line int
+  pub mut unique bool
+  pub mut unchecked bool
+}
+
+pub fn inst(op Op, typ int, text string, aux int, args []int, line int) IrInst {
+  return IrInst { op: op, typ: typ, text: text, aux: aux, args: args, labels: []string, line: line, unique: false, unchecked: false }
+}
+
+pub struct IrTerm {
+  pub kind End
+  pub value int
+  pub yes int
+  pub no int
+}
+
+pub fn term(kind End, value int, yes int, no int) IrTerm {
+  return IrTerm { kind: kind, value: value, yes: yes, no: no }
+}
+
+pub struct IrBlock {
+  pub mut code []int
+  pub mut exit IrTerm
+}
+
+pub struct IrFunc {
+  pub name string
+  pub file int
+  pub symbol int
+  pub result int
+  pub mut slots []IrSlot
+  pub mut blocks []IrBlock
+  pub mut insts []IrInst
+
+  pub mut fn block() int {
+    blocks:push(IrBlock { code: []int, exit: term(End::Open, -1, -1, -1) })
+    return blocks:len - 1
+  }
+
+  pub mut fn add(x IrInst) int {
+    insts:push(x)
+    return insts:len - 1
+  }
+}
+
+pub fn function(name string, file int, symbol int, result int) IrFunc {
+  return IrFunc { name: name, file: file, symbol: symbol, result: result, slots: []IrSlot, blocks: []IrBlock, insts: []IrInst }
+}
+
+pub struct IrModule {
+  pub mut types TypeTable
+  pub mut defs []IrTypeDef
+  pub mut paths []string
+  pub mut globals []IrSlot
+  pub mut funcs []IrFunc
+  pub mut initializers []int
+  pub mut shutdown []int
+  pub mut entry int
+  pub mut tests []int
+  pub mut rc bool
+}
+
+pub fn address(op Op) bool {
+  return op == Op::Addr or op == Op::GlobalAddr or op == Op::FieldAddr or op == Op::IndexAddr
+}
+
+pub fn local(op Op) bool {
+  return op == Op::Load or op == Op::Store or op == Op::Move or op == Op::Borrow or op == Op::Addr or op == Op::DropSlot
+}
+
+pub fn successors(t IrTerm) []int {
+  if t:kind == End::Branch { return [t:yes, t:no] }
+  if t:kind == End::Jump { return [t:yes] }
+  return []int
+}
+
+pub fn print_module(m IrModule) string {
+  var lines = ["pir rc=$(m:rc) entry=$(m:entry)"]
+  for i, path in m:paths { lines:push("file $i $path") }
+  for i, d in m:defs {
+    lines:push("type $i $(m:types:types[i]:display) rc=$(d:managed)")
+    for field in d:members { lines:push("  $(field:kind) $(field:name) :$(field:typ) mut=$(field:mutable) target=$(field:target)") }
+  }
+  for i, s in m:globals { lines:push("global $i $(s:name) :$(s:typ)") }
+  for id in m:initializers { lines:push("init $id") }
+  for id in m:shutdown { lines:push("drop global $id") }
+  for id in m:tests { lines:push("test $id") }
+  for id, f in m:funcs {
+    lines:push("fn $id $(f:name) file=$(f:file) -> $(f:result)")
+    for i, s in f:slots {
+      lines:push("  slot $i $(s:role) $(s:name) :$(s:typ) borrowed=$(s:borrowed) cell=$(s:cell)")
+    }
+    for b, block in f:blocks {
+      lines:push("bb$b:")
+      for n in block:code {
+        val x = f:insts[n]
+        var line = "  %$n :$(x:typ) = $(x:op) $(x:text)"
+        if x:aux >= 0 { line += " #$(x:aux)" }
+        for j, v in x:args {
+          if j < x:labels:len { line += " $(x:labels[j]):" }
+          line += " %$v"
+        }
+        if x:unique { line += " unique" }
+        if x:unchecked { line += " unchecked" }
+        lines:push(line)
+      }
+      val t = block:exit
+      lines:push("  $(t:kind) $(t:value) $(t:yes) $(t:no)")
+    }
+  }
+  return lines:join("\n")
+}
+
+pub fn owned(m IrModule, x IrInst) bool {
+  return m:defs[x:typ]:managed and not address(x:op) and x:op != Op::Borrow
+}
+
+pub fn consumes(op Op) bool {
+  return op == Op::Store or op == Op::SetGlobal or op == Op::Write or op == Op::Dec
+}
+
+fn valid(i int, size int) bool { return i >= 0 and i < size }
+
+fn shape(m IrModule, f IrFunc, x IrInst) string {
+  val op = x:op
+  val n = x:args:len
+  if x:typ <= 0 or not valid(x:typ, m:defs:len) { return "Invalid result type" }
+  for arg in x:args { if not valid(f:insts[arg]:typ, m:defs:len) { return "Invalid operand type" } }
+  if not m:rc and (op == Op::Move or op == Op::Borrow or op == Op::DropSlot) { return "Unexpected ownership operation" }
+  if consumes(op) or op == Op::DropSlot or op == Op::Keep {
+    if x:typ != unit_type { return "Expected a void instruction" }
+  }
+  if local(op) {
+    if not valid(x:aux, f:slots:len) { return "Invalid slot" }
+    val s = f:slots[x:aux]
+    if op == Op::Store {
+      if n != 1 or f:insts[x:args[0]]:typ != s:typ { return "Invalid store" }
+    } else if n != 0 or (op != Op::DropSlot and x:typ != s:typ) { return "Invalid slot access" }
+    if (op == Op::Move or op == Op::DropSlot) and (s:borrowed or not m:defs[s:typ]:managed and not s:cell) { return "Invalid slot transfer" }
+  }
+  if op == Op::Global or op == Op::GlobalAddr or op == Op::SetGlobal {
+    if not valid(x:aux, m:globals:len) { return "Invalid global" }
+    val typ = m:globals[x:aux]:typ
+    if op == Op::SetGlobal {
+      if n != 1 or f:insts[x:args[0]]:typ != typ { return "Invalid global store" }
+    } else if typ != x:typ { return "Invalid global type" }
+  }
+  if op == Op::Call or (op == Op::Closure and x:aux >= 0) {
+    if not valid(x:aux, m:funcs:len) { return "Invalid target" }
+    val target = m:funcs[x:aux]
+    if op == Op::Call {
+      if x:typ != target:result { return "Invalid call result" }
+      var index = 0
+      for s in target:slots {
+        if s:role == Role::Local { break }
+        if index >= n { return "Missing argument" }
+        val arg = f:insts[x:args[index]]
+        val by_ref = s:role == Role::Inout or (s:role == Role::Capture and s:cell)
+        if s:typ != arg:typ or by_ref != address(arg:op) { return "Invalid argument $index to $(target:name)" }
+        index += 1
+      }
+      if index != n { return "Too many arguments" }
+    }
+  }
+  if op == Op::Closure or op == Op::Invoke {
+    if op == Op::Invoke and n == 0 { return "Missing closure" }
+    val sig = if op == Op::Closure then x:typ else f:insts[x:args[0]]:typ
+    if m:types:types[sig]:kind != TypeTag::Function { return "Invalid function type" }
+    if op == Op::Invoke {
+      if m:types:types[sig]:count != n or m:types:result(sig) != x:typ { return "Invalid invocation" }
+      for i in n - 1 {
+        val arg = f:insts[x:args[i + 1]]
+        if arg:typ != m:types:arg(sig, i) or address(arg:op) != (m:types:label(sig, i) == "mut") { return "Invalid closure argument" }
+      }
+    } else if x:aux >= 0 {
+      val target = m:funcs[x:aux]
+      if target:result != m:types:result(sig) { return "Invalid closure result" }
+      var params = 0
+      for s in target:slots {
+        if s:role == Role::Local { break }
+        if params < n {
+          val arg = f:insts[x:args[params]]
+          if s:typ != arg:typ or s:cell != address(arg:op) { return "Invalid capture" }
+        } else if s:typ != m:types:arg(sig, params - n) { return "Invalid closure parameter" }
+        params += 1
+      }
+      if params != n + m:types:types[sig]:count - 1 { return "Invalid closure arity" }
+    }
+  }
+  if op == Op::Inc or op == Op::Dec {
+    if not m:rc or n != 1 or not owned(m, f:insts[x:args[0]]) { return "Invalid RC operand" }
+    if op == Op::Inc and x:typ != f:insts[x:args[0]]:typ { return "Invalid copy type" }
+  }
+  if op == Op::Write {
+    if n != 2 or not address(f:insts[x:args[0]]:op) or f:insts[x:args[0]]:typ != f:insts[x:args[1]]:typ { return "Invalid write" }
+  }
+  if op == Op::Binary or op == Op::Index or op == Op::HasNext or op == Op::IndexAddr {
+    if n != 2 { return "Expected two operands" }
+  }
+  if op == Op::Unary or op == Op::Field or op == Op::Tag or op == Op::Payload or op == Op::Read {
+    if n != 1 { return "Expected one operand" }
+  }
+  if op == Op::Tag or op == Op::HasNext {
+    if x:typ != boolean { return "Expected boolean" }
+  }
+  if op == Op::Index or op == Op::IndexAddr {
+    val base = f:insts[x:args[0]]:typ
+    if m:types:types[base]:kind == TypeTag::Vector {
+      if m:types:arg(base, 0) != x:typ or f:insts[x:args[1]]:typ != integer { return "Invalid vector index" }
+    }
+  }
+  if op == Op::Binary {
+    val left = f:insts[x:args[0]]:typ
+    val right = f:insts[x:args[1]]:typ
+    if left == integer and right == integer {
+      match x:text {
+        when "+", "-", "*", "//", "%" { if x:typ != integer { return "Invalid integer result" } }
+        else {}
+      }
+    }
+  }
+  return ""
+}
+
+# Definite initialization and dominance intersect at joins. Possible
+# ownership of slots unions instead, since DropSlot tests the init flag.
+# SSA temporaries have no flags and must agree exactly on every edge.
+struct Flow {
+  mut defs set[int]
+  mut init set[int]
+  mut dirty set[int]
+  mut live set[int]
+}
+
+fn empty_flow() Flow {
+  return Flow { defs: set[int], init: set[int], dirty: set[int], live: set[int] }
+}
+
+fn intersect(mut dest set[int], incoming set[int]) bool {
+  var changed = false
+  for k in dest {
+    if k not in incoming {
+      dest:remove(k)
+      changed = true
+    }
+  }
+  return changed
+}
+
+fn merge(mut dest Flow, incoming Flow) bool {
+  var changed = intersect(mut dest:defs, incoming:defs)
+  if intersect(mut dest:init, incoming:init) { changed = true }
+  for k in incoming:dirty {
+    if k not in dest:dirty {
+      dest:dirty:add(k)
+      changed = true
+    }
+  }
+  return changed
+}
+
+fn verify_flow(m IrModule, f IrFunc, owners []int, external set[int]) string {
+  var states = []Flow { len: f:blocks:len, init: empty_flow() }
+  var seen = set[int] { 0 }
+  var todo = [0]
+  for i, s in f:slots {
+    if s:role == Role::Local { continue }
+    states[0]:init:add(i)
+    if not s:borrowed and m:defs[s:typ]:managed { states[0]:dirty:add(i) }
+  }
+  var cursor = 0
+  for cursor < todo:len {
+    val b = todo[cursor]
+    cursor += 1
+    var state = states[b]
+    val block = f:blocks[b]
+    for n in block:code {
+      val x = f:insts[n]
+      val op = x:op
+      for v in x:args {
+        if owners[v] != b and v not in state:defs { return "bb$b definition %$v does not dominate %$n" }
+        if m:rc and owned(m, f:insts[v]) and v not in state:live { return "bb$b use after drop %$v at %$n" }
+      }
+      if local(op) {
+        val id = x:aux
+        val s = f:slots[id]
+        if op == Op::Store {
+          state:init:add(id)
+          if not s:borrowed and (m:defs[s:typ]:managed or s:cell) { state:dirty:add(id) }
+        } else if op == Op::DropSlot {
+          state:init:remove(id)
+          state:dirty:remove(id)
+        } else {
+          if id not in state:init { return "bb$b uninitialized slot $id ($(s:name)) at %$n" }
+          if op == Op::Move {
+            state:init:remove(id)
+            state:dirty:remove(id)
+          }
+        }
+      }
+      if n in external { state:defs:add(n) }
+      if not m:rc { continue }
+      if consumes(op) {
+        val v = x:args[x:args:len - 1]
+        if m:defs[f:insts[v]:typ]:managed {
+          if v not in state:live { return "bb$b invalid transfer %$v" }
+          state:live:remove(v)
+        }
+      }
+      if owned(m, x) {
+        if n in state:live { return "bb$b leaked previous %$n" }
+        state:live:add(n)
+      }
+    }
+    val t = block:exit
+    if t:value >= 0 and owners[t:value] != b and t:value not in state:defs { return "bb$b invalid terminator use" }
+    if m:rc and t:kind == End::Return {
+      if t:value >= 0 and m:defs[f:result]:managed {
+        if t:value not in state:live { return "bb$b returning a dead value" }
+        state:live:remove(t:value)
+      }
+      if state:live:len > 0 or state:dirty:len > 0 { return "bb$b unbalanced return" }
+    }
+    for dst in successors(t) {
+      if dst not in seen {
+        states[dst] = state
+        seen:add(dst)
+        todo:push(dst)
+      } else {
+        if m:rc and states[dst]:live != state:live { return "bb$b inconsistent ownership at bb$dst" }
+        if merge(mut states[dst], state) { todo:push(dst) }
+      }
+    }
+  }
+  return ""
+}
+
+fn verify_func(m IrModule, f IrFunc) string {
+  if f:blocks:len == 0 or not valid(f:result, m:defs:len) { return "Invalid entry or return type" }
+  for s in f:slots { if not valid(s:typ, m:defs:len) { return "Invalid slot type" } }
+  var owners = []int { len: f:insts:len, init: -1 }
+  for b, block in f:blocks {
+    val t = block:exit
+    if t:kind == End::Open { return "bb$b missing terminator" }
+    if t:kind != End::Branch and t:no != -1 { return "bb$b unexpected false target" }
+    if t:kind != End::Branch and t:kind != End::Jump and t:yes != -1 { return "bb$b unexpected destination" }
+    if t:kind != End::Branch and t:kind != End::Return and t:value != -1 { return "bb$b unexpected exit value" }
+    for dst in successors(t) { if dst <= 0 or dst >= f:blocks:len { return "bb$b invalid edge" } }
+    for n in block:code {
+      if not valid(n, owners:len) or owners[n] != -1 { return "bb$b invalid or duplicate definition %$n" }
+      owners[n] = b
+    }
+  }
+  var prior = set[int]
+  var external = set[int]
+  for b, block in f:blocks {
+    for n in block:code {
+      val x = f:insts[n]
+      for v in x:args {
+        if not valid(v, owners:len) or owners[v] < 0 or (owners[v] == b and v not in prior) { return "bb$b invalid operand %$v at %$n" }
+        if owners[v] != b { external:add(v) }
+      }
+      val problem = shape(m, f, x)
+      if problem != "" { return "bb$b %$n $(x:op) $problem" }
+      prior:add(n)
+    }
+    val t = block:exit
+    var typ = unit_type
+    if t:value >= 0 {
+      if not valid(t:value, owners:len) or owners[t:value] < 0 { return "bb$b invalid exit value" }
+      if owners[t:value] != b { external:add(t:value) }
+      typ = f:insts[t:value]:typ
+    }
+    if t:kind == End::Branch and typ != boolean { return "bb$b invalid condition" }
+    if t:kind == End::Return and typ != f:result { return "bb$b expected $(f:result), returning $typ" }
+  }
+  return verify_flow(m, f, owners, external)
+}
+
+pub fn verify_module(m IrModule) []string {
+  if m:defs:len != m:types:types:len { return ["Missing type descriptors"] }
+  var errors = []string
+  if m:types:args:len != m:types:labels:len { return ["Invalid type labels"] }
+  for arg in m:types:args { if not valid(arg, m:defs:len) { return ["Invalid type argument"] } }
+  for i, d in m:defs {
+    val info = m:types:types[i]
+    if info:start < 0 or info:count < 0 or info:start > m:types:args:len - info:count { return ["Invalid type range"] }
+    if d:managed != is_refcounted(m:types, i) { errors:push("Invalid RC descriptor $i") }
+    for field in d:members {
+      if not valid(field:typ, m:defs:len) { errors:push("Invalid member type $i") }
+      if field:target != -1 and not valid(field:target, m:funcs:len) { errors:push("Invalid method $i") }
+    }
+  }
+  var shutdown = []int
+  for i in m:globals:len {
+    val id = m:globals:len - i - 1
+    val s = m:globals[id]
+    if not valid(s:typ, m:defs:len) { errors:push("Invalid global type") }
+    else if m:rc and m:defs[s:typ]:managed { shutdown:push(id) }
+  }
+  if m:shutdown != shutdown { errors:push("Unbalanced global shutdown") }
+  for id in m:initializers { if not valid(id, m:funcs:len) { errors:push("Invalid initializer") } }
+  for id in m:tests { if not valid(id, m:funcs:len) { errors:push("Invalid test") } }
+  if m:entry != -1 and not valid(m:entry, m:funcs:len) { errors:push("Invalid entry point") }
+  for i, f in m:funcs {
+    val error = verify_func(m, f)
+    if error != "" { errors:push("fn $i $(f:name) $error") }
+  }
+  return errors
+}

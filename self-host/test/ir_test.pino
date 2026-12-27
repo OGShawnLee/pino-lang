@@ -1,0 +1,363 @@
+from Source import SourceFile, Severity
+from Modules import load, load_with, CompiledUnit
+from Checker import check_unit, CheckResult
+from Lowerer import lower
+from RcPasses import run_passes
+from Ir import IrModule, Op, Role, End, inst, term, print_module, verify_module
+from Types import integer, text_type, unit_type, boolean
+
+fn valid(r CheckResult) bool {
+  for d in r:diagnostics { if d:severity == Severity::Error { return false } }
+  return true
+}
+
+fn require_valid(unit CompiledUnit, r CheckResult) {
+  for i, d in r:diagnostics {
+    if d:severity == Severity::Error {
+      val source = unit:files[r:diagnostic_files[i]]:tree:arena:source
+      println(source:format_diagnostic(d))
+    }
+  }
+  assert valid(r)
+}
+
+fn verify(m IrModule, path string) bool {
+  val errors = verify_module(m)
+  for e in errors { println("$path $e") }
+  return errors:len == 0
+}
+
+fn collect(dir string, mut files []SourceFile) {
+  val names = list_dir(dir) or { panic("Cannot list $dir") }
+  for name in names {
+    val path = "$dir/$name"
+    if is_dir(path) { collect(path, mut files) }
+    else if name:ends_with(".pino") {
+      val text = read_file(path) or { panic("Cannot read $path") }
+      files:push(SourceFile::new(path, text))
+    }
+  }
+}
+
+fn self_unit() CompiledUnit {
+  var files = []SourceFile
+  collect("self-host/modules", mut files)
+  var source = ""
+  for file in files {
+    val name = file:path:replace("self-host/modules/", ""):replace(".pino", "")
+    source += "import $name\n"
+  }
+  val unit = load_with(SourceFile::new("self-host/oracle.pino", source), files)
+  assert unit:files:len == files:len + 1
+  return unit
+}
+
+fn count(m IrModule) int {
+  var size = 0
+  for f in m:funcs { size += f:insts:len }
+  return size
+}
+
+test "conformance" {
+  var files = []SourceFile
+  collect("conformance", mut files)
+  var rejected = 0
+  var errors = 0
+  var n = 0
+  for file in files {
+    val unit = load(file)
+    val r = check_unit(unit)
+    if not valid(r) { rejected += 1 continue }
+    var m = lower(unit, r)
+    if not verify(m, file:path) { errors += 1 continue }
+    run_passes(mut m)
+    if not verify(m, file:path) { errors += 1 }
+    n += count(m)
+  }
+  println("$(files:len) files, $rejected rejected, $n instructions, $errors failures")
+  assert rejected == 221 and files:len >= 748 and errors == 0
+}
+
+test "self-host" {
+  val unit = self_unit()
+  val r = check_unit(unit)
+  require_valid(unit, r)
+  val start = time()
+  var m = lower(unit, r)
+  val elapsed = time() - start
+  println("$(unit:files:len - 1) modules, $(m:funcs:len) functions, $(count(m)) instructions in $elapsed ms")
+  assert verify(m, "self")
+  run_passes(mut m)
+  assert verify(m, "self RC")
+}
+
+fn build(unit CompiledUnit) IrModule {
+  val result = check_unit(unit)
+  require_valid(unit, result)
+  var m = lower(unit, result)
+  assert verify(m, "pre-RC")
+  run_passes(mut m)
+  assert verify(m, "post-RC")
+  return m
+}
+
+fn compile(source string) IrModule {
+  return build(load(SourceFile::new("snippet.pino", source)))
+}
+
+fn ops(m IrModule, op Op) int {
+  var n = 0
+  for f in m:funcs {
+    for x in f:insts { if x:op == op { n += 1 } }
+  }
+  return n
+}
+
+fn find(m IrModule, name string) int {
+  for i, f in m:funcs { if f:name == name { return i } }
+  panic("No function $name")
+}
+
+test "deterministic imports, startup, test roots and shared specialization" {
+  val lib = SourceFile::new("app/modules/Lib.pino", """
+module Lib
+@@Generic[T] pub struct Pair { pub first T pub last T }
+@@Generic[T] pub fn duplicate(x T) Pair[T] { return Pair { first: x, last: x } }
+""")
+  val source = SourceFile::new("app/sample_test.pino", """
+from Lib import duplicate
+val p = duplicate(7)
+val q = duplicate("z")
+fn main { println(duplicate(9):last) }
+test "read" { assert p:first == 7 }
+""")
+  val unit = load_with(source, [lib])
+  var m = build(unit)
+  assert m:initializers:len == 2 and m:funcs[m:initializers[0]]:file == 1
+  assert m:entry == find(m, "main") and m:tests:len == 1
+  var types = []int
+  for f in m:funcs {
+    if f:name == "duplicate" {
+      val typ = f:slots[0]:typ
+      assert m:types:arg(f:result, 0) == typ
+      assert m:defs[f:result]:members[0]:typ == typ
+      types:push(typ)
+    }
+  }
+  assert types == [integer, text_type]
+  val first = print_module(m)
+  run_passes(mut m)
+  assert print_module(m) == first and print_module(build(unit)) == first
+}
+
+test "local ownership, moved result, borrow fusion and mut ABI" {
+  val m = compile("""
+fn keep(s string) string { val x = s return x }
+fn length(s string) int { return s:len }
+fn bump(mut x string) { x += "!" }
+var v = keep("one")
+bump(mut v)
+println(length(v))
+""")
+  assert m:funcs[find(m, "length")]:slots[0]:borrowed
+  assert m:funcs[find(m, "bump")]:slots[0]:role == Role::Inout
+  assert ops(m, Op::Borrow) > 0 and ops(m, Op::Move) > 0
+  assert ops(m, Op::Inc) == 0 and ops(m, Op::Write) == 1
+  assert ops(m, Op::Dec) > 0 and ops(m, Op::DropSlot) > 0
+}
+
+test "CoW, map key lifetime and loop bounds proofs" {
+  val m = compile("""
+fn edit(mut table map[string, int]) {
+  var xs = [1, 2]
+  xs:push(3)
+  val copy = xs
+  xs:push(4)
+  var seen = set[int]
+  for i, n in copy {
+    if i == 0 { continue }
+    seen:add(n)
+    table[str(n)] = xs[i]
+    if n > 8 { break }
+  }
+  var p = Pool[string]
+  val h = p:add("value")
+  println(p[h])
+}
+""")
+  val f = m:funcs[find(m, "edit")]
+  var pushes = []bool
+  var safe = 0
+  var checked = 0
+  for x in f:insts {
+    if x:op == Op::Method and x:text == "push" { pushes:push(x:unique) }
+    if x:op == Op::Index {
+      if x:unchecked { safe += 1 } else { checked += 1 }
+    }
+  }
+  assert pushes == [true, false]
+  assert safe == 1 and checked == 2
+  assert ops(m, Op::Keep) == 1 and ops(m, Op::IndexAddr) == 1
+  assert ops(m, Op::Set) == 1 and ops(m, Op::Pool) == 1
+}
+
+test "match payloads, conditional bindings, recovery, yield and propagation" {
+  val m = compile("""
+union Message { Data(value string) Empty }
+fn extract(m Message) Option[string] {
+  return match m {
+    when Message::Data(@value) if value:len > 0 -> Option::Some(value)
+    else -> Option::None
+  }
+}
+fn check(m Message) Option[string] {
+  val s = extract(m)?
+  return Option::Some(s)
+}
+val msg = Message::Data("yes")
+if msg is Message::Data(s) and s != "" { println(check(msg) or { yield err }) }
+""")
+  assert ops(m, Op::Tag) >= 4 and ops(m, Op::Payload) >= 4
+  var found = false
+  for f in m:funcs {
+    for x in f:insts { if x:op == Op::Literal and x:text == "\"None\"" { found = true } }
+  }
+  assert found
+}
+
+test "interface dispatch, mutable captures, implicit callbacks and vector initializers" {
+  val m = compile("""
+interface Named { fn name() string }
+struct User { label string fn name() string { return label } }
+fn greet(n Named) { println(n:name()) }
+fn counter(seed int) fn() -> int {
+  var n = seed
+  return fn() { n += 1 return n }
+}
+greet(User { label: "Ana" })
+val c = counter(0)
+val list = []int { len: 3, init: it + c() }
+println(list:map(it + 1))
+""")
+  assert ops(m, Op::Dispatch) == 1 and ops(m, Op::Box) == 1
+  assert ops(m, Op::Invoke) == 1 and ops(m, Op::Closure) == 3
+  var cells = 0
+  for f in m:funcs {
+    for s in f:slots { if s:role == Role::Capture and s:cell { cells += 1 } }
+  }
+  assert cells == 1
+}
+
+test "intrinsics and runtime resources survive lowering by name" {
+  val m = compile("""
+val path = temp_dir()
+val files = list_dir(path) or { panic(str(err)) }
+if is_dir(path) and file_exists(path) {
+  val s = read_file(path) or { yield "" }
+  val j = json_parse(s) or { yield JSON::Null }
+  write_file(path, json_stringify(j)) or { panic(str(err)) }
+}
+val p = exec_process("pino", args()) or { panic(str(err)) }
+eprintln(p:stderr)
+println(regex("abc"):find_all(p:stdout), sqrt(4.0))
+""")
+  var names = set[string]
+  for f in m:funcs {
+    for x in f:insts { if x:op == Op::Intrinsic or x:op == Op::Method { names:add(x:text) } }
+  }
+  for name in ["temp_dir", "list_dir", "is_dir", "file_exists", "read_file", "write_file", "json_parse", "json_stringify", "exec_process", "args", "eprintln", "println", "regex", "find_all", "sqrt"] {
+    assert name in names
+  }
+}
+
+test "verifier rejects bad edges, duplicate IDs, use before initialization and wrong return types" {
+  val base = compile("fn get(n int) int { val x = n return x }")
+  val id = find(base, "get")
+  var bad = base
+  bad:funcs[id]:blocks[0]:exit = term(End::Jump, -1, 99, -1)
+  assert verify_module(bad):len == 1
+  bad = base
+  bad:funcs[id]:blocks[0]:code:push(0)
+  assert verify_module(bad):len == 1
+  bad = base
+  bad:funcs[id]:blocks[0]:code = [0, 2]
+  assert verify_module(bad):len == 1
+  bad = base
+  bad:funcs[id]:insts[2] = inst(Op::Literal, boolean, "true", -1, []int, 1)
+  assert verify_module(bad):len == 1
+}
+
+test "verifier rejects missing drops, repeated drops and transfers on only one path" {
+  val base = compile("fn consume { println(\"x\") }")
+  val id = find(base, "consume")
+  var bad = base
+  bad:funcs[id]:blocks[0]:code:pop()
+  assert verify_module(bad):len == 1
+  bad = base
+  val drop = bad:funcs[id]:add(inst(Op::Dec, unit_type, "", -1, [0], 1))
+  bad:funcs[id]:blocks[0]:code:push(drop)
+  assert verify_module(bad):len == 1
+  var branch = compile("fn either(b bool) string { return if b then \"a\" else \"b\" }")
+  val target = find(branch, "either")
+  val other = branch:funcs[target]:blocks[0]:exit:no
+  val capture = branch:funcs[target]:blocks[1]:code[0]
+  branch:funcs[target]:blocks[other]:exit = term(End::Return, capture, -1, -1)
+  assert verify_module(branch):len == 1
+}
+
+test "bounded nesting and iterative long left spine" {
+  var source = "val n = 1"
+  for 500 { source += " + 1" }
+  assert ops(compile(source), Op::Binary) == 500
+  source = "val n = "
+  for 20 { source += "abs(" }
+  source += "1"
+  for 20 { source += ")" }
+  assert ops(compile(source), Op::Intrinsic) == 20
+}
+
+# Native benchmark. Parsing, type checking, I/O and verification are
+# outside both timed regions. Each iteration starts from pre-RC IR.
+fn main {
+  val unit = self_unit()
+  val result = check_unit(unit)
+  require_valid(unit, result)
+  var bytes = 0
+  for i, file in unit:files { if i != 0 { bytes += file:tree:arena:source:text:byte_len } }
+  val rounds = 5
+  var lowering = 0.0
+  var passes = 0.0
+  var before = 0
+  var after = 0
+  var functions = 0
+  for rounds {
+    val start = time()
+    var m = lower(unit, result)
+    lowering += time() - start
+    before = count(m)
+    functions = m:funcs:len
+    val rc_start = time()
+    run_passes(mut m)
+    passes += time() - rc_start
+    after = count(m)
+    assert verify(m, "benchmark")
+  }
+  println("$(unit:files:len - 1) modules, $bytes bytes, $functions functions, $before pre-RC, $after post-RC")
+  println("$rounds rounds, $(lowering / rounds) ms lowering, $(passes / rounds) ms RC per round")
+}
+
+test "explicit body-only type arguments and finite recursive layouts" {
+  val m = compile("""
+@@Generic[T] fn size() int { val xs = []T return xs:len }
+@@Generic[T] struct Node { next []Node[[]T] value T }
+fn read(n Node[int]) int { return n:value }
+println(size[int](), size[string]())
+""")
+  var items = []int
+  for f in m:funcs {
+    if f:name == "size" {
+      for x in f:insts { if x:op == Op::VectorInit { items:push(m:types:arg(x:typ, 0)) } }
+    }
+  }
+  assert items == [integer, text_type]
+}
