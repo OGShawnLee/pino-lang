@@ -62,6 +62,9 @@ void pino_tcp_stream_release(PinoTcpStream* stream);
 /* HTTP shares one absolute monotonic deadline across all fragments of a phase. */
 #define PINO_NET_TIMEOUT_MS 30000
 int64_t pino_net_now_ms(void);
+/* Receive into caller-owned storage. On success *count is zero only at EOF. */
+PinoNetResult pino_tcp_stream_receive(PinoTcpStream* stream, uint8_t* data, size_t cap,
+                                      int64_t deadline_ms, size_t* count);
 PinoNetReadResult pino_tcp_stream_read_deadline(PinoTcpStream* stream, int64_t max_bytes, int64_t deadline_ms);
 PinoNetResult pino_tcp_stream_write_deadline(PinoTcpStream* stream, const uint8_t* data, int64_t len,
                                              int64_t deadline_ms);

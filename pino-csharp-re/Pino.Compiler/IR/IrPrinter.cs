@@ -1129,6 +1129,8 @@ public static class IrPrinter {
     IrRuntimeOp.Env => "pino_env",
     IrRuntimeOp.TempDir => "pino_temp_dir",
     IrRuntimeOp.TcpListen => "pino_net_listen",
+    IrRuntimeOp.HttpGet => "pino_http_get",
+    IrRuntimeOp.HttpRequest => "pino_http_request",
     IrRuntimeOp.TcpConnect => "pino_net_connect",
     IrRuntimeOp.TcpLocalAddr => "pino_tcp_listener_local_addr",
     IrRuntimeOp.TcpAccept => "pino_tcp_listener_accept",

@@ -11,7 +11,7 @@ public static partial class CliApp {
   private static bool NeedsRestrictedVm(IrModule module, bool denyProcess) =>
       module.Types.Types.Any(t => t is IrResourceType)
       || module.Functions.Any(fn => fn.Blocks.Any(block => block.Instructions.Any(i =>
-          i is CallRuntime call && (call.Op.IsTcp() || (denyProcess && call.Op == IrRuntimeOp.ExecProcess)))));
+          i is CallRuntime call && (call.Op.IsTcp() || call.Op.IsHttp() || (denyProcess && call.Op == IrRuntimeOp.ExecProcess)))));
 
   private sealed class DesktopNet : IVmNet {
     public static DesktopNet Instance { get; } = new();

@@ -420,24 +420,31 @@ PinoNetReadResult pino_tcp_stream_read_deadline(PinoTcpStream* stream, int64_t m
   }
   size_t cap = (size_t)max_bytes;
   uint8_t* data = PINO_ALLOC(pino_cur_alloc, cap, "TCP read buffer");
-  int error = 0;
-  for (;;) {
-    if (pino_net_now_ms() >= deadline_ms) {
-      error = NET_ERROR(ETIMEDOUT);
-      break;
-    }
-    int n = (int)recv(stream->fd, (char*)data, (int)max_bytes, 0);
-    if (n > 0) {
-      if ((size_t)n < cap) data = PINO_REALLOC(pino_cur_alloc, data, cap, (size_t)n, "TCP read buffer");
-      return (PinoNetReadResult){0, PINO_STR_EMPTY, data, n};
-    }
-    if (n == 0) break;
-    error = retry_io(stream->fd, false, deadline_ms);
-    if (error) break;
+  size_t count;
+  PinoNetResult r = pino_tcp_stream_receive(stream, data, cap, deadline_ms, &count);
+  if (!count) {
+    pino_dealloc(pino_cur_alloc, data, cap);
+    return (PinoNetReadResult){r.err_kind, r.err_msg, NULL, 0};
   }
-  pino_dealloc(pino_cur_alloc, data, cap);
-  if (error) return read_failure(error, "Could not read from the connection.");
-  return (PinoNetReadResult){0, PINO_STR_EMPTY, NULL, 0};
+  if (count < cap) data = PINO_REALLOC(pino_cur_alloc, data, cap, count, "TCP read buffer");
+  return (PinoNetReadResult){0, PINO_STR_EMPTY, data, (int64_t)count};
+}
+
+PinoNetResult pino_tcp_stream_receive(PinoTcpStream* stream, uint8_t* data, size_t cap,
+                                      int64_t deadline_ms, size_t* count) {
+  *count = 0;
+  if (stream->fd == NET_INVALID) return failure(0, CLOSED_SOCKET);
+  if (!data || !cap || cap > 1048576) return failure(0, "Invalid read buffer.");
+  for (;;) {
+    if (pino_net_now_ms() >= deadline_ms) return failure(NET_ERROR(ETIMEDOUT), "Could not read from the connection.");
+    int n = (int)recv(stream->fd, (char*)data, (int)cap, 0);
+    if (n >= 0) {
+      *count = (size_t)n;
+      return (PinoNetResult){0, PINO_STR_EMPTY};
+    }
+    int error = retry_io(stream->fd, false, deadline_ms);
+    if (error) return failure(error, "Could not read from the connection.");
+  }
 }
 
 PinoNetReadResult pino_tcp_stream_read(PinoTcpStream* stream, int64_t max_bytes) {

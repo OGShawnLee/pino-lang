@@ -1,0 +1,19 @@
+# covers: HTTP-1, HTTP-E1
+val headers = [HTTPHeader { name: "X-Test", value: "one" }]
+val req = HTTPRequest { method: "POST", target: "/echo", headers, body: "hello" }
+val res = HTTPResponse { status: 200, headers: req:headers, body: req:body }
+println(req:method, req:target, res:status, res:headers[0]:name, res:body)
+fn rejected(r Result[HTTPResponse, IOError]) {
+  match r {
+    when Result::Success(response) { panic("unexpected success") }
+    when Result::Failure(e) {
+      match e {
+        when IOError::PermissionDenied(msg) { println(msg == "Network access is disabled.") }
+        when IOError::Gremlin(msg) { println(msg == "Invalid HTTP request.") }
+        else { panic("unexpected error") }
+      }
+    }
+  }
+}
+rejected(http_get("https://example.invalid"))
+rejected(http_request(req:method, "http://invalid#fragment", req:headers, req:body))

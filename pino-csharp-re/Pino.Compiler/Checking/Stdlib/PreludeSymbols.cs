@@ -68,6 +68,12 @@ public sealed class PreludeSymbols {
 
   public StructSymbol ProcessResultStruct => DeclaredTypes.ProcessResult.Definition;
 
+  public StructSymbol HTTPHeaderStruct => DeclaredTypes.HTTPHeader.Definition;
+
+  public StructSymbol HTTPRequestStruct => DeclaredTypes.HTTPRequest.Definition;
+
+  public StructSymbol HTTPResponseStruct => DeclaredTypes.HTTPResponse.Definition;
+
   public UnionSymbol IOErrorUnion { get; }
 
   public UnionVariantSymbol IOErrorNotFoundVariant { get; }
@@ -132,10 +138,14 @@ public sealed class PreludeSymbols {
     UnionSymbol jsonUnion = unionsByName["JSON"];
     UnionSymbol ioErrorUnion = unionsByName["IOError"];
 
-    if (!scope.TryLookup("ProcessResult", out Symbol? process) || process is not StructSymbol processResult) {
-      throw new InvalidOperationException("Missing ProcessResult in the prelude.");
-    }
-    types.ProcessResult = types.GetStruct(processResult);
+    StructType LookupStruct(string name) =>
+        scope.TryLookup(name, out Symbol? symbol) && symbol is StructSymbol st
+            ? types.GetStruct(st) : throw new InvalidOperationException($"Missing {name} in the prelude.");
+
+    types.ProcessResult = LookupStruct("ProcessResult");
+    types.HTTPHeader = LookupStruct("HTTPHeader");
+    types.HTTPRequest = LookupStruct("HTTPRequest");
+    types.HTTPResponse = LookupStruct("HTTPResponse");
 
     VirtualStdlibStub stub = VirtualStdlibStub.Instance;
     var globalFunctions = new Dictionary<string, FunctionSymbol>(StringComparer.Ordinal);
@@ -334,7 +344,7 @@ public sealed class PreludeSymbols {
         StdlibTypeSpec.Never => NeverType.Instance,
         StdlibTypeSpec.IOError => types.GetUnion(unionsByName["IOError"], []),
         StdlibTypeSpec.JSON => types.GetUnion(unionsByName["JSON"], []),
-        StdlibTypeSpec.ProcessResult => types.ProcessResult,
+        StdlibTypeSpec.PreludeStruct st => st.GetTypeSymbol(types),
         StdlibTypeSpec.Option opt => types.GetUnion(
             unionsByName["Option"],
             [ResolveStubReturnType(opt.Element, unionsByName, types)]),

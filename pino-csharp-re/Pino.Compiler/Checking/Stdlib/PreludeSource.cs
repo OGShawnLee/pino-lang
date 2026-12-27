@@ -37,6 +37,24 @@ public static class PreludeSource {
       pub stderr string
     }
 
+    pub struct HTTPHeader {
+      pub name string
+      pub value string
+    }
+
+    pub struct HTTPRequest {
+      pub method string
+      pub target string
+      pub headers []HTTPHeader
+      pub body string
+    }
+
+    pub struct HTTPResponse {
+      pub status int
+      pub headers []HTTPHeader
+      pub body string
+    }
+
     pub union JSON {
       Null
       Bool(bool)

@@ -1540,7 +1540,7 @@ internal sealed partial class BodyChecker {
   private TypeSymbol ResolveFixedCallback(ExpressionSyntax expression, TypeSymbol actual) {
     if (UnwrapParens(expression) is IdentifierExpressionSyntax id
         && _state.ReferencedSymbols[id.Id] is FunctionSymbol {
-          Intrinsic: IntrinsicId.JsonParse or IntrinsicId.JsonStringify or IntrinsicId.TcpListen or IntrinsicId.TcpConnect
+          Intrinsic: IntrinsicId.JsonParse or IntrinsicId.JsonStringify or IntrinsicId.TcpListen or IntrinsicId.TcpConnect or IntrinsicId.HttpGet
         } fn) {
       var signature = _types.GetFunction([new FunctionParameter(fn.Parameters[0].Type, IsMutable: false)], fn.ReturnType);
       SetWrappedExpressionType(expression, signature);

@@ -13,6 +13,9 @@
  * again with `--child <case>` and checks the exit code and the text written to stderr.
  */
 #include "../pino_rt.h"
+#ifdef PINO_TEST_HTTP
+#include "../pino_http.h"
+#endif
 #include "../pino_regex.h"
 #ifdef PINO_TEST_JSON
 #include "../pino_json.h"
@@ -2459,6 +2462,135 @@ static void test_net(void) {
 }
 #endif /* PINO_TEST_NET */
 
+#ifdef PINO_TEST_HTTP
+typedef struct HttpFixture {
+  const char* p;
+  size_t remaining, fragment;
+  int64_t deadline;
+} HttpFixture;
+
+static PinoNetResult http_fragment(void* ctx, uint8_t* data, size_t cap, int64_t deadline, size_t* count) {
+  HttpFixture* f = ctx;
+  if (!f->deadline) f->deadline = deadline;
+  CHECK(f->deadline == deadline);
+  size_t n = f->remaining < f->fragment ? f->remaining : f->fragment;
+  if (n > cap) n = cap;
+  memcpy(data, f->p, n);
+  f->remaining -= n;
+  f->p += n;
+  *count = n;
+  return (PinoNetResult){0, PINO_STR_EMPTY};
+}
+
+static void http_response(int status, const char* bytes, size_t n, const char* body, const char* headers) {
+  for (int i = 0; i < 2; i++) {
+    HttpFixture f = {bytes, n, i ? 8192u : 1u, 0};
+    PinoHttpMessage msg;
+    int rejection;
+    PinoNetResult r = pino_http_decode(http_fragment, &f, false, &msg, &rejection);
+    CHECK(r.err_kind == (status ? 0 : PINO_IOERR_GREMLIN));
+    if (r.err_kind) {
+      CHECK(str_is(r.err_msg, "Invalid HTTP response."));
+      pino_str_release(r.err_msg);
+      continue;
+    }
+    CHECK(msg.status == status && str_is(msg.body, body));
+    char actual[512] = {0};
+    size_t used = 0;
+    for (int j = 0; j < msg.count; j++) {
+      PinoHttpHeader h = msg.headers[j];
+      int written = snprintf(actual + used, sizeof actual - used, "%.*s=%.*s|",
+                             (int)pino_str_len(&h.name), pino_str_data(&h.name),
+                             (int)pino_str_len(&h.value), pino_str_data(&h.value));
+      if (written < 0 || (size_t)written >= sizeof actual - used) break;
+      used += (size_t)written;
+    }
+    CHECK(!strcmp(actual, headers));
+    pino_http_release(&msg);
+  }
+}
+
+static void http_request_frame(const char* bytes, int expected) {
+  HttpFixture f = {bytes, strlen(bytes), 1, 0};
+  PinoHttpMessage msg;
+  int rejection;
+  PinoNetResult r = pino_http_decode(http_fragment, &f, true, &msg, &rejection);
+  CHECK((r.err_kind ? rejection : 0) == expected);
+  if (r.err_kind) pino_str_release(r.err_msg);
+  else {
+    CHECK(str_is(msg.method, "POST") && str_is(msg.target, "/?x=1") && str_is(msg.body, "h\xc3\xa9"));
+    pino_http_release(&msg);
+  }
+}
+
+static void test_http(void) {
+  PinoString addr, wire;
+  PinoHttpHeader fields[] = {{LIT("X-Test"), LIT("one")}, {LIT("X-Test"), LIT("two")}};
+  PinoNetResult r;
+#define HTTP_GET(expected) \
+  r = pino_http_encode_request(LIT("GET"), LIT("http://example.org"), NULL, 0, PINO_STR_EMPTY, &addr, &wire); \
+  CHECK(!r.err_kind && str_is(addr, "example.org:80") && str_is(wire, expected)); \
+  pino_str_release(addr); pino_str_release(wire);
+#define HTTP_POST(expected) \
+  r = pino_http_encode_request(LIT("POST"), LIT("http://example.org:8080?x=1"), fields, 2, LIT("h\xc3\xa9"), &addr, &wire); \
+  CHECK(!r.err_kind && str_is(addr, "example.org:8080") && str_is(wire, expected)); \
+  pino_str_release(addr); pino_str_release(wire); \
+  http_request_frame(expected, 0);
+#define HTTP_CASE(status, bytes, body, headers) http_response(status, bytes, sizeof(bytes) - 1, body, headers);
+#include "../../conformance/stdlib-http/frames.inc"
+#undef HTTP_CASE
+#undef HTTP_POST
+#undef HTTP_GET
+
+  http_request_frame("GET / HTTP/1.1\r\n\r\n", 400);
+  http_request_frame("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", 400);
+  http_request_frame("GET / HTTP/1.1\r\nHost: user@host\r\n\r\n", 400);
+  http_request_frame("PUT / HTTP/1.1\r\nHost: a\r\n\r\n", 501);
+  http_request_frame("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1048577\r\n\r\n", 413);
+  http_request_frame("GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", 501);
+  r = pino_http_encode_response(200, fields, 2, LIT("h\xc3\xa9"), &wire);
+  CHECK(!r.err_kind);
+  http_response(200, pino_str_data(&wire), (size_t)pino_str_len(&wire), "h\xc3\xa9",
+                "connection=close|content-length=3|x-test=one|x-test=two|");
+  pino_str_release(wire);
+  r = pino_http_encode_response(204, NULL, 0, LIT("forbidden"), &wire);
+  CHECK(r.err_kind == PINO_IOERR_GREMLIN);
+  pino_str_release(r.err_msg);
+  fields[0].value = LIT("bad\r\nInjected: x");
+  r = pino_http_encode_request(LIT("GET"), LIT("http://a"), fields, 1, PINO_STR_EMPTY, &addr, &wire);
+  CHECK(r.err_kind == PINO_IOERR_GREMLIN);
+  pino_str_release(r.err_msg);
+
+  char* bytes = PINO_ALLOC(pino_cur_alloc, 1048600, "HTTP limits");
+  const char* prefix = "HTTP/1.1 200 OK\r\n\r\n";
+  size_t n = strlen(prefix);
+  memcpy(bytes, prefix, n);
+  memset(bytes + n, 'x', 1048577);
+  for (int extra = 0; extra <= 1; extra++) {
+    HttpFixture f = {bytes, n + 1048576 + extra, 8192, 0};
+    PinoHttpMessage msg;
+    int rejection;
+    r = pino_http_decode(http_fragment, &f, false, &msg, &rejection);
+    CHECK((r.err_kind != 0) == (extra != 0));
+    if (r.err_kind) pino_str_release(r.err_msg);
+    else {
+      CHECK(pino_str_len(&msg.body) == 1048576);
+      pino_http_release(&msg);
+    }
+  }
+  strcpy(bytes, "GET / HTTP/1.1\r\nHost: a\r\n");
+  for (int i = 0; i < 100; i++) strcat(bytes, "X: a\r\n");
+  strcat(bytes, "\r\n");
+  http_request_frame(bytes, 431);
+  strcpy(bytes, "GET / HTTP/1.1\r\nHost: a\r\nX: ");
+  n = strlen(bytes);
+  memset(bytes + n, 'a', 32768);
+  strcpy(bytes + n + 32768, "\r\n\r\n");
+  http_request_frame(bytes, 431);
+  pino_dealloc(pino_cur_alloc, bytes, 1048600);
+}
+#endif
+
 int main(int argc, char** argv) {
   g_argv0 = argv[0];
   if (argc >= 2 && strcmp(argv[1], "--process-child") == 0) {
@@ -2495,6 +2627,9 @@ int main(int argc, char** argv) {
 #endif
 #ifdef PINO_TEST_NET
   test_net();
+#endif
+#ifdef PINO_TEST_HTTP
+  test_http();
 #endif
   test_math();
   test_system();

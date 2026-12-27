@@ -93,6 +93,9 @@ public sealed partial class PinoVm {
       case IrRuntimeOp.TempDir:
         return NewStringValue(_host.Fs.TempDirectory);
 
+      case var op when op.IsHttp():
+        return ExecHttp(func, regs, call, destType);
+
       case var op when op.IsTcp():
         return ExecTcp(func, regs, call, destType);
 

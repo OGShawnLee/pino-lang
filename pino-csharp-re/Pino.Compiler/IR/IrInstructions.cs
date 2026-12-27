@@ -118,9 +118,13 @@ public enum IrRuntimeOp : byte {
   TcpRead,
   TcpWrite,
   TcpStreamClose,
+  HttpGet,
+  HttpRequest,
 }
 
 public static class NetworkRuntimeOps {
+  public static bool IsHttp(this IrRuntimeOp op) => op is IrRuntimeOp.HttpGet or IrRuntimeOp.HttpRequest;
+
   public static bool IsTcp(this IrRuntimeOp op) => op is
       IrRuntimeOp.TcpListen or IrRuntimeOp.TcpConnect or IrRuntimeOp.TcpLocalAddr or IrRuntimeOp.TcpAccept
       or IrRuntimeOp.TcpListenerClose or IrRuntimeOp.TcpRead or IrRuntimeOp.TcpWrite or IrRuntimeOp.TcpStreamClose;

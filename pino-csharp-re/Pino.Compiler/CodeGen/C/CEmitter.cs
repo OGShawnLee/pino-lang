@@ -144,6 +144,9 @@ public sealed partial class CEmitter {
     if (_requiredFeatures.HasFlag(CBuildFeatures.Net)) {
       _sb.Append("#include \"pino_net.h\"\n");
     }
+    if (_requiredFeatures.HasFlag(CBuildFeatures.Http)) {
+      _sb.Append("#include \"pino_http.h\"\n");
+    }
     _sb.Append("#include <math.h>\n");
     _sb.Append("#include <stdio.h>\n");
     _sb.Append("#include <stdlib.h>\n");
@@ -308,6 +311,8 @@ public sealed partial class CEmitter {
 
   private CBuildFeatures DetectRequiredFeatures(IrFunction fn, IrInstruction instruction) {
     switch (instruction) {
+      case CallRuntime http when http.Op.IsHttp():
+        return CBuildFeatures.Http | CBuildFeatures.Net;
       case CallRuntime net when net.Op.IsTcp():
         return CBuildFeatures.Net;
       case CallRuntime { Op: IrRuntimeOp.JsonParse, Dest: { } result }:

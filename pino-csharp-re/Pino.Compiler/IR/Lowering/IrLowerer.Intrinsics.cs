@@ -265,6 +265,14 @@ public sealed partial class IrLowerer {
       case IntrinsicId.TempDir:
         return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.TempDir, [], AllocRegion.Heap, span);
 
+      case IntrinsicId.HttpGet:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.HttpGet,
+            [evaluatedArgs[0]], AllocRegion.Heap, span);
+
+      case IntrinsicId.HttpRequest:
+        return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.HttpRequest,
+            [evaluatedArgs[0], evaluatedArgs[1], evaluatedArgs[2], evaluatedArgs[3]], AllocRegion.Heap, span);
+
       case IntrinsicId.TcpListen:
         return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.TcpListen,
             [evaluatedArgs[0]], AllocRegion.Heap, span);

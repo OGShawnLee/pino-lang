@@ -3663,6 +3663,10 @@ public sealed partial class CEmitter {
         _sb.Append("  ").Append(TempCName(crt.Dest!.Value)).Append(" = pino_temp_dir();\n");
         break;
 
+      case var op when op.IsHttp():
+        EmitHttpCall(fn, crt);
+        break;
+
       case var op when op.IsTcp():
         EmitTcpCall(fn, crt);
         break;

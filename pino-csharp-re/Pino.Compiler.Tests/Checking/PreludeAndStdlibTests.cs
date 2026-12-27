@@ -45,6 +45,13 @@ public sealed class PreludeAndStdlibTests {
     Assert.Same(prelude.ResultUnion, resSym);
     Assert.True(prelude.Scope.TryLookup("IOError", out Symbol? ioSym));
     Assert.Same(prelude.IOErrorUnion, ioSym);
+    Assert.Same(types.HTTPHeader, types.GetStruct(prelude.HTTPHeaderStruct));
+    Assert.Same(types.HTTPRequest, types.GetStruct(prelude.HTTPRequestStruct));
+    Assert.Same(types.HTTPResponse, types.GetStruct(prelude.HTTPResponseStruct));
+    var headers = types.GetVector(types.HTTPHeader);
+    Assert.Same(headers, prelude.HTTPRequestStruct.Fields[2].Type);
+    Assert.Same(headers, prelude.HTTPResponseStruct.Fields[1].Type);
+    Assert.Same(headers, prelude.GlobalFunctions["http_request"].Parameters[2].Type);
     Assert.Same(prelude.ProcessResultStruct, types.ProcessResult.Definition);
     Assert.Equal(["exit_code", "stdout", "stderr"], prelude.ProcessResultStruct.Fields.Select(f => f.Name));
     Assert.All(prelude.ProcessResultStruct.Fields, f => Assert.Equal(SymbolVisibility.Public, f.Visibility));
@@ -68,7 +75,7 @@ public sealed class PreludeAndStdlibTests {
 
     string[] expectedGlobals = [
       "sqrt", "floor", "ceil", "round", "pow", "sin", "cos", "log", "abs", "min", "max",
-      "eprintln", "exec_process", "temp_dir", "tcp_listen", "tcp_connect",
+      "eprintln", "exec_process", "temp_dir", "tcp_listen", "tcp_connect", "http_get", "http_request",
       "println", "readline", "int", "float", "rune", "byte", "str", "type",
       "rand", "rand_seed", "time", "sleep", "clear", "panic", "regex",
       "json_parse", "json_stringify", "read_file", "write_file", "file_exists",

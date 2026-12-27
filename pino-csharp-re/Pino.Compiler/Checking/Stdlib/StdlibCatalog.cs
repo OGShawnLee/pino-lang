@@ -226,13 +226,13 @@ public abstract record StdlibTypeSpec {
         IReadOnlyList<string> methodParamNames) => "JSON";
   }
 
-  public sealed record ProcessResult : StdlibTypeSpec {
+  public sealed record PreludeStruct(string Name, Func<TypeInterner, StructType> GetTypeSymbol) : StdlibTypeSpec {
     public override TypeSymbol Resolve(
         TypeInterner types, PreludeSymbols prelude,
-        ReadOnlySpan<TypeSymbol> receiverArgs, ReadOnlySpan<TypeSymbol> methodArgs) => types.ProcessResult;
+        ReadOnlySpan<TypeSymbol> receiverArgs, ReadOnlySpan<TypeSymbol> methodArgs) => GetTypeSymbol(types);
 
     public override string Format(
-        IReadOnlyList<string> receiverParamNames, IReadOnlyList<string> methodParamNames) => "ProcessResult";
+        IReadOnlyList<string> receiverParamNames, IReadOnlyList<string> methodParamNames) => Name;
   }
 
   public sealed record IOError : StdlibTypeSpec {
@@ -340,6 +340,8 @@ public static class StdlibCatalog {
 
     var listenerResult = new StdlibTypeSpec.Result(new StdlibTypeSpec.Resource(ResourceType.TCPListener), s_ioError);
     var streamResult = new StdlibTypeSpec.Result(new StdlibTypeSpec.Resource(ResourceType.TCPStream), s_ioError);
+    var header = new StdlibTypeSpec.PreludeStruct("HTTPHeader", static t => t.HTTPHeader);
+    var httpResult = new StdlibTypeSpec.Result(new StdlibTypeSpec.PreludeStruct("HTTPResponse", static t => t.HTTPResponse), s_ioError);
     var bytes = new StdlibTypeSpec.Vector(s_byte);
 
     Globals = BuildTable(
@@ -397,9 +399,17 @@ public static class StdlibCatalog {
               "tcp_connect", [Sig(IntrinsicId.TcpConnect, [Fixed("addr", s_string)], streamResult)],
               "Connects to an IPv4 host and port.", ["NET-1"]),
           Global(
+              "http_get", [Sig(IntrinsicId.HttpGet, [Fixed("url", s_string)], httpResult)],
+              "Sends a plain HTTP GET request.", ["HTTP-1"]),
+          Global(
+              "http_request", [Sig(IntrinsicId.HttpRequest, [
+                  Fixed("method", s_string), Fixed("url", s_string),
+                  Fixed("headers", new StdlibTypeSpec.Vector(header)), Fixed("body", s_string)], httpResult)],
+              "Sends a plain HTTP GET or POST request.", ["HTTP-1"]),
+          Global(
               "exec_process",
               [Sig(IntrinsicId.ExecProcess, [Fixed("cmd", s_string), Fixed("argv", new StdlibTypeSpec.Vector(s_string))],
-                  new StdlibTypeSpec.Result(new StdlibTypeSpec.ProcessResult(), s_ioError))],
+                  new StdlibTypeSpec.Result(new StdlibTypeSpec.PreludeStruct("ProcessResult", static t => t.ProcessResult), s_ioError))],
               "Runs an executable and captures its exit code and output streams.", ["BUILTIN-34", "D-199"]),
           Global(
               "temp_dir", [Sig(IntrinsicId.TempDir, [], s_string)],

@@ -189,6 +189,7 @@ public static class BatchedCRunner {
       CBuildFeatures features,
       string exePath,
       out string compilerUsed) {
+    bool winsock = OperatingSystem.IsWindows() && features.HasFlag(CBuildFeatures.Net);
     string? bundledTcc = CCompilerDriver.FindBundledTcc(repoRoot);
     if (bundledTcc is not null) {
       compilerUsed = bundledTcc;
@@ -196,6 +197,7 @@ public static class BatchedCRunner {
       List<string> args = ["-DPINO_DEBUG_RC", $"-I{runtimeReDir}", "driver.c"];
       args.AddRange(caseFiles);
       args.AddRange(objs);
+      if (winsock) args.Add(Path.Combine(runtimeReDir, "ws2_32.def"));
       args.Add("-o");
       args.Add(exePath);
       return CCompilerDriver.RunProcess(bundledTcc, args, tempDir, closeStdin: true, timeout: TimeSpan.FromMinutes(2));
@@ -208,6 +210,7 @@ public static class BatchedCRunner {
       List<string> args = ["-std=c99", "-DPINO_DEBUG_RC", $"-I{runtimeReDir}", "driver.c"];
       args.AddRange(caseFiles);
       args.AddRange(objs);
+      if (winsock) args.Add("-lws2_32");
       args.Add("-lm");
       args.Add("-o");
       args.Add(exePath);
@@ -222,6 +225,7 @@ public static class BatchedCRunner {
       List<string> args = ["-DPINO_DEBUG_RC", $"-I{runtimeReDir}", "driver.c"];
       args.AddRange(caseFiles);
       args.AddRange(objs);
+      if (winsock) args.Add(Path.Combine(runtimeReDir, "ws2_32.def"));
       if (!OperatingSystem.IsWindows()) {
         args.Add("-lm");
       }

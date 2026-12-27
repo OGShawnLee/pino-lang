@@ -1496,6 +1496,25 @@ public static class IrVerifier {
         VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.String, errors);
         break;
 
+      case var op when op.IsHttp(): {
+          bool StringAt(int i) => TryGetOperandIrType(fn, types, call.Arguments[i], out var arg) && arg.Id == types.String;
+          var prelude = PreludeSymbols.Instance;
+          bool valid = op == IrRuntimeOp.HttpGet
+              ? call.Arguments.Length == 1 && StringAt(0)
+              : call.Arguments.Length == 4 && StringAt(0) && StringAt(1) && StringAt(3)
+                  && TryGetOperandIrType(fn, types, call.Arguments[2], out var headers)
+                  && headers is IrVectorType vector && types.TryGetType(vector.ElementType, out var element)
+                  && element is IrStructType header && header.Definition == prelude.HTTPHeaderStruct;
+          if (!valid || call.Dest is not { } dest || !TryGetTempIrType(fn, types, dest, out var ret)
+              || ret is not IrUnionType { TypeArguments: [var ok, var err] } httpResult || httpResult.Definition != prelude.ResultUnion
+              || !types.TryGetType(ok, out var response) || response is not IrStructType httpPayload
+              || httpPayload.Definition != prelude.HTTPResponseStruct
+              || !types.TryGetType(err, out var httpFailure) || httpFailure is not IrUnionType ioe || ioe.Definition != prelude.IOErrorUnion) {
+            errors.Add(new IrVerificationError("IR-TYPE-03", fn.Name, bb, idx, $"{label} has invalid arguments or result type."));
+          }
+          break;
+        }
+
       case var op when op.IsTcp(): {
           bool IsResource(IrType type, ResourceType expected) =>
               type is IrResourceType resource && resource.Resource == expected;
