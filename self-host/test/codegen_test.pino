@@ -62,7 +62,36 @@ fn counter(seed int) fn() -> int {
   return fn() { n += 1 return n }
 }
 fn bump(mut values []int) { values:push(values[0] + 1) }
+fn exercise_index() {
+  var table = map[string, int]
+  var seen = set[int]
+  for i in 128 {
+    table[str(i)] = i
+    seen:add(i)
+  }
+  for i in 128 { assert table[str(i)] == i and i in seen }
+  val original = table
+  val saved = seen
+  table["30"] = 100
+  seen:remove(30)
+  assert 30 in saved and 30 not in seen
+  assert table["30"] == 100 and original["30"] == 30
+  table:remove("30")
+  table["30"] = 30
+  seen:add(30)
+  assert table == original and seen == saved
+  assert table:keys()[127] == "30"
+  table:clear()
+  seen:clear()
+  for i in 16 { table[str(i)] = i seen:add(i) }
+  assert "90" not in table and 90 not in seen
+  var xs = [1, 2, 3]
+  val pos = 1
+  xs[pos] = if table["3"] == 3 then xs[0] + xs[2] else -1
+  assert xs:map(fn(n int) -> n * 2) == [2, 8, 6]
+}
 fn main {
+  exercise_index()
   println(-7 // 3, -7 % 3, 7 / 2, sqrt(16), Color::Blue)
   var item = Item { name: "before" }
   val saved = item

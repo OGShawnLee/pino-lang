@@ -116,6 +116,20 @@ fn insert(mut f IrFunc, managed []bool, slots []bool, data []Facts) set[int] {
         if x:op == Op::Load and managed[n] and id not in live { moves:add(n) }
         live:add(id)
       }
+      # A consuming use can take the last reference directly. Reserve
+      # that reference before visiting any other uses in this instruction.
+      var copy = -1
+      if consumes(x:op) {
+        val index = x:args:len - 1
+        val v = x:args[index]
+        if managed[v] {
+          if v in live {
+            val typ = f:insts[v]:typ
+            copy = f:add(inst(Op::Inc, typ, "", -1, [v], x:line))
+            f:insts[n]:args[index] = copy
+          } else { live:add(v) }
+        }
+      }
       for v in x:args {
         if not managed[v] or v in live { continue }
         live:add(v)
@@ -123,16 +137,7 @@ fn insert(mut f IrFunc, managed []bool, slots []bool, data []Facts) set[int] {
         reversed:push(drop)
       }
       reversed:push(n)
-      if consumes(x:op) {
-        val index = x:args:len - 1
-        val v = x:args[index]
-        if managed[v] {
-          val typ = f:insts[v]:typ
-          val copy = f:add(inst(Op::Inc, typ, "", -1, [v], x:line))
-          f:insts[n]:args[index] = copy
-          reversed:push(copy)
-        }
-      }
+      if copy >= 0 { reversed:push(copy) }
     }
     var order = []int
     order:reserve(reversed:len)
@@ -176,18 +181,12 @@ fn fuse(mut f IrFunc) {
       val n = code[i]
       val x = f:insts[n]
       if x:op == Op::DropSlot and f:slots[x:aux]:borrowed { i += 1 continue }
-      if i + 2 < code:len and (x:op == Op::Inc or x:op == Op::Load) {
+      if i + 2 < code:len and x:op == Op::Load {
         val mid = code[i + 1]
         val use_inst = f:insts[mid]
         val last = f:insts[code[i + 2]]
         if last:op == Op::Dec {
-          if x:op == Op::Inc and consumes(use_inst:op) and last:args[0] == x:args[0] {
-            f:insts[mid]:args[use_inst:args:len - 1] = x:args[0]
-            out:push(mid)
-            i += 3
-            continue
-          }
-          if x:op == Op::Load and pure(use_inst:op) and last:args[0] == n {
+          if pure(use_inst:op) and last:args[0] == n {
             f:insts[n]:op = Op::Borrow
             out:push(n)
             out:push(mid)

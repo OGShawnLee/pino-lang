@@ -8,6 +8,8 @@ from Types import TypeTable, TypeTag, substitute_type_params, is_refcounted, uni
 from Ir import IrModule, IrFunc, IrSlot, IrTypeDef, IrMember, MemberKind, Op, End, Role, function, slot, inst, term
 
 struct FileInfo {
+  references []int
+  rune_starts []int
   mut names []string
   mut symbols []int
   mut implicit map[string, int]
@@ -16,6 +18,8 @@ struct FileInfo {
 # Compute byte-to-rune offsets once per file, including literal tokens.
 fn index_file(a AstArena) FileInfo {
   var names = []string
+  names:reserve(a:tokens:len)
+  var starts = []int
   val source = a:source:text
   val ascii = source:byte_len == source:len
   var cursor = 0
@@ -29,6 +33,7 @@ fn index_file(a AstArena) FileInfo {
         cursor += 1
       }
       val start = t:start - extra
+      starts:push(start)
       for cursor < t:start + t:len {
         val b = int(source:byte_at(cursor))
         if b >= 128 and b < 192 { extra += 1 }
@@ -37,7 +42,9 @@ fn index_file(a AstArena) FileInfo {
       names:push(source:substring(start, cursor - extra - start))
     }
   }
-  return FileInfo { names: names, symbols: []int { len: names:len, init: -1 }, implicit: map[string, int] }
+  var refs = []int { len: names:len, init: -1 }
+  for i, e in a:exprs { if e:kind == ExprKind::Name { refs[e:first] = i } }
+  return FileInfo { references: refs, rune_starts: starts, names: names, symbols: []int { len: names:len, init: -1 }, implicit: map[string, int] }
 }
 
 # A job contains IDs, never a suspended builder. Nested functions, generic
@@ -171,8 +178,10 @@ struct Builder {
   fn captures(first int, end int) []int {
     var ids = []int
     var seen = set[int]
-    for i, e in a:exprs {
-      if e:first < first or e:end > end or e:kind != ExprKind::Name { continue }
+    val refs = files[file]:references
+    for pos in end - first {
+      val i = refs[first + pos]
+      if i < 0 or a:exprs[i]:end > end { continue }
       var id = syms[i]
       if id < 0 { continue }
       val s = checked:symbols[id]
@@ -487,8 +496,14 @@ struct Builder {
 
   fn expression_text(id int) string {
     val e = a:exprs[id]
-    val span = a:span(e:first, e:end)
-    return a:source:slice(span:start, span:len)
+    val starts = files[file]:rune_starts
+    if starts:len == 0 {
+      val span = a:span(e:first, e:end)
+      return a:source:text:substring(span:start, span:len)
+    }
+    val start = starts[e:first]
+    val last = e:end - 1
+    return a:source:text:substring(start, starts[last] + names[last]:len - start)
   }
 
   fn collection_name(id int) string {

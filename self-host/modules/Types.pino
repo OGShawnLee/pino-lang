@@ -36,10 +36,11 @@ pub struct TypeTable {
   pub mut types []TypeInfo
   pub mut args []int
   pub mut labels []string
-  mut keys map[string, int]
+  mut heads map[int, int]
+  mut next []int
 
   pub static fn new() TypeTable {
-    var table = TypeTable { types: []TypeInfo, args: []int, labels: []string, keys: map[string, int] }
+    var table = TypeTable { types: []TypeInfo, args: []int, labels: []string, heads: map[int, int], next: []int }
     table:intern(TypeTag::Unknown, "_", -1, []int, []string)
     for name in ["void", "never", "int", "float", "bool", "byte", "rune", "string", "Regex"] {
       table:intern(TypeTag::Primitive, name, -1, []int, []string)
@@ -63,12 +64,24 @@ pub struct TypeTable {
   pub fn result(id int) int { return self:arg(id, types[id]:count - 1) }
 
   pub mut fn intern(kind TypeTag, name string, owner int, parts []int, names []string) int {
-    var key = "$kind/$name/$owner"
-    for i, item in parts {
-      key += "/$item"
-      if i < names:len and names[i] != "" { key += ":$(names[i])" }
+    # Bucket by owner and ordered argument IDs. Names and labels are
+    # compared in place, so hits never build a textual signature.
+    var key = owner * 31 + parts:len
+    for item in parts { key = key * 1000003 + item }
+    val head = if key in heads then heads[key] else -1
+    var cursor = head
+    for cursor >= 0 {
+      val t = types[cursor]
+      if t:kind == kind and t:owner == owner and t:count == parts:len and t:name == name {
+        var same = true
+        for i, item in parts {
+          val label = if i < names:len then names[i] else ""
+          if args[t:start + i] != item or labels[t:start + i] != label { same = false break }
+        }
+        if same { return cursor }
+      }
+      cursor = next[cursor]
     }
-    if key in keys { return keys[key] }
     val id = types:len
     val start = args:len
     var display = name
@@ -88,7 +101,8 @@ pub struct TypeTable {
     if kind == TypeTag::Tuple { display += ")" }
     else if parts:len > 0 and kind != TypeTag::Function and kind != TypeTag::Vector { display += "]" }
     types:push(TypeInfo { kind: kind, name: name, owner: owner, start: start, count: parts:len, display: display })
-    keys[key] = id
+    next:push(head)
+    heads[key] = id
     return id
   }
 

@@ -26,12 +26,14 @@ typedef struct {
   union { int64_t i; double d; PinoString s; PinoHandle h; PinoRegex *re; ShObj *o; void *ptr; } u;
 } ShValue;
 typedef ShValue SV;
+typedef struct { size_t size; int64_t indexed; int64_t slots[]; } ShIndex;
 struct ShObj {
-  PinoRcHeader hdr;
+  PinoRcHeader hdr; /* RC allocations require the header at offset zero. */
   int tag;
-  const char *name;
-  int64_t len, cap, free_head;
+  union { ShIndex *index; int64_t free_head; const char *name; } extra;
+  int64_t len, cap;
   SV *a;
+  SV fields[];
 };
 typedef struct {
   int kind, first, second, arity, count;
@@ -65,10 +67,16 @@ PinoString sh_text(const char *s) { return PINO_STR_STATIC(s,strlen(s)); }
 SV sh_named_new(int t, int tag, int64_t cap, const char *label) {
   (void)label;
   SV v = {0};
-  ShObj *o=PINO_RC_ALLOC(pino_cur_alloc,sizeof *o,0,0,label);
-  if (cap<0 || (uint64_t)cap>SIZE_MAX/sizeof(SV)) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
-  o->tag=tag; o->name=""; o->len=0; o->cap=cap; o->free_head=-1;
-  o->a=cap ? SH_ALLOC((size_t)cap*sizeof(SV)) : NULL;
+  if (cap<0 || (uint64_t)cap>(SIZE_MAX-sizeof(ShObj))/sizeof(SV)) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
+  int kind=sh_kind(t);
+  size_t bytes=(size_t)cap*sizeof(SV);
+  /* Fixed-layout records and closure environments cannot grow. */
+  bool fixed=kind>=SH_STRUCT;
+  ShObj *o=PINO_RC_ALLOC(pino_cur_alloc,sizeof *o+(fixed ? bytes : 0),0,0,label);
+  o->extra.index=NULL;
+  if (kind==SH_POOL) o->extra.free_head=-1;
+  o->tag=tag; o->len=0; o->cap=cap;
+  o->a=fixed ? o->fields : (cap ? SH_ALLOC(bytes) : NULL);
   v.t=t; v.u.o=o; return v;
 }
 SV sh_new(int t, int tag, int64_t cap) {
@@ -89,6 +97,7 @@ SV sh_copy(SV v) {
   else if (sh_kind(v.t)>=SH_VECTOR) pino_rc_inc(&v.u.o->hdr);
   return v;
 }
+void sh_forget(ShObj *o);
 void sh_drop(SV v) {
   if (v.t==8) pino_str_release(v.u.s);
   else if (v.t==9) pino_regex_release(v.u.re);
@@ -99,8 +108,11 @@ void sh_drop(SV v) {
   else if (sh_kind(v.t)>=SH_VECTOR && pino_rc_dec(&v.u.o->hdr)) {
     ShObj *o=v.u.o;
     for (int64_t i=0;i<o->len;i++) sh_drop(o->a[i]);
-    if (o->a) SH_FREE(o->a,(size_t)o->cap*sizeof(SV));
-    SH_FREE(o,sizeof *o);
+    int kind=sh_kind(v.t);
+    if (kind==SH_MAP || kind==SH_SET) sh_forget(o);
+    size_t bytes=(size_t)o->cap*sizeof(SV);
+    if (kind<SH_STRUCT && o->a) SH_FREE(o->a,bytes);
+    SH_FREE(o,sizeof *o+(kind>=SH_STRUCT ? bytes : 0));
   }
 }
 SV sh_take(SV *p) { SV v=*p; *p=SH_ZERO; return v; }
@@ -110,7 +122,8 @@ ShObj *sh_unique(SV *p) {
   if (old->hdr.rc==1) return old;
   SV v=sh_new(p->t,old->tag,old->cap);
   ShObj *o=v.u.o;
-  o->len=old->len; o->name=old->name; o->free_head=old->free_head;
+  o->len=old->len;
+  if (sh_kind(p->t)==SH_POOL || sh_kind(p->t)==SH_FUNCTION) o->extra=old->extra;
   for (int64_t i=0;i<old->len;i++) o->a[i]=sh_copy(old->a[i]);
   sh_store(p,v);
   return o;
@@ -155,6 +168,75 @@ SV sh_field(SV v,const char *name) {
   return sh_int(3,sh_len(v));
 }
 bool sh_eq(SV a,SV b);
+/* The entries vector owns keys and fixes iteration order. Buckets contain
+ * offsets plus one. Appends (including JSON) are indexed on the next lookup.
+ * Copies start cold and compaction invalidates all offsets. */
+uint64_t sh_mix(uint64_t x) {
+  x=(x^(x>>30))*UINT64_C(0xbf58476d1ce4e5b9);
+  x=(x^(x>>27))*UINT64_C(0x94d049bb133111eb);
+  return x^(x>>31);
+}
+uint64_t sh_hash(SV v) {
+  if (v.t==8) return pino_str_hash(v.u.s);
+  if (v.t==9) return pino_str_hash(v.u.re->pattern);
+  if (v.t==3 && v.u.i>=-9007199254740992LL && v.u.i<=9007199254740992LL)
+    return sh_mix((uint64_t)v.u.i);
+  if (v.t==3 || v.t==4) {
+    /* Match mixed numeric equality, including signed zero and integers
+     * that round to the same double above the exact-integer range. */
+    double d=sh_num(v);
+    if (d>=-9007199254740992.0 && d<=9007199254740992.0 && d==(double)(int64_t)d)
+      return sh_mix((uint64_t)(int64_t)d);
+    uint64_t bits;
+    memcpy(&bits,&d,sizeof bits);
+    return sh_mix(bits);
+  }
+  int k=sh_kind(v.t);
+  if (k==SH_HANDLE) return sh_mix(((uint64_t)v.u.h.gen<<32)|v.u.h.index);
+  if (k<SH_VECTOR) return sh_mix((uint64_t)v.u.i);
+  if (k==SH_FUNCTION) return sh_mix((uintptr_t)v.u.o);
+  ShObj *o=v.u.o;
+  uint64_t hash=(uint64_t)o->tag;
+  for (int64_t i=0;i<o->len;i++) {
+    uint64_t h=sh_hash(o->a[i]);
+    if (k==SH_MAP) h=sh_mix(h)^sh_hash(o->a[++i]);
+    if (k==SH_MAP || k==SH_SET) hash+=sh_mix(h);
+    else hash=sh_mix(hash+h);
+  }
+  return hash;
+}
+void sh_forget(ShObj *o) {
+  if (o->extra.index) {
+    SH_FREE(o->extra.index,sizeof(ShIndex)+o->extra.index->size*sizeof(int64_t));
+    o->extra.index=NULL;
+  }
+}
+int64_t sh_lookup(ShObj *o,SV key,int stride) {
+  size_t count=(size_t)o->len/stride;
+  if (!o->extra.index || count>o->extra.index->size*3/4) {
+    size_t size=16;
+    while (count>size*3/4) size*=2;
+    sh_forget(o);
+    o->extra.index=SH_ALLOC(sizeof(ShIndex)+size*sizeof(int64_t));
+    o->extra.index->size=size;
+    o->extra.index->indexed=0;
+    memset(o->extra.index->slots,0,size*sizeof(int64_t));
+  }
+  ShIndex *idx=o->extra.index;
+  size_t mask=idx->size-1;
+  for (;idx->indexed<o->len;idx->indexed+=stride) {
+    size_t slot=sh_hash(o->a[idx->indexed])&mask;
+    while (idx->slots[slot]) slot=(slot+1)&mask;
+    idx->slots[slot]=idx->indexed+1;
+  }
+  size_t slot=sh_hash(key)&mask;
+  while (idx->slots[slot]) {
+    int64_t i=idx->slots[slot]-1;
+    if (sh_eq(o->a[i],key)) return i;
+    slot=(slot+1)&mask;
+  }
+  return -1;
+}
 int64_t sh_find(SV v,SV key) {
   ShObj *o=v.u.o;
   int kind=sh_kind(v.t);
@@ -162,6 +244,8 @@ int64_t sh_find(SV v,SV key) {
     int64_t i=2*(int64_t)key.u.h.index;
     return i<o->len && o->a[i+1].t && o->a[i].u.h.gen==key.u.h.gen ? i : -1;
   }
+  if ((kind==SH_MAP && o->len>=16) || (kind==SH_SET && o->len>=8))
+    return sh_lookup(o,key,kind==SH_MAP ? 2 : 1);
   for (int64_t i=0;i<o->len;i+=kind==SH_MAP ? 2 : 1) if (sh_eq(o->a[i],key)) return i;
   return -1;
 }
@@ -201,6 +285,10 @@ SV *sh_at(SV *v,SV key,bool write,bool add,const char *collection,PinoLoc loc) {
     sh_push(o,sh_copy(key)); sh_push(o,SH_ZERO);
   }
   return &o->a[pos+1];
+}
+SV sh_item(ShObj *o,int64_t i,PinoLoc loc) {
+  if (i<0 || i>=o->len) pino_panic_vec_index(i,o->len,loc);
+  return o->a[i];
 }
 SV sh_index(SV v,SV key,const char *collection,PinoLoc loc) {
   if (v.t==8) return sh_int(7,pino_str_get_rune(v.u.s,key.u.i,loc));
@@ -339,16 +427,17 @@ SV sh_strings(int t,PinoVec_string *list) {
 }
 SV sh_invoke(SV fn,int t,int n,SV **args,PinoLoc loc) {
   ShObj *o=fn.u.o;
+  if (!o->len) return o->tag>=0 ? sh_call(o->tag,args) : sh_native(o->extra.name,t,n,args,loc);
   size_t size=(size_t)(o->len+n+1)*sizeof(SV*);
   SV **all=SH_ALLOC(size);
   for (int64_t i=0;i<o->len;i++) all[i]=&o->a[i];
   for (int i=0;i<n;i++) all[o->len+i]=args[i];
   SV r;
   if (o->tag>=0) r=sh_call(o->tag,all);
-  else if (o->len) {
-    int id=sh_method_id(all[0]->t,o->name);
-    r=id>=0 ? sh_call(id,all) : sh_method(o->name,t,n+1,all,loc);
-  } else r=sh_native(o->name,t,n,all,loc);
+  else {
+    int id=sh_method_id(all[0]->t,o->extra.name);
+    r=id>=0 ? sh_call(id,all) : sh_method(o->extra.name,t,n+1,all,loc);
+  }
   SH_FREE(all,size); return r;
 }
 SV sh_init(int t,int64_t len,int64_t cap,SV *fn,PinoLoc loc) {
@@ -391,8 +480,8 @@ SV sh_callback(const char *name,int t,SV seq,SV fn,PinoLoc loc) {
 }
 void sh_free_slot(ShObj *o,int64_t pos) {
   if (o->a[pos].u.h.gen==UINT32_MAX) return;
-  o->a[pos+1].u.i=o->free_head;
-  o->free_head=pos;
+  o->a[pos+1].u.i=o->extra.free_head;
+  o->extra.free_head=pos;
 }
 SV sh_collection(const char *name,int t,SV **a,PinoLoc loc) {
   SV *seq=a[0];
@@ -422,8 +511,9 @@ SV sh_collection(const char *name,int t,SV **a,PinoLoc loc) {
   o=sh_unique(seq);
   if (SH_IS("reserve")) { sh_reserve(o,a[1]->u.i*(kind==SH_MAP ? 2 : 1)); return SH_ZERO; }
   if (SH_IS("clear")) {
+    if (kind==SH_MAP || kind==SH_SET) sh_forget(o);
     if (kind==SH_POOL) {
-      o->free_head=-1;
+      o->extra.free_head=-1;
       for (int64_t i=o->len-2;i>=0;i-=2) {
         if (o->a[i+1].t) { sh_drop(sh_take(&o->a[i+1])); o->a[i].u.h.gen++; }
         sh_free_slot(o,i);
@@ -445,6 +535,7 @@ SV sh_collection(const char *name,int t,SV **a,PinoLoc loc) {
       sh_free_slot(o,pos);
       return sh_wrap(t,0,removed);
     }
+    sh_forget(o);
     int size=kind==SH_MAP ? 2 : 1;
     SV result=kind==SH_MAP ? sh_wrap(t,0,o->a[pos+1]) : SH_ZERO;
     sh_drop(o->a[pos]); o->len-=size;
@@ -452,9 +543,9 @@ SV sh_collection(const char *name,int t,SV **a,PinoLoc loc) {
     return result;
   }
   if (kind==SH_POOL) {
-    if (o->free_head>=0) {
-      int64_t i=o->free_head;
-      o->free_head=o->a[i+1].u.i;
+    if (o->extra.free_head>=0) {
+      int64_t i=o->extra.free_head;
+      o->extra.free_head=o->a[i+1].u.i;
       o->a[i+1]=sh_copy(*a[1]); return o->a[i];
     }
     SV key=sh_handle(t,(uint32_t)(o->len/2),0);
@@ -637,6 +728,15 @@ SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
 #endif
   pino_panic_cstr_at("Unknown built-in.",loc); return SH_ZERO;
 }
+SV sh_byte(PinoString s,int64_t i,PinoLoc loc) {
+  if (i<0 || i>=pino_str_len(&s)) {
+    char msg[128];
+    snprintf(msg,sizeof msg,"Byte index %lld is out of range for a string of byte length %lld.",
+             (long long)i,(long long)pino_str_len(&s));
+    pino_panic_cstr_at(msg,loc);
+  }
+  return sh_int(6,(uint8_t)pino_str_data(&s)[i]);
+}
 SV sh_method(const char *name,int t,int n,SV **a,PinoLoc loc) {
   SV x=*a[0],y=n>1 ? *a[1] : SH_ZERO,z=n>2 ? *a[2] : SH_ZERO;
   if (x.t==8) {
@@ -657,15 +757,7 @@ SV sh_method(const char *name,int t,int n,SV **a,PinoLoc loc) {
     if (SH_IS("substring")) return sh_str(pino_str_substring(s,y.u.i,z.u.i,loc));
     if (SH_IS("replace")) return sh_str(pino_str_replace(s,y.u.s,z.u.s));
     if (SH_IS("split")) return sh_strings(t,pino_str_split(s,y.u.s));
-    if (SH_IS("byte_at")) {
-      if (y.u.i<0 || y.u.i>=pino_str_len(&s)) {
-        char msg[128];
-        snprintf(msg,sizeof msg,"Byte index %lld is out of range for a string of byte length %lld.",
-                 (long long)y.u.i,(long long)pino_str_len(&s));
-        pino_panic_cstr_at(msg,loc);
-      }
-      return sh_int(6,(uint8_t)pino_str_data(&s)[y.u.i]);
-    }
+    if (SH_IS("byte_at")) return sh_byte(s,y.u.i,loc);
     SV v=sh_new(t,0,pino_str_len(&s));
     for (int64_t i=0;i<pino_str_len(&s);i++) sh_push(v.u.o,sh_int(6,(uint8_t)pino_str_data(&s)[i]));
     return v;
@@ -977,29 +1069,162 @@ fn metadata(m IrModule, options Features) string {
   return lines:join("\n") + "\n" + descriptors:join("\n") + "\n" + methods:join("\n")
 }
 
-fn slot_ptr(f IrFunc, i int, capture bool) string {
+# A value used outside its defining block needs stable storage across
+# joins and back edges. Inside a block, reuse a slot after its final use.
+# IndexAddr is a recipe evaluated later, so its key stays pinned too.
+struct Layout {
+  mut ids []int
+  mut count int
+  mut width int
+  mut slots []int
+  mut boxed int
+}
+
+fn layout(f IrFunc) Layout {
+  val n = f:insts:len
+  var plan = Layout {
+    ids: []int { len: n, init: 0 }, count: 1, width: 1,
+    slots: []int, boxed: 0
+  }
+  for s in f:slots {
+    val native = s:role == Role::Local and not s:cell and s:typ >= integer and s:typ <= character
+    plan:slots:push(if native then -1 else 0)
+  }
+  var owner = []int { len: n, init: -1 }
+  for b, block in f:blocks { for id in block:code { owner[id] = b } }
+  var last = []int { len: n, init: -1 }
+  for b, block in f:blocks {
+    for id in block:code {
+      val x = f:insts[id]
+      if x:args:len > plan:width { plan:width = x:args:len }
+      if x:op == Op::Addr { plan:slots[x:aux] = 0 }
+      for arg in x:args {
+        if owner[arg] != b { last[arg] = -2 }
+        else if last[arg] != -2 { last[arg] = id }
+      }
+      if x:op == Op::IndexAddr { last[x:args[1]] = -2 }
+    }
+    val v = block:exit:value
+    if v >= 0 and last[v] != -2 { last[v] = if owner[v] == b then n else -2 }
+  }
+  for i in plan:slots:len {
+    if plan:slots[i] < 0 { continue }
+    plan:slots[i] = plan:boxed
+    plan:boxed += 1
+  }
+  # Slot zero is scratch for unused results (e.g. a call returning void).
+  for i, use in last {
+    if use == -2 { plan:ids[i] = plan:count plan:count += 1 }
+  }
+  val base = plan:count
+  var free = []int
+  for block in f:blocks {
+    var high = base
+    free:clear()
+    for id in block:code {
+      val x = f:insts[id]
+      if last[id] >= 0 and not address(x:op) {
+        if free:len > 0 {
+          plan:ids[id] = free[free:len - 1]
+          free:pop()
+        } else {
+          plan:ids[id] = high
+          high += 1
+        }
+      }
+      # Allocate the destination first. Aggregate construction writes it
+      # before all of its operands have been copied.
+      for arg in x:args {
+        if last[arg] == id and plan:ids[arg] > 0 {
+          free:push(plan:ids[arg])
+          last[arg] = -1
+        }
+      }
+    }
+    if high > plan:count { plan:count = high }
+  }
+  return plan
+}
+
+fn needs_location(x IrInst) bool {
+  match x:op {
+    when Op::Literal { return x:typ == regex_type }
+    when Op::Binary, Op::Call, Op::Invoke, Op::Dispatch, Op::Method, Op::Intrinsic,
+    Op::Read, Op::Write, Op::Index, Op::Assert, Op::VectorInit { return true }
+    else { return false }
+  }
+}
+
+fn scalar_type(typ int) string {
+  if typ == decimal { return "double" }
+  if typ == boolean { return "bool" }
+  if typ == octet { return "uint8_t" }
+  return "int64_t"
+}
+
+# Keep modular integer arithmetic and checked division semantics even when
+# both operands can be read directly. Other types use the dynamic helper.
+fn binary(op string, t int, left int, right int, a string, b string) string {
+  if left >= integer and left <= character and right >= integer and right <= character {
+    val x = if left == decimal then "$a.u.d" else "$a.u.i"
+    val y = if right == decimal then "$b.u.d" else "$b.u.i"
+    if t == boolean and (op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=") {
+      return "sh_bool($x$op$y)"
+    }
+    if t == decimal {
+      if op == "/" { return "sh_float(pino_div_f64($x,$y,loc))" }
+      if op == "//" { return "sh_float(pino_floordiv_f64($x,$y,loc))" }
+      if op == "%" { return "sh_float(pino_floormod_f64($x,$y,loc))" }
+      if op == "+" or op == "-" or op == "*" { return "sh_float((double)$x$op$y)" }
+    }
+    if t == integer or t == octet {
+      val cast = scalar_type(t)
+      if op == "+" or op == "-" or op == "*" { return "sh_int($t,($cast)((uint64_t)$x$op(uint64_t)$y))" }
+      if op == "//" { return "sh_int($t,($cast)pino_floordiv_i64($x,$y,loc))" }
+      if op == "%" { return "sh_int($t,($cast)pino_floormod_i64($x,$y,loc))" }
+    }
+  }
+  if left == text_type and right == text_type {
+    if op == "==" { return "sh_bool(pino_str_eq($a.u.s,$b.u.s))" }
+    if op == "!=" { return "sh_bool(!pino_str_eq($a.u.s,$b.u.s))" }
+  }
+  return "sh_binary($(quote(op)),$t,$a,$b,loc)"
+}
+
+fn slot_ptr(f IrFunc, plan Layout, i int, capture bool) string {
   val s = f:slots[i]
   if s:role == Role::Inout { return "params[$i]" }
-  if s:cell and not capture { return "s[$i].u.o->a" }
-  return "&s[$i]"
+  val slot = plan:slots[i]
+  if s:cell and not capture { return "s[$slot].u.o->a" }
+  return "&s[$slot]"
 }
 
 # Delay projection until all other arguments have been evaluated. This
 # preserves simultaneous read snapshots such as v:push(v[0]).
-fn pointer(f IrFunc, id int, capture bool, insert bool) string {
+# Only nominal records have fixed field offsets. A closure can return
+# structurally compatible tuples in a different label order (TUP-10).
+fn pointer(m IrModule, f IrFunc, plan Layout, id int, capture bool, insert bool) string {
   val x = f:insts[id]
-  if x:op == Op::Addr { return slot_ptr(f, x:aux, capture) }
+  if x:op == Op::Addr { return slot_ptr(f, plan, x:aux, capture) }
   if x:op == Op::GlobalAddr { return "&sh_globals[$(x:aux)]" }
   if x:op == Op::FieldAddr or x:op == Op::IndexAddr {
-    val base = pointer(f, x:args[0], false, false)
-    if x:op == Op::FieldAddr { return "sh_field_ptr($base,$(quote(x:text)))" }
-    return "sh_at($base,v[$(x:args[1])],true,$insert,$(quote(x:text)),loc)"
+    val base = pointer(m, f, plan, x:args[0], false, false)
+    val typ = f:insts[x:args[0]]:typ
+    val kind = m:types:types[typ]:kind
+    if x:op == Op::FieldAddr {
+      if kind == TypeTag::Struct {
+        return "&sh_unique($base)->a[$(offset(m, typ, x:text))]"
+      }
+      return "sh_field_ptr($base,$(quote(x:text)))"
+    }
+    return "sh_at($base,v[$(plan:ids[x:args[1]])],true,$insert,$(quote(x:text)),loc)"
   }
-  return "&v[$id]"
+  return "&v[$(plan:ids[id])]"
 }
 
 struct Writer {
   m IrModule
+  mut plan Layout
   mut lines []string
 
   mut fn add(line string) { lines:push(line) }
@@ -1020,7 +1245,7 @@ struct Writer {
       var cap = ""
       var callback = "NULL"
       for i, label in x:labels {
-        val src = "v[$(x:args[i])]"
+        val src = "v[$(plan:ids[x:args[i]])]"
         if label == "init" { callback = "&$src" }
         else if label == "len" or label == "length" { length = "$src.u.i" }
         else { cap = "$src.u.i" }
@@ -1032,7 +1257,7 @@ struct Writer {
     if x:op == Op::Closure { tag = x:aux }
     self:add("$dst=sh_new($t,$tag,$n);")
     val o = "$dst.u.o"
-    if x:op == Op::Closure { self:add("$o->name=$(quote(x:text));") }
+    if x:op == Op::Closure { self:add("$o->extra.name=$(quote(x:text));") }
     if x:op == Op::Struct or x:op == Op::Tuple {
       for i, label in x:labels {
         val pos = offset(m, t, label)
@@ -1054,12 +1279,25 @@ struct Writer {
     val x = f:insts[id]
     val op = x:op
     if address(op) or op == Op::Keep { return }
-    val dst = "v[$id]"
+    val dst = "v[$(plan:ids[id])]"
     val n = x:args:len
     val t = x:typ
     val k = x:aux
-    val a = if n > 0 then "v[$(x:args[0])]" else "SH_ZERO"
-    val b = if n > 1 then "v[$(x:args[1])]" else "SH_ZERO"
+    val a = if n > 0 then "v[$(plan:ids[x:args[0]])]" else "SH_ZERO"
+    val b = if n > 1 then "v[$(plan:ids[x:args[1]])]" else "SH_ZERO"
+    # Common lexer operations need neither an argument array nor a
+    # dynamic method lookup. Keep the runtime bounds check on byte_at.
+    if op == Op::Method and x:text == "byte_at" and n == 2 and f:insts[x:args[0]]:typ == text_type {
+      self:add("$dst=sh_byte($a.u.s,$b.u.i,loc);")
+      return
+    }
+    if op == Op::Intrinsic and x:text == "int" and n == 1 and t == integer {
+      val source = f:insts[x:args[0]]:typ
+      if source == octet or source == character or source == integer {
+        self:add("$dst=sh_int(3,$a.u.i);")
+        return
+      }
+    }
     var rhs = ""
     match op {
       when Op::Literal {
@@ -1082,28 +1320,47 @@ struct Writer {
         } else { rhs = literal(x) }
       }
       when Op::Load, Op::Borrow, Op::Move {
-        val ptr = slot_ptr(f, k, false)
-        rhs = if op == Op::Move then "sh_take($ptr)" else if op == Op::Borrow then "*$ptr" else "sh_copy(*$ptr)"
+        if plan:slots[k] < 0 {
+          rhs = if t == decimal then "sh_float(l$k)" else "sh_int($t,l$k)"
+        } else {
+          val ptr = slot_ptr(f, plan, k, false)
+          if op == Op::Move { rhs = "sh_take($ptr)" }
+          else if op == Op::Borrow or not m:defs[t]:managed { rhs = "*$ptr" }
+          else { rhs = "sh_copy(*$ptr)" }
+        }
       }
       when Op::Store {
-        if f:slots[k]:cell {
+        if plan:slots[k] < 0 {
+          val field = if f:slots[k]:typ == decimal then "d" else "i"
+          self:add("l$k=$a.u.$field;")
+        } else if f:slots[k]:cell {
           val typ = m:types:types[f:slots[k]:typ]:display:replace("fn(", "fn (")
           val label = quote("captured variable ($typ)")
-          self:add("sh_store(&s[$k],sh_cell($a,$label));")
+          self:add("sh_store(&s[$(plan:slots[k])],sh_cell($a,$label));")
         }
-        else { self:add("sh_store($(slot_ptr(f, k, false)),$a);") }
+        else { self:add("sh_store($(slot_ptr(f, plan, k, false)),$a);") }
       }
       when Op::Global { rhs = "sh_copy(sh_globals[$k])" }
       when Op::SetGlobal { self:add("sh_store(&sh_globals[$k],$a);") }
-      when Op::DropSlot { self:add("sh_drop(sh_take(&s[$k]));") }
+      when Op::DropSlot { self:add("sh_drop(sh_take(&s[$(plan:slots[k])]));") }
       when Op::Inc, Op::Box { rhs = "sh_copy($a)" }
       when Op::Dec { self:add("sh_drop($a);") }
-      when Op::Read { rhs = "sh_copy(*$(pointer(f, x:args[0], false, false)))" }
-      when Op::Write { self:add("sh_store($(pointer(f, x:args[0], false, true)),$b);") }
-      when Op::Field { rhs = "sh_field($a,$(quote(x:text)))" }
+      when Op::Read { rhs = "sh_copy(*$(pointer(m, f, plan, x:args[0], false, false)))" }
+      when Op::Write { self:add("sh_store($(pointer(m, f, plan, x:args[0], false, true)),$b);") }
+      when Op::Field {
+        val base = f:insts[x:args[0]]:typ
+        val kind = m:types:types[base]:kind
+        if kind == TypeTag::Struct {
+          val field = "$a.u.o->a[$(offset(m, base, x:text))]"
+          rhs = if m:defs[t]:managed then "sh_copy($field)" else field
+        } else if kind == TypeTag::Vector and x:text == "len" { rhs = "sh_int(3,$a.u.o->len)" }
+        else if base == text_type and x:text == "byte_len" { rhs = "sh_int(3,pino_str_len(&$a.u.s))" }
+        else { rhs = "sh_field($a,$(quote(x:text)))" }
+      }
       when Op::Index {
-        if x:unchecked and m:types:types[f:insts[x:args[0]]:typ]:kind == TypeTag::Vector {
-          rhs = "sh_copy($a.u.o->a[$b.u.i])"
+        if m:types:types[f:insts[x:args[0]]:typ]:kind == TypeTag::Vector {
+          val item = if x:unchecked then "$a.u.o->a[$b.u.i]" else "sh_item($a.u.o,$b.u.i,loc)"
+          rhs = if m:defs[t]:managed then "sh_copy($item)" else item
         } else { rhs = "sh_index($a,$b,$(quote(x:text)),loc)" }
       }
       when Op::Unary {
@@ -1112,7 +1369,7 @@ struct Writer {
         else if t == decimal { rhs = "sh_float(-$a.u.d)" }
         else { rhs = "sh_int($t,(int64_t)(0-(uint64_t)$a.u.i))" }
       }
-      when Op::Binary { rhs = "sh_binary($(quote(x:text)),$t,$a,$b,loc)" }
+      when Op::Binary { rhs = binary(x:text, t, f:insts[x:args[0]]:typ, f:insts[x:args[1]]:typ, a, b) }
       when Op::Convert { rhs = "sh_convert($a,$t)" }
       when Op::Tag {
         val tag = offset(m, f:insts[x:args[0]]:typ, x:text)
@@ -1124,26 +1381,26 @@ struct Writer {
       when Op::Assert {
         self:add("{ PinoString message=PINO_STR_EMPTY;")
         if n > x:labels:len {
-          self:add("sh_append(&message,v[$(x:args[n - 1])].u.s);")
+          self:add("sh_append(&message,v[$(plan:ids[x:args[n - 1]])].u.s);")
           self:add("sh_append(&message,SH_S(\"\\n\"));")
         }
         val condition = quote("`$(x:text)` was false.")
         self:add("sh_append(&message,SH_S($condition));")
         for i, label in x:labels {
           val prefix = quote("\n$label is ")
-          self:add("sh_append(&message,SH_S($prefix)); sh_render(&message,v[$(x:args[i])],true);")
+          self:add("sh_append(&message,SH_S($prefix)); sh_render(&message,v[$(plan:ids[x:args[i]])],true);")
         }
         self:add("pino_assert_fail_at(message,loc); }")
       }
       when Op::Interpolate {
         self:add("$dst=sh_str(PINO_STR_EMPTY);")
-        for arg in x:args { self:add("sh_render(&$dst.u.s,v[$arg],false);") }
+        for arg in x:args { self:add("sh_render(&$dst.u.s,v[$(plan:ids[arg])],false);") }
       }
       else {
         for i, arg in x:args {
           var capture = op == Op::Closure
           if op == Op::Call and m:funcs[k]:slots[i]:role == Role::Capture { capture = true }
-          self:add("av[$i]=$(pointer(f, arg, capture, false));")
+          self:add("av[$i]=$(pointer(m, f, plan, arg, capture, false));")
           if f:insts[arg]:op == Op::IndexAddr and op in [Op::Call, Op::Invoke, Op::Dispatch] {
             # Compare resolved addresses after CoW, using the evaluated indices.
             val collection = quote(f:insts[arg]:text)
@@ -1170,19 +1427,25 @@ struct Writer {
   }
 
   mut fn body(id int, f IrFunc) {
-    var width = 1
-    for x in f:insts { if x:args:len > width { width = x:args:len } }
-    val size = f:insts:len + f:slots:len + 1
+    plan = layout(f)
+    val width = plan:width
+    val size = plan:count + plan:boxed
+    val small = size <= 16
     self:add("SV sh_f$id(SV **params){")
     self:add("PINO_FRAME_PUSH($(quote(f:name)));")
-    self:add("SV *v=SH_ALLOC($size*sizeof(SV)),*s=v+$(f:insts:len),*av[$width],result={0};")
+    val frame = if small then "v[$size]" else "*v=SH_ALLOC($size*sizeof(SV))"
+    self:add("SV $frame,*s=v+$(plan:count),*av[$width],result={0};")
     self:add("PinoLoc loc=PINO_LOC($(quote(m:paths[f:file])),1,1); int pc=0;")
-    self:add("(void)av; (void)params; (void)result; memset(s,0,$(f:slots:len)*sizeof(SV));")
+    self:add("(void)av; (void)params; (void)result; (void)loc; memset(s,0,$(plan:boxed)*sizeof(SV));")
     for i, slot in f:slots {
-      if slot:role == Role::Local { break }
+      if plan:slots[i] < 0 {
+        self:add("$(scalar_type(slot:typ)) l$i=0; (void)l$i;")
+        continue
+      }
+      if slot:role == Role::Local { continue }
       if slot:role == Role::Inout { continue }
       val src = if slot:borrowed then "*params[$i]" else "sh_copy(*params[$i])"
-      self:add("s[$i]=$src;")
+      self:add("s[$(plan:slots[i])]=$src;")
     }
     self:add("for(;;){switch(pc){")
     for i, block in f:blocks {
@@ -1190,7 +1453,7 @@ struct Writer {
       var line = -1
       for n in block:code {
         val next = f:insts[n]:line
-        if next != line and next > 0 {
+        if next != line and next > 0 and needs_location(f:insts[n]) {
           self:add("loc.line=$next;")
           line = next
         }
@@ -1199,10 +1462,11 @@ struct Writer {
       val exit = block:exit
       match exit:kind {
         when End::Return {
-          if exit:value >= 0 { self:add("result=v[$(exit:value)];") }
-          self:add("SH_FREE(v,$size*sizeof(SV)); PINO_FRAME_POP(); return result;")
+          if exit:value >= 0 { self:add("result=v[$(plan:ids[exit:value])];") }
+          if not small { self:add("SH_FREE(v,$size*sizeof(SV));") }
+          self:add("PINO_FRAME_POP(); return result;")
         }
-        when End::Branch { self:add("pc=v[$(exit:value)].u.i ? $(exit:yes) : $(exit:no); break;") }
+        when End::Branch { self:add("pc=v[$(plan:ids[exit:value])].u.i ? $(exit:yes) : $(exit:no); break;") }
         when End::Jump { self:add("pc=$(exit:yes); break;") }
         else { self:add("pino_panic_cstr_at(\"Unreachable block.\",loc); break;") }
       }
@@ -1242,7 +1506,7 @@ struct Writer {
 pub fn emit_c(m IrModule, unity bool, tests bool) string {
   assert m:rc
   val options = features(m)
-  var w = Writer { m: m, lines: []string }
+  var w = Writer { m: m, lines: []string, plan: Layout { ids: []int, count: 0, width: 1, slots: []int, boxed: 0 } }
   w:add("/* Generated by Pino. */")
   w:add("#ifndef _WIN32\n#define _POSIX_C_SOURCE 200809L\n#endif")
   if options:net { w:add("#define SH_NET 1") }
@@ -1255,7 +1519,16 @@ pub fn emit_c(m IrModule, unity bool, tests bool) string {
         w:add("#include <limits.h>\n#include <netdb.h>")
         w:add("#ifndef EAI_SYSTEM\n#define EAI_SYSTEM INT_MIN\n#endif\n#endif")
       }
+      # On FTLC Windows only, sh_exec_process replaces the POSIX fork
+      # path. Scope its deprecation diagnostic to the unused runtime code.
+      if name == "pino_io.c" {
+        w:add("#if defined(SH_FTLC_WINDOWS) && !defined(_WIN32)")
+        w:add("#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wdeprecated-declarations\"\n#endif")
+      }
       w:add("#include \"$name\"")
+      if name == "pino_io.c" {
+        w:add("#if defined(SH_FTLC_WINDOWS) && !defined(_WIN32)\n#pragma GCC diagnostic pop\n#endif")
+      }
     }
   }
   w:add(prelude())

@@ -90,17 +90,16 @@ fn frame() Frame {
   return Frame { target: unknown, inferred: unknown, loops: 0, yield_type: -1, returned: false, function: false, receiver: -1, static_context: false, writable: false, tuple: -1, boundary: -1 }
 }
 
-pub fn check_unit(unit CompiledUnit) CheckResult {
+fn make_seed() State {
   val base = prelude()
   var c = State {
     a: base:arena, file: -1, scope: 0, global: 0, program_mode: false,
     types: TypeTable::new(), symbols: []Symbol, scopes: []Scope, files: []CheckedFile,
     words: []string, constants: []int, expr_types: []int, resolved: []int, declarations: []int,
-    diagnostics: unit:diagnostics, diagnostic_files: unit:diagnostic_files,
+    diagnostics: []Diagnostic, diagnostic_files: []int,
     ctx: frame(), level: 0, hidden_scope: -1,
     comparisons: []Comparison, instances: map[int, []int]
   }
-  for unit:files:len { c:files:push(empty_file()) }
   c:open(-1)
   for id in (c:types:types:len - 1) {
     val typ = id + 1
@@ -109,6 +108,18 @@ pub fn check_unit(unit CompiledUnit) CheckResult {
   }
   c:visit(base, -1, map[string, int])
   c:builtins()
+  return c
+}
+
+# Copy-on-write keeps the shared prelude immutable. Each unit starts with
+# the same built-in symbol and type IDs, then owns its changes.
+val seed = make_seed()
+
+pub fn check_unit(unit CompiledUnit) CheckResult {
+  var c = seed
+  c:diagnostics = unit:diagnostics
+  c:diagnostic_files = unit:diagnostic_files
+  for unit:files:len { c:files:push(empty_file()) }
   for file in unit:order {
     val m = unit:files[file]
     c:visit(m:tree, file, m:links)

@@ -62,7 +62,14 @@ fn runtime() string {
   return ""
 }
 
+var compilers = map[string, string]
+
 fn compiler(name string) string {
+  if name not in compilers { compilers[name] = locate_compiler(name) }
+  return compilers[name]
+}
+
+fn locate_compiler(name string) string {
   if name == "tcc" or name == "ftlc" {
     val root = cwd() or { yield "." }
     for dir in [root, home()] {
