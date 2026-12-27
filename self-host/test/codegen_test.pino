@@ -203,6 +203,83 @@ test "TCC and strict GCC compile PIR and run with checked ownership" {
   expect(run(m, "run", "gcc", true, arguments), expected())
 }
 
+test "native records and vectors preserve snapshots across dynamic calls and nested writes" {
+  val m = lower_source("""
+interface Named { fn label() string }
+struct Item {
+  mut text string
+  mut ids []int
+  fn label() string { return text }
+}
+fn named(x Named) string { return x:label() }
+fn copy(x Item) Item { return x }
+fn pair(a Item, b Item) @(first Item, second Item) { return @(second: b, first: a) }
+fn update(mut x Item) { x:text = "updated" x:ids:push(4) }
+fn main {
+  val original = Item { text: "long enough for a heap string", ids: [1, 2] }
+  val reserved = []Item { len: 8 }
+  assert reserved:len == 0 and reserved:cap >= 8
+  var xs = [original]
+  xs:push(xs[0])
+  val snapshot = xs
+  val apply = update
+  apply(mut xs[0])
+  xs[1]:ids[0] = if xs[0]:ids:len == 3 then 7 else 8
+  assert snapshot == [original, original]
+  assert xs[0]:ids == [1, 2, 4] and xs[1]:ids == [7, 2]
+  var table = map[string, Item] { "a" -> original }
+  val old = table
+  update(mut table["a"])
+  assert old["a"] == original
+  val mapped = xs:map(copy)
+  assert mapped == xs and mapped[0] in xs
+  var rows = [xs, snapshot]
+  rows[0][0]:ids:push(9)
+  assert rows[0][0]:ids:len == 4 and xs[0]:ids:len == 3
+  val @(first, second) = pair(mapped[0], table["a"])
+  println(named(first), second:ids, original:ids)
+  xs:swap(0, 1)
+  xs:pop()
+  xs:clear()
+  var bytes = [byte(3), byte(7)]
+  val saved = bytes
+  bytes[1] += byte(1)
+  println(int(saved[1]), int(bytes[1]))
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("typedef struct {PinoString f0; PinoVec")
+  assert code:contains("return sizeof(uint8_t);") and code:contains("return sizeof(ShRec")
+  assert code:contains("void sh_f") and code:contains("PinoString sh_f")
+  for cc in ["tcc", "gcc"] { expect(run(m, "run", cc, true, []string), "updated [1, 2, 4] [1, 2]\n7 8\n") }
+}
+
+test "scalar and enum matches switch on one value and keep guard fallback edges" {
+  val m = lower_source("""
+enum Mode { A B C D }
+fn choose(m Mode) int {
+  return match m {
+    when Mode::A, Mode::B -> 1
+    when Mode::C -> 2
+    else -> 3
+  }
+}
+fn digit(n int) int {
+  return match n { when -1 -> 10 when 2 -> 20 when 3 -> 30 else -> 40 }
+}
+fn letter(c rune) int {
+  return match c { when 'a' -> 0 when 'é' -> 1 when '🌲' -> 2 else -> 3 }
+}
+fn guarded(n int) int {
+  return match n { when 1 if n > 2 -> 0 when 1 -> 1 when 2 -> 2 when 3 -> 3 else -> 4 }
+}
+println(choose(Mode::C), digit(3), letter('🌲'), guarded(1))
+""")
+  val code = emit_c(m, true, false)
+  assert code:split("default:goto b"):len >= 4
+  for cc in ["tcc", "gcc"] { expect(run(m, "run", cc, true, []string), "2 30 2 1\n") }
+}
+
 test "test mode runs test bodies and skips main" {
   val m = lower_source("""
 fn main { panic("not a test") }
