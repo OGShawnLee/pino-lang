@@ -6,7 +6,8 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - `pino_rt.h`: core types (`PinoAlloc`, `PinoRcHeader`, `PinoString`, `PinoStrBuf`, `PinoHandle`, `PinoClosure`, `PinoIfaceBox`, `PinoFrame`), atomic shims, and `pino_rc_inc`/`pino_rc_dec`.
 - `pino_alloc.c`: default allocator (`pino_sys_alloc`), 6-class slab free list, `-DPINO_DEBUG_RC` poisoning/quarantine/leak tracker, `-DPINO_STATS` telemetry, and `pino_frame_top`/`pino_test_mode`.
 - `pino_str.c`: UTF-8 decoding, `PinoStrBuf` allocation/sealing, `PinoString` helpers, and `PinoVec_string`.
-- `pino_io.c`: file/console I/O helpers returning `PinoFileResult`.
+  - `pino_str_byte_slice` checks both UTF-8 endpoints in constant time and copies the half-open byte range into an owned string (inline through 22 bytes).
+- `pino_io.c`: file/console I/O. For binary framing, `pino_read_stdin_bytes` reads up to the requested count through EOF and `pino_write_stdout_raw` flushes exact bytes. On Windows use these before text I/O on the same stream because each switches its stream to binary mode once.
 - `pino_net.h` / `pino_net.c` implement blocking IPv4 TCP with opaque RC handles and monotonic deadlines. Enable the loopback suite with `-DPINO_TEST_NET`.
 - `pino_http.h` / `pino_http.c` implement the plain HTTP/1.1 client and request/response codec over TCP. Enable shared framing tests with `-DPINO_TEST_HTTP`.
 - `pino_winsock_tcc.h` and `ws2_32.def` supply the private Win64 Winsock declarations and imports for bundled TCC. Link the absolute `.def` path with TCC or append `-lws2_32` with Windows GCC/Clang. POSIX needs neither.

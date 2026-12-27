@@ -39,7 +39,7 @@ static bool named(const char* p, size_t n, const char* name) {
 
 static bool digit(char c) { return c >= '0' && c <= '9'; }
 static bool alnum_ascii(char c) { return digit(c) || (lower(c) >= 'a' && lower(c) <= 'z'); }
-static bool hex_digit(char c) { return digit(c) || (lower(c) >= 'a' && lower(c) <= 'f'); }
+static bool http_hex_digit(char c) { return digit(c) || (lower(c) >= 'a' && lower(c) <= 'f'); }
 
 static bool token(const char* p, size_t n) {
   for (size_t i = 0; i < n; i++) {
@@ -74,7 +74,7 @@ static bool target(const char* p, size_t n) {
   if (!n || *p != '/') return false;
   for (size_t i = 1; i < n; i++) {
     if (p[i] == '%') {
-      if (i + 2 >= n || !hex_digit(p[i + 1]) || !hex_digit(p[i + 2])) return false;
+      if (i + 2 >= n || !http_hex_digit(p[i + 1]) || !http_hex_digit(p[i + 2])) return false;
       i += 2;
     } else if (!alnum_ascii(p[i]) && (!p[i] || !strchr("-._~!$&'()*+,;=:@/?", p[i]))) return false;
   }
@@ -177,6 +177,21 @@ static const char* reason_phrase(int status) {
 PinoNetResult pino_http_encode_response(int64_t status, const PinoHttpHeader* headers, int64_t count,
                                         PinoString body, PinoString* wire) {
   if (status < 200 || status > 599) return FAIL(INVALID_RESPONSE);
+  if (!count && !pino_str_len(&body)) {
+#define EMPTY_REPLY(code, reason) \
+    case code: \
+      *wire = PINO_STR_LIT("HTTP/1.1 " #code " " reason "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); \
+      return OK
+    switch ((int)status) {
+      EMPTY_REPLY(400, "Bad Request");
+      EMPTY_REPLY(408, "Request Timeout");
+      EMPTY_REPLY(413, "Payload Too Large");
+      EMPTY_REPLY(431, "Request Header Fields Too Large");
+      EMPTY_REPLY(500, "Internal Server Error");
+      EMPTY_REPLY(501, "Not Implemented");
+    }
+#undef EMPTY_REPLY
+  }
   char line[64];
   int n = snprintf(line, sizeof line, "HTTP/1.1 %d %s\r\n", (int)status, reason_phrase((int)status));
   if (n < 0 || (size_t)n >= sizeof line || !encode(line, (size_t)n, NULL, 0, no_body(status), headers, count, body, wire))

@@ -118,9 +118,59 @@ static void outer_fn(void) {
   PINO_FRAME_POP();
 }
 
+/* Redirect only the child, leaving the harness streams and their modes intact. */
+static int child_raw_stdio(void) {
+#ifdef _WIN32
+  int pid = _getpid();
+#else
+  int pid = (int)getpid();
+#endif
+  char input[512], output[512], bytes[5000], actual[sizeof bytes];
+  snprintf(input, sizeof input, "pino_raw_%d.in", pid);
+  snprintf(output, sizeof output, "pino_raw_%d.out", pid);
+  const char header[] = "Content-Length: 4976\r\n\r\n";
+  memset(bytes, 'x', sizeof bytes);
+  memcpy(bytes, header, sizeof header - 1);
+  memcpy(bytes + sizeof bytes - 5, "\0\x1a\r\n!", 5);
+  FILE* f = fopen(input, "wb");
+  if (!f) return 1;
+  size_t n = fwrite(bytes, 1, sizeof bytes, f);
+  fclose(f);
+  if (n != sizeof bytes || !freopen(input, "r", stdin) || !freopen(output, "w", stdout)) return 2;
+  uint64_t allocs = pino_stat_alloc_count, frees = pino_stat_dealloc_count;
+  bool ok = str_is(pino_read_stdin_bytes(0), "") && str_is(pino_read_stdin_bytes(-1), "");
+  PinoString head = pino_read_stdin_bytes(sizeof header - 1);
+  PinoString body = pino_read_stdin_bytes(sizeof bytes - sizeof header + 1 - 5);
+  PinoString tail = pino_read_stdin_bytes(INT64_MAX);
+  ok = ok && str_is(head, header) && !pino_str_is_inline(&body) && pino_str_is_inline(&tail) &&
+       pino_str_len(&tail) == 5 && str_is(pino_read_stdin_bytes(1), "");
+  pino_write_stdout_raw(head);
+  pino_write_stdout_raw(body);
+  pino_write_stdout_raw(tail);
+  pino_str_release(head);
+  pino_str_release(body);
+  pino_str_release(tail);
+  /* Observe the flush before closing stdout. */
+  f = fopen(output, "rb");
+  ok = ok && f && fread(actual, 1, sizeof actual, f) == sizeof bytes &&
+       !memcmp(actual, bytes, sizeof bytes) && fgetc(f) == EOF;
+  if (f) fclose(f);
+  fclose(stdin);
+  fclose(stdout);
+  remove(input);
+  remove(output);
+  return ok && pino_stat_alloc_count - allocs == pino_stat_dealloc_count - frees ? 0 : 3;
+}
+
 /* Child entry points. Each one is expected to terminate the process. */
 static int child_main(const char* name) {
   PinoLoc loc = PINO_HERE;
+  if (!strcmp(name, "raw_stdio")) return child_raw_stdio();
+  if (!strcmp(name, "byte_negative")) pino_str_byte_slice(LIT("abc"), -1, 1);
+  if (!strcmp(name, "byte_reversed")) pino_str_byte_slice(LIT("abc"), 2, 1);
+  if (!strcmp(name, "byte_past")) pino_str_byte_slice(LIT("abc"), 0, INT64_MAX);
+  if (!strcmp(name, "byte_start")) pino_str_byte_slice(LIT("\xc3\xa9"), 1, 2);
+  if (!strcmp(name, "byte_end")) pino_str_byte_slice(LIT("\xf0\x9f\x98\x80"), 0, 3);
   if (strcmp(name, "exit") == 0) {
     fputs("before exit", stderr);
     pino_exit(42);
@@ -1606,6 +1656,35 @@ static void test_files(void) {
   pino_str_release(p);
 }
 
+static void test_byte_helpers(void) {
+  char err[4096];
+  CHECK(run_child("raw_stdio", err, sizeof err) == 0);
+  PinoString text = LIT("\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80");
+  CHECK(str_is(pino_str_byte_slice(PINO_STR_EMPTY, 0, 0), ""));
+  CHECK(str_is(pino_str_byte_slice(text, 9, 9), ""));
+  CHECK(str_is(pino_str_byte_slice(text, 0, 2), "\xc3\xa9"));
+  CHECK(str_is(pino_str_byte_slice(text, 2, 5), "\xe2\x82\xac"));
+  CHECK(str_is(pino_str_byte_slice(text, 5, 9), "\xf0\x9f\x98\x80"));
+  PinoString src = pino_str_from_bytes("abcdefghijklmnopqrstuvwxyz", 26);
+  PinoString small = pino_str_byte_slice(src, 1, 23);
+  PinoString large = pino_str_byte_slice(src, 1, 24);
+  PinoString full = pino_str_byte_slice(src, 0, 26);
+  CHECK(pino_str_is_inline(&small) && str_is(small, "bcdefghijklmnopqrstuvw"));
+  CHECK(!pino_str_is_inline(&large) && large.u.heap.owner != src.u.heap.owner);
+  pino_str_release(src);
+  CHECK(str_is(large, "bcdefghijklmnopqrstuvwx"));
+  CHECK(str_is(full, "abcdefghijklmnopqrstuvwxyz"));
+  pino_str_release(small);
+  pino_str_release(large);
+  pino_str_release(full);
+
+  const char* cases[] = {"byte_negative", "byte_reversed", "byte_past", "byte_start", "byte_end"};
+  for (int i = 0; i < 5; i++) {
+    CHECK(run_child(cases[i], err, sizeof err) == 101);
+    CHECK(contains(err, i < 3 ? "Byte range is out of bounds" : "Byte range splits a UTF-8 character."));
+  }
+}
+
 static void test_panics(void) {
   expect_panic("div_zero", "Cannot divide by zero.");
   expect_panic("mod_zero", "Cannot divide by zero.");
@@ -2527,6 +2606,19 @@ static void test_http(void) {
   PinoString addr, wire;
   PinoHttpHeader fields[] = {{LIT("X-Test"), LIT("one")}, {LIT("X-Test"), LIT("two")}};
   PinoNetResult r;
+  const int codes[] = {400, 408, 413, 431, 500, 501};
+  const char* reasons[] = {"Bad Request", "Request Timeout", "Payload Too Large",
+                           "Request Header Fields Too Large", "Internal Server Error", "Not Implemented"};
+  for (size_t i = 0; i < sizeof codes / sizeof codes[0]; i++) {
+    char expected[128];
+    snprintf(expected, sizeof expected, "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+             codes[i], reasons[i]);
+    uint64_t before = pino_stat_alloc_count;
+    r = pino_http_encode_response(codes[i], NULL, 0, PINO_STR_EMPTY, &wire);
+    CHECK(!r.err_kind && str_is(wire, expected));
+    CHECK(!pino_str_is_inline(&wire) && !wire.u.heap.owner && pino_stat_alloc_count == before);
+    pino_str_release(wire);
+  }
 #define HTTP_GET(expected) \
   r = pino_http_encode_request(LIT("GET"), LIT("http://example.org"), NULL, 0, PINO_STR_EMPTY, &addr, &wire); \
   CHECK(!r.err_kind && str_is(addr, "example.org:80") && str_is(wire, expected)); \
@@ -2628,6 +2720,7 @@ int main(int argc, char** argv) {
   test_small_freelist();
   test_freelist_slab_reclaim();
   test_strings();
+  test_byte_helpers();
   test_string_append_owned();
   test_sso();
   test_string_hash();

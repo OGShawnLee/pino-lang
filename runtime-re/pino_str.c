@@ -187,6 +187,22 @@ int32_t pino_str_get_rune(PinoString s, int64_t index, PinoLoc loc) {
   return pino_utf8_decode(data + off, data + slen, &used);
 }
 
+static bool byte_boundary(const char* data, int64_t len, int64_t offset) {
+  return offset == len || ((unsigned char)data[offset] & 0xc0) != 0x80;
+}
+
+PinoString pino_str_byte_slice(PinoString s, int64_t start, int64_t end) {
+  int64_t len = pino_str_len(&s);
+  if (start < 0 || end < start || end > len) {
+    pino_panic_cstr_at("Byte range is out of bounds for this string.", PINO_HERE);
+  }
+  const char* data = pino_str_data(&s);
+  if (!byte_boundary(data, len, start) || !byte_boundary(data, len, end)) {
+    pino_panic_cstr_at("Byte range splits a UTF-8 character.", PINO_HERE);
+  }
+  return pino_str_from_bytes(data + start, end - start);
+}
+
 PinoString pino_str_substring_slow(PinoString s, int64_t start, int64_t len, PinoLoc loc) {
   int64_t n = pino_str_rune_len(s);
   if (start < 0 || len < 0 || start > n || len > n - start) {

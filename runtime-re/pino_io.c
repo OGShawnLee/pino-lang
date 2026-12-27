@@ -19,6 +19,8 @@
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#include <fcntl.h>
+#include <io.h>
 #include <process.h>
 #include <windows.h>
 #ifndef CP_UTF8
@@ -129,6 +131,44 @@ double pino_fmod_f64(double a, double b) { return fmod(a, b); }
 /* Console                                                                    */
 /* ------------------------------------------------------------------------- */
 
+#ifdef _WIN32
+static bool stdin_binary, stdout_binary;
+#endif
+
+PinoString pino_read_stdin_bytes(int64_t count) {
+  if (count <= 0) return PINO_STR_EMPTY;
+#ifdef _WIN32
+  if (!stdin_binary) {
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1) return PINO_STR_EMPTY;
+    stdin_binary = true;
+  }
+#endif
+  /* Grow only as input arrives, even for an oversized frame cut short by EOF. */
+  char chunk[4096];
+  PinoString result = PINO_STR_EMPTY;
+  while (count > 0) {
+    size_t want = count > (int64_t)sizeof chunk ? sizeof chunk : (size_t)count;
+    size_t n = fread(chunk, 1, want, stdin);
+    if (!n) break;
+    if (!pino_str_len(&result)) result = pino_str_from_bytes(chunk, (int64_t)n);
+    else result = pino_str_append_owned(result, PINO_STR_STATIC(chunk, n));
+    count -= (int64_t)n;
+  }
+  return result;
+}
+
+void pino_write_stdout_raw(PinoString s) {
+#ifdef _WIN32
+  if (!stdout_binary) {
+    fflush(stdout);
+    if (_setmode(_fileno(stdout), _O_BINARY) == -1) return;
+    stdout_binary = true;
+  }
+#endif
+  fwrite(pino_str_data(&s), 1, (size_t)pino_str_len(&s), stdout);
+  fflush(stdout);
+}
+
 static void print_line(FILE* stream, const PinoString* parts, int64_t n) {
   for (int64_t i = 0; i < n; i++) {
     if (i > 0) {
@@ -138,6 +178,10 @@ static void print_line(FILE* stream, const PinoString* parts, int64_t n) {
     if (len > 0) {
       const char* p = pino_str_data(&parts[i]);
 #ifdef _WIN32
+      if (stream == stdout && stdout_binary) {
+        fwrite(p, 1, (size_t)len, stream);
+        continue;
+      }
       /* Windows text-mode stdout turns '\n' into "\r\n", so skip any '\r' directly
        * preceding '\n' to prevent "\r\n" inside multiline strings becoming "\r\r\n". */
       int64_t start = 0;

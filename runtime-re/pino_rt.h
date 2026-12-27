@@ -556,6 +556,8 @@ PinoString pino_str_from_bytes(const char* bytes, int64_t len); /* owned (inline
 
 int64_t pino_str_rune_len(PinoString s);                              /* STRLIB-1 */
 int32_t pino_str_get_rune(PinoString s, int64_t index, PinoLoc loc);  /* STRLIB-19, RUNE-8 */
+/* Owned copy of [start, end) at UTF-8 byte boundaries. */
+PinoString pino_str_byte_slice(PinoString s, int64_t start, int64_t end);
 PinoString pino_str_substring_slow(PinoString s, int64_t start, int64_t len, PinoLoc loc); /* STRLIB-18, E1 */
 
 static inline PinoString pino_str_substring(PinoString s, int64_t start, int64_t len, PinoLoc loc) {
@@ -786,6 +788,9 @@ void pino_println_n(const PinoString* parts, int64_t n);
  * line in *out (CR and LF removed). At end of input or on a read error returns
  * false and *out is the static message "There is no more input to read." (D-030, BUILTIN-9). */
 bool pino_readline(PinoString prompt, PinoString* out);
+/* Binary stdio for framed protocols. Read returns owned bytes, write borrows and flushes. */
+PinoString pino_read_stdin_bytes(int64_t count);
+void pino_write_stdout_raw(PinoString s);
 /* argv remains valid for the program lifetime. args() copies argv[1..]. */
 void pino_set_args(int argc, char** argv);
 PinoVec_string* pino_args(void);
