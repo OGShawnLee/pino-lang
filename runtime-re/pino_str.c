@@ -685,9 +685,8 @@ uint64_t pino_str_hash_long(const char* p, size_t len) {
 /* Formatting and parsing                                                     */
 /* ------------------------------------------------------------------------- */
 
-PinoString pino_i64_to_str(int64_t v) {
-  char buf[24];
-  char* end = buf + sizeof buf;
+/* Write backwards into caller storage, including the sign of INT64_MIN. */
+static char* str_write_i64(char* end, int64_t v) {
   char* p = end;
   uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
   do {
@@ -697,7 +696,95 @@ PinoString pino_i64_to_str(int64_t v) {
   if (v < 0) {
     *--p = '-';
   }
+  return p;
+}
+
+PinoString pino_i64_to_str(int64_t v) {
+  char buf[24];
+  char* end = buf + sizeof buf;
+  char* p = str_write_i64(end, v);
   return pino_str_from_bytes(p, end - p);
+}
+
+struct PinoStringBuilder {
+  PinoRcHeader hdr;
+  PinoStrBuf* buf;
+};
+
+static void sb_check_size(int64_t cap) {
+  if (cap > PINO_STR_MAX_BYTES) pino_panic_cstr_at("The string is too long.", PINO_HERE);
+}
+
+PinoStringBuilder* pino_sb_new(int64_t cap) {
+  sb_check_size(cap);
+  PinoStringBuilder* sb = PINO_RC_ALLOC(pino_cur_alloc, sizeof *sb, 0, 0, "string builder");
+  sb->buf = pino_strbuf_alloc(cap);
+  return sb;
+}
+
+PinoStringBuilder* pino_sb_retain(PinoStringBuilder* sb) {
+  pino_rc_inc(&sb->hdr);
+  return sb;
+}
+
+void pino_sb_release(PinoStringBuilder* sb) {
+  if (sb != NULL && pino_rc_dec(&sb->hdr)) {
+    if (pino_rc_dec(&sb->buf->hdr)) pino_str_free_buf(sb->buf);
+    pino_dealloc(pino_cur_alloc, sb, sizeof *sb);
+  }
+}
+
+void pino_sb_reserve(PinoStringBuilder* sb, int64_t capacity) {
+  PinoStrBuf* b = sb->buf;
+  if (capacity <= b->cap) return;
+  sb_check_size(capacity);
+  int64_t next = b->cap < 16 ? 32 : b->cap * 2;
+  if (next < capacity || next > PINO_STR_MAX_BYTES) next = capacity;
+  sb->buf = PINO_REALLOC(pino_cur_alloc, b, strbuf_total_size(b->cap), strbuf_total_size(next), "string buffer");
+  sb->buf->cap = next;
+}
+
+/* The builder owns the sole reference to its buffer. Source strings,
+ * including earlier snapshots, remain valid across growth. */
+static char* sb_extend(PinoStringBuilder* sb, int64_t count) {
+  int64_t offset = sb->buf->used;
+  pino_sb_reserve(sb, offset + count);
+  sb->buf->used += count;
+  sb->buf->data[sb->buf->used] = '\0';
+  return sb->buf->data + offset;
+}
+
+void pino_sb_write_str(PinoStringBuilder* sb, PinoString s) {
+  int64_t len = pino_str_len(&s);
+  memcpy(sb_extend(sb, len), pino_str_data(&s), (size_t)len);
+}
+
+void pino_sb_write_line(PinoStringBuilder* sb, PinoString s) {
+  int64_t len = pino_str_len(&s);
+  char* dst = sb_extend(sb, len + 1);
+  memcpy(dst, pino_str_data(&s), (size_t)len);
+  dst[len] = '\n';
+}
+
+void pino_sb_write_byte(PinoStringBuilder* sb, uint8_t byte) {
+  *sb_extend(sb, 1) = (char)byte;
+}
+
+void pino_sb_write_int(PinoStringBuilder* sb, int64_t value) {
+  int width = value < 0 ? 2 : 1;
+  for (int64_t n = value; n <= -10 || n >= 10; n /= 10) width++;
+  str_write_i64(sb_extend(sb, width) + width, value);
+}
+
+void pino_sb_clear(PinoStringBuilder* sb) {
+  sb->buf->used = 0;
+  sb->buf->data[0] = '\0';
+}
+
+int64_t pino_sb_len(const PinoStringBuilder* sb) { return sb->buf->used; }
+
+PinoString pino_sb_to_string(const PinoStringBuilder* sb) {
+  return pino_str_from_bytes(sb->buf->data, sb->buf->used);
 }
 
 PinoString pino_f64_to_str(double v) {

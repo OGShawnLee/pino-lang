@@ -343,6 +343,174 @@ static PinoFileResult file_failure(int err, PinoString path) {
   return r;
 }
 
+/* Streaming binary files. All aliases share one cursor and close state. */
+struct PinoFile {
+  PinoRcHeader hdr;
+  FILE* stream;
+  bool readable, writable;
+  enum { FILE_IDLE, FILE_READING, FILE_WRITING } last;
+};
+
+PinoFileHandleResult pino_file_open(PinoString path, PinoString mode) {
+  PinoFileHandleResult result = {0};
+  const char* flags = NULL;
+  if (pino_str_eq(mode, PINO_STR_LIT("r"))) flags = "rb";
+  else if (pino_str_eq(mode, PINO_STR_LIT("w"))) flags = "wb";
+  else if (pino_str_eq(mode, PINO_STR_LIT("a"))) flags = "ab";
+  else if (pino_str_eq(mode, PINO_STR_LIT("rw"))) flags = "r+b";
+  if (flags == NULL || contains_nul(path)) {
+    result.err_tag = PINO_IOERR_GREMLIN;
+    result.err_msg = flags == NULL ? PINO_STR_LIT("Invalid file mode.") : PINO_STR_LIT("Invalid file path.");
+    return result;
+  }
+  PinoString name = pino_str_to_cstring(path);
+  FILE* stream = fopen(pino_str_data(&name), flags);
+  int err = errno;
+  pino_str_release(name);
+  if (stream == NULL) {
+    PinoFileResult failure = file_failure(err, path);
+    result.err_tag = failure.err_tag;
+    result.err_msg = failure.value;
+    return result;
+  }
+  PinoFile* f = PINO_RC_ALLOC(pino_cur_alloc, sizeof *f, 0, 0, "file");
+  f->stream = stream;
+  f->readable = flags[0] == 'r';
+  f->writable = flags[0] != 'r' || flags[1] == '+';
+  f->last = FILE_IDLE;
+  result.ok = true;
+  result.value = f;
+  return result;
+}
+
+PinoFile* pino_file_retain(PinoFile* f) {
+  pino_rc_inc(&f->hdr);
+  return f;
+}
+
+void pino_file_close(PinoFile* f) {
+  if (f->stream != NULL) {
+    fclose(f->stream);
+    f->stream = NULL;
+  }
+}
+
+void pino_file_release(PinoFile* f) {
+  if (f != NULL && pino_rc_dec(&f->hdr)) {
+    pino_file_close(f);
+    pino_dealloc(pino_cur_alloc, f, sizeof *f);
+  }
+}
+
+/* C update streams require a flush or reposition between directions.
+ * Never fflush an input stream or discard unread bytes on ordinary reads. */
+static const char* file_begin_read(PinoFile* f) {
+  if (!f->stream) return "This file is closed.";
+  if (!f->readable) return "This file is not open for reading.";
+  if (f->last == FILE_WRITING && fflush(f->stream) != 0) return "Could not flush the file.";
+  f->last = FILE_READING;
+  return NULL;
+}
+
+PinoBytesResult pino_file_read(PinoFile* f, int64_t max_bytes) {
+  PinoBytesResult result = {0};
+  const char* error = NULL;
+  if (!f->stream) error = "This file is closed.";
+  else if (max_bytes < 1 || max_bytes > 1048576) error = "Read between 1 and 1048576 bytes.";
+  else error = file_begin_read(f);
+  if (error == NULL) {
+    size_t cap = (size_t)max_bytes;
+    uint8_t* data = PINO_ALLOC(pino_cur_alloc, cap, "file bytes");
+    size_t n = fread(data, 1, cap, f->stream);
+    if (n == 0 || ferror(f->stream)) {
+      pino_dealloc(pino_cur_alloc, data, cap);
+      if (ferror(f->stream)) error = "Could not read the file.";
+    } else {
+      result.data = n == cap ? data : PINO_REALLOC(pino_cur_alloc, data, cap, n, "file bytes");
+      result.len = (int64_t)n;
+    }
+  }
+  result.ok = error == NULL;
+  if (error != NULL) {
+    result.err_tag = PINO_IOERR_GREMLIN;
+    result.err_msg = PINO_STR_STATIC(error, strlen(error));
+  }
+  return result;
+}
+
+PinoFileLineResult pino_file_read_line(PinoFile* f) {
+  PinoFileLineResult result = {0};
+  const char* error = file_begin_read(f);
+  if (error == NULL) {
+    char chunk[4096];
+    size_t n = 0;
+    for (;;) {
+      int c = fgetc(f->stream);
+      if (c == EOF && ferror(f->stream)) {
+        error = "Could not read the file.";
+        break;
+      }
+      /* Delay spilling a full chunk until we know whether LF follows CR. */
+      bool done = c == EOF || c == '\n';
+      if (done || n == sizeof chunk) {
+        if (c == '\n' && n && chunk[n - 1] == '\r') n--;
+        int64_t used = pino_str_len(&result.value);
+        if (used > PINO_STR_MAX_BYTES - (int64_t)n) {
+          error = "The line is too long.";
+          break;
+        }
+        if (!used) result.value = pino_str_from_bytes(chunk, (int64_t)n);
+        else result.value = pino_str_append_owned(result.value, PINO_STR_STATIC(chunk, n));
+        if (done) {
+          result.ok = true;
+          result.has_line = c == '\n' || used || n;
+          return result;
+        }
+        n = 0;
+      }
+      chunk[n++] = (char)c;
+    }
+    pino_str_release(result.value);
+  }
+  result.has_line = false;
+  result.err_tag = PINO_IOERR_GREMLIN;
+  result.value = PINO_STR_STATIC(error, strlen(error));
+  return result;
+}
+
+static PinoFileResult file_status(const char* error) {
+  PinoFileResult result = {0};
+  result.ok = error == NULL;
+  if (error != NULL) {
+    result.err_tag = PINO_IOERR_GREMLIN;
+    result.value = PINO_STR_STATIC(error, strlen(error));
+  }
+  return result;
+}
+
+PinoFileResult pino_file_write(PinoFile* f, const uint8_t* data, int64_t len) {
+  if (!f->stream) return file_status("This file is closed.");
+  if (!f->writable) return file_status("This file is not open for writing.");
+  if (len < 0 || (uint64_t)len > SIZE_MAX || (len && !data)) return file_status("Invalid file data.");
+  if (len == 0) return file_status(NULL);
+  if (f->last == FILE_READING && fseek(f->stream, 0, SEEK_CUR) != 0) {
+    return file_status("Could not position the file.");
+  }
+  f->last = FILE_WRITING;
+  if (fwrite(data, 1, (size_t)len, f->stream) != (size_t)len) return file_status("Could not write the file.");
+  return file_status(NULL);
+}
+
+PinoFileResult pino_file_write_str(PinoFile* f, PinoString s) {
+  return pino_file_write(f, (const uint8_t*)pino_str_data(&s), pino_str_len(&s));
+}
+
+PinoFileResult pino_file_flush(PinoFile* f) {
+  if (!f->stream) return file_status("This file is closed.");
+  if (f->last == FILE_WRITING && fflush(f->stream) != 0) return file_status("Could not flush the file.");
+  return file_status(NULL);
+}
+
 static size_t strbuf_size(int64_t cap) { return sizeof(PinoStrBuf) + (size_t)cap + 1; }
 
 PinoFileResult pino_read_file(PinoString path) {
@@ -845,6 +1013,85 @@ bool pino_file_exists(PinoString path) { return entry_exists(path, false); }
 bool pino_is_dir(PinoString path) { return entry_exists(path, true); }
 
 /* ------------------------------------------------------------------------- */
+/* Lexical paths. Both separator styles are recognized on every host.         */
+/* ------------------------------------------------------------------------- */
+
+static bool path_sep(char c) { return c == '/' || c == '\\'; }
+
+static int64_t path_root(const char* s, int64_t n) {
+  if (n == 0) return 0;
+  bool drive = (s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z');
+  if (drive && n >= 3 && s[1] == ':' && path_sep(s[2])) return 3;
+  if (!path_sep(s[0])) return 0;
+  if (n > 2 && path_sep(s[1]) && !path_sep(s[2])) {
+    /* A UNC root includes both the server and the share. */
+    int64_t i = 2;
+    while (i < n && !path_sep(s[i])) i++;
+    if (i + 1 < n && !path_sep(s[i + 1])) {
+      i++;
+      while (i < n && !path_sep(s[i])) i++;
+      return i;
+    }
+  }
+  return 1;
+}
+
+PinoString pino_path_join(PinoString a, PinoString b) {
+  const char* left = pino_str_data(&a);
+  const char* right = pino_str_data(&b);
+  int64_t n = pino_str_len(&a), m = pino_str_len(&b);
+  if (!n) return pino_str_retain(b);
+  if (!m) return pino_str_retain(a);
+  int64_t start = 0;
+  while (start < m && path_sep(right[start])) start++;
+  while (n > 1 && path_sep(left[n - 1]) && path_sep(left[n - 2])) n--;
+  int64_t size = n + (m - start) + (path_sep(left[n - 1]) ? 0 : 1);
+  if (size > PINO_STR_MAX_BYTES) pino_panic_cstr_at("The path is too long.", PINO_HERE);
+  PinoString prefix = pino_str_slice_from(&a, 0, n);
+  PinoString suffix = pino_str_slice_from(&b, start, m - start);
+  PinoString parts[3];
+  parts[0] = prefix;
+  parts[1] = path_sep(left[n - 1]) ? PINO_STR_EMPTY : PINO_STR_LIT("/");
+  parts[2] = suffix;
+  PinoString result = pino_str_concat_n(parts, 3);
+  pino_str_release(prefix);
+  pino_str_release(suffix);
+  return result;
+}
+
+static PinoString path_part(PinoString p, bool directory) {
+  const char* s = pino_str_data(&p);
+  int64_t end = pino_str_len(&p);
+  int64_t root = path_root(s, end);
+  while (end > root && path_sep(s[end - 1])) end--;
+  if (end == root && root) return pino_str_slice_from(&p, 0, root);
+  int64_t start = end;
+  while (start > root && !path_sep(s[start - 1])) start--;
+  if (!directory) return pino_str_slice_from(&p, start, end - start);
+  while (start > root && path_sep(s[start - 1])) start--;
+  return start ? pino_str_slice_from(&p, 0, start) : PINO_STR_LIT(".");
+}
+
+PinoString pino_path_dir(PinoString p) { return path_part(p, true); }
+PinoString pino_path_base(PinoString p) { return path_part(p, false); }
+
+PinoString pino_path_ext(PinoString p) {
+  PinoString base = pino_path_base(p);
+  const char* s = pino_str_data(&base);
+  int64_t n = pino_str_len(&base);
+  PinoString ext = PINO_STR_EMPTY;
+  /* A root includes the complete UNC share name, even if it contains dots. */
+  for (int64_t i = n - 1; i > 0 && !path_sep(s[0]); i--) {
+    if (s[i] == '.') {
+      if (i + 1 < n) ext = pino_str_slice_from(&base, i, n - i);
+      break;
+    }
+  }
+  pino_str_release(base);
+  return ext;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Time, random numbers, sleep                                                */
 /* ------------------------------------------------------------------------- */
 
@@ -852,6 +1099,10 @@ bool pino_is_dir(PinoString path) { return entry_exists(path, true); }
 typedef void(WINAPI* PinoGetPreciseTimeFn)(LPFILETIME);
 static PinoGetPreciseTimeFn g_get_precise_time = NULL;
 static bool g_precise_time_init = false;
+#ifdef __TINYC__
+typedef ULONGLONG (WINAPI *PinoTickFn)(void);
+static PinoTickFn io_get_tick_count;
+#endif
 #endif
 
 double pino_time(void) {
@@ -859,6 +1110,10 @@ double pino_time(void) {
   if (!g_precise_time_init) {
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     if (k32 != NULL) {
+#ifdef __TINYC__
+      /* pino_task_spawn initializes these cached lookups before workers start. */
+      io_get_tick_count = (PinoTickFn)GetProcAddress(k32, "GetTickCount64");
+#endif
       FARPROC proc = GetProcAddress(k32, "GetSystemTimePreciseAsFileTime");
       if (proc != NULL) {
         g_get_precise_time = (PinoGetPreciseTimeFn)(void (*)(void))proc;
@@ -879,6 +1134,35 @@ double pino_time(void) {
   struct timeval tv;
   gettimeofday(&tv, NULL);
   return (double)tv.tv_sec * 1000.0 + (double)tv.tv_usec / 1000.0;
+#endif
+}
+
+int64_t pino_now_unix_ms(void) {
+#ifdef _WIN32
+  FILETIME ft;
+  GetSystemTimeAsFileTime(&ft);
+  uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+  return (int64_t)(ticks / 10000u) - 11644473600000LL;
+#else
+  struct timespec now;
+  if (clock_gettime(CLOCK_REALTIME, &now) != 0) pino_panic_cstr_at("The system clock is unavailable.", PINO_HERE);
+  return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+#endif
+}
+
+int64_t pino_monotonic_ms(void) {
+#ifdef _WIN32
+#ifdef __TINYC__
+  if (!g_precise_time_init) (void)pino_time();
+  if (!io_get_tick_count) pino_panic_cstr_at("The monotonic clock is unavailable.", PINO_HERE);
+  return (int64_t)io_get_tick_count();
+#else
+  return (int64_t)GetTickCount64();
+#endif
+#else
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) pino_panic_cstr_at("The monotonic clock is unavailable.", PINO_HERE);
+  return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 #endif
 }
 
@@ -937,6 +1221,15 @@ int64_t pino_rand_int(int64_t limit) {
     if (r >= threshold) {
       return (int64_t)(r % lim);
     }
+  }
+}
+
+void pino_sleep_ms(int64_t ms) {
+  /* Split long waits to avoid DWORD truncation, INFINITE and narrow time_t. */
+  while (ms > 0) {
+    int64_t chunk = ms > INT32_MAX ? INT32_MAX : ms;
+    pino_sleep(chunk);
+    ms -= chunk;
   }
 }
 

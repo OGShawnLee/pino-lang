@@ -7,6 +7,7 @@
  *       runtime-re/pino_json.c -o test_runtime.exe
  * Add -DPINO_DEBUG_RC for the debug mode checks (poisoning, leak reports, use after free).
  * Omit -DPINO_TEST_JSON when linking only the base runtime (without pino_json.c).
+ * Add -DPINO_TEST_ENCODING when linking pino_encoding.c.
  * Add -DPINO_THREADS -DPINO_TEST_THREADS with pino_threads.c and -pthread on POSIX.
  * Add -DPINO_TEST_NET with pino_net.c and, on Windows, ws2_32.def (TCC) or -lws2_32 (GCC).
  *
@@ -14,6 +15,9 @@
  * again with `--child <case>` and checks the exit code and the text written to stderr.
  */
 #include "../pino_rt.h"
+#ifdef PINO_TEST_ENCODING
+#include "../pino_encoding.h"
+#endif
 #ifdef PINO_TEST_THREADS
 #include "../pino_threads.h"
 #endif
@@ -179,6 +183,7 @@ static int child_main(const char* name) {
   }
 #endif
   PinoLoc loc = PINO_HERE;
+  if (!strcmp(name, "builder_limit")) pino_sb_new(INT64_MAX);
   if (!strcmp(name, "raw_stdio")) return child_raw_stdio();
   if (!strcmp(name, "byte_negative")) pino_str_byte_slice(LIT("abc"), -1, 1);
   if (!strcmp(name, "byte_reversed")) pino_str_byte_slice(LIT("abc"), 2, 1);
@@ -1670,6 +1675,291 @@ static void test_files(void) {
   pino_str_release(p);
 }
 
+static void check_owned_string(PinoString s, const char* expected) {
+  CHECK(str_is(s, expected));
+  pino_str_release(s);
+}
+
+static void check_bytes(PinoBytesResult r, const void* expected, size_t len) {
+  CHECK(r.ok && r.len == (int64_t)len);
+  if (!len) CHECK(!r.data);
+  else CHECK(r.data && r.len == (int64_t)len && !memcmp(r.data, expected, len));
+  pino_dealloc(pino_cur_alloc, r.data, (size_t)r.len);
+  pino_str_release(r.err_msg);
+}
+
+static void check_byte_error(PinoBytesResult r, const char* message) {
+  CHECK(!r.ok && r.err_tag == PINO_IOERR_GREMLIN && !r.data && !r.len);
+  check_owned_string(r.err_msg, message);
+}
+
+static void check_file_status(PinoFileResult r, const char* error) {
+  CHECK(r.ok == (error == NULL));
+  if (error) CHECK(r.err_tag == PINO_IOERR_GREMLIN && str_is(r.value, error));
+  pino_str_release(r.value);
+}
+
+static void check_line(PinoFile* f, const char* expected) {
+  PinoFileLineResult r = pino_file_read_line(f);
+  CHECK(r.ok && r.has_line == (expected != NULL));
+  check_owned_string(r.value, expected ? expected : "");
+}
+
+static void test_file_stream(void) {
+  uint64_t allocs = pino_stat_alloc_count, frees = pino_stat_dealloc_count;
+#ifdef _WIN32
+  int pid = _getpid();
+#else
+  int pid = (int)getpid();
+#endif
+  char name[80];
+  snprintf(name, sizeof name, "pino_stream_test_%d.bin", pid);
+  PinoString tmp = pino_temp_dir();
+  PinoString path = pino_path_join(tmp, PINO_STR_STATIC(name, strlen(name)));
+  pino_str_release(tmp);
+  PinoFileHandleResult r = pino_file_open(path, LIT("wb"));
+  CHECK(!r.ok && !r.value && r.err_tag == PINO_IOERR_GREMLIN);
+  check_owned_string(r.err_msg, "Invalid file mode.");
+  r = pino_file_open(path, LIT("r\0w"));
+  CHECK(!r.ok && !r.value);
+  check_owned_string(r.err_msg, "Invalid file mode.");
+  r = pino_file_open(LIT("x\0y"), LIT("w"));
+  CHECK(!r.ok && !r.value);
+  check_owned_string(r.err_msg, "Invalid file path.");
+
+  r = pino_file_open(path, LIT("w"));
+  CHECK(r.ok && r.value);
+  if (!r.ok) {
+    pino_str_release(r.err_msg);
+    pino_str_release(path);
+    return;
+  }
+  PinoFile* alias = pino_file_retain(r.value);
+  pino_file_release(r.value);
+  check_byte_error(pino_file_read(alias, 1), "This file is not open for reading.");
+  const uint8_t binary[] = {0, 0x1a, 0xff, '\n'};
+  check_file_status(pino_file_write(alias, NULL, 0), NULL);
+  check_file_status(pino_file_write(alias, NULL, 1), "Invalid file data.");
+  check_file_status(pino_file_write(alias, binary, sizeof binary), NULL);
+  check_file_status(pino_file_write_str(alias, LIT("line\r\n\nh\xc3\xa9\n")), NULL);
+  check_file_status(pino_file_flush(alias), NULL);
+  char long_line[12288];
+  memset(long_line, 'x', sizeof long_line);
+  long_line[sizeof long_line - 1] = '\r';
+  check_file_status(pino_file_write_str(alias, PINO_STR_STATIC(long_line, sizeof long_line)), NULL);
+  check_file_status(pino_file_write_str(alias, LIT("\nlast")), NULL);
+  pino_file_release(alias); /* implicit close must flush */
+  r = pino_file_open(path, LIT("a"));
+  CHECK(r.ok);
+  if (r.ok) {
+    check_file_status(pino_file_write_str(r.value, LIT("\r")), NULL);
+    pino_file_release(r.value);
+  }
+  pino_str_release(r.err_msg);
+
+  r = pino_file_open(path, LIT("r"));
+  CHECK(r.ok);
+  if (r.ok) {
+    PinoFile* f = r.value;
+    check_file_status(pino_file_write_str(f, LIT("no")), "This file is not open for writing.");
+    check_byte_error(pino_file_read(f, 0), "Read between 1 and 1048576 bytes.");
+    check_byte_error(pino_file_read(f, 1048577), "Read between 1 and 1048576 bytes.");
+    check_bytes(pino_file_read(f, 1), binary, 1);
+    check_bytes(pino_file_read(f, 3), binary + 1, 3);
+    check_line(f, "line");
+    check_line(f, "");
+    check_line(f, "h\xc3\xa9");
+    long_line[sizeof long_line - 1] = '\0';
+    check_line(f, long_line);
+    check_line(f, "last\r");
+    check_line(f, NULL);
+    check_bytes(pino_file_read(f, 1048576), NULL, 0);
+    alias = pino_file_retain(f);
+    pino_file_close(alias);
+    pino_file_close(f);
+    pino_file_release(alias);
+    check_byte_error(pino_file_read(f, 1), "This file is closed.");
+    PinoFileLineResult line = pino_file_read_line(f);
+    CHECK(!line.ok && !line.has_line);
+    check_owned_string(line.value, "This file is closed.");
+    check_file_status(pino_file_write(f, NULL, 0), "This file is closed.");
+    check_file_status(pino_file_flush(f), "This file is closed.");
+    pino_file_release(f);
+  }
+  pino_str_release(r.err_msg);
+  r = pino_file_open(path, LIT("rw"));
+  CHECK(r.ok);
+  if (r.ok) {
+    check_bytes(pino_file_read(r.value, 1), binary, 1);
+    check_file_status(pino_file_write_str(r.value, LIT("Z\0")), NULL);
+    check_bytes(pino_file_read(r.value, 2), "\nl", 2);
+    pino_file_release(r.value);
+  }
+  pino_str_release(r.err_msg);
+  r = pino_file_open(path, LIT("r"));
+  CHECK(r.ok);
+  if (r.ok) {
+    check_bytes(pino_file_read(r.value, 4), "\0Z\0\n", 4);
+    pino_file_release(r.value);
+  }
+  pino_str_release(r.err_msg);
+  r = pino_file_open(path, LIT("w"));
+  CHECK(r.ok);
+  if (r.ok) {
+    check_file_status(pino_file_write_str(r.value, LIT("abc")), NULL);
+    pino_file_release(r.value);
+  }
+  pino_str_release(r.err_msg);
+  r = pino_file_open(path, LIT("r"));
+  CHECK(r.ok);
+  if (r.ok) {
+    check_bytes(pino_file_read(r.value, 10), "abc", 3);
+    pino_file_release(r.value);
+  }
+  pino_str_release(r.err_msg);
+  CHECK(remove(pino_str_data(&path)) == 0);
+  r = pino_file_open(path, LIT("rw"));
+  CHECK(!r.ok && !r.value && r.err_tag == PINO_IOERR_NOT_FOUND && pino_str_eq(r.err_msg, path));
+  pino_str_release(r.err_msg);
+  pino_str_release(path);
+  CHECK(pino_stat_alloc_count - allocs == pino_stat_dealloc_count - frees);
+}
+
+static void test_string_builder(void) {
+  uint64_t allocs = pino_stat_alloc_count, frees = pino_stat_dealloc_count;
+  char err[4096];
+  CHECK(run_child("builder_limit", err, sizeof err) == 101);
+  CHECK(contains(err, "The string is too long."));
+  PinoStringBuilder* sb = pino_sb_new(-1);
+  CHECK(pino_sb_len(sb) == 0);
+  check_owned_string(pino_sb_to_string(sb), "");
+  pino_sb_write_str(sb, LIT("h\xc3\xa9"));
+  pino_sb_write_byte(sb, 0);
+  pino_sb_write_line(sb, LIT("ok"));
+  PinoString small = pino_sb_to_string(sb);
+  CHECK(pino_sb_len(sb) == 7 && pino_str_eq(small, LIT("h\xc3\xa9\0ok\n")));
+  pino_str_release(small);
+  PinoStringBuilder* alias = pino_sb_retain(sb);
+  pino_sb_clear(alias);
+  pino_sb_reserve(sb, 64);
+  pino_sb_reserve(sb, 1);
+  uint64_t before = pino_stat_alloc_count;
+#ifdef PINO_STATS
+  uint64_t reallocs = pino_stat_realloc_count;
+#endif
+  pino_sb_write_int(sb, INT64_MIN);
+  pino_sb_write_int(sb, 0);
+  pino_sb_write_int(sb, INT64_MAX);
+  CHECK(pino_stat_alloc_count == before);
+#ifdef PINO_STATS
+  CHECK(pino_stat_realloc_count == reallocs);
+#endif
+  PinoString snap = pino_sb_to_string(alias);
+  CHECK(str_is(snap, "-922337203685477580809223372036854775807"));
+  pino_sb_clear(sb);
+  pino_sb_release(sb);
+  for (int i = 0; i < 1000; i++) pino_sb_write_int(alias, -10);
+  CHECK(pino_sb_len(alias) == 3000);
+  pino_sb_write_str(alias, snap);
+  PinoString large = pino_sb_to_string(alias);
+  pino_sb_release(alias);
+  CHECK(pino_str_len(&large) == 3040 && !memcmp(pino_str_data(&large) + 2997, "-10-922", 7));
+  check_owned_string(snap, "-922337203685477580809223372036854775807");
+  pino_str_release(large);
+  CHECK(pino_stat_alloc_count - allocs == pino_stat_dealloc_count - frees);
+}
+
+static void test_clocks_paths(void) {
+  int64_t now = pino_now_unix_ms();
+  CHECK(now > 1700000000000LL && now < 4000000000000LL);
+  int64_t start = pino_monotonic_ms();
+  pino_sleep_ms(-1);
+  pino_sleep_ms(0);
+  pino_sleep_ms(32);
+  CHECK(pino_monotonic_ms() > start);
+  check_owned_string(pino_path_join(LIT(""), LIT("a")), "a");
+  check_owned_string(pino_path_join(LIT("a"), LIT("")), "a");
+  check_owned_string(pino_path_join(LIT("a"), LIT("b")), "a/b");
+  check_owned_string(pino_path_join(LIT("a///"), LIT("//b")), "a/b");
+  check_owned_string(pino_path_join(LIT("C:\\"), LIT("\\b")), "C:\\b");
+  check_owned_string(pino_path_join(LIT("/"), LIT("b/")), "/b/");
+  check_owned_string(pino_path_dir(LIT("")), ".");
+  check_owned_string(pino_path_base(LIT("")), "");
+  check_owned_string(pino_path_ext(LIT("\\\\host\\share.txt")), "");
+  check_owned_string(pino_path_dir(LIT("name")), ".");
+  check_owned_string(pino_path_dir(LIT("/file")), "/");
+  check_owned_string(pino_path_dir(LIT("C:\\a\\")), "C:\\");
+  check_owned_string(pino_path_dir(LIT("\\\\host\\share\\file")), "\\\\host\\share");
+  check_owned_string(pino_path_dir(LIT("a/b\\c///")), "a/b");
+  check_owned_string(pino_path_base(LIT("/")), "/");
+  check_owned_string(pino_path_base(LIT("C:\\")), "C:\\");
+  check_owned_string(pino_path_base(LIT("a\\b/c///")), "c");
+  check_owned_string(pino_path_ext(LIT(".gitignore")), "");
+  check_owned_string(pino_path_ext(LIT("a.b/c")), "");
+  check_owned_string(pino_path_ext(LIT("a.b\\c.")), "");
+  check_owned_string(pino_path_ext(LIT(".config.json")), ".json");
+  check_owned_string(pino_path_ext(LIT("archive.tar.gz/")), ".gz");
+  PinoString path = pino_str_to_owned(LIT("/one/abcdefghijklmnopqrstuvwxyz/"));
+  PinoString base = pino_path_base(path);
+  pino_str_release(path);
+  check_owned_string(base, "abcdefghijklmnopqrstuvwxyz");
+}
+
+#ifdef PINO_TEST_ENCODING
+static void test_encoding(void) {
+  uint64_t allocs = pino_stat_alloc_count, frees = pino_stat_dealloc_count;
+  const char* b64[] = {"", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"};
+  const char* hex[] = {"", "66", "666f", "666f6f", "666f6f62", "666f6f6261", "666f6f626172"};
+  const uint8_t* sample = (const uint8_t*)"foobar";
+  for (int i = 0; i <= 6; i++) {
+    check_owned_string(pino_base64_encode(i ? sample : NULL, i), b64[i]);
+    check_owned_string(pino_hex_encode(i ? sample : NULL, i), hex[i]);
+    check_bytes(pino_base64_decode(PINO_STR_STATIC(b64[i], strlen(b64[i]))), sample, (size_t)i);
+    check_bytes(pino_hex_decode(PINO_STR_STATIC(hex[i], strlen(hex[i]))), sample, (size_t)i);
+  }
+  check_bytes(pino_hex_decode(LIT("00fFaB")), "\0\xff\xab", 3);
+  check_bytes(pino_base64_decode(LIT("+/8=")), "\xfb\xff", 2);
+  const char* bad[] = {"A", "Zg", "Zg=", "====", "A===", "=AAA", "A=A=", "AA=A", "Zg==AAAA",
+                       "Zm9vAA=!", "Zg==\n", " Zg=", "Zh==", "Zm9=", "____", "----"};
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+    check_byte_error(pino_base64_decode(PINO_STR_STATIC(bad[i], strlen(bad[i]))), "Invalid Base64 input.");
+  }
+  check_byte_error(pino_base64_decode(LIT("Zm\0v")), "Invalid Base64 input.");
+  check_byte_error(pino_hex_decode(LIT("012")), "Invalid hexadecimal input.");
+  check_byte_error(pino_hex_decode(LIT("123g")), "Invalid hexadecimal input.");
+  check_byte_error(pino_hex_decode(LIT("\0a")), "Invalid hexadecimal input.");
+
+  uint8_t bytes[256];
+  for (int i = 0; i < 256; i++) bytes[i] = (uint8_t)i;
+  for (int i = 0; i <= 256; i++) {
+    PinoString a = pino_base64_encode(bytes, i);
+    PinoString b = pino_hex_encode(bytes, i);
+    check_bytes(pino_base64_decode(a), bytes, (size_t)i);
+    check_bytes(pino_hex_decode(b), bytes, (size_t)i);
+    pino_str_release(a);
+    pino_str_release(b);
+  }
+  check_owned_string(pino_sha256_bytes(NULL, 0),
+                     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  check_owned_string(pino_sha256_str(LIT("abc")),
+                     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  check_owned_string(pino_sha256_str(LIT("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+                     "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  check_owned_string(pino_sha256_str(PINO_STR_STATIC((const char*)bytes, sizeof bytes)),
+                     "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880");
+  check_owned_string(pino_sha256_bytes(bytes, sizeof bytes),
+                     "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880");
+  uint8_t* many = PINO_ALLOC(pino_cur_alloc, 1000000, "SHA-256 test input");
+  memset(many, 'a', 1000000);
+  check_owned_string(pino_sha256_bytes(many, 55),
+                     "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318");
+  check_owned_string(pino_sha256_bytes(many, 1000000),
+                     "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+  pino_dealloc(pino_cur_alloc, many, 1000000);
+  CHECK(pino_stat_alloc_count - allocs == pino_stat_dealloc_count - frees);
+}
+#endif
+
 static void test_byte_helpers(void) {
   char err[4096];
   CHECK(run_child("raw_stdio", err, sizeof err) == 0);
@@ -3066,6 +3356,12 @@ int main(int argc, char** argv) {
   test_process_and_temp();
   test_directory();
   test_files();
+  test_file_stream();
+  test_string_builder();
+  test_clocks_paths();
+#ifdef PINO_TEST_ENCODING
+  test_encoding();
+#endif
   test_panics();
 #ifdef PINO_TEST_THREADS
   test_threads();

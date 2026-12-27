@@ -8,6 +8,9 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - `pino_str.c`: UTF-8 decoding, `PinoStrBuf` allocation/sealing, `PinoString` helpers, and `PinoVec_string`.
   - `pino_str_byte_slice` checks both UTF-8 endpoints in constant time and copies the half-open byte range into an owned string (inline through 22 bytes).
 - `pino_io.c`: file/console I/O. For binary framing, `pino_read_stdin_bytes` reads up to the requested count through EOF and `pino_write_stdout_raw` flushes exact bytes. On Windows use these before text I/O on the same stream because each switches its stream to binary mode once.
+- `pino_io.c` also implements opaque binary file streams, lexical paths, integer clocks and sleep. File copies share one cursor. Check `ok` before interpreting `has_line` or a byte length.
+- `pino_str.c` implements reusable `PinoStringBuilder` handles. Reserve takes a total byte capacity. Snapshots own independent bytes.
+- `pino_encoding.h` / `pino_encoding.c` provide strict Base64, hexadecimal and SHA-256. Enable the vectors with `-DPINO_TEST_ENCODING`. File reads and decoders share `PinoBytesResult`. Free successful data with `pino_dealloc(pino_cur_alloc, data, (size_t)len)` and release error strings with `pino_str_release`.
 - `pino_threads.h` / `pino_threads.c` implement D-198 OS tasks and bounded FIFO channels. Define `PINO_THREADS` consistently for every translation unit and use `-pthread` on POSIX. Enable the stress suite with `PINO_TEST_THREADS`.
 - `pino_net.h` / `pino_net.c` implement blocking IPv4 TCP with opaque RC handles and monotonic deadlines. Enable the loopback suite with `-DPINO_TEST_NET`.
 - `pino_http.h` / `pino_http.c` implement the plain HTTP/1.1 client and request/response codec over TCP. Enable shared framing tests with `-DPINO_TEST_HTTP`.

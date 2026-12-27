@@ -297,6 +297,9 @@ typedef struct PinoStrBuf {
 #define PINO_STR_INLINE_CAP 15u
 #endif
 #define PINO_STR_INLINE_MAX (PINO_STR_INLINE_CAP - 1u)
+/* Heap lengths leave the tag byte clear. Allow room for the buffer header,
+ * terminator and debug prefix on 32-bit hosts. */
+#define PINO_STR_MAX_BYTES ((int64_t)(SIZE_MAX < (1ull << 56) ? SIZE_MAX - 128u : (1ull << 56) - 1u))
 
 #define PINO_STR_TAG_INLINE 0x80u
 #define PINO_STR_TAG_ASCII 0x40u
@@ -757,6 +760,20 @@ static inline bool pino_str_eq(PinoString a, PinoString b) {
 
 int32_t pino_str_cmp(PinoString a, PinoString b);  /* -1, 0, 1 by code point (STR-10) */
 
+/* Mutable handle. Aliases share writes, returned strings are independent. */
+typedef struct PinoStringBuilder PinoStringBuilder;
+PinoStringBuilder* pino_sb_new(int64_t cap);
+PinoStringBuilder* pino_sb_retain(PinoStringBuilder* sb);
+void pino_sb_release(PinoStringBuilder* sb);
+void pino_sb_reserve(PinoStringBuilder* sb, int64_t capacity);
+void pino_sb_write_str(PinoStringBuilder* sb, PinoString s);
+void pino_sb_write_line(PinoStringBuilder* sb, PinoString s);
+void pino_sb_write_byte(PinoStringBuilder* sb, uint8_t byte);
+void pino_sb_write_int(PinoStringBuilder* sb, int64_t value);
+void pino_sb_clear(PinoStringBuilder* sb);
+int64_t pino_sb_len(const PinoStringBuilder* sb);
+PinoString pino_sb_to_string(const PinoStringBuilder* sb);
+
 /* Value formatters (D-022, POOL-6). The result is owned unless noted. */
 PinoString pino_i64_to_str(int64_t v);
 PinoString pino_f64_to_str(double v);   /* whole floats keep ".0" */
@@ -812,6 +829,48 @@ typedef struct PinoFileResult {
   PinoString value;
 } PinoFileResult;
 
+/* Owned bytes from a file read or decoder. Empty success has NULL data.
+ * Release nonempty data with pino_dealloc(pino_cur_alloc, data, (size_t)len).
+ * On failure release err_msg (a path or diagnostic) with pino_str_release. */
+typedef struct PinoBytesResult {
+  bool ok;
+  int32_t err_tag;
+  PinoString err_msg;
+  uint8_t* data;
+  int64_t len;
+} PinoBytesResult;
+
+typedef struct PinoFile PinoFile;
+typedef struct PinoFileHandleResult {
+  bool ok;
+  int32_t err_tag;
+  PinoString err_msg;
+  PinoFile* value;
+} PinoFileHandleResult;
+
+typedef struct PinoFileLineResult {
+  bool ok;
+  bool has_line;
+  int32_t err_tag;
+  PinoString value; /* Owned line on success or error message on failure. */
+} PinoFileLineResult;
+
+PinoFileHandleResult pino_file_open(PinoString path, PinoString mode);
+PinoFile* pino_file_retain(PinoFile* file);
+void pino_file_release(PinoFile* file);
+void pino_file_close(PinoFile* file);
+PinoBytesResult pino_file_read(PinoFile* file, int64_t max_bytes);
+PinoFileLineResult pino_file_read_line(PinoFile* file);
+/* Write and flush return an empty string on success or an owned error. */
+PinoFileResult pino_file_write(PinoFile* file, const uint8_t* data, int64_t len);
+PinoFileResult pino_file_write_str(PinoFile* file, PinoString s);
+PinoFileResult pino_file_flush(PinoFile* file);
+
+PinoString pino_path_join(PinoString a, PinoString b);
+PinoString pino_path_dir(PinoString path);
+PinoString pino_path_base(PinoString path);
+PinoString pino_path_ext(PinoString path);
+
 typedef struct PinoProcessResult {
   int64_t exit_code;
   PinoString out_text;
@@ -848,6 +907,9 @@ bool pino_file_exists(PinoString path);
 int32_t pino_errno_to_ioerror_tag(int err);
 
 double pino_time(void); /* Unix epoch milliseconds on every platform (BUILTIN-7) */
+int64_t pino_now_unix_ms(void);
+int64_t pino_monotonic_ms(void);
+void pino_sleep_ms(int64_t ms);
 void pino_rand_seed(uint64_t seed);
 double pino_rand_float(void);          /* [0.0, 1.0) */
 int64_t pino_rand_int(int64_t limit);  /* [0, limit), 0 when limit <= 0 */
