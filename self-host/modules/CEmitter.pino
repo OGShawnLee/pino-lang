@@ -20,6 +20,9 @@ fn prelude() string {
 #ifdef SH_HTTP
 #include "pino_http.h"
 #endif
+#ifdef SH_ENCODING
+#include "pino_encoding.h"
+#endif
 enum { SH_SCALAR, SH_ENUM, SH_HANDLE, SH_VECTOR, SH_MAP, SH_SET, SH_POOL,
        SH_STRUCT, SH_TUPLE, SH_UNION, SH_FUNCTION, SH_INTERFACE, SH_CELL };
 typedef struct ShObj ShObj;
@@ -53,6 +56,7 @@ SV sh_get(ShObj *o,int64_t i);
 void sh_put(ShObj *o,int64_t i,SV value);
 void sh_items(ShObj *o,int64_t start,bool retain);
 SV sh_call(int id, SV **args);
+SV sh_invoke(SV fn, int t, int n, SV **args, PinoLoc loc);
 int sh_method_id(int t, const char *name);
 SV sh_native(const char *name, int t, int n, SV **args, PinoLoc loc);
 SV sh_method(const char *name, int t, int n, SV **args, PinoLoc loc);
@@ -105,6 +109,8 @@ SV sh_copy(SV v) {
   else if (v.t==10) pino_tcp_listener_retain(v.u.ptr);
   else if (v.t==11) pino_tcp_stream_retain(v.u.ptr);
 #endif
+  else if (v.t==12) pino_file_retain(v.u.ptr);
+  else if (v.t==13) pino_sb_retain(v.u.ptr);
   else if (sh_kind(v.t)>=SH_VECTOR) pino_rc_inc(&v.u.o->hdr);
   return v;
 }
@@ -116,6 +122,8 @@ void sh_drop(SV v) {
   else if (v.t==10) pino_tcp_listener_release(v.u.ptr);
   else if (v.t==11) pino_tcp_stream_release(v.u.ptr);
 #endif
+  else if (v.t==12) pino_file_release(v.u.ptr);
+  else if (v.t==13) pino_sb_release(v.u.ptr);
   else if (sh_kind(v.t)>=SH_VECTOR && pino_rc_dec(&v.u.o->hdr)) {
     ShObj *o=v.u.o;
     sh_items(o,0,false);
@@ -154,8 +162,8 @@ int64_t sh_grow(ShObj *o) {
 }
 void sh_push(ShObj *o, SV v) { sh_put(o,sh_grow(o),v); }
 SV sh_obj(int t,ShObj *o) { SV v={0}; v.t=t; v.u.o=o; return v; }
-void sh_retain_vec(ShObj *o) { if (o) pino_rc_inc(&o->hdr); }
-void sh_release_vec(int t,ShObj *o) { if (o) sh_drop(sh_obj(t,o)); }
+void sh_retain_vec(ShObj *o) { if (o && o!=&sh_empty) pino_rc_inc(&o->hdr); }
+void sh_release_vec(int t,ShObj *o) { if (o && o!=&sh_empty) sh_drop(sh_obj(t,o)); }
 static inline ShObj *sh_mut(int t,ShObj **p) {
   if ((*p)->hdr.rc!=1) {
     SV v=sh_obj(t,*p);
@@ -615,6 +623,16 @@ SV sh_error(int t,int tag,PinoString msg) {
 SV sh_file(int t,PinoFileResult r) {
   return r.ok ? sh_wrap(t,0,sh_str(r.value)) : sh_error(t,r.err_tag,r.value);
 }
+SV sh_file_void(int t,PinoFileResult r) {
+  return r.ok ? sh_wrap(t,0,SH_ZERO) : sh_error(t,r.err_tag,r.value);
+}
+SV sh_bytes(int t,PinoBytesResult r) {
+  if (!r.ok) return sh_error(t,r.err_tag,r.err_msg);
+  SV v=sh_new(sh_types[t].first,0,r.len);
+  for (int64_t i=0;i<r.len;i++) sh_push(v.u.o,sh_int(6,r.data[i]));
+  if (r.data) SH_FREE(r.data,(size_t)r.len);
+  return sh_wrap(t,0,v);
+}
 #if defined(SH_FTLC_WINDOWS) && !defined(_WIN32)
 #include <spawn.h>
 extern char **environ;
@@ -645,7 +663,13 @@ static PinoFileResult sh_exec_process(PinoString cmd,const PinoVec_string *args,
       err=process_pipe(pipes[i]);
       if (!err) err=posix_spawn_file_actions_adddup2(&actions,pipes[i][1],i+1);
     }
-    if (!err) err=posix_spawnp(&pid,argv[0],&actions,NULL,argv,environ);
+    for (int attempt=0;!err && attempt<5;attempt++) {
+      err=posix_spawnp(&pid,argv[0],&actions,NULL,argv,environ);
+      if ((err==EIO || err==EACCES || err==EBUSY) && attempt<4) {
+        pino_sleep_ms(20*(attempt+1));
+        err=0;
+      } else break;
+    }
     posix_spawn_file_actions_destroy(&actions);
   }
   if (argv) for (size_t i=0;i<count;i++) free(argv[i]);
@@ -714,6 +738,22 @@ SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
   if (SH_IS("exit")) pino_exit(x.u.i);
   if (SH_IS("time")) return sh_float(pino_time());
   if (SH_IS("sleep")) { pino_sleep(x.u.i); return SH_ZERO; }
+  if (SH_IS("now_unix_ms")) return sh_int(3,pino_now_unix_ms());
+  if (SH_IS("monotonic_ms")) return sh_int(3,pino_monotonic_ms());
+  if (SH_IS("sleep_ms")) { pino_sleep_ms(x.u.i); return SH_ZERO; }
+  if (SH_IS("read_stdin_bytes")) return sh_str(pino_read_stdin_bytes(x.u.i));
+  if (SH_IS("write_stdout_raw")) { pino_write_stdout_raw(x.u.s); return SH_ZERO; }
+  if (SH_IS("path_join")) return sh_str(pino_path_join(x.u.s,y.u.s));
+  if (SH_IS("path_dir")) return sh_str(pino_path_dir(x.u.s));
+  if (SH_IS("path_base")) return sh_str(pino_path_base(x.u.s));
+  if (SH_IS("path_ext")) return sh_str(pino_path_ext(x.u.s));
+  if (SH_IS("string_builder")) { SV v=SH_ZERO; v.t=13; v.u.ptr=pino_sb_new(x.u.i); return v; }
+  if (SH_IS("file_open")) {
+    PinoFileHandleResult r=pino_file_open(x.u.s,y.u.s);
+    if (!r.ok) return sh_error(t,r.err_tag,r.err_msg);
+    SV v=SH_ZERO; v.t=12; v.u.ptr=r.value;
+    return sh_wrap(t,0,v);
+  }
   if (SH_IS("clear")) { pino_clear(); return SH_ZERO; }
   if (SH_IS("regex")) return sh_regex(x.u.s,loc);
   if (SH_IS("rand_seed")) { pino_rand_seed((uint64_t)x.u.i); return SH_ZERO; }
@@ -773,22 +813,32 @@ SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
   if (SH_IS("json_parse")) return sh_parse(t,x.u.s);
   if (SH_IS("json_stringify")) return sh_stringify(x,loc);
 #endif
+#ifdef SH_ENCODING
+  if (SH_IS("base64_encode")) return sh_str(pino_base64_encode((const uint8_t *)x.u.o->a,x.u.o->len));
+  if (SH_IS("base64_decode")) return sh_bytes(t,pino_base64_decode(x.u.s));
+  if (SH_IS("hex_encode")) return sh_str(pino_hex_encode((const uint8_t *)x.u.o->a,x.u.o->len));
+  if (SH_IS("hex_decode")) return sh_bytes(t,pino_hex_decode(x.u.s));
+  if (SH_IS("sha256")) return sh_str(pino_sha256_bytes((const uint8_t *)x.u.o->a,x.u.o->len));
+  if (SH_IS("sha256_str")) return sh_str(pino_sha256_str(x.u.s));
+#endif
 #ifdef SH_NET
   if (SH_IS("tcp_connect") || SH_IS("tcp_listen")) return sh_network(name,t,n,a);
 #endif
 #ifdef SH_HTTP
   if (SH_IS("http_get") || SH_IS("http_request")) return sh_http(t,n,a);
+  if (SH_IS("http_serve")) return sh_http_serve(t,x,y,loc);
 #endif
   pino_panic_cstr_at("Unknown built-in.",loc); return SH_ZERO;
 }
 static inline uint8_t sh_byte(PinoString s,int64_t i,PinoLoc loc) {
-  if (i<0 || i>=pino_str_len(&s)) {
+  int64_t len=pino_str_len(&s);
+  if (i<0 || i>=len) {
     char msg[128];
     snprintf(msg,sizeof msg,"Byte index %lld is out of range for a string of byte length %lld.",
-             (long long)i,(long long)pino_str_len(&s));
+             (long long)i,(long long)len);
     pino_panic_cstr_at(msg,loc);
   }
-  return (uint8_t)pino_str_data(&s)[i];
+  return (uint8_t)(pino_str_is_inline(&s) ? s.u.inl.buf[i] : s.u.heap.ptr[i]);
 }
 SV sh_method(const char *name,int t,int n,SV **a,PinoLoc loc) {
   SV x=*a[0],y=n>1 ? *a[1] : SH_ZERO,z=n>2 ? *a[2] : SH_ZERO;
@@ -808,6 +858,7 @@ SV sh_method(const char *name,int t,int n,SV **a,PinoLoc loc) {
     if (SH_IS("index_of")) return sh_int(3,pino_str_index_of(s,y.u.s));
     if (SH_IS("last_index_of")) return sh_int(3,pino_str_last_index_of(s,y.u.s));
     if (SH_IS("substring")) return sh_str(pino_str_substring(s,y.u.i,z.u.i,loc));
+    if (SH_IS("byte_slice")) return sh_str(pino_str_byte_slice(s,y.u.i,z.u.i));
     if (SH_IS("replace")) return sh_str(pino_str_replace(s,y.u.s,z.u.s));
     if (SH_IS("split")) return sh_strings(t,pino_str_split(s,y.u.s));
     if (SH_IS("byte_at")) return sh_int(6,sh_byte(s,y.u.i,loc));
@@ -834,6 +885,29 @@ SV sh_method(const char *name,int t,int n,SV **a,PinoLoc loc) {
 #ifdef SH_NET
   if (x.t==10 || x.t==11) return sh_network(name,t,n,a);
 #endif
+  if (x.t==12) {
+    if (SH_IS("close")) { pino_file_close(x.u.ptr); return SH_ZERO; }
+    if (SH_IS("read")) return sh_bytes(t,pino_file_read(x.u.ptr,y.u.i));
+    if (SH_IS("read_line")) {
+      PinoFileLineResult r=pino_file_read_line(x.u.ptr);
+      if (!r.ok) return sh_error(t,r.err_tag,r.value);
+      SV opt=r.has_line ? sh_wrap(sh_types[t].first,0,sh_str(r.value)) : sh_new(sh_types[t].first,1,0);
+      return sh_wrap(t,0,opt);
+    }
+    if (SH_IS("write")) return sh_file_void(t,pino_file_write(x.u.ptr,(const uint8_t *)y.u.o->a,y.u.o->len));
+    if (SH_IS("write_str")) return sh_file_void(t,pino_file_write_str(x.u.ptr,y.u.s));
+    return sh_file_void(t,pino_file_flush(x.u.ptr));
+  }
+  if (x.t==13) {
+    if (SH_IS("write_str")) { pino_sb_write_str(x.u.ptr,y.u.s); return SH_ZERO; }
+    if (SH_IS("write_line")) { pino_sb_write_line(x.u.ptr,y.u.s); return SH_ZERO; }
+    if (SH_IS("write_byte")) { pino_sb_write_byte(x.u.ptr,(uint8_t)y.u.i); return SH_ZERO; }
+    if (SH_IS("write_int")) { pino_sb_write_int(x.u.ptr,y.u.i); return SH_ZERO; }
+    if (SH_IS("reserve")) { pino_sb_reserve(x.u.ptr,y.u.i); return SH_ZERO; }
+    if (SH_IS("clear")) { pino_sb_clear(x.u.ptr); return SH_ZERO; }
+    if (SH_IS("len")) return sh_int(3,pino_sb_len(x.u.ptr));
+    return sh_str(pino_sb_to_string(x.u.ptr));
+  }
   return sh_collection(name,t,a,loc);
 }
 """
@@ -947,6 +1021,50 @@ SV sh_http(int t,int n,SV **a) {
   sh_push(response.u.o,out);
   sh_push(response.u.o,sh_str(msg.body));
   return sh_wrap(t,0,response);
+}
+SV sh_http_serve(int t,SV addr,SV handler,PinoLoc loc) {
+  PinoTcpListenerResult lr=pino_net_listen(addr.u.s);
+  if (lr.err_kind) return sh_error(t,lr.err_kind,lr.err_msg);
+  int req_t=sh_types[handler.t].first;
+  int res_t=sh_types[handler.t].second;
+  for (;;) {
+    PinoTcpStreamResult cr=pino_tcp_listener_accept(lr.value);
+    if (cr.err_kind) {
+      pino_tcp_listener_release(lr.value);
+      return sh_error(t,cr.err_kind,cr.err_msg);
+    }
+    PinoHttpMessage req;
+    if (pino_http_receive_request(cr.value,&req)) {
+      SV headers=sh_new(SH_HTTP_HEADERS,0,req.count);
+      for (int i=0;i<req.count;i++) {
+        SV h=sh_new(sh_types[SH_HTTP_HEADERS].first,0,2);
+        sh_push(h.u.o,sh_str(req.headers[i].name));
+        sh_push(h.u.o,sh_str(req.headers[i].value));
+        sh_push(headers.u.o,h);
+      }
+      SV r=sh_new(req_t,0,4);
+      sh_push(r.u.o,sh_str(req.method));
+      sh_push(r.u.o,sh_str(req.target));
+      sh_push(r.u.o,headers);
+      sh_push(r.u.o,sh_str(req.body));
+      SV *argv[1]={&r};
+      SV resp=sh_invoke(handler,res_t,1,argv,loc);
+      sh_drop(r);
+      SV *rf=resp.u.o->a;
+      ShObj *rh=rf[1].u.o;
+      PinoHttpHeader out_headers[PINO_HTTP_MAX_HEADERS];
+      for (int64_t i=0;i<rh->len && i<PINO_HTTP_MAX_HEADERS;i++) {
+        SV h=sh_get(rh,i);
+        SV *hf=h.u.o->a;
+        out_headers[i].name=hf[0].u.s;
+        out_headers[i].value=hf[1].u.s;
+        sh_drop(h);
+      }
+      pino_http_write_response(cr.value,rf[0].u.i,out_headers,rh->len,rf[2].u.s);
+      sh_drop(resp);
+    }
+    pino_tcp_stream_release(cr.value);
+  }
 }
 """
 }
@@ -1087,18 +1205,22 @@ pub struct Features {
   pub mut json bool
   pub mut net bool
   pub mut http bool
+  pub mut encoding bool
 }
 
 pub fn features(m IRModule) Features {
-  var result = Features { json: false, net: false, http: false }
+  var result = Features { json: false, net: false, http: false, encoding: false }
   for f in m:funcs {
     for x in f:insts {
       if x:op != Op::Intrinsic and x:op != Op::Closure { continue }
       if x:text == "json_parse" or x:text == "json_stringify" { result:json = true }
       if x:text == "tcp_listen" or x:text == "tcp_connect" { result:net = true }
-      if x:text == "http_get" or x:text == "http_request" {
+      if x:text == "http_get" or x:text == "http_request" or x:text == "http_serve" {
         result:http = true
         result:net = true
+      }
+      if x:text == "base64_encode" or x:text == "base64_decode" or x:text == "hex_encode" or x:text == "hex_decode" or x:text == "sha256" or x:text == "sha256_str" {
+        result:encoding = true
       }
     }
   }
@@ -1108,6 +1230,7 @@ pub fn features(m IRModule) Features {
 pub fn runtime_files(options Features) []string {
   var files = ["pino_alloc.c", "pino_str.c", "pino_io.c", "pino_regex.c"]
   if options:json { files:push("pino_json.c") }
+  if options:encoding { files:push("pino_encoding.c") }
   if options:net { files:push("pino_net.c") }
   if options:http { files:push("pino_http.c") }
   return files
@@ -1181,7 +1304,7 @@ fn metadata(m IRModule, options Features) string {
 
 # A vector's common header owns a contiguous array of the element's C
 # type. Tuples, interfaces, cells and union payloads keep their runtime tag.
-struct Abi {
+struct ABI {
   mut names []string
   mut vectors []bool
   effects []bool
@@ -1276,8 +1399,8 @@ fn effects(m IRModule) []bool {
   return dirty
 }
 
-fn abi(m IRModule) Abi {
-  var a = Abi { names: []string, vectors: []bool, effects: effects(m), records: []bool, managed: []bool, order: []int, sizes: []int }
+fn abi(m IRModule) ABI {
+  var a = ABI { names: []string, vectors: []bool, effects: effects(m), records: []bool, managed: []bool, order: []int, sizes: []int }
   for t, info in m:types:types {
     var name = "SV"
     var size = 32
@@ -1300,7 +1423,7 @@ fn abi(m IRModule) Abi {
   return a
 }
 
-fn layouts(m IRModule, a Abi) string {
+fn layouts(m IRModule, a ABI) string {
   var lines = []string
   var elems = set[int]
   var element = ["int sh_element(int t){switch(t){"]
@@ -1395,7 +1518,7 @@ fn uses(f IRFunc, x IRInst) []int {
   return args
 }
 
-fn layout(m IRModule, f IRFunc, a Abi) Layout {
+fn layout(m IRModule, f IRFunc, a ABI) Layout {
   val n = f:insts:len
   var plan = empty_layout()
   plan:borrowed = []bool { len: n, init: false }
@@ -1546,7 +1669,7 @@ fn scalar_type(typ int) string {
   return "int64_t"
 }
 
-fn binary(op string, t int, left int, right int, a string, b string, types Abi) string {
+fn binary(op string, t int, left int, right int, a string, b string, types ABI) string {
   if left >= integer and left <= character and right >= integer and right <= character {
     if a == b and left != decimal and t == boolean {
       if op == "==" or op == "<=" or op == ">=" { return "true" }
@@ -1575,19 +1698,19 @@ fn binary(op string, t int, left int, right int, a string, b string, types Abi) 
   return ""
 }
 
-fn by_pointer(f IRFunc, i int, a Abi) bool {
+fn by_pointer(f IRFunc, i int, a ABI) bool {
   val s = f:slots[i]
   return s:borrowed and not s:cell and s:role != Role::Inout and a:records[s:typ] and a:sizes[s:typ] > 32
 }
 
-fn local(f IRFunc, i int, a Abi, heap bool) string {
+fn local(f IRFunc, i int, a ABI, heap bool) string {
   val s = f:slots[i]
   if s:role == Role::Inout or by_pointer(f, i, a) { return "(*p$i)" }
   if s:role != Role::Local { return "p$i" }
   return if heap and (s:cell or not a:scalar(s:typ)) then "v->s$i" else "s$i"
 }
 
-fn signature(id int, f IRFunc, a Abi) string {
+fn signature(id int, f IRFunc, a ABI) string {
   var params = []string
   for i, s in f:slots {
     if s:role == Role::Local { continue }
@@ -1663,7 +1786,7 @@ fn chain(m IRModule, f IRFunc, start int, preds []int) Chain {
 
 struct Writer {
   m IRModule
-  types Abi
+  types ABI
   mut plan Layout
   mut lines []string
   mut after []string
@@ -1917,6 +2040,10 @@ struct Writer {
     }
     if op == Op::Method and x:text == "substring" and n == 3 and left == text_type {
       self:add("$dst=pino_str_substring($a,$b,$(plan:values[x:args[2]]),loc);")
+      return
+    }
+    if op == Op::Method and x:text == "byte_slice" and n == 3 and left == text_type {
+      self:add("$dst=pino_str_byte_slice($a,$b,$(plan:values[x:args[2]]));")
       return
     }
     if op == Op::Method and x:text == "swap" and n == 3 and types:vector(left) {
@@ -2231,6 +2358,7 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
   var w = Writer { m: m, types: types, lines: []string, plan: empty_layout(), after: []string, serial: 0 }
   w:add("/* Generated by Pino. */")
   w:add("#ifndef _WIN32\n#define _POSIX_C_SOURCE 200809L\n#endif")
+  if options:encoding { w:add("#define SH_ENCODING 1") }
   if options:net { w:add("#define SH_NET 1") }
   if options:http { w:add("#define SH_HTTP 1") }
   if unity {
@@ -2248,10 +2376,7 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
         w:add("#if defined(SH_FTLC_WINDOWS) && !defined(_WIN32)")
         w:add("#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wdeprecated-declarations\"\n#endif")
       }
-      # The regex and HTTP codecs each define a private hex_digit in C.
-      if name == "pino_http.c" { w:add("#define hex_digit sh_http_hex_digit") }
       w:add("#include \"$name\"")
-      if name == "pino_http.c" { w:add("#undef hex_digit") }
       if name == "pino_io.c" {
         w:add("#if defined(SH_FTLC_WINDOWS) && !defined(_WIN32)\n#pragma GCC diagnostic pop\n#endif")
       }

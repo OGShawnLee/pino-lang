@@ -618,7 +618,7 @@ struct Builder {
       }
     } else if target:kind == ExprKind::Member and sym < 0 {
       op = Op::Method
-      val obj = if mutator(name) then self:place(target:left) else self:value(target:left)
+      val obj = if mutator(name) and m:types:types[base]:kind != TypeTag::Resource then self:place(target:left) else self:value(target:left)
       args:push(obj)
     } else {
       name = ""

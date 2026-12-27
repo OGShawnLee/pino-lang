@@ -14,6 +14,8 @@ pub val text_type = 8
 pub val regex_type = 9
 pub val tcp_listener = 10
 pub val tcp_stream = 11
+pub val file_type = 12
+pub val string_builder_type = 13
 
 pub enum TypeTag {
   Unknown Primitive Vector Map Set Pool Handle Function Tuple
@@ -45,7 +47,7 @@ pub struct TypeTable {
     for name in ["void", "never", "int", "float", "bool", "byte", "rune", "string", "Regex"] {
       table:intern(TypeTag::Primitive, name, -1, []int, []string)
     }
-    for name in ["TCPListener", "TCPStream"] {
+    for name in ["TCPListener", "TCPStream", "File", "StringBuilder"] {
       table:intern(TypeTag::Resource, name, -1, []int, []string)
     }
     return table

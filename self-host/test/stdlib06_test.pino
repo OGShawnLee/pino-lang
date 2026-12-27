@@ -1,0 +1,307 @@
+from Checker import check
+from Source import SourceFile, Severity
+
+fn rejects(source string, code string) {
+  val result = check(SourceFile::new("test.pino", source))
+  for d in result:diagnostics {
+    if d:severity == Severity::Error and d:code == code { return }
+  }
+  panic("Expected $code for: $source")
+}
+
+fn allows(source string) {
+  val result = check(SourceFile::new("test.pino", source))
+  for d in result:diagnostics {
+    if d:severity == Severity::Error { panic("Unexpected error $(d:code) $(d:message) for: $source") }
+  }
+}
+
+fn hex_of(data []byte) string {
+  return hex_encode(data)
+}
+
+test "File streaming handles modes, lines, aliases, errors, and NUL bytes" {
+  val path = path_join(temp_dir(), "pino_stdlib06_$(now_unix_ms())_$(rand(1000000)).bin")
+  match file_open(path, "x") {
+    when Result::Success { panic("expected invalid mode error") }
+    when Result::Failure(err) {
+      match err {
+        when IOError::Gremlin(msg) { assert msg == "Invalid file mode." }
+        else { panic("unexpected error variant") }
+      }
+    }
+  }
+  val nul = str(rune(0))
+  match file_open("bad" + nul + "name", "w") {
+    when Result::Success { panic("expected invalid path error") }
+    when Result::Failure(err) {
+      match err {
+        when IOError::Gremlin(msg) { assert msg == "Invalid file path." }
+        else { panic("unexpected error variant") }
+      }
+    }
+  }
+
+  val wf = file_open(path, "w") or { panic("open w failed: $(str(err))") }
+  val _ = wf:write_str("alpha\nbeta\r\n") or { panic("write_str failed") }
+  val _ = wf:write([byte(65), byte(0), byte(66)]) or { panic("write bytes failed") }
+  val _ = wf:flush() or { panic("flush failed") }
+  match wf:read(4) {
+    when Result::Success { panic("expected read error on write-only file") }
+    when Result::Failure(err) { assert err is IOError::Gremlin }
+  }
+  val alias = wf
+  alias:close()
+  alias:close()
+  wf:close()
+  match wf:write_str("nope") {
+    when Result::Success { panic("expected closed file write error") }
+    when Result::Failure(err) {
+      match err {
+        when IOError::Gremlin(msg) { assert msg == "This file is closed." }
+        else { panic("unexpected closed file error") }
+      }
+    }
+  }
+  match wf:read(1) {
+    when Result::Success { panic("expected closed file read error") }
+    when Result::Failure(err) {
+      match err {
+        when IOError::Gremlin(msg) { assert msg == "This file is closed." }
+        else { panic("unexpected closed file error") }
+      }
+    }
+  }
+  match wf:read_line() {
+    when Result::Success { panic("expected closed file read_line error") }
+    when Result::Failure(err) {
+      match err {
+        when IOError::Gremlin(msg) { assert msg == "This file is closed." }
+        else { panic("unexpected closed file error") }
+      }
+    }
+  }
+  match wf:flush() {
+    when Result::Success { panic("expected closed file flush error") }
+    when Result::Failure(err) {
+      match err {
+        when IOError::Gremlin(msg) { assert msg == "This file is closed." }
+        else { panic("unexpected closed file error") }
+      }
+    }
+  }
+
+  val af = file_open(path, "a") or { panic("open a failed") }
+  val _ = af:write_str("\ngamma") or { panic("append failed") }
+  af:close()
+
+  val rf = file_open(path, "r") or { panic("open r failed") }
+  val r_alias = rf
+  match rf:read(0) {
+    when Result::Success { panic("expected invalid read limit") }
+    when Result::Failure(err) { assert err is IOError::Gremlin }
+  }
+  match rf:read(1048577) {
+    when Result::Success { panic("expected excessive read limit") }
+    when Result::Failure(err) { assert err is IOError::Gremlin }
+  }
+  match rf:write_str("x") {
+    when Result::Success { panic("expected write error on read-only file") }
+    when Result::Failure(err) { assert err is IOError::Gremlin }
+  }
+  val line1 = rf:read_line() or { panic("read_line 1 failed") }
+  assert line1 == Option::Some("alpha")
+  val line2 = r_alias:read_line() or { panic("read_line 2 failed") }
+  assert line2 == Option::Some("beta")
+  val line3 = rf:read_line() or { panic("read_line 3 failed") }
+  assert line3 == Option::Some("A" + nul + "B")
+  val line4 = rf:read_line() or { panic("read_line 4 failed") }
+  assert line4 == Option::Some("gamma")
+  val line5 = rf:read_line() or { panic("read_line 5 failed") }
+  assert line5 == Option::None
+  rf:close()
+
+  val rwf = file_open(path, "rw") or { panic("open rw failed") }
+  val chunk = rwf:read(5) or { panic("rw read failed") }
+  assert hex_of(chunk) == "616c706861"
+  val _ = rwf:write([byte(88), byte(89)]) or { panic("rw write failed") }
+  val _ = rwf:flush() or { panic("rw flush failed") }
+  rwf:close()
+
+  val check_rf = file_open(path, "r") or { panic("reopen r failed") }
+  val head = check_rf:read(7) or { panic("reopen read failed") }
+  assert hex_of(head) == "616c7068615859"
+  val _ = remove_file(path) or { panic("remove_file failed") }
+}
+
+test "File and StringBuilder enforce D-195 resource rules" {
+  rejects("fn f(a File, b File) bool { return a == b }", "PN3203")
+  rejects("fn f(a File, b File) bool { return a != b }", "PN3203")
+  rejects("fn f(m map[File, int]) {}", "PN3102")
+  rejects("fn f(s set[File]) {}", "PN3102")
+  rejects("fn f() File { return File {} }", "PN3102")
+  rejects("fn f(a File) { val x = a:foo }", "PN3208")
+  rejects("fn f(a StringBuilder, b StringBuilder) bool { return a == b }", "PN3203")
+  rejects("fn f(m map[StringBuilder, int]) {}", "PN3102")
+  rejects("fn f(s set[StringBuilder]) {}", "PN3102")
+  rejects("fn f() StringBuilder { return StringBuilder {} }", "PN3102")
+  rejects("fn f(sb StringBuilder) { sb:close() }", "PN3208")
+  allows("fn f() string { val sb = string_builder(8) sb:reserve(32) sb:write_str(\"ok\") sb:clear() return sb:to_string() }")
+  allows("fn f(path string) Result[void, IOError] { val file = file_open(path, \"r\")? file:close() return Result::Success }")
+}
+
+test "StringBuilder supports mutation on val, aliases, and snapshot isolation" {
+  val sb = string_builder(-5)
+  assert sb:len() == 0
+  assert sb:to_string() == ""
+  sb:reserve(64)
+  sb:reserve(1)
+  val alias = sb
+  sb:write_str("h")
+  sb:write_byte(byte(105))
+  sb:write_byte(byte(0))
+  sb:write_line("!")
+  sb:write_int(-42)
+  sb:write_int(0)
+  sb:write_int(99)
+  assert alias:len() == 11
+  val snap = sb:to_string()
+  val nul = str(rune(0))
+  assert snap == "hi" + nul + "!\n-42099"
+  alias:clear()
+  assert sb:len() == 0
+  assert sb:to_string() == ""
+  assert snap == "hi" + nul + "!\n-42099"
+  alias:write_str("after")
+  assert sb:to_string() == "after"
+}
+
+test "clocks, sleep_ms, and lexical path helpers follow spec" {
+  val now = now_unix_ms()
+  assert now > 1700000000000 and now < 4000000000000
+  val start = monotonic_ms()
+  sleep_ms(-1)
+  sleep_ms(0)
+  sleep_ms(25)
+  assert monotonic_ms() > start
+
+  assert path_join("", "a") == "a"
+  assert path_join("a", "") == "a"
+  assert path_join("a", "b") == "a/b"
+  assert path_join("a///", "//b") == "a/b"
+  assert path_join("C:\\", "\\b") == "C:\\b"
+  assert path_join("/", "b/") == "/b/"
+  assert path_dir("") == "."
+  assert path_dir("name") == "."
+  assert path_dir("/file") == "/"
+  assert path_dir("C:\\a\\") == "C:\\"
+  assert path_dir("\\\\host\\share\\file") == "\\\\host\\share"
+  assert path_dir("a/b\\c///") == "a/b"
+  assert path_base("") == ""
+  assert path_base("/") == "/"
+  assert path_base("C:\\") == "C:\\"
+  assert path_base("a\\b/c///") == "c"
+  assert path_ext("\\\\host\\share.txt") == ""
+  assert path_ext(".gitignore") == ""
+  assert path_ext("a.b/c") == ""
+  assert path_ext("a.b\\c.") == ""
+  assert path_ext(".config.json") == ".json"
+  assert path_ext("archive.tar.gz/") == ".gz"
+}
+
+test "base64, hex, and sha256 match RFC 4648 and FIPS 180-4 vectors" {
+  assert base64_encode([]byte) == ""
+  assert hex_encode([]byte) == ""
+  val empty_b64 = base64_decode("") or { panic("empty base64 failed") }
+  val empty_hex = hex_decode("") or { panic("empty hex failed") }
+  assert empty_b64:len == 0 and empty_hex:len == 0
+
+  val sample = [byte(102), byte(111), byte(111), byte(98), byte(97), byte(114)]
+  assert base64_encode(sample) == "Zm9vYmFy"
+  assert hex_encode(sample) == "666f6f626172"
+  val decoded_b64 = base64_decode("Zm9vYmFy") or { panic("base64 decode failed") }
+  assert hex_encode(decoded_b64) == "666f6f626172"
+  val decoded_hex = hex_decode("00fFaB") or { panic("hex decode failed") }
+  assert decoded_hex == [byte(0), byte(255), byte(171)]
+
+  val nul_bytes = [byte(97), byte(0), byte(98)]
+  val nul_b64 = base64_encode(nul_bytes)
+  assert nul_b64 == "YQBi"
+  val nul_back = base64_decode(nul_b64) or { panic("nul base64 decode failed") }
+  assert nul_back == nul_bytes
+
+  for bad in ["A", "Zg=", "====", "Zg==\n", "Zh==", "Zm9="] {
+    match base64_decode(bad) {
+      when Result::Success { panic("expected invalid base64 for $bad") }
+      when Result::Failure(err) {
+        match err {
+          when IOError::Gremlin(msg) { assert msg == "Invalid Base64 input." }
+          else { panic("unexpected base64 error") }
+        }
+      }
+    }
+  }
+  for bad in ["012", "123g"] {
+    match hex_decode(bad) {
+      when Result::Success { panic("expected invalid hex for $bad") }
+      when Result::Failure(err) {
+        match err {
+          when IOError::Gremlin(msg) { assert msg == "Invalid hexadecimal input." }
+          else { panic("unexpected hex error") }
+        }
+      }
+    }
+  }
+
+  assert sha256([]byte) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  assert sha256_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  assert sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  assert sha256_str("a" + str(rune(0)) + "b") == sha256(nul_bytes)
+}
+
+test "byte_slice slices ASCII and UTF-8 at byte boundaries" {
+  assert "hello":byte_slice(1, 4) == "ell"
+  assert "hello":byte_slice(2, 2) == ""
+  val text = "é🌲a"
+  assert text:byte_len == 7
+  assert text:byte_slice(0, 2) == "é"
+  assert text:byte_slice(2, 6) == "🌲"
+  assert text:byte_slice(6, 7) == "a"
+  assert text:byte_slice(0, 7) == text
+}
+
+test "http_serve reports invalid and already-bound addresses cleanly" {
+  val serve = http_serve
+  val prefix = "ok:"
+  val bad = serve("127.0.0.1:99999", fn (req HTTPRequest) -> HTTPResponse {
+    status: 200, headers: []HTTPHeader, body: prefix + req:target
+  })
+  match bad {
+    when Result::Success { panic("unexpected success on invalid address") }
+    when Result::Failure(err) {
+      match err {
+        when IOError::Gremlin(msg) { assert msg == "Invalid network address." }
+        when IOError::PermissionDenied(msg) { assert msg == "Network access is disabled." }
+        else { panic("unexpected error") }
+      }
+    }
+  }
+  match tcp_listen("127.0.0.1:0") {
+    when Result::Failure {}
+    when Result::Success(listener) {
+      match listener:local_addr() {
+        when Result::Failure {}
+        when Result::Success(addr) {
+          val conflict = http_serve(addr, fn (req HTTPRequest) -> HTTPResponse {
+            status: 200, headers: []HTTPHeader, body: req:target
+          })
+          match conflict {
+            when Result::Success { panic("unexpected success on busy address") }
+            when Result::Failure(err) { assert err is IOError::Gremlin }
+          }
+        }
+      }
+      listener:close()
+    }
+  }
+}

@@ -1,0 +1,59 @@
+from LSP import LSPServer, feed_framed
+
+fn read_line_raw() string {
+  var line = ""
+  for {
+    val ch = read_stdin_bytes(1)
+    if ch == "" { return line }
+    line += ch
+    if ch == "\n" { return line }
+  }
+  return line
+}
+
+fn parse_length(headers string) int {
+  for line in headers:split("\n") {
+    val colon = line:index_of(":")
+    if colon < 0 or line:substring(0, colon):trim():lower() != "content-length" { continue }
+    val digits = line:substring(colon + 1, line:len - colon - 1):trim()
+    val n = int(digits) or { return -1 }
+    return if n >= 0 then n else -1
+  }
+  return -1
+}
+
+fn run_stdio() int {
+  var server = LSPServer::new()
+  for not server:should_exit {
+    var headers = ""
+    var eof = false
+    for {
+      val line = read_line_raw()
+      if line == "" { eof = true break }
+      headers += line
+      if line == "\r\n" or line == "\n" { break }
+    }
+    if eof { break }
+    val size = parse_length(headers)
+    if size < 0 {
+      for reply in feed_framed(mut server, headers) { write_stdout_raw(reply) }
+      continue
+    }
+    var body = ""
+    var remaining = size
+    for remaining > 0 {
+      val chunk = read_stdin_bytes(remaining)
+      if chunk == "" { eof = true break }
+      body += chunk
+      remaining -= chunk:byte_len
+    }
+    if eof { break }
+    for reply in feed_framed(mut server, headers + body) { write_stdout_raw(reply) }
+  }
+  return server:exit_code
+}
+
+fn main {
+  val code = run_stdio()
+  if code != 0 { exit(code) }
+}

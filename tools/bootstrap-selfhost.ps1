@@ -48,6 +48,189 @@ function Invoke-BootstrapStep {
   [void]$rows.Add([pscustomobject]@{ Step = $Name; Milliseconds = $timer.ElapsedMilliseconds; Bytes = $bytes })
 }
 
+function New-LspFrame {
+  param([string]$Body)
+  $utf8 = New-Object Text.UTF8Encoding($false)
+  $bodyBytes = $utf8.GetBytes($Body)
+  $headerBytes = $utf8.GetBytes("Content-Length: $($bodyBytes.Length)`r`n`r`n")
+  $frame = New-Object byte[] ($headerBytes.Length + $bodyBytes.Length)
+  [Buffer]::BlockCopy($headerBytes, 0, $frame, 0, $headerBytes.Length)
+  [Buffer]::BlockCopy($bodyBytes, 0, $frame, $headerBytes.Length, $bodyBytes.Length)
+  return ,$frame
+}
+
+function Read-LspFrames {
+  param([byte[]]$Data)
+  $utf8 = New-Object Text.UTF8Encoding($false)
+  $frames = New-Object System.Collections.ArrayList
+  $pos = 0
+  while ($pos -lt $Data.Length) {
+    $headerEnd = -1
+    for ($i = $pos; $i + 3 -lt $Data.Length; $i++) {
+      if ($Data[$i] -eq 13 -and $Data[$i + 1] -eq 10 -and $Data[$i + 2] -eq 13 -and $Data[$i + 3] -eq 10) {
+        $headerEnd = $i
+        break
+      }
+    }
+    if ($headerEnd -lt 0) { throw 'Incomplete LSP response header.' }
+    $header = $utf8.GetString($Data, $pos, $headerEnd - $pos)
+    if ($header -notmatch '(?im)^Content-Length:\s*(\d+)\s*$') {
+      throw "Invalid LSP response header: $header"
+    }
+    $len = [int]$Matches[1]
+    $bodyStart = $headerEnd + 4
+    if ($bodyStart + $len -gt $Data.Length) { throw 'Truncated LSP response body.' }
+    $body = $utf8.GetString($Data, $bodyStart, $len)
+    [void]$frames.Add(($body | ConvertFrom-Json))
+    $pos = $bodyStart + $len
+  }
+  return $frames
+}
+
+function Invoke-LspStdioSmoke {
+  param([string]$Binary)
+  Write-Host '==> Stage 2 LSP stdio smoke'
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  $uri = 'file:///project/main.pino'
+  $source = "# " + [char]0x00E9 + [char]::ConvertFromUtf32(0x1F332) + "`nval   x=1`nfn main {`n  println(x)`n}`n"
+  $sourceJson = $source | ConvertTo-Json -Compress
+  $messages = @(
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}',
+    '{"jsonrpc":"2.0","method":"initialized","params":{}}',
+    "{`"jsonrpc`":`"2.0`",`"method`":`"textDocument/didOpen`",`"params`":{`"textDocument`":{`"uri`":`"$uri`",`"text`":$sourceJson}}}",
+    "{`"jsonrpc`":`"2.0`",`"id`":2,`"method`":`"textDocument/hover`",`"params`":{`"textDocument`":{`"uri`":`"$uri`"},`"position`":{`"line`":1,`"character`":6}}}",
+    "{`"jsonrpc`":`"2.0`",`"id`":3,`"method`":`"textDocument/formatting`",`"params`":{`"textDocument`":{`"uri`":`"$uri`"}}}",
+    "{`"jsonrpc`":`"2.0`",`"id`":4,`"method`":`"textDocument/completion`",`"params`":{`"textDocument`":{`"uri`":`"$uri`"},`"position`":{`"line`":3,`"character`":2}}}",
+    '{"jsonrpc":"2.0","id":5,"method":"shutdown","params":{}}',
+    '{"jsonrpc":"2.0","method":"exit","params":{}}'
+  )
+  $msIn = New-Object IO.MemoryStream
+  foreach ($m in $messages) {
+    $frame = New-LspFrame $m
+    $msIn.Write($frame, 0, $frame.Length)
+  }
+  $payload = $msIn.ToArray()
+  $msIn.Dispose()
+
+  $process = New-Object Diagnostics.Process
+  try {
+    $process.StartInfo.FileName = $Binary
+    $process.StartInfo.WorkingDirectory = $root
+    $process.StartInfo.UseShellExecute = $false
+    $process.StartInfo.RedirectStandardInput = $true
+    $process.StartInfo.RedirectStandardOutput = $true
+    [void]$process.Start()
+    $process.StandardInput.BaseStream.Write($payload, 0, $payload.Length)
+    $process.StandardInput.BaseStream.Flush()
+    $process.StandardInput.BaseStream.Close()
+    $msOut = New-Object IO.MemoryStream
+    $process.StandardOutput.BaseStream.CopyTo($msOut)
+    $process.WaitForExit()
+    $rawOut = $msOut.ToArray()
+    $msOut.Dispose()
+    if ($process.ExitCode -ne 0) { throw "Stage 2 LSP stdio smoke failed with exit code $($process.ExitCode)." }
+  } finally {
+    $process.Dispose()
+  }
+
+  $frames = Read-LspFrames $rawOut
+  if ($frames.Count -ne 6) { throw "Expected 6 LSP frames, got $($frames.Count)." }
+  if ($frames[0].id -ne 1 -or $frames[0].result.serverInfo.name -ne 'pino-lsp') { throw 'Unexpected LSP initialize response.' }
+  if ($frames[1].method -ne 'textDocument/publishDiagnostics' -or $frames[1].params.diagnostics.Count -ne 0) { throw 'Unexpected LSP diagnostics.' }
+  if ($frames[2].id -ne 2 -or $frames[2].result.contents.value -notmatch 'val x int') { throw 'Unexpected LSP hover response.' }
+  if ($frames[3].id -ne 3 -or $frames[3].result.Count -ne 1 -or $frames[3].result[0].newText -notmatch 'val x = 1') { throw 'Unexpected LSP formatting response.' }
+  $labels = @($frames[4].result | ForEach-Object { $_.label })
+  if ($frames[4].id -ne 4 -or ($labels -notcontains 'x')) { throw 'Unexpected LSP completion response.' }
+  if ($frames[5].id -ne 5 -or $null -ne $frames[5].result) { throw 'Unexpected LSP shutdown response.' }
+  [void]$rows.Add([pscustomobject]@{ Step = 'Stage 2 LSP stdio smoke'; Milliseconds = $timer.ElapsedMilliseconds; Bytes = $rawOut.Length })
+}
+
+function Invoke-HttpServeSmoke {
+  param([string]$Compiler, [string[]]$NativeFlags, [string]$WorkDir)
+  Write-Host '==> Stage 2 HTTP loopback smoke'
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  $probeSrc = Join-Path $WorkDir 'http_serve_probe.pino'
+  $probeExe = Join-Path $WorkDir 'http_serve_probe.exe'
+  $probeCode = @'
+fn main {
+  val addr = args()[0]
+  val prefix = "echo:"
+  val _ = http_serve(addr, fn(req HTTPRequest) -> HTTPResponse {
+    status: if req:target == "/empty" then 204 else 200,
+    headers: if req:target == "/empty" then []HTTPHeader else [HTTPHeader { name: "x-method", value: req:method }],
+    body: if req:target == "/empty" then "" else prefix + req:target + "|" + req:body
+  })
+}
+'@
+  [IO.File]::WriteAllText($probeSrc, $probeCode.Replace("`r`n", "`n"), (New-Object Text.UTF8Encoding($false)))
+  Invoke-BootstrapStep 'Stage 2 HTTP probe build' $Compiler (@('build', $probeSrc, '-o', $probeExe) + $NativeFlags) $probeExe
+
+  $picker = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+  $picker.Start()
+  $port = ([Net.IPEndPoint]$picker.LocalEndpoint).Port
+  $picker.Stop()
+  $addr = "127.0.0.1:$port"
+
+  $proc = New-Object Diagnostics.Process
+  try {
+    $proc.StartInfo.FileName = $probeExe
+    $proc.StartInfo.WorkingDirectory = $root
+    $proc.StartInfo.Arguments = "`"$addr`""
+    $proc.StartInfo.UseShellExecute = $false
+    $proc.StartInfo.RedirectStandardInput = $true
+    [void]$proc.Start()
+    $proc.StandardInput.Close()
+
+    $sendRaw = {
+      param([string]$Raw)
+      $utf8 = New-Object Text.UTF8Encoding($false)
+      $client = $null
+      for ($try = 0; $try -lt 20; $try++) {
+        try {
+          $client = New-Object Net.Sockets.TcpClient
+          $client.Connect('127.0.0.1', $port)
+          break
+        } catch {
+          if ($client) { $client.Dispose(); $client = $null }
+          if ($proc.HasExited) { throw "HTTP probe exited early with code $($proc.ExitCode)." }
+          Start-Sleep -Milliseconds 25
+        }
+      }
+      if (-not $client) { throw 'Could not connect to HTTP probe server.' }
+      try {
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = 5000
+        $bytes = $utf8.GetBytes($Raw)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
+        $ms = New-Object IO.MemoryStream
+        $buf = New-Object byte[] 4096
+        while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) { $ms.Write($buf, 0, $n) }
+        return $utf8.GetString($ms.ToArray())
+      } finally {
+        $client.Dispose()
+      }
+    }
+
+    $r1 = & $sendRaw "GET /hi?a=1 HTTP/1.1`r`nHost: $addr`r`n`r`n"
+    if ($r1 -notmatch '^HTTP/1\.1 200 ' -or $r1 -notmatch '(?im)^x-method:\s*GET\r?$' -or -not $r1.EndsWith("`r`n`r`necho:/hi?a=1|")) {
+      throw "Unexpected HTTP GET response: $r1"
+    }
+    $r2 = & $sendRaw "POST /post HTTP/1.1`r`nHost: $addr`r`nContent-Length: 5`r`n`r`nhello"
+    if ($r2 -notmatch '^HTTP/1\.1 200 ' -or $r2 -notmatch '(?im)^x-method:\s*POST\r?$' -or -not $r2.EndsWith("`r`n`r`necho:/post|hello")) {
+      throw "Unexpected HTTP POST response: $r2"
+    }
+    $r3 = & $sendRaw "GET /empty HTTP/1.1`r`nHost: $addr`r`n`r`n"
+    if ($r3 -notmatch '^HTTP/1\.1 204 ') { throw "Unexpected HTTP 204 response: $r3" }
+    $r4 = & $sendRaw "BAD REQUEST`r`n`r`n"
+    if ($r4 -notmatch '^HTTP/1\.1 400 ') { throw "Unexpected HTTP 400 response: $r4" }
+  } finally {
+    if (-not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+    $proc.Dispose()
+  }
+  [void]$rows.Add([pscustomobject]@{ Step = 'Stage 2 HTTP loopback smoke'; Milliseconds = $timer.ElapsedMilliseconds; Bytes = '-' })
+}
+
 $stage0 = (Get-Command pino -CommandType Application).Source
 $tempRoot = [IO.Path]::GetTempPath()
 $work = Join-Path $tempRoot ("pino-bootstrap-" + [guid]::NewGuid().ToString('N'))
@@ -78,6 +261,8 @@ try {
   Invoke-BootstrapStep 'Stage 2 smoke' $two (@('run', 'conformance/tuples/order-literal.pino') + $native) -Expected "10`n20`n"
   $httpExpected = [IO.File]::ReadAllText((Join-Path $root 'conformance/stdlib-http/client.out')).Replace("`r`n", "`n")
   Invoke-BootstrapStep 'Stage 2 HTTP client' $two (@('run', 'conformance/stdlib-http/client.pino') + $native) -Expected $httpExpected
+  $httpServerExpected = [IO.File]::ReadAllText((Join-Path $root 'conformance/stdlib-http/server.out')).Replace("`r`n", "`n").TrimEnd("`n") + "`n"
+  Invoke-BootstrapStep 'Stage 2 HTTP server' $two (@('run', 'conformance/stdlib-http/server.pino') + $native) -Expected $httpServerExpected
   $sample = 'conformance/tuples/order-literal.pino'
   Invoke-BootstrapStep 'Stage 2 help' $two @('help') -Pattern '(?s)^Usage: pino .*check .*fmt .*ir .*explain .*mcp '
   Invoke-BootstrapStep 'Stage 2 fmt --check' $two @('fmt', '--check', 'self-host')
@@ -86,9 +271,13 @@ try {
   Invoke-BootstrapStep 'Stage 2 explain' $two @('explain', 'PN3001') -Pattern 'undeclared'
   Invoke-BootstrapStep 'Stage 2 check --json' $two @('check', '--json', $sample) -Pattern '"ok":true'
   Invoke-BootstrapStep 'Stage 2 mcp ping' $two @('mcp') -InputLine '{"jsonrpc":"2.0","id":"probe","method":"ping"}' -Pattern '"result":\{\}'
-  foreach ($suite in 'lexer', 'parser', 'checker', 'ir', 'codegen', 'formatter', 'mcp', 'lsp') {
+  foreach ($suite in 'lexer', 'parser', 'checker', 'ir', 'codegen', 'formatter', 'mcp', 'lsp', 'stdlib06') {
     Invoke-BootstrapStep "Stage 2 $suite" $two (@('test', "self-host/test/$($suite)_test.pino", '--strict') + $native)
   }
+  $lspProbe = Join-Path $work 'lsp_stdio_probe.exe'
+  Invoke-BootstrapStep 'Stage 2 LSP probe build' $two (@('build', 'self-host/test/lsp_stdio_probe.pino', '-o', $lspProbe) + $native) $lspProbe
+  Invoke-LspStdioSmoke -Binary $lspProbe
+  Invoke-HttpServeSmoke -Compiler $two -NativeFlags $native -WorkDir $work
   if ($RunConformance) {
     $runner = Join-Path $work 'conformance.exe'
     Invoke-BootstrapStep 'Stage 2 runner build' $two (@('build', 'self-host/test/conformance_runner.pino', '-o', $runner) + $native) $runner

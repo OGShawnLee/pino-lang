@@ -5,7 +5,7 @@ from Tokens import TokenKind
 from AST import ASTArena, Slice, Decl, DeclKind, Stmt, StmtKind, Expr, ExprKind, TypeKind, PatternKind, Modifiers, modifiers
 from Parser import parse, ParseResult
 from Modules import load, CompiledUnit
-from Types import TypeTable, TypeTag, type_name, substitute_type_params, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, tcp_listener, tcp_stream
+from Types import TypeTable, TypeTag, type_name, substitute_type_params, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, tcp_listener, tcp_stream, file_type, string_builder_type
 
 pub enum Binding { Module Type Parameter Function Variable Argument Self Field Variant Builtin }
 
@@ -773,8 +773,11 @@ struct State {
     for name in [
       "print", "println", "eprintln", "readline", "str", "type", "len", "byte", "int", "float", "bool", "rune",
       "min", "max", "abs", "floor", "ceil", "sqrt", "round", "sin", "cos", "pow", "log", "rand", "rand_int", "rand_seed",
-      "time", "sleep", "clear", "panic", "regex", "json_parse", "json_stringify", "read_file", "write_file", "append_file",
+      "time", "sleep", "now_unix_ms", "monotonic_ms", "sleep_ms", "clear", "panic", "regex", "json_parse", "json_stringify", "read_file", "write_file", "append_file",
       "file_exists", "make_dir", "remove_file", "is_dir", "args", "env", "exit", "cwd", "temp_dir", "list_dir", "exec_process",
+      "file_open", "read_stdin_bytes", "write_stdout_raw", "string_builder",
+      "path_join", "path_dir", "path_base", "path_ext",
+      "base64_encode", "base64_decode", "hex_encode", "hex_decode", "sha256", "sha256_str",
       "tcp_listen", "tcp_connect", "http_get", "http_request", "http_serve"
     ] {
       val sig = self:builtin(name, 1, unknown, unknown)
@@ -828,8 +831,27 @@ struct State {
         return self:sig([integer], integer)
       }
       when "rand_int" { return self:sig([integer], integer) }
-      when "rand_seed", "sleep" { return self:sig([integer], unit_type) }
+      when "rand_seed", "sleep", "sleep_ms" { return self:sig([integer], unit_type) }
+      when "now_unix_ms", "monotonic_ms" { return self:sig([]int, integer) }
       when "time" { return self:sig([]int, decimal) }
+      when "read_stdin_bytes" { return self:sig([integer], text_type) }
+      when "write_stdout_raw" { return self:sig([text_type], unit_type) }
+      when "file_open" {
+        val ret = self:result(file_type, io)
+        return self:sig([text_type, text_type], ret)
+      }
+      when "string_builder" { return self:sig([integer], string_builder_type) }
+      when "path_join" { return self:sig([text_type, text_type], text_type) }
+      when "path_dir", "path_base", "path_ext", "sha256_str" { return self:sig([text_type], text_type) }
+      when "base64_encode", "hex_encode", "sha256" {
+        val bytes = types:vector(octet)
+        return self:sig([bytes], text_type)
+      }
+      when "base64_decode", "hex_decode" {
+        val bytes = types:vector(octet)
+        val ret = self:result(bytes, io)
+        return self:sig([text_type], ret)
+      }
       when "clear" { return self:sig([]int, unit_type) }
       when "exit" { return self:sig([integer], never) }
       when "panic" { return self:sig([text_type], never) }
@@ -906,7 +928,7 @@ struct State {
       }
       when "contains", "starts_with", "ends_with" { return self:sig([text_type], boolean) }
       when "index_of", "last_index_of" { return self:sig([text_type], integer) }
-      when "substring" { return self:sig([integer, integer], text_type) }
+      when "substring", "byte_slice" { return self:sig([integer, integer], text_type) }
       when "split" {
         val ret = types:vector(text_type)
         return self:sig([text_type], ret)
@@ -918,7 +940,7 @@ struct State {
 
   mut fn method(typ int, name string, arity int) int {
     if types:types[typ]:kind == TypeTag::Resource {
-      if name == "close" { return self:sig([]int, unit_type) }
+      if typ != string_builder_type and name == "close" { return self:sig([]int, unit_type) }
       val io = self:builtin_type("IOError")
       if typ == tcp_listener and (name == "accept" or name == "local_addr") {
         val ret = self:result(if name == "accept" then tcp_stream else text_type, io)
@@ -928,6 +950,28 @@ struct State {
         val bytes = types:vector(octet)
         val ret = self:result(if name == "read" then bytes else unit_type, io)
         return self:sig([if name == "read" then integer else bytes], ret)
+      }
+      if typ == file_type {
+        val bytes = types:vector(octet)
+        return match name {
+          when "read" -> self:sig([integer], self:result(bytes, io))
+          when "read_line" -> self:sig([]int, self:result(self:option(text_type), io))
+          when "write" -> self:sig([bytes], self:result(unit_type, io))
+          when "write_str" -> self:sig([text_type], self:result(unit_type, io))
+          when "flush" -> self:sig([]int, self:result(unit_type, io))
+          else -> unknown
+        }
+      }
+      if typ == string_builder_type {
+        return match name {
+          when "write_str", "write_line" -> self:sig([text_type], unit_type)
+          when "write_byte" -> self:sig([octet], unit_type)
+          when "write_int", "reserve" -> self:sig([integer], unit_type)
+          when "clear" -> self:sig([]int, unit_type)
+          when "len" -> self:sig([]int, integer)
+          when "to_string" -> self:sig([]int, text_type)
+          else -> unknown
+        }
       }
       return unknown
     }
@@ -1060,7 +1104,7 @@ struct State {
         self:error(e:token, code, "Type '$(type_name(types, base))' does not have member '$name'.")
       } else if types:types[base]:kind == TypeTag::Resource and (static_access or (root >= 0 and symbols[root]:kind == Binding::Type)) {
         self:error(e:token, "PN3209", "Use an instance to call '$name'.")
-      } else if name == "push" or name == "pop" or name == "add" or name == "remove" or name == "reserve" or name == "clear" or name == "swap" {
+      } else if types:types[base]:kind != TypeTag::Resource and (name == "push" or name == "pop" or name == "add" or name == "remove" or name == "reserve" or name == "clear" or name == "swap") {
         if calling { self:place(e:left, false) }
         else { self:error(e:token, "PN3227", "Call this mutating method directly.") }
       }
