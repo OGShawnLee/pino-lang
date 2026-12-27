@@ -56,6 +56,7 @@ Stdlib files have a `## Signatures` table (`Member | Signature | Returns`) follo
 | `stdlib/http.md` | `HTTP` | 143 | migrated |
 | [`stdlib/io.md`](stdlib/io.md) | `IO`, `SB`, `PATH` | 173 | native runtime |
 | [`stdlib/encoding.md`](stdlib/encoding.md) | `ENC` | 173 | native runtime |
+| [`stdlib/concurrency.md`](stdlib/concurrency.md) | `CONC` | 170, 177 | native runtime |
 | `stdlib/builtins.md` | `BUILTIN`, `TIME` | 006, 173 | migrated, native clocks |
 | `stdlib/vector.md` | `VECLIB` | 007 | migrated |
 | `stdlib/map.md` | `MAPLIB` | 007 | migrated |

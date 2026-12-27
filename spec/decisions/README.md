@@ -34,3 +34,4 @@ Allowed `Status:` values: `open`, `accepted`, `rejected`.
 | [`D-197`](D-197-tcp-and-http-stdlib.md) | `accepted` | Blocking IPv4 TCP (`TCPListener`, `TCPStream`) and sequential plain HTTP/1.1 (`HTTPHeader`, `HTTPRequest`, `HTTPResponse`), limits, errors, and sandbox denial. |
 | [`D-198`](D-198-snapshot-tasks-and-bounded-channels.md) | `accepted` | Option A snapshot-isolated OS-thread tasks (`spawn fn { ... }`, `Task[T]:join()`), bounded FIFO channels (`Channel[T]`), transfer whitelist, and zero-overhead `PINO_THREADS` gating. |
 | [`D-199`](D-199-selfhost-process-and-stderr.md) | `accepted` | Standard error, temporary directories and opt-in process execution with captured output. |
+| [`D-200`](D-200-directory-modules.md) | `accepted` | Directory modules (`modules/Foo/*.pino`) with explicit `module Foo` headers, shared private module visibility, deterministic lexicographical loading, per-file imports, and no `extend`/`partial` structs. |
