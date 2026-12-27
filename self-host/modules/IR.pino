@@ -1,4 +1,4 @@
-module Ir
+module IR
 
 from Types import TypeTag, TypeTable, is_refcounted, boolean, unit_type, never, integer
 
@@ -19,7 +19,7 @@ pub enum End { Open Jump Branch Return Trap }
 pub enum Role { Local Param Inout Capture }
 pub enum MemberKind { Field Variant Method }
 
-pub struct IrMember {
+pub struct IRMember {
   pub kind MemberKind
   pub name string
   pub typ int
@@ -28,12 +28,12 @@ pub struct IrMember {
   pub target int
 }
 
-pub struct IrTypeDef {
+pub struct IRTypeDef {
   pub managed bool
-  pub members []IrMember
+  pub members []IRMember
 }
 
-pub struct IrSlot {
+pub struct IRSlot {
   pub name string
   pub typ int
   pub role Role
@@ -41,15 +41,15 @@ pub struct IrSlot {
   pub mut cell bool
 }
 
-pub fn slot(name string, typ int, role Role) IrSlot {
-  return IrSlot { name: name, typ: typ, role: role, borrowed: role == Role::Capture or role == Role::Inout, cell: false }
+pub fn slot(name string, typ int, role Role) IRSlot {
+  return IRSlot { name: name, typ: typ, role: role, borrowed: role == Role::Capture or role == Role::Inout, cell: false }
 }
 
 # aux is a slot, global or function ID as selected by op. text is a
 # literal spelling, operator, member or intrinsic name. labels are in
 # operand order. Address recipes defer CoW and pointer formation until
 # their consuming write or call, after argument evaluation.
-pub struct IrInst {
+pub struct IRInst {
   pub mut op Op
   pub typ int
   pub text string
@@ -61,56 +61,56 @@ pub struct IrInst {
   pub mut unchecked bool
 }
 
-pub fn inst(op Op, typ int, text string, aux int, args []int, line int) IrInst {
-  return IrInst { op: op, typ: typ, text: text, aux: aux, args: args, labels: []string, line: line, unique: false, unchecked: false }
+pub fn inst(op Op, typ int, text string, aux int, args []int, line int) IRInst {
+  return IRInst { op: op, typ: typ, text: text, aux: aux, args: args, labels: []string, line: line, unique: false, unchecked: false }
 }
 
-pub struct IrTerm {
+pub struct IRTerm {
   pub kind End
   pub value int
   pub yes int
   pub no int
 }
 
-pub fn term(kind End, value int, yes int, no int) IrTerm {
-  return IrTerm { kind: kind, value: value, yes: yes, no: no }
+pub fn term(kind End, value int, yes int, no int) IRTerm {
+  return IRTerm { kind: kind, value: value, yes: yes, no: no }
 }
 
-pub struct IrBlock {
+pub struct IRBlock {
   pub mut code []int
-  pub mut exit IrTerm
+  pub mut exit IRTerm
 }
 
-pub struct IrFunc {
+pub struct IRFunc {
   pub name string
   pub file int
   pub symbol int
   pub result int
-  pub mut slots []IrSlot
-  pub mut blocks []IrBlock
-  pub mut insts []IrInst
+  pub mut slots []IRSlot
+  pub mut blocks []IRBlock
+  pub mut insts []IRInst
 
   pub mut fn block() int {
-    blocks:push(IrBlock { code: []int, exit: term(End::Open, -1, -1, -1) })
+    blocks:push(IRBlock { code: []int, exit: term(End::Open, -1, -1, -1) })
     return blocks:len - 1
   }
 
-  pub mut fn add(x IrInst) int {
+  pub mut fn add(x IRInst) int {
     insts:push(x)
     return insts:len - 1
   }
 }
 
-pub fn function(name string, file int, symbol int, result int) IrFunc {
-  return IrFunc { name: name, file: file, symbol: symbol, result: result, slots: []IrSlot, blocks: []IrBlock, insts: []IrInst }
+pub fn function(name string, file int, symbol int, result int) IRFunc {
+  return IRFunc { name: name, file: file, symbol: symbol, result: result, slots: []IRSlot, blocks: []IRBlock, insts: []IRInst }
 }
 
-pub struct IrModule {
+pub struct IRModule {
   pub mut types TypeTable
-  pub mut defs []IrTypeDef
+  pub mut defs []IRTypeDef
   pub mut paths []string
-  pub mut globals []IrSlot
-  pub mut funcs []IrFunc
+  pub mut globals []IRSlot
+  pub mut funcs []IRFunc
   pub mut initializers []int
   pub mut shutdown []int
   pub mut entry int
@@ -126,13 +126,13 @@ pub fn local(op Op) bool {
   return op == Op::Load or op == Op::Store or op == Op::Move or op == Op::Borrow or op == Op::Addr or op == Op::DropSlot
 }
 
-pub fn successors(t IrTerm) []int {
+pub fn successors(t IRTerm) []int {
   if t:kind == End::Branch { return [t:yes, t:no] }
   if t:kind == End::Jump { return [t:yes] }
   return []int
 }
 
-pub fn print_module(m IrModule) string {
+pub fn print_module(m IRModule) string {
   var lines = ["pir rc=$(m:rc) entry=$(m:entry)"]
   for i, path in m:paths { lines:push("file $i $path") }
   for i, d in m:defs {
@@ -169,7 +169,7 @@ pub fn print_module(m IrModule) string {
   return lines:join("\n")
 }
 
-pub fn owned(m IrModule, x IrInst) bool {
+pub fn owned(m IRModule, x IRInst) bool {
   return m:defs[x:typ]:managed and not address(x:op) and x:op != Op::Borrow
 }
 
@@ -179,7 +179,7 @@ pub fn consumes(op Op) bool {
 
 fn valid(i int, size int) bool { return i >= 0 and i < size }
 
-fn shape(m IrModule, f IrFunc, x IrInst) string {
+fn shape(m IRModule, f IRFunc, x IRInst) string {
   val op = x:op
   val n = x:args:len
   if x:typ <= 0 or not valid(x:typ, m:defs:len) { return "Invalid result type" }
@@ -317,7 +317,7 @@ fn merge(mut dest Flow, incoming Flow) bool {
   return changed
 }
 
-fn verify_flow(m IrModule, f IrFunc, owners []int, external set[int]) string {
+fn verify_flow(m IRModule, f IRFunc, owners []int, external set[int]) string {
   var states = []Flow { len: f:blocks:len, init: empty_flow() }
   var seen = set[int] { 0 }
   var todo = [0]
@@ -393,7 +393,7 @@ fn verify_flow(m IrModule, f IrFunc, owners []int, external set[int]) string {
   return ""
 }
 
-fn verify_func(m IrModule, f IrFunc) string {
+fn verify_func(m IRModule, f IRFunc) string {
   if f:blocks:len == 0 or not valid(f:result, m:defs:len) { return "Invalid entry or return type" }
   for s in f:slots { if not valid(s:typ, m:defs:len) { return "Invalid slot type" } }
   var owners = []int { len: f:insts:len, init: -1 }
@@ -435,7 +435,7 @@ fn verify_func(m IrModule, f IrFunc) string {
   return verify_flow(m, f, owners, external)
 }
 
-pub fn verify_module(m IrModule) []string {
+pub fn verify_module(m IRModule) []string {
   if m:defs:len != m:types:types:len { return ["Missing type descriptors"] }
   var errors = []string
   if m:types:args:len != m:types:labels:len { return ["Invalid type labels"] }

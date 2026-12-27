@@ -1,6 +1,6 @@
-module RcPasses
+module RCPasses
 
-from Ir import IrModule, IrFunc, IrInst, IrTerm, Role, End, Op, inst, term, successors, address, consumes
+from IR import IRModule, IRFunc, IRInst, IRTerm, Role, End, Op, inst, term, successors, address, consumes
 from Types import unit_type
 
 # Negative liveness keys denote slots. Positive and zero keys denote
@@ -23,7 +23,7 @@ fn use(mut data Facts, v int) {
   if v not in data:kills { data:uses:add(v) }
 }
 
-fn liveness(f IrFunc, managed []bool) []Facts {
+fn liveness(f IRFunc, managed []bool) []Facts {
   var data = []Facts { len: f:blocks:len, init: facts() }
   var todo = []int
   for b, block in f:blocks {
@@ -61,14 +61,14 @@ fn liveness(f IrFunc, managed []bool) []Facts {
   return data
 }
 
-fn dec(mut f IrFunc, v int) int {
+fn dec(mut f IRFunc, v int) int {
   val line = f:insts[v]:line
   return f:add(inst(Op::Dec, unit_type, "", -1, [v], line))
 }
 
 # A branch can end a lifetime on just one edge. Split that edge rather
 # than dropping at a shared successor or retaining through a loop.
-fn split(mut f IrFunc, dst int, outgoing set[int], incoming set[int]) int {
+fn split(mut f IRFunc, dst int, outgoing set[int], incoming set[int]) int {
   var edge = -1
   for v in outgoing {
     if v < 0 or v in incoming { continue }
@@ -85,7 +85,7 @@ fn split(mut f IrFunc, dst int, outgoing set[int], incoming set[int]) int {
 # and calls borrow operands (owned parameters retain at function entry).
 # Inc returns a separate owned copy. A replacement atomically drops the
 # initialized old contents. DropSlot clears the slot's initialization bit.
-fn insert(mut f IrFunc, managed []bool, slots []bool, data []Facts) set[int] {
+fn insert(mut f IRFunc, managed []bool, slots []bool, data []Facts) set[int] {
   var moves = set[int]
   for b in data:len {
     val block = f:blocks[b]
@@ -152,7 +152,7 @@ fn insert(mut f IrFunc, managed []bool, slots []bool, data []Facts) set[int] {
   return moves
 }
 
-fn move_last(mut f IrFunc, candidates set[int], pinned set[int]) {
+fn move_last(mut f IRFunc, candidates set[int], pinned set[int]) {
   for id in candidates {
     val idx = f:insts[id]:aux
     val s = f:slots[idx]
@@ -162,7 +162,7 @@ fn move_last(mut f IrFunc, candidates set[int], pinned set[int]) {
 
 # Parameter loads make self-contained snapshots. With no address escape
 # or rebinding, even mutually recursive callees can borrow the entry slot.
-fn borrow(mut f IrFunc, pinned set[int], slots []bool) {
+fn borrow(mut f IRFunc, pinned set[int], slots []bool) {
   for i, s in f:slots {
     if slots[i] and s:role == Role::Param and i not in pinned and not s:cell { f:slots[i]:borrowed = true }
   }
@@ -172,7 +172,7 @@ fn pure(op Op) bool {
   return op == Op::Field or op == Op::Index or op == Op::Tag or op == Op::Payload or op == Op::Binary or op == Op::HasNext
 }
 
-fn fuse(mut f IrFunc) {
+fn fuse(mut f IRFunc) {
   for b in f:blocks:len {
     val code = f:blocks[b]:code
     var out = []int
@@ -205,7 +205,7 @@ fn fuse(mut f IrFunc) {
 # A fresh constructor transferred into a local starts unique. Reading
 # through that slot can publish a copy. Unknown calls and writes through
 # addresses invalidate the proof. No facts are assumed at a block join.
-fn uniqueness(mut f IrFunc) {
+fn uniqueness(mut f IRFunc) {
   for b in f:blocks:len {
     var unique = set[int]
     for n in f:blocks[b]:code {
@@ -232,7 +232,7 @@ fn uniqueness(mut f IrFunc) {
 
 # HasNext checks the exact immutable snapshot and ordinal used by Index.
 # Only the true edge proves the bounds, and no other predecessor may enter.
-fn bounds(mut f IrFunc) {
+fn bounds(mut f IRFunc) {
   var preds = []int { len: f:blocks:len, init: 0 }
   for block in f:blocks { for dst in successors(block:exit) { preds[dst] += 1 } }
   for b in f:blocks:len {
@@ -249,10 +249,10 @@ fn bounds(mut f IrFunc) {
 
 # Remove eliminated instructions and remap all operands once, preserving
 # the original relative order of surviving SSA definitions.
-fn compact(mut f IrFunc) {
+fn compact(mut f IRFunc) {
   var ids = []int { len: f:insts:len, init: -1 }
   for block in f:blocks { for n in block:code { ids[n] = 0 } }
-  var out = []IrInst
+  var out = []IRInst
   for i, x in f:insts {
     if ids[i] < 0 { continue }
     ids[i] = out:len
@@ -275,7 +275,7 @@ fn compact(mut f IrFunc) {
   f:insts = out
 }
 
-fn optimize(mut f IrFunc, m IrModule) {
+fn optimize(mut f IRFunc, m IRModule) {
   var managed = []bool
   var slots = []bool
   var pinned = set[int]
@@ -294,7 +294,7 @@ fn optimize(mut f IrFunc, m IrModule) {
   compact(mut f)
 }
 
-pub fn run_passes(mut m IrModule) {
+pub fn run_passes(mut m IRModule) {
   if m:rc { return }
   for i in m:funcs:len {
     var f = m:funcs[i]

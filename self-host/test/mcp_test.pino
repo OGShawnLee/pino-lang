@@ -1,4 +1,4 @@
-from Mcp import handle_line
+from MCP import handle_line
 
 fn parse_json(text string) JSON {
   return json_parse(text) or { panic("Invalid response JSON: $text") }
@@ -93,7 +93,7 @@ test "discovery publishes all five input schemas" {
 test "check accepts source or file and reports syntax and type errors" {
   val valid = payload("pino_check", "{\"code\":\"val n = 1\"}", true)
   assert items(get(valid, "diagnostics")):len == 0
-  payload("pino_check", "{\"path\":\"self-host/modules/Mcp.pino\"}", true)
+  payload("pino_check", "{\"path\":\"self-host/modules/MCP.pino\"}", true)
   val missing = payload("pino_check", "{\"path\":\"self-host/modules/MissingFile.pino\"}", false)
   assert text(get(missing, "error")):contains("MissingFile.pino")
   val broken = payload("pino_check", "{\"code\":\"fn f {\"}", false)

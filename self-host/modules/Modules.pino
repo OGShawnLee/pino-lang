@@ -1,6 +1,6 @@
 module Modules
 
-from Ast import DeclKind, StmtKind
+from AST import DeclKind, StmtKind
 from Source import SourceFile, Diagnostic, Severity
 from Parser import parse, ParseResult
 

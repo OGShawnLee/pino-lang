@@ -1,4 +1,4 @@
-module Ast
+module AST
 
 from Source import SourceFile, Span
 from Tokens import Token
@@ -183,7 +183,7 @@ pub struct StructInitField {
   pub value int
 }
 
-pub struct AstArena {
+pub struct ASTArena {
   pub source SourceFile
   pub tokens []Token
   pub mut exprs []Expr
@@ -201,8 +201,8 @@ pub struct AstArena {
   pub mut struct_fields []StructInitField
   pub mut imports []ImportItem
 
-  pub static fn new(source SourceFile, tokens []Token) AstArena {
-    return AstArena {
+  pub static fn new(source SourceFile, tokens []Token) ASTArena {
+    return ASTArena {
       source: source, tokens: tokens,
       exprs: []Expr,
       stmts: []Stmt,
@@ -265,13 +265,13 @@ pub struct AstArena {
 
 # The dump is intentionally source-oriented. Literal spellings are kept
 # verbatim and optional children are omitted except for missing nodes.
-pub fn dump_program(arena AstArena, program Program) string {
+pub fn dump_program(arena ASTArena, program Program) string {
   val printer = Printer { a: arena }
   return "(program" + printer:statements(program:items) + ")"
 }
 
 struct Printer {
-  a AstArena
+  a ASTArena
 
   fn statements(items Slice) string {
     var out = ""

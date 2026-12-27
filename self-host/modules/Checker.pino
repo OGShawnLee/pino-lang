@@ -2,7 +2,7 @@ module Checker
 
 from Source import Diagnostic, SourceFile, Severity, Span
 from Tokens import TokenKind
-from Ast import AstArena, Slice, Decl, DeclKind, Stmt, StmtKind, Expr, ExprKind, TypeKind, PatternKind, Modifiers, modifiers
+from AST import ASTArena, Slice, Decl, DeclKind, Stmt, StmtKind, Expr, ExprKind, TypeKind, PatternKind, Modifiers, modifiers
 from Parser import parse, ParseResult
 from Modules import load, CompiledUnit
 from Types import TypeTable, TypeTag, type_name, substitute_type_params, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, tcp_listener, tcp_stream
@@ -163,7 +163,7 @@ fn capital(name string) bool {
 
 # Turn byte positions into rune positions once, in token order. Avoid
 # SourceFile:slice's prefix walk at every identifier lookup.
-fn spellings(a AstArena) []string {
+fn spellings(a ASTArena) []string {
   val text = a:source:text
   val ascii = text:byte_len == text:len
   var offset = 0
@@ -195,7 +195,7 @@ struct Comparison {
 }
 
 struct State {
-  mut a AstArena
+  mut a ASTArena
   mut file int
   mut scope int
   mut global int

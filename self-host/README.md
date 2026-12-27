@@ -63,7 +63,7 @@ Plain strings occupy one token. Interpolations use balanced delimiters, includin
 ```pino
 from Source import SourceFile
 from Parser import parse
-from Ast import dump_program
+from AST import dump_program
 
 val result = parse(SourceFile::new("example", "val x = 1 + 2 * 3"))
 println(dump_program(result:arena, result:program))
@@ -104,8 +104,8 @@ from Source import SourceFile
 from Modules import load
 from Checker import check_unit
 from Lowerer import lower
-from Ir import verify_module, print_module
-from RcPasses import run_passes
+from IR import verify_module, print_module
+from RCPasses import run_passes
 
 val unit = load(SourceFile::new("example.pino", "fn main { println(42) }"))
 val checked = check_unit(unit)
@@ -156,7 +156,7 @@ pino build --opt medium self-host/main.pino -o $stage
 
 `ir <file>` prints verified PIR after ownership passes. Use `--pass pre-rc` to inspect the initial lowering or `--pass all` for the default result.
 
-`mcp` reads one JSON-RPC message per line until EOF. It serves `pino_check`, `pino_fmt`, `pino_ir`, `pino_explain` and `pino_spec_lookup`. The LSP engine remains available through the [Lsp module](modules/Lsp.pino) and its framed API.
+`mcp` reads one JSON-RPC message per line until EOF. It serves `pino_check`, `pino_fmt`, `pino_ir`, `pino_explain` and `pino_spec_lookup`. The LSP engine remains available through the [LSP module](modules/LSP.pino) and its framed API.
 
 `compile` is an alias for `emit-c`. Both write C to stdout unless given `-o`. A build without `-o` writes the executable alongside the source. Only `run` forwards arguments after `--`. It captures the program's stdout and stderr through `exec_process`, which supplies closed stdin. Use `build` and launch the executable directly for interactive input.
 

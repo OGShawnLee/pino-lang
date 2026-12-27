@@ -1,6 +1,6 @@
 from Source import SourceFile, Severity
 from Parser import parse, ParseResult
-from Ast import dump_program
+from AST import dump_program
 
 fn read(text string) ParseResult {
   return parse(SourceFile::new("test", text))

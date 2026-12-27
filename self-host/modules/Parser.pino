@@ -3,13 +3,13 @@ module Parser
 from Source import SourceFile, Diagnostic, Severity
 from Tokens import TokenKind, Token
 from Lexer import lex
-from Ast import AstArena, Program, Slice, empty, Expr, ExprKind, expr,
+from AST import ASTArena, Program, Slice, empty, Expr, ExprKind, expr,
 Stmt, StmtKind, stmt, Decl, DeclKind, decl, Modifiers, modifiers,
 TypeExpr, TypeKind, Pattern, PatternKind, Param, FieldDecl, VariantDecl,
 MatchArm, CallArg, MapEntry, StructInitField, ImportSpec, ImportItem
 
 pub struct ParseResult {
-  pub arena AstArena
+  pub arena ASTArena
   pub program Program
   pub diagnostics []Diagnostic
 }
@@ -26,7 +26,7 @@ pub fn parse(source SourceFile) ParseResult {
   }
   var p = Reader {
     tokens: tokens, text: source:text, pos: 0, depth: 0, previous_error: -1, unclosed: braces > 0,
-    arena: AstArena::new(source, tokens), diagnostics: scanned:diagnostics,
+    arena: ASTArena::new(source, tokens), diagnostics: scanned:diagnostics,
     pending_int_lists: []int,
     pending_params: []Param,
     pending_fields: []FieldDecl,
@@ -81,7 +81,7 @@ struct Reader {
   unclosed bool
   mut previous_error int
   mut diagnostics []Diagnostic
-  mut arena AstArena
+  mut arena ASTArena
 
   # A nested list temporarily grows the same stack, then flushes its
   # suffix to the arena. No per-node vectors and no interleaved siblings.
@@ -95,7 +95,7 @@ struct Reader {
   mut pending_struct_fields []StructInitField
 
   fn peek(delta int) TokenKind {
-    if pos + delta >= tokens:len { return TokenKind::Eof }
+    if pos + delta >= tokens:len { return TokenKind::EOF }
     return tokens[pos + delta]:kind
   }
 
@@ -178,7 +178,7 @@ struct Reader {
   }
 
   mut fn progress(before int) {
-    if before == pos and not self:at(TokenKind::Eof) {
+    if before == pos and not self:at(TokenKind::EOF) {
       self:report("PN2003", "Expected a statement.")
       self:advance()
     }
@@ -186,7 +186,7 @@ struct Reader {
 
   fn boundary() bool {
     return match tokens[pos]:kind {
-      when TokenKind::CloseParen, TokenKind::CloseBracket, TokenKind::CloseBrace, TokenKind::InterpExprEnd, TokenKind::InterpEnd, TokenKind::Eof -> true
+      when TokenKind::CloseParen, TokenKind::CloseBracket, TokenKind::CloseBrace, TokenKind::InterpExprEnd, TokenKind::InterpEnd, TokenKind::EOF -> true
       else -> false
     }
   }
@@ -575,7 +575,7 @@ struct Reader {
 
   mut fn statements(nested bool) Slice {
     val mark = pending_int_lists:len
-    for not self:at(TokenKind::Eof) and not (nested and self:at(TokenKind::CloseBrace)) {
+    for not self:at(TokenKind::EOF) and not (nested and self:at(TokenKind::CloseBrace)) {
       if nested and self:restart() { break }
       val before = pos
       val id = self:statement()

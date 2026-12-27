@@ -519,6 +519,6 @@ pub fn lex(source SourceFile) LexResult {
   if scanner:peek(0) == 239 and scanner:peek(1) == 187 and scanner:peek(2) == 191 { scanner:pos = 3 }
   for scanner:pos < text:byte_len { scanner:scan() }
   for scanner:stack:len > 0 { scanner:recover() }
-  scanner:emit(TokenKind::Eof, scanner:pos)
+  scanner:emit(TokenKind::EOF, scanner:pos)
   return LexResult { tokens: scanner:tokens, diagnostics: scanner:diagnostics }
 }

@@ -2,8 +2,8 @@ from Source import SourceFile, Severity
 from Modules import load, load_with, CompiledUnit
 from Checker import check_unit, CheckResult
 from Lowerer import lower
-from RcPasses import run_passes
-from Ir import IrModule, Op, Role, End, inst, term, print_module, verify_module
+from RCPasses import run_passes
+from IR import IRModule, Op, Role, End, inst, term, print_module, verify_module
 from Types import integer, text_type, unit_type, boolean
 
 fn valid(r CheckResult) bool {
@@ -21,7 +21,7 @@ fn require_valid(unit CompiledUnit, r CheckResult) {
   assert valid(r)
 }
 
-fn verify(m IrModule, path string) bool {
+fn verify(m IRModule, path string) bool {
   val errors = verify_module(m)
   for e in errors { println("$path $e") }
   return errors:len == 0
@@ -52,7 +52,7 @@ fn self_unit() CompiledUnit {
   return unit
 }
 
-fn count(m IrModule) int {
+fn count(m IRModule) int {
   var size = 0
   for f in m:funcs { size += f:insts:len }
   return size
@@ -91,7 +91,7 @@ test "self-host" {
   assert verify(m, "self RC")
 }
 
-fn build(unit CompiledUnit) IrModule {
+fn build(unit CompiledUnit) IRModule {
   val result = check_unit(unit)
   require_valid(unit, result)
   var m = lower(unit, result)
@@ -101,11 +101,11 @@ fn build(unit CompiledUnit) IrModule {
   return m
 }
 
-fn compile(source string) IrModule {
+fn compile(source string) IRModule {
   return build(load(SourceFile::new("snippet.pino", source)))
 }
 
-fn ops(m IrModule, op Op) int {
+fn ops(m IRModule, op Op) int {
   var n = 0
   for f in m:funcs {
     for x in f:insts { if x:op == op { n += 1 } }
@@ -113,7 +113,7 @@ fn ops(m IrModule, op Op) int {
   return n
 }
 
-fn find(m IrModule, name string) int {
+fn find(m IRModule, name string) int {
   for i, f in m:funcs { if f:name == name { return i } }
   panic("No function $name")
 }

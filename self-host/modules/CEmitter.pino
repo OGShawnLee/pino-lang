@@ -1,6 +1,6 @@
 module CEmitter
 
-from Ir import IrModule, IrFunc, IrInst, Op, End, Role, MemberKind, address
+from IR import IRModule, IRFunc, IRInst, Op, End, Role, MemberKind, address
 from Types import TypeTag, integer, decimal, octet, character, boolean, text_type, regex_type, unit_type
 
 # Direct calls and storage use the PIR type. SV is the interchange format
@@ -1017,7 +1017,7 @@ fn quote(value string) string {
   return pieces:join("\n")
 }
 
-fn spelling(x IrInst) string {
+fn spelling(x IRInst) string {
   val s = x:text
   if s:starts_with("re\"") and x:aux != 1 { return s:substring(3, s:len - 4) }
   if s:starts_with("r\"") and x:aux != 1 { return s:substring(2, s:len - 3) }
@@ -1041,7 +1041,7 @@ fn spelling(x IrInst) string {
   return result
 }
 
-fn literal(x IrInst) string {
+fn literal(x IRInst) string {
   val typ = x:typ
   if typ == unit_type { return "SH_ZERO" }
   if typ == text_type or typ == character or typ == regex_type {
@@ -1089,7 +1089,7 @@ pub struct Features {
   pub mut http bool
 }
 
-pub fn features(m IrModule) Features {
+pub fn features(m IRModule) Features {
   var result = Features { json: false, net: false, http: false }
   for f in m:funcs {
     for x in f:insts {
@@ -1113,7 +1113,7 @@ pub fn runtime_files(options Features) []string {
   return files
 }
 
-fn offset(m IrModule, typ int, name string) int {
+fn offset(m IRModule, typ int, name string) int {
   if m:types:types[typ]:kind == TypeTag::Tuple {
     for i in m:types:types[typ]:count { if m:types:label(typ, i) == name { return i } }
   }
@@ -1126,7 +1126,7 @@ fn offset(m IrModule, typ int, name string) int {
   panic("No field '$name' in $(m:types:types[typ]:display)")
 }
 
-fn metadata(m IrModule, options Features) string {
+fn metadata(m IRModule, options Features) string {
   var lines = []string
   var descriptors = ["const ShType sh_types[]={"]
   var methods = ["int sh_method_id(int t,const char *name){", "(void)name; switch(t){"]
@@ -1224,7 +1224,7 @@ struct Abi {
 
   # Only emit records after their by-value dependencies. Recursive edges
   # through vectors and unions already have fixed-size representations.
-  mut fn record(m IrModule, id int, mut visiting set[int]) {
+  mut fn record(m IRModule, id int, mut visiting set[int]) {
     if records[id] or id in visiting { return }
     visiting:add(id)
     var size = 1
@@ -1249,7 +1249,7 @@ struct Abi {
 
 # A call without mutable arguments may still write through a global or
 # callback. Propagate these effects backwards, including recursive calls.
-fn effects(m IrModule) []bool {
+fn effects(m IRModule) []bool {
   var callers = [][]int { len: m:funcs:len, init: []int }
   var dirty = []bool { len: m:funcs:len, init: false }
   var work = []int
@@ -1276,7 +1276,7 @@ fn effects(m IrModule) []bool {
   return dirty
 }
 
-fn abi(m IrModule) Abi {
+fn abi(m IRModule) Abi {
   var a = Abi { names: []string, vectors: []bool, effects: effects(m), records: []bool, managed: []bool, order: []int, sizes: []int }
   for t, info in m:types:types {
     var name = "SV"
@@ -1300,7 +1300,7 @@ fn abi(m IrModule) Abi {
   return a
 }
 
-fn layouts(m IrModule, a Abi) string {
+fn layouts(m IRModule, a Abi) string {
   var lines = []string
   var elems = set[int]
   var element = ["int sh_element(int t){switch(t){"]
@@ -1381,7 +1381,7 @@ fn empty_layout() Layout { return Layout { values: []string, borrowed: []bool, t
 # Addresses are recipes. An index is read by each consuming operation,
 # including both halves of a compound assignment. Extend the last use
 # through those instructions and only pin keys that actually cross blocks.
-fn uses(f IrFunc, x IrInst) []int {
+fn uses(f IRFunc, x IRInst) []int {
   var args = x:args
   if address(x:op) { return args }
   for arg in x:args {
@@ -1395,7 +1395,7 @@ fn uses(f IrFunc, x IrInst) []int {
   return args
 }
 
-fn layout(m IrModule, f IrFunc, a Abi) Layout {
+fn layout(m IRModule, f IRFunc, a Abi) Layout {
   val n = f:insts:len
   var plan = empty_layout()
   plan:borrowed = []bool { len: n, init: false }
@@ -1525,7 +1525,7 @@ fn layout(m IrModule, f IrFunc, a Abi) Layout {
   return plan
 }
 
-fn needs_location(f IrFunc, x IrInst) bool {
+fn needs_location(f IRFunc, x IRInst) bool {
   match x:op {
     when Op::Literal { return x:typ == regex_type }
     when Op::Binary { return x:text == "/" or x:text == "//" or x:text == "%" }
@@ -1575,19 +1575,19 @@ fn binary(op string, t int, left int, right int, a string, b string, types Abi) 
   return ""
 }
 
-fn by_pointer(f IrFunc, i int, a Abi) bool {
+fn by_pointer(f IRFunc, i int, a Abi) bool {
   val s = f:slots[i]
   return s:borrowed and not s:cell and s:role != Role::Inout and a:records[s:typ] and a:sizes[s:typ] > 32
 }
 
-fn local(f IrFunc, i int, a Abi, heap bool) string {
+fn local(f IRFunc, i int, a Abi, heap bool) string {
   val s = f:slots[i]
   if s:role == Role::Inout or by_pointer(f, i, a) { return "(*p$i)" }
   if s:role != Role::Local { return "p$i" }
   return if heap and (s:cell or not a:scalar(s:typ)) then "v->s$i" else "s$i"
 }
 
-fn signature(id int, f IrFunc, a Abi) string {
+fn signature(id int, f IRFunc, a Abi) string {
   var params = []string
   for i, s in f:slots {
     if s:role == Role::Local { continue }
@@ -1616,7 +1616,7 @@ struct Chain {
   mut skip int
 }
 
-fn chain(m IrModule, f IrFunc, start int, preds []int) Chain {
+fn chain(m IRModule, f IRFunc, start int, preds []int) Chain {
   val first = f:insts[f:blocks[start]:exit:value]
   val obj = if first:args:len > 0 then first:args[0] else -1
   var result = Chain { subject: obj, blocks: []int, cases: []string, fallback: start, skip: 0 }
@@ -1662,7 +1662,7 @@ fn chain(m IrModule, f IrFunc, start int, preds []int) Chain {
 }
 
 struct Writer {
-  m IrModule
+  m IRModule
   types Abi
   mut plan Layout
   mut lines []string
@@ -1709,7 +1709,7 @@ struct Writer {
 
   # Resolve paths after evaluating all arguments. Boxed tuples use label
   # lookup because function results can permute their fields (TUP-10).
-  mut fn place(f IrFunc, id int, capture bool, insert bool) Place {
+  mut fn place(f IRFunc, id int, capture bool, insert bool) Place {
     val x = f:insts[id]
     if x:op == Op::Addr {
       val value = local(f, x:aux, types, plan:heap)
@@ -1769,7 +1769,7 @@ struct Writer {
     if after:len > 0 { after:clear() }
   }
 
-  mut fn adapter(id int, f IrFunc) {
+  mut fn adapter(id int, f IRFunc) {
     self:add("case $id:{")
     var args = []string
     for i, s in f:slots {
@@ -1796,7 +1796,7 @@ struct Writer {
     self:add("return out;}")
   }
 
-  mut fn call(f IrFunc, x IrInst, dst string) {
+  mut fn call(f IRFunc, x IRInst, dst string) {
     val op = x:op
     val k = x:aux
     val n = x:args:len
@@ -1847,7 +1847,7 @@ struct Writer {
     self:add("}")
   }
 
-  mut fn aggregate(x IrInst, dst string) {
+  mut fn aggregate(x IRInst, dst string) {
     val t = x:typ
     val n = x:args:len
     var tag = 0
@@ -1873,7 +1873,7 @@ struct Writer {
     }
   }
 
-  mut fn vector(x IrInst, dst string) {
+  mut fn vector(x IRInst, dst string) {
     val t = x:typ
     if x:op == Op::VectorInit {
       if x:args:len == 0 { self:add("$dst=&sh_empty;") return }
@@ -1898,7 +1898,7 @@ struct Writer {
     self:add("$dst->len=$(x:args:len);")
   }
 
-  mut fn instruction(f IrFunc, id int) {
+  mut fn instruction(f IRFunc, id int) {
     val x = f:insts[id]
     val op = x:op
     if address(op) or op == Op::Keep { return }
@@ -2121,7 +2121,7 @@ struct Writer {
     if rhs != "" { self:add("$dst=$rhs;") }
   }
 
-  mut fn body(id int, f IrFunc) {
+  mut fn body(id int, f IRFunc) {
     plan = layout(m, f, types)
     val width = plan:width
     self:add(signature(id, f, types) + "{")
@@ -2224,7 +2224,7 @@ struct Writer {
   }
 }
 
-pub fn emit_c(m IrModule, unity bool, tests bool) string {
+pub fn emit_c(m IRModule, unity bool, tests bool) string {
   assert m:rc
   val options = features(m)
   val types = abi(m)

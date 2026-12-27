@@ -9,7 +9,7 @@ fn scan(text string) LexResult {
 test "empty input" {
   val result = scan("")
   assert result:tokens:len == 1
-  assert result:tokens[0]:kind == TokenKind::Eof
+  assert result:tokens[0]:kind == TokenKind::EOF
 }
 
 fn expect(text string, kinds []TokenKind) {
@@ -18,13 +18,13 @@ fn expect(text string, kinds []TokenKind) {
   for i in kinds:len {
     if result:tokens[i]:kind != kinds[i] { panic("Unexpected token $i in $text") }
   }
-  if result:tokens[kinds:len]:kind != TokenKind::Eof { panic("Missing EOF") }
+  if result:tokens[kinds:len]:kind != TokenKind::EOF { panic("Missing EOF") }
 }
 
 fn problem(text string, code string) {
   val result = scan(text)
   if result:diagnostics:len == 0 or result:diagnostics[0]:code != code { panic("Expected $code for $text") }
-  if result:tokens[result:tokens:len - 1]:kind != TokenKind::Eof { panic("Missing EOF") }
+  if result:tokens[result:tokens:len - 1]:kind != TokenKind::EOF { panic("Missing EOF") }
 }
 
 test "keywords and contextual identifiers" {
@@ -243,7 +243,7 @@ test "conformance and self-host modules" {
   for file in files {
     val result = lex(file)
     val last = result:tokens[result:tokens:len - 1]
-    assert last:kind == TokenKind::Eof and last:start == file:text:byte_len
+    assert last:kind == TokenKind::EOF and last:start == file:text:byte_len
     val expected = expected_error(file:path)
     var seen = false
     for d in result:diagnostics {

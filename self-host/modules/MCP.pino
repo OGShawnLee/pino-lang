@@ -1,11 +1,11 @@
-module Mcp
+module MCP
 
 from Source import SourceFile, Severity
 from Modules import load
 from Checker import check_unit
 from Lowerer import lower
-from RcPasses import run_passes
-from Ir import print_module
+from RCPasses import run_passes
+from IR import print_module
 from Formatter import format_source
 
 fn field(value JSON, key string) JSON {

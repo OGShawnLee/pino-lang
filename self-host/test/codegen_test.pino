@@ -1,11 +1,11 @@
 from Source import SourceFile
 from Modules import load_with, load
-from Ir import IrModule
+from IR import IRModule
 from Driver import generate, execute, defaults, Output, cli, file
 from CEmitter import emit_c
 from Conformance import normalize_test
 
-fn lower_source(source string) IrModule {
+fn lower_source(source string) IRModule {
   val lib = SourceFile::new("project/modules/Maths.pino", """
 module Maths
 pub fn double(n int) int { return n * 2 }
@@ -14,7 +14,7 @@ pub fn double(n int) int { return n * 2 }
   return generate(unit) or { panic(err) }
 }
 
-fn run(m IrModule, action string, cc string, unity bool, arguments []string) Output {
+fn run(m IRModule, action string, cc string, unity bool, arguments []string) Output {
   var options = defaults()
   options:cc = cc
   options:unity = unity

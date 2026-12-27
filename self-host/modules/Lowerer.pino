@@ -2,10 +2,10 @@ module Lowerer
 
 from Modules import CompiledUnit
 from Checker import CheckResult, Binding
-from Ast import AstArena, Expr, ExprKind, Stmt, StmtKind, DeclKind, Slice, PatternKind, TypeKind
+from AST import ASTArena, Expr, ExprKind, Stmt, StmtKind, DeclKind, Slice, PatternKind, TypeKind
 from Tokens import TokenKind
 from Types import TypeTable, TypeTag, substitute_type_params, is_refcounted, unit_type, never, integer, boolean, text_type, character
-from Ir import IrModule, IrFunc, IrSlot, IrTypeDef, IrMember, MemberKind, Op, End, Role, function, slot, inst, term
+from IR import IRModule, IRFunc, IRSlot, IRTypeDef, IRMember, MemberKind, Op, End, Role, function, slot, inst, term
 
 struct FileInfo {
   references []int
@@ -16,7 +16,7 @@ struct FileInfo {
 }
 
 # Compute byte-to-rune offsets once per file, including literal tokens.
-fn index_file(a AstArena) FileInfo {
+fn index_file(a ASTArena) FileInfo {
   var names = []string
   names:reserve(a:tokens:len)
   var starts = []int
@@ -91,9 +91,9 @@ struct Builder {
   mut globals map[int, int]
   mut jobs []Job
   mut instances map[string, int]
-  mut m IrModule
-  mut f IrFunc
-  mut a AstArena
+  mut m IRModule
+  mut f IRFunc
+  mut a ASTArena
   mut file int
   mut names []string
   mut syms []int
@@ -148,7 +148,7 @@ struct Builder {
     var i = 0
     for i < m:types:types:len {
       val info = m:types:types[i]
-      var fields = []IrMember
+      var fields = []IRMember
       if info:owner >= 0 and checked:symbols[info:owner]:kind == Binding::Type {
         val scope = checked:symbols[info:owner]:members
         var parents = set[int]
@@ -167,10 +167,10 @@ struct Builder {
           val base = if s:mods:shared then 0 else i
           val instance = "$sym/$typ/$base"
           val target = if instance in instances then instances[instance] else -1
-          fields:push(IrMember { kind: k, name: key, typ: typ, mutable: s:mods:mutable, symbol: sym, target: target })
+          fields:push(IRMember { kind: k, name: key, typ: typ, mutable: s:mods:mutable, symbol: sym, target: target })
         }
       }
-      m:defs:push(IrTypeDef { managed: is_refcounted(m:types, i), members: fields })
+      m:defs:push(IRTypeDef { managed: is_refcounted(m:types, i), members: fields })
       i += 1
     }
   }
@@ -1159,10 +1159,10 @@ struct Builder {
 
 # The checker bounds expression depth and the parser bounds block depth.
 # Binary spines and function discovery, which can be unbounded, are iterative.
-pub fn lower(unit CompiledUnit, checked CheckResult) IrModule {
-  val module_ir = IrModule {
-    types: checked:types, defs: []IrTypeDef, paths: []string, globals: []IrSlot,
-    funcs: []IrFunc, initializers: []int, shutdown: []int, entry: -1, tests: []int, rc: false
+pub fn lower(unit CompiledUnit, checked CheckResult) IRModule {
+  val module_ir = IRModule {
+    types: checked:types, defs: []IRTypeDef, paths: []string, globals: []IRSlot,
+    funcs: []IRFunc, initializers: []int, shutdown: []int, entry: -1, tests: []int, rc: false
   }
   var builder = Builder {
     unit: unit, checked: checked, files: []FileInfo, owners: map[int, int], globals: map[int, int],

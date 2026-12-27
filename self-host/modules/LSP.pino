@@ -1,8 +1,8 @@
-module Lsp
+module LSP
 
 from Source import SourceFile, Severity, Span
 from Tokens import TokenKind
-from Ast import AstArena, DeclKind, StmtKind, ExprKind
+from AST import ASTArena, DeclKind, StmtKind, ExprKind
 from Modules import CompiledUnit, load_with
 from Checker import CheckResult, Binding, Symbol, check_unit
 from Types import TypeTag, type_name, unknown, text_type, never, unit_type
@@ -221,7 +221,7 @@ fn edit(source SourceFile, change JSON) SourceFile {
 
 struct Snapshot {
   unit CompiledUnit
-  a AstArena
+  a ASTArena
   c CheckResult
 }
 
@@ -264,7 +264,7 @@ fn publish(uri string, items []JSON) string {
   })))
 }
 
-pub struct LspServer {
+pub struct LSPServer {
   pub mut initialized bool
   pub mut shutdown_requested bool
   pub mut should_exit bool
@@ -274,8 +274,8 @@ pub struct LspServer {
   mut uris map[string, string]
   mut views map[string, Snapshot]
 
-  pub static fn new() LspServer {
-    return LspServer {
+  pub static fn new() LSPServer {
+    return LSPServer {
       initialized: false, shutdown_requested: false, should_exit: false, exit_code: 0,
       pending: "", sources: map[string, SourceFile], uris: map[string, string], views: map[string, Snapshot]
     }
@@ -429,7 +429,7 @@ fn content_length(header string) int {
 
 # Preserve partial frames between reads. Track byte and rune offsets separately
 # so a non-ASCII body never changes where the next header begins.
-pub fn feed_framed(mut server LspServer, raw string) []string {
+pub fn feed_framed(mut server LSPServer, raw string) []string {
   var out = []string
   val data = server:pending + raw
   server:pending = ""
@@ -472,7 +472,7 @@ pub fn feed_framed(mut server LspServer, raw string) []string {
   return out
 }
 
-fn symbol_node(a AstArena, name string, kind int, first int, end int, token int, children []JSON) JSON {
+fn symbol_node(a ASTArena, name string, kind int, first int, end int, token int, children []JSON) JSON {
   return JSON::Object(map[string, JSON] {
     "name" -> JSON::String(name), "kind" -> number(kind),
     "range" -> span_range(a:source, a:span(first, end)),
@@ -707,7 +707,7 @@ fn describe(view Snapshot, s Symbol) string {
   }
 }
 
-fn location(a AstArena, token int, uris map[string, string]) JSON {
+fn location(a ASTArena, token int, uris map[string, string]) JSON {
   var path = a:source:path
   if path:starts_with("modules/") and ("/" + path) in uris { path = "/" + path }
   val uri = if path in uris then uris[path] else path_to_uri(path)
@@ -767,7 +767,7 @@ fn inspect(view Snapshot, offset int, definition bool, uris map[string, string])
 
 # The lexer discards comments. A '#' in the gap after the last token on
 # this line is trivia, whereas a '#' inside a literal belongs to its token.
-fn suppressed(a AstArena, offset int) bool {
+fn suppressed(a ASTArena, offset int) bool {
   var gap = a:source:line_starts[a:source:span(offset, 0):line - 1]
   for t in a:tokens {
     if t:start >= offset { break }
@@ -801,7 +801,7 @@ fn recover_input(view Snapshot, offset int, overlays []SourceFile) Snapshot {
   val source = view:a:source
   var prefix = source:slice(0, offset)
   var stack = []string
-  var prev = TokenKind::Eof
+  var prev = TokenKind::EOF
   for t in view:a:tokens {
     if t:start >= offset { break }
     prev = t:kind
@@ -954,7 +954,7 @@ fn members(view Snapshot, colon int, mut list Suggestions) {
   }
 }
 
-fn contains_offset(a AstArena, first int, end int, offset int) bool {
+fn contains_offset(a ASTArena, first int, end int, offset int) bool {
   if first < 0 or end <= first { return false }
   val last = a:tokens[end - 1]
   return a:tokens[first]:start <= offset and offset < last:start + last:len

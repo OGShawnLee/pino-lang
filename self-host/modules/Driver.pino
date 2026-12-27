@@ -4,11 +4,11 @@ from Source import SourceFile, Severity
 from Modules import load, CompiledUnit
 from Checker import check_unit, CheckResult
 from Lowerer import lower
-from Ir import verify_module, IrModule, print_module
-from RcPasses import run_passes
+from IR import verify_module, IRModule, print_module
+from RCPasses import run_passes
 from CEmitter import emit_c, features, runtime_files, Features
 import Formatter
-import Mcp
+import MCP
 
 pub struct Options {
   pub mut cc string
@@ -158,7 +158,7 @@ fn diagnostics(unit CompiledUnit, checked CheckResult) string {
   return lines:join("\n")
 }
 
-fn generate_ir(unit CompiledUnit, pre_rc bool) Result[IrModule, string] {
+fn generate_ir(unit CompiledUnit, pre_rc bool) Result[IRModule, string] {
   val checked = check_unit(unit)
   val problems = diagnostics(unit, checked)
   if problems != "" { return Result::Failure(problems) }
@@ -172,7 +172,7 @@ fn generate_ir(unit CompiledUnit, pre_rc bool) Result[IrModule, string] {
   return Result::Success(m)
 }
 
-pub fn generate(unit CompiledUnit) Result[IrModule, string] {
+pub fn generate(unit CompiledUnit) Result[IRModule, string] {
   return generate_ir(unit, false)
 }
 
@@ -183,7 +183,7 @@ fn basename(path string) string {
 
 # Compile once and start each test in a fresh process. A panic does not
 # stop later cases and no test observes another test's module variables.
-fn run_tests(m IrModule, exe string, options Options) Output {
+fn run_tests(m IRModule, exe string, options Options) Output {
   val start = time()
   var lines = [basename(m:paths[0])]
   var passed = 0
@@ -245,7 +245,7 @@ fn run_tests(m IrModule, exe string, options Options) Output {
   return Output { code: if failed == 0 then 0 else 1, stdout: lines:join("\n") + "\n", stderr: "" }
 }
 
-pub fn execute(m IrModule, action string, options Options) Output {
+pub fn execute(m IRModule, action string, options Options) Output {
   val unity = options:unity or options:cc == "ftlc"
   val code = emit_c(m, unity, action == "test")
   if action == "emit-c" or action == "compile" {
@@ -286,7 +286,7 @@ fn tool(name string, key string, value string) Output {
     "jsonrpc" -> JSON::String("2.0"), "id" -> JSON::String("cli"), "method" -> JSON::String("tools/call"), "params" -> params
   })
   val invalid = error("Cannot read the result of '$name'.")
-  val line = Mcp::handle_line(json_stringify(request)) or { return invalid }
+  val line = MCP::handle_line(json_stringify(request)) or { return invalid }
   val reply = json_parse(line) or { return invalid }
   if field(field(reply, "result"), "content") is JSON::Array(blocks) {
     if blocks:len == 0 { return invalid }
@@ -422,7 +422,7 @@ pub fn cli(argv []string) int {
   if action == "version" and argv:len == 1 { println("pino 0.5.0 (self-host)") return 0 }
   if (action == "help" or action == "--help") and argv:len == 1 { println(help_text()) return 0 }
   if action == "fmt" { return format_paths(argv) }
-  if action == "mcp" and argv:len == 1 { Mcp::serve_stdio() return 0 }
+  if action == "mcp" and argv:len == 1 { MCP::serve_stdio() return 0 }
   if action == "explain" and argv:len == 2 { return report(tool("pino_explain", "code", argv[1])) }
   if action not in ["check", "ir", "emit-c", "compile", "run", "test", "build"] { return usage() }
   var options = defaults()

@@ -3,7 +3,7 @@ module Formatter
 from Source import SourceFile, Severity
 from Tokens import Token, TokenKind
 from Parser import parse
-from Ast import AstArena, ExprKind, TypeKind, PatternKind
+from AST import ASTArena, ExprKind, TypeKind, PatternKind
 
 pub struct FormatResult {
   pub formatted string
@@ -30,7 +30,7 @@ pub fn format_text(text string) string {
 # needs a role. All other brackets open an index or type argument list.
 enum Role { Plain Label Unary VectorOpen VectorClose ConditionalElse }
 
-fn classify(a AstArena) []Role {
+fn classify(a ASTArena) []Role {
   var roles = []Role
   roles:reserve(a:tokens:len)
   for a:tokens:len { roles:push(Role::Plain) }
