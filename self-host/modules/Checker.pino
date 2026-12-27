@@ -33,6 +33,7 @@ pub struct Scope {
 
 pub struct CheckedFile {
   pub scope int
+  pub module_scope int
   pub expr_types []int
   pub resolved_syms []int
 }
@@ -72,7 +73,19 @@ fn side(count int, initial int) []int {
 }
 
 fn empty_file() CheckedFile {
-  return CheckedFile { scope: -1, expr_types: []int, resolved_syms: []int }
+  return CheckedFile { scope: -1, module_scope: -1, expr_types: []int, resolved_syms: []int }
+}
+
+struct FileCheckState {
+  mut file int
+  mut a ASTArena
+  mut global int
+  mut words []string
+  mut constants []int
+  mut expr_types []int
+  mut resolved []int
+  mut declarations []int
+  mut valid bool
 }
 
 struct Frame {
@@ -97,8 +110,9 @@ fn frame() Frame {
 fn make_seed() State {
   val base = prelude()
   var c = State {
-    a: base:arena, file: -1, scope: 0, global: 0, program_mode: false,
+    a: base:arena, file: -1, scope: 0, global: 0, mod_scope: 0, program_mode: false,
     types: TypeTable::new(), symbols: []Symbol, scopes: []Scope, files: []CheckedFile,
+    file_modules: []int, file_slots: map[int, int], file_states: []FileCheckState,
     words: []string, constants: []int, expr_types: []int, resolved: []int, declarations: []int,
     diagnostics: []Diagnostic, diagnostic_files: []int,
     ctx: frame(), level: 0, hidden_scope: -1,
@@ -123,10 +137,12 @@ pub fn check_unit(unit CompiledUnit) CheckResult {
   var c = seed
   c:diagnostics = unit:diagnostics
   c:diagnostic_files = unit:diagnostic_files
-  for unit:files:len { c:files:push(empty_file()) }
-  for file in unit:order {
-    val m = unit:files[file]
-    c:visit(m:tree, file, m:links)
+  for i, m in unit:files {
+    c:files:push(empty_file())
+    c:file_modules:push(m:module_id)
+  }
+  for mod_id in unit:module_order {
+    c:visit_module(unit, mod_id)
   }
   c:validate_comparisons()
   return CheckResult {
@@ -199,11 +215,15 @@ struct State {
   mut file int
   mut scope int
   mut global int
+  mut mod_scope int
   mut program_mode bool
   mut types TypeTable
   mut symbols []Symbol
   mut scopes []Scope
   mut files []CheckedFile
+  mut file_modules []int
+  mut file_slots map[int, int]
+  mut file_states []FileCheckState
   mut words []string
   mut constants []int
   mut expr_types []int
@@ -259,9 +279,16 @@ struct State {
     return id
   }
 
+  fn same_module(other int) bool {
+    if other == file { return true }
+    if other < 0 or file < 0 { return false }
+    return file_modules[other] == file_modules[file]
+  }
+
   fn visible(id int) bool {
     val sym = symbols[id]
     if sym:file == file or sym:file < 0 or sym:mods:exported { return true }
+    if self:same_module(sym:file) { return true }
     val path = a:source:path:replace("\\", "/")
     return sym:mods:testable and (path:ends_with("_test.pino") or path:contains("/test/") or path:starts_with("test/"))
   }
@@ -277,8 +304,11 @@ struct State {
   mut fn import_names(d Decl, links map[string, int]) {
     val name = words[d:name]
     if name not in links { return }
-    val target = files[links[name]]:scope
+    val target = files[links[name]]:module_scope
     if d:kind == DeclKind::Import {
+      if mod_scope != global and name in scopes[mod_scope]:names and symbols[scopes[mod_scope]:names[name]]:file == file {
+        self:error(d:name, "PN3002", "'$name' is already declared in this scope.")
+      }
       val id = self:define(name, Binding::Module, d:name, unknown)
       symbols[id]:members = target
       return
@@ -287,9 +317,161 @@ struct State {
       val item = a:imports[d:spec:items:start + i]
       val id = self:exported(target, item:name)
       val local = if item:alias >= 0 then words[item:alias] else words[item:name]
-      if local in scopes[scope]:names { self:error(item:name, "PN3002", "'$local' is already defined.") }
+      if local in scopes[scope]:names or (mod_scope != global and local in scopes[mod_scope]:names and symbols[scopes[mod_scope]:names[local]]:file == file) {
+        self:error(item:name, "PN3002", "'$local' is already defined.")
+      }
       if id >= 0 { scopes[scope]:names[local] = id }
     }
+  }
+
+  mut fn load_slot(slot int) {
+    val st = file_states[slot]
+    file = st:file
+    a = st:a
+    global = st:global
+    words = st:words
+    constants = st:constants
+    expr_types = st:expr_types
+    resolved = st:resolved
+    declarations = st:declarations
+  }
+
+  mut fn save_slot(slot int) {
+    file_states[slot]:file = file
+    file_states[slot]:a = a
+    file_states[slot]:global = global
+    file_states[slot]:words = words
+    file_states[slot]:constants = constants
+    file_states[slot]:expr_types = expr_types
+    file_states[slot]:resolved = resolved
+    file_states[slot]:declarations = declarations
+  }
+
+  mut fn switch_file(target int) {
+    if target == file or target not in file_slots { return }
+    val cur = file_slots[file]
+    val dst = file_slots[target]
+    self:save_slot(cur)
+    self:load_slot(dst)
+  }
+
+  mut fn visit_module(unit CompiledUnit, mod_id int) {
+    val mod_info = unit:modules[mod_id]
+    val mod_files = mod_info:files
+    if mod_files:len == 1 {
+      val fid = mod_files[0]
+      val m = unit:files[fid]
+      self:visit(m:tree, fid, m:links)
+      return
+    }
+    mod_scope = self:open(0)
+    file_slots = map[int, int]
+    file_states = []FileCheckState
+    for slot, fid in mod_files {
+      val tree = unit:files[fid]:tree
+      val arena = tree:arena
+      val file_scope = self:open(mod_scope)
+      var valid = true
+      for d in tree:diagnostics { if d:severity == Severity::Error { valid = false } }
+      file_slots[fid] = slot
+      file_states:push(FileCheckState {
+        file: fid, a: arena, global: file_scope, words: spellings(arena),
+        constants: side(arena:exprs:len, -1), expr_types: side(arena:exprs:len, unknown),
+        resolved: side(arena:exprs:len, -1), declarations: side(arena:decls:len, -1), valid: valid
+      })
+    }
+    # Phase 1: keep imports local to each file's scope while registering all
+    # top-level declarations into the shared logical module scope.
+    for slot, fid in mod_files {
+      if not file_states[slot]:valid { continue }
+      val m = unit:files[fid]
+      self:load_slot(slot)
+      ctx = frame()
+      val items = m:tree:program:items
+      for i in items:count {
+        val s = a:stmts[a:int_lists[items:start + i]]
+        if s:kind != StmtKind::Decl { continue }
+        val d = a:decls[s:decl]
+        if d:kind == DeclKind::From or d:kind == DeclKind::Import {
+          scope = global
+          self:import_names(d, m:links)
+        } else {
+          scope = mod_scope
+          self:register(s:decl)
+        }
+      }
+      scope = global
+      self:save_slot(slot)
+    }
+    val main = self:local(mod_scope, "main")
+    program_mode = main >= 0 and symbols[main]:kind == Binding::Function
+    if program_mode and (symbols[main]:file > 0 or mod_info:is_dir) {
+      val mslot = file_slots[symbols[main]:file]
+      self:load_slot(mslot)
+      self:error(symbols[main]:token, "PN3008", "An imported module cannot define main.")
+      self:save_slot(mslot)
+    }
+    # Phase 2: resolve signatures after all sibling types and functions exist.
+    for slot, fid in mod_files {
+      if not file_states[slot]:valid { continue }
+      self:load_slot(slot)
+      ctx = frame()
+      scope = global
+      val items = unit:files[fid]:tree:program:items
+      for i in items:count {
+        val s = a:stmts[a:int_lists[items:start + i]]
+        if s:kind == StmtKind::Decl { self:signature(s:decl) }
+      }
+      self:save_slot(slot)
+    }
+    # Phase 3a: check top-level bindings and statements in deterministic
+    # sorted file order so initializer order stays strict across siblings.
+    for slot, fid in mod_files {
+      if not file_states[slot]:valid { continue }
+      self:load_slot(slot)
+      ctx = frame()
+      scope = global
+      val items = unit:files[fid]:tree:program:items
+      for i in items:count {
+        val s = a:stmts[a:int_lists[items:start + i]]
+        if program_mode {
+          if s:kind != StmtKind::Decl or a:decls[s:decl]:kind == DeclKind::Var or (a:decls[s:decl]:kind == DeclKind::Val and a:decls[s:decl]:mods:mutable) {
+            self:error(s:first, "PN3410", "This top-level statement is not allowed with main.")
+          }
+        }
+        if s:kind == StmtKind::Decl {
+          val dk = a:decls[s:decl]:kind
+          if dk == DeclKind::Val or dk == DeclKind::Var { self:declaration(s:decl) }
+        } else { self:statement(s) }
+      }
+      self:save_slot(file_slots[file])
+    }
+    # Phase 3b: check function bodies, struct defaults/methods, and tests once
+    # all sibling module bindings are registered and initialized.
+    for slot, fid in mod_files {
+      if not file_states[slot]:valid { continue }
+      self:load_slot(slot)
+      ctx = frame()
+      scope = global
+      val items = unit:files[fid]:tree:program:items
+      for i in items:count {
+        val s = a:stmts[a:int_lists[items:start + i]]
+        if s:kind == StmtKind::Decl {
+          val dk = a:decls[s:decl]:kind
+          if dk == DeclKind::Fn or dk == DeclKind::Struct or dk == DeclKind::Test { self:declaration(s:decl) }
+        }
+      }
+      self:save_slot(file_slots[file])
+    }
+    for slot, fid in mod_files {
+      val st = file_states[slot]
+      files[fid] = CheckedFile {
+        scope: st:global, module_scope: mod_scope,
+        expr_types: st:expr_types, resolved_syms: st:resolved
+      }
+    }
+    file_slots = map[int, int]
+    file_states = []FileCheckState
   }
 
   mut fn visit(tree ParseResult, index int, links map[string, int]) {
@@ -299,6 +481,7 @@ struct State {
     ctx = frame()
     if index >= 0 { self:open(0) }
     global = scope
+    mod_scope = scope
     constants = side(a:exprs:len, -1)
     expr_types = side(a:exprs:len, unknown)
     resolved = side(a:exprs:len, -1)
@@ -324,7 +507,7 @@ struct State {
       self:statements(items)
     }
     if index >= 0 {
-      files[index] = CheckedFile { scope: global, expr_types: expr_types, resolved_syms: resolved }
+      files[index] = CheckedFile { scope: global, module_scope: mod_scope, expr_types: expr_types, resolved_syms: resolved }
     }
   }
 
@@ -341,6 +524,9 @@ struct State {
       }
     } else if d:kind == DeclKind::Fn { kind = Binding::Function }
     val id = self:define(name, kind, d:name, unknown)
+    if scope == mod_scope and global != mod_scope and name in scopes[global]:names {
+      self:error(d:name, "PN3002", "'$name' is already declared in this scope.")
+    }
     declarations[index] = id
     symbols[id]:decl = index
     symbols[id]:mods = d:mods
@@ -353,7 +539,7 @@ struct State {
       return
     }
     val outer = scope
-    self:open(outer)
+    self:open(if outer == mod_scope then global else outer)
     symbols[id]:members = scope
     var parts = []int
     for i in d:mods:generics:count {
@@ -414,7 +600,7 @@ struct State {
       symbols[id]:typ = sig
       hidden_scope = -1
       symbols[id]:ready = d:body < 0
-      if outer == global and words[d:name] == "main" and args:len != 0 {
+      if (outer == global or outer == mod_scope) and words[d:name] == "main" and args:len != 0 {
         self:error(d:name, "PN3412", "Main cannot take parameters.")
       }
     } else {
@@ -1078,7 +1264,7 @@ struct State {
     if s:kind == Binding::Argument and s:mods:mutable and ctx:boundary > s:scope {
       self:error(token, "PN3228", "A closure cannot capture a mutable parameter.")
     }
-    if s:kind == Binding::Function and not s:ready and not s:checking and s:file == file and types:result(s:typ) == unknown {
+    if s:kind == Binding::Function and not s:ready and not s:checking and self:same_module(s:file) and types:result(s:typ) == unknown {
       self:ensure_body(sym)
     }
     return symbols[sym]:typ
@@ -1851,8 +2037,13 @@ struct State {
   # The checking flag also breaks cycles while a recursive signature is open.
   mut fn ensure_body(root int) {
     if symbols[root]:ready or symbols[root]:checking { return }
+    val orig = file
+    self:switch_file(symbols[root]:file)
     val first = a:decls[symbols[root]:decl]:body
-    if first < 0 { return }
+    if first < 0 {
+      self:switch_file(orig)
+      return
+    }
     var pending = [root]
     var cursors = [a:stmts[first]:first]
     symbols[root]:checking = true
@@ -1860,6 +2051,7 @@ struct State {
       val top = pending:len - 1
       val id = pending[top]
       val sym = symbols[id]
+      self:switch_file(sym:file)
       val block = a:decls[sym:decl]:body
       val end = a:stmts[block]:end
       var pushed = false
@@ -1870,9 +2062,14 @@ struct State {
         val child = self:local(sym:scope, words[i])
         if child < 0 { continue }
         val dep = symbols[child]
-        if dep:kind != Binding::Function or dep:file != file or dep:ready or dep:checking or types:result(dep:typ) != unknown { continue }
+        if dep:kind != Binding::Function or not self:same_module(dep:file) or dep:ready or dep:checking or types:result(dep:typ) != unknown { continue }
+        val dep_file = dep:file
+        self:switch_file(dep_file)
         val body = a:decls[dep:decl]:body
-        if body < 0 { continue }
+        if body < 0 {
+          self:switch_file(sym:file)
+          continue
+        }
         symbols[child]:checking = true
         pending:push(child)
         cursors:push(a:stmts[body]:first)
@@ -1886,6 +2083,7 @@ struct State {
         cursors:pop()
       }
     }
+    self:switch_file(orig)
   }
 
   mut fn body(sym int, receiver int) {

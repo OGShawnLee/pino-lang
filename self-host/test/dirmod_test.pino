@@ -1,0 +1,354 @@
+from Source import SourceFile, Severity
+from Modules import load_with, CompiledUnit
+from Checker import check_unit, CheckResult
+from IR import IRModule
+from Driver import generate, execute, defaults, Output, cli
+from CEmitter import emit_c
+
+fn has_error(checked CheckResult, code string, substr string) bool {
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error and d:code == code and (substr == "" or d:message:contains(substr)) {
+      return true
+    }
+  }
+  return false
+}
+
+fn find_error_file(unit CompiledUnit, checked CheckResult, code string) string {
+  for i, d in checked:diagnostics {
+    if d:severity == Severity::Error and d:code == code {
+      val fid = checked:diagnostic_files[i]
+      if fid >= 0 { return unit:files[fid]:tree:arena:source:path }
+    }
+  }
+  return ""
+}
+
+fn find_error_line(checked CheckResult, code string) int {
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error and d:code == code { return d:span:line }
+  }
+  return -1
+}
+
+fn run_ir(m IRModule, cc string) Output {
+  var opts = defaults()
+  opts:cc = cc
+  opts:opt = if cc == "tcc" then "low" else "medium"
+  opts:unity = true
+  opts:memory = true
+  return execute(m, "run", opts)
+}
+
+fn expect_ok(output Output, expected string, cc string) {
+  if output:code != 0 or output:stderr != "" or output:stdout:replace("\r\n", "\n") != expected {
+    println("[$cc] Exit $(output:code)\nstdout: $(output:stdout)\nstderr: $(output:stderr)\nexpected: $expected")
+  }
+  assert output:code == 0 and output:stderr == ""
+  assert output:stdout:replace("\r\n", "\n") == expected
+}
+
+fn test_temp_root() string {
+  val user = env("USERPROFILE") or { yield env("HOME") or { yield "" } }
+  val pino_home = "$user/.pino"
+  if pino_home != "/.pino" and is_dir(pino_home) {
+    val local_tmp = "$pino_home/tmp"
+    if not is_dir(local_tmp) {
+      match make_dir(local_tmp) { else {} }
+    }
+    if is_dir(local_tmp) { return local_tmp }
+  }
+  val os = env("OS") or { yield "" }
+  if temp_dir():contains("\\") or os == "Windows_NT" {
+    return env("TEMP") or { yield temp_dir() }
+  }
+  return temp_dir()
+}
+
+fn cleanup_dir(dir string) {
+  if not is_dir(dir) { return }
+  val entries = list_dir(dir) or { return }
+  for name in entries {
+    val full = "$dir/$name"
+    if is_dir(full) { cleanup_dir(full) }
+    else {
+      match remove_file(full) { else {} }
+    }
+  }
+  val os = env("OS") or { yield "" }
+  if temp_dir():contains("\\") or os == "Windows_NT" {
+    match exec_process("cmd", ["/c", "rmdir", dir:replace("/", "\\")]) { else {} }
+  } else {
+    match exec_process("rmdir", [dir]) { else {} }
+  }
+}
+
+fn core_sources() []SourceFile {
+  val types_file = SourceFile::new("proj/modules/Counter/types.pino", """module Counter
+
+pub struct State {
+  mut total int
+  mut tags []string
+  step int = default_step()
+}
+
+struct Secret {
+  value int
+}
+
+val seed = 10
+
+fn default_step() int {
+  return 2
+}
+
+pub fn make_state(initial int) State {
+  return State { total: initial + seed, tags: []string }
+}
+""")
+  val helpers_file = SourceFile::new("proj/modules/Counter/helpers.pino", """module Counter
+
+fn infer_bonus() {
+  return double_seed()
+}
+
+fn double_seed() {
+  return seed * 2
+}
+
+fn bump(mut st State, delta int, tag string) {
+  st:total += delta + st:step
+  st:tags:push(tag)
+}
+
+fn secret_value(s Secret) int {
+  return s:value
+}
+
+@@Testable fn test_bonus() int {
+  return infer_bonus()
+}
+""")
+  val api_file = SourceFile::new("proj/modules/Counter/api.pino", """module Counter
+
+pub fn run() int {
+  val mut st = make_state(5)
+  bump(mut st, 3, "a")
+  bump(mut st, 4, "b")
+  val s = Secret { value: 7 }
+  return st:total + st:tags:len + secret_value(s) + infer_bonus()
+}
+
+pub fn label(st State) string {
+  return str(st:total) + ":" + st:tags:join(",")
+}
+
+pub fn mutate_and_read(mut st State, delta int, tag string) string {
+  bump(mut st, delta, tag)
+  return label(st)
+}
+""")
+  val ignored_test = SourceFile::new("proj/modules/Counter/counter_test.pino", "broken syntax should be ignored")
+  val ignored_sub = SourceFile::new("proj/modules/Counter/sub/ignored.pino", "broken syntax should be ignored")
+  return [types_file, api_file, helpers_file, ignored_test, ignored_sub]
+}
+
+test "directory module shares private fields, infers sibling returns, and runs natively with 0 leaks" {
+  val entry = SourceFile::new("proj/main.pino", """from Counter import run, make_state, mutate_and_read
+
+fn main {
+  println(run())
+  val mut st = make_state(1)
+  println(mutate_and_read(mut st, 5, "x"))
+}
+""")
+  val unit = load_with(entry, core_sources())
+  assert unit:modules:len == 2
+  assert unit:modules[1]:name == "Counter"
+  assert unit:modules[1]:is_dir
+  assert unit:modules[1]:files:len == 3
+  # Sorted UTF-8 order: api.pino, helpers.pino, types.pino.
+  assert unit:files[unit:modules[1]:files[0]]:tree:arena:source:path:ends_with("/api.pino")
+  assert unit:files[unit:modules[1]:files[1]]:tree:arena:source:path:ends_with("/helpers.pino")
+  assert unit:files[unit:modules[1]:files[2]]:tree:arena:source:path:ends_with("/types.pino")
+  val m = generate(unit) or { panic(err) }
+  val expected = "55\n18:x\n"
+  for cc in ["tcc", "gcc", "ftlc"] {
+    expect_ok(run_ir(m, cc), expected, cc)
+  }
+}
+
+test "directory module C output is deterministic regardless of overlay input order" {
+  val entry = SourceFile::new("proj/main.pino", """import Counter
+fn main {
+  println(Counter::run())
+}
+""")
+  val s1 = SourceFile::new("proj/modules/Counter/a.pino", "module Counter\nval base = 1\npub fn run() int { return base + mid() + tail() }")
+  val s2 = SourceFile::new("proj/modules/Counter/b.pino", "module Counter\nfn mid() int { return base + 2 }")
+  val s3 = SourceFile::new("proj/modules/Counter/c.pino", "module Counter\nfn tail() int { return base + 3 }")
+  val m1 = generate(load_with(entry, [s3, s1, s2])) or { panic(err) }
+  val m2 = generate(load_with(entry, [s2, s3, s1])) or { panic(err) }
+  assert emit_c(m1, true, false) == emit_c(m2, true, false)
+}
+
+test "directory module isolates imports per file while allowing independent sibling imports" {
+  val math = SourceFile::new("proj/modules/Math.pino", "module Math\npub fn double(n int) int { return n * 2 }")
+  val a_ok = SourceFile::new("proj/modules/Box/a.pino", "module Box\nimport Math\npub fn twice(n int) int { return Math::double(n) }")
+  val b_ok = SourceFile::new("proj/modules/Box/b.pino", "module Box\nimport Math\npub fn quad(n int) int { return twice(Math::double(n)) }")
+  val entry = SourceFile::new("proj/main.pino", "import Box\nval v = Box::quad(3)")
+  val ok_unit = load_with(entry, [math, a_ok, b_ok])
+  val ok_res = check_unit(ok_unit)
+  for d in ok_res:diagnostics {
+    if d:severity == Severity::Error { panic("$(d:code) $(d:message)") }
+  }
+
+  val b_leak_qual = SourceFile::new("proj/modules/Box/b.pino", "module Box\npub fn quad(n int) int { return Math::double(n) }")
+  val leak_unit = load_with(entry, [math, a_ok, b_leak_qual])
+  val leak_res = check_unit(leak_unit)
+  assert has_error(leak_res, "PN3001", "Math")
+  assert find_error_file(leak_unit, leak_res, "PN3001"):ends_with("/b.pino")
+
+  val a_from = SourceFile::new("proj/modules/Box/a.pino", "module Box\nfrom Math import double\npub fn twice(n int) int { return double(n) }")
+  val b_leak_from = SourceFile::new("proj/modules/Box/b.pino", "module Box\npub fn quad(n int) int { return double(n) }")
+  val leak_from_unit = load_with(entry, [math, a_from, b_leak_from])
+  val leak_from_res = check_unit(leak_from_unit)
+  assert has_error(leak_from_res, "PN3001", "double")
+  assert find_error_file(leak_from_unit, leak_from_res, "PN3001"):ends_with("/b.pino")
+}
+
+test "external callers see only pub declarations across siblings and tests see @@Testable" {
+  val sources = core_sources()
+  val bad_fn = load_with(SourceFile::new("proj/main.pino", "import Counter\nval x = Counter::secret_value(Counter::Secret { value: 1 })"), sources)
+  val bad_fn_res = check_unit(bad_fn)
+  assert has_error(bad_fn_res, "PN3007", "private")
+
+  val bad_from = load_with(SourceFile::new("proj/main.pino", "from Counter import bump"), sources)
+  val bad_from_res = check_unit(bad_from)
+  assert has_error(bad_from_res, "PN3007", "private")
+
+  val bad_field = load_with(SourceFile::new("proj/main.pino", "import Counter\nval s = Counter::make_state(1)\nval n = s:total"), sources)
+  val bad_field_res = check_unit(bad_field)
+  assert has_error(bad_field_res, "PN3009", "private")
+
+  val bad_lit = load_with(SourceFile::new("proj/main.pino", "import Counter\nval s = Counter::State { total: 1, tags: []string }"), sources)
+  val bad_lit_res = check_unit(bad_lit)
+  assert has_error(bad_lit_res, "PN3009", "private")
+
+  val bad_testable = load_with(SourceFile::new("proj/main.pino", "from Counter import test_bonus\nval n = test_bonus()"), sources)
+  val bad_testable_res = check_unit(bad_testable)
+  assert has_error(bad_testable_res, "PN3007", "private")
+
+  val ok_testable = load_with(SourceFile::new("proj/main_test.pino", "from Counter import test_bonus\nval n = test_bonus()"), sources)
+  val ok_testable_res = check_unit(ok_testable)
+  for d in ok_testable_res:diagnostics {
+    if d:severity == Severity::Error { panic("$(d:code) $(d:message)") }
+  }
+}
+
+test "directory module rejects ambiguous, empty, bad header, duplicate symbol, init order, main, and cycle" {
+  # Ambiguous file + directory.
+  val amb_file = SourceFile::new("proj/modules/Foo.pino", "module Foo\npub val x = 1")
+  val amb_dir = SourceFile::new("proj/modules/Foo/a.pino", "module Foo\npub val y = 2")
+  val amb_unit = load_with(SourceFile::new("proj/main.pino", "import Foo"), [amb_file, amb_dir])
+  val amb_res = check_unit(amb_unit)
+  assert has_error(amb_res, "PN3004", "cannot resolve ambiguous module 'Foo': both file and directory exist")
+
+  # Empty module directory (only ignored *_test.pino or nested subdir).
+  val only_test = SourceFile::new("proj/modules/Empty/a_test.pino", "module Empty")
+  val empty_unit = load_with(SourceFile::new("proj/main.pino", "import Empty"), [only_test])
+  val empty_res = check_unit(empty_unit)
+  assert has_error(empty_res, "PN3004", "cannot load empty module directory 'Empty'")
+
+  val only_sub = SourceFile::new("proj/modules/Nested/sub/inner.pino", "module Nested")
+  val nested_unit = load_with(SourceFile::new("proj/main.pino", "import Nested"), [only_sub])
+  val nested_res = check_unit(nested_unit)
+  assert has_error(nested_res, "PN3004", "cannot load empty module directory 'Nested'")
+
+  # Missing and mismatched module headers.
+  val missing_hdr = SourceFile::new("proj/modules/Hdr/a.pino", "pub val x = 1")
+  val missing_hdr_unit = load_with(SourceFile::new("proj/main.pino", "import Hdr"), [missing_hdr])
+  assert has_error(check_unit(missing_hdr_unit), "PN3004", "must declare 'module Hdr'")
+
+  val wrong_hdr = SourceFile::new("proj/modules/Hdr/bad.pino", "module Other\npub val x = 1")
+  val wrong_hdr_unit = load_with(SourceFile::new("proj/main.pino", "import Hdr"), [wrong_hdr])
+  val wrong_hdr_res = check_unit(wrong_hdr_unit)
+  assert has_error(wrong_hdr_res, "PN3004", "expects 'module Hdr', found 'module Other'")
+  assert find_error_file(wrong_hdr_unit, wrong_hdr_res, "PN3004"):ends_with("/bad.pino")
+
+  # Duplicate top-level symbol across sibling files preserves exact file and line.
+  val dup_a = SourceFile::new("proj/modules/Dup/a.pino", "module Dup\npub fn clash() int { return 1 }")
+  val dup_b = SourceFile::new("proj/modules/Dup/b.pino", "module Dup\n\nfn clash() int { return 2 }")
+  val dup_unit = load_with(SourceFile::new("proj/main.pino", "import Dup"), [dup_a, dup_b])
+  val dup_res = check_unit(dup_unit)
+  assert has_error(dup_res, "PN3002", "clash")
+  assert find_error_file(dup_unit, dup_res, "PN3002"):ends_with("/b.pino")
+  assert find_error_line(dup_res, "PN3002") == 3
+
+  # Top-level initializer in an earlier sibling cannot read a later sibling's val.
+  val ord_a = SourceFile::new("proj/modules/Ord/a.pino", "module Ord\nval early = late + 1")
+  val ord_b = SourceFile::new("proj/modules/Ord/b.pino", "module Ord\nval late = 10")
+  val ord_unit = load_with(SourceFile::new("proj/main.pino", "import Ord"), [ord_a, ord_b])
+  val ord_res = check_unit(ord_unit)
+  assert has_error(ord_res, "PN3001", "has not been initialized yet")
+  assert find_error_file(ord_unit, ord_res, "PN3001"):ends_with("/a.pino")
+
+  # Main function inside an imported directory module.
+  val mod_a = SourceFile::new("proj/modules/HasMain/a.pino", "module HasMain\nval ok = 1")
+  val mod_b = SourceFile::new("proj/modules/HasMain/b.pino", "module HasMain\nfn main() {}")
+  val main_unit = load_with(SourceFile::new("proj/main.pino", "import HasMain"), [mod_a, mod_b])
+  val main_res = check_unit(main_unit)
+  assert has_error(main_res, "PN3008", "main")
+  assert find_error_file(main_unit, main_res, "PN3008"):ends_with("/b.pino")
+
+  # Logical-module cycle across directory modules and self-import.
+  val cyc_a = SourceFile::new("proj/modules/CycA/a.pino", "module CycA\nimport CycB")
+  val cyc_b = SourceFile::new("proj/modules/CycB/b.pino", "module CycB\nimport CycA")
+  val cyc_unit = load_with(SourceFile::new("proj/main.pino", "import CycA"), [cyc_a, cyc_b])
+  val cyc_res = check_unit(cyc_unit)
+  assert has_error(cyc_res, "PN3005", "cycle")
+  assert find_error_file(cyc_unit, cyc_res, "PN3005"):ends_with("/b.pino")
+
+  val self_a = SourceFile::new("proj/modules/Self/a.pino", "module Self\nimport Self")
+  val self_unit = load_with(SourceFile::new("proj/main.pino", "import Self"), [self_a])
+  assert has_error(check_unit(self_unit), "PN3005", "cycle")
+}
+
+test "disk directory module resolves, rejects empty/ambiguous, and passes pino fmt --check" {
+  val root = "$(test_temp_root())/pino-dirmod-$(int(time()))-$(rand(1000000000))"
+  val modules = "$root/modules"
+  val mod_dir = "$modules/DiskMod"
+  val empty_dir = "$modules/EmptyDir"
+  val amb_dir = "$modules/Amb"
+  for dir in [root, modules, mod_dir, "$mod_dir/sub", empty_dir, amb_dir] {
+    make_dir(dir) or { panic("Cannot create $dir: $(str(err))") }
+  }
+  write_file("$mod_dir/types.pino", "module DiskMod\n\npub struct Box {\n  mut value int\n}\n") or { panic(str(err)) }
+  write_file("$mod_dir/ops.pino", "module DiskMod\n\nfn add_one(mut b Box) {\n  b:value += 1\n}\n\npub fn run() int {\n  val mut b = Box { value: 41 }\n  add_one(mut b)\n  return b:value\n}\n") or { panic(str(err)) }
+  write_file("$mod_dir/diskmod_test.pino", "broken ignored") or { panic(str(err)) }
+  write_file("$mod_dir/sub/ignored.pino", "broken ignored") or { panic(str(err)) }
+  write_file("$root/main.pino", "import DiskMod\n\nfn main {\n  println(DiskMod::run())\n}\n") or { panic(str(err)) }
+  write_file("$root/bad_empty.pino", "import EmptyDir\n") or { panic(str(err)) }
+  write_file("$root/bad_amb.pino", "import Amb\n") or { panic(str(err)) }
+  write_file("$modules/Amb.pino", "module Amb\n") or { panic(str(err)) }
+  write_file("$amb_dir/a.pino", "module Amb\n") or { panic(str(err)) }
+
+  val main_src = read_file("$root/main.pino") or { panic(str(err)) }
+  val unit = load_with(SourceFile::new("$root/main.pino", main_src), []SourceFile)
+  val m = generate(unit) or { cleanup_dir(root) panic(err) }
+  expect_ok(run_ir(m, "tcc"), "42\n", "tcc")
+
+  val empty_src = read_file("$root/bad_empty.pino") or { panic(str(err)) }
+  val empty_unit = load_with(SourceFile::new("$root/bad_empty.pino", empty_src), []SourceFile)
+  val empty_ok = has_error(check_unit(empty_unit), "PN3004", "cannot load empty module directory 'EmptyDir'")
+
+  val amb_src = read_file("$root/bad_amb.pino") or { panic(str(err)) }
+  val amb_unit = load_with(SourceFile::new("$root/bad_amb.pino", amb_src), []SourceFile)
+  val amb_ok = has_error(check_unit(amb_unit), "PN3004", "cannot resolve ambiguous module 'Amb': both file and directory exist")
+
+  remove_file("$mod_dir/diskmod_test.pino") or { panic(str(err)) }
+  remove_file("$mod_dir/sub/ignored.pino") or { panic(str(err)) }
+  val fmt_ok = cli(["fmt", "--check", mod_dir])
+  cleanup_dir(root)
+  assert empty_ok and amb_ok and fmt_ok == 0
+}

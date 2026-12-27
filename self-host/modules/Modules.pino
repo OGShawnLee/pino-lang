@@ -6,25 +6,43 @@ from Parser import parse, ParseResult
 
 # IDs in links, order and diagnostic_files index files. A dependency
 # precedes its importer in order. File zero is always the entry point.
+# Directory modules group multiple sibling files under one LogicalModule.
+pub struct LogicalModule {
+  pub name string
+  pub path string
+  pub is_dir bool
+  pub mut files []int
+}
+
 pub struct ModuleFile {
   pub tree ParseResult
   pub mut links map[string, int]
+  pub mut module_links map[string, int]
+  pub mut module_id int
 }
 
 pub struct CompiledUnit {
   pub mut files []ModuleFile
+  pub mut modules []LogicalModule
   pub mut order []int
+  pub mut module_order []int
   pub mut diagnostics []Diagnostic
   pub mut diagnostic_files []int
 
-  mut fn add(source SourceFile) int {
+  mut fn add(source SourceFile, mod_id int) int {
     val id = files:len
     val tree = parse(source)
     for d in tree:diagnostics {
       diagnostics:push(d)
       diagnostic_files:push(id)
     }
-    files:push(ModuleFile { tree: tree, links: map[string, int] })
+    files:push(ModuleFile { tree: tree, links: map[string, int], module_links: map[string, int], module_id: mod_id })
+    return id
+  }
+
+  mut fn add_module(name string, path string, is_dir bool) int {
+    val id = modules:len
+    modules:push(LogicalModule { name: name, path: path, is_dir: is_dir, files: []int })
     return id
   }
 
@@ -35,26 +53,172 @@ pub struct CompiledUnit {
   }
 }
 
+struct LocatedModule {
+  path string
+  is_dir bool
+  ambiguous bool
+  exists bool
+}
+
+struct Cursor {
+  mut file_idx int
+  mut item_idx int
+}
+
 fn directory(path string) string {
   val i = path:last_index_of("/")
   if i < 0 { return "" }
   return path:substring(0, i)
 }
 
+fn base_name(path string) string {
+  val i = path:last_index_of("/")
+  if i < 0 { return path }
+  return path:substring(i + 1, path:len - i - 1)
+}
+
+fn less_utf8(a string, b string) bool {
+  val n = if a:byte_len < b:byte_len then a:byte_len else b:byte_len
+  for i in n {
+    val x = int(a:byte_at(i))
+    val y = int(b:byte_at(i))
+    if x != y { return x < y }
+  }
+  return a:byte_len < b:byte_len
+}
+
+fn sort_utf8(mut items []string) {
+  var i = 1
+  for i < items:len {
+    val current = items[i]
+    var j = i
+    for j > 0 and less_utf8(current, items[j - 1]) {
+      items[j] = items[j - 1]
+      j -= 1
+    }
+    items[j] = current
+    i += 1
+  }
+}
+
+fn qualifying_member(name string) bool {
+  return name:ends_with(".pino") and name:len > 5 and not name:ends_with("_test.pino")
+}
+
+fn overlay_has_dir(dir_path string, overlay map[string, SourceFile]) bool {
+  val prefix = "$dir_path/"
+  for key in overlay:keys() {
+    if key:starts_with(prefix) { return true }
+  }
+  return false
+}
+
+fn collect_dir_files(dir_path string, overlay map[string, SourceFile], extra string) []string {
+  val prefix = "$dir_path/"
+  var seen = set[string]
+  var names = []string
+  if is_dir(dir_path) {
+    val entries = list_dir(dir_path) or { yield []string }
+    for entry in entries {
+      if not qualifying_member(entry) { continue }
+      val full = "$prefix$entry"
+      if full not in overlay and is_dir(full) { continue }
+      if entry not in seen {
+        seen:add(entry)
+        names:push(entry)
+      }
+    }
+  }
+  for key in overlay:keys() {
+    if not key:starts_with(prefix) { continue }
+    val tail = key:substring(prefix:len, key:len - prefix:len)
+    if tail:contains("/") or not qualifying_member(tail) { continue }
+    if tail not in seen {
+      seen:add(tail)
+      names:push(tail)
+    }
+  }
+  if extra != "" and extra:starts_with(prefix) {
+    val tail = extra:substring(prefix:len, extra:len - prefix:len)
+    if not tail:contains("/") and qualifying_member(tail) and tail not in seen {
+      seen:add(tail)
+      names:push(tail)
+    }
+  }
+  sort_utf8(mut names)
+  var paths = []string
+  for entry in names { paths:push("$prefix$entry") }
+  return paths
+}
+
+fn dir_module_of(raw string) string {
+  val path = raw:replace("\\", "/")
+  val file = base_name(path)
+  if not qualifying_member(file) { return "" }
+  val dir = directory(path)
+  if dir == "" or base_name(dir) == "modules" { return "" }
+  val parent = directory(dir)
+  if parent != "modules" and not parent:ends_with("/modules") { return "" }
+  return dir
+}
+
+fn has_parse_error(tree ParseResult) bool {
+  for d in tree:diagnostics { if d:severity == Severity::Error { return true } }
+  return false
+}
+
+fn validate_module_header(mut unit CompiledUnit, file int, expected string) {
+  val tree = unit:files[file]:tree
+  val a = tree:arena
+  val items = tree:program:items
+  var found = false
+  for i in items:count {
+    val s = a:stmts[a:int_lists[items:start + i]]
+    if s:kind != StmtKind::Decl or s:decl < 0 { continue }
+    val d = a:decls[s:decl]
+    if d:kind != DeclKind::Module { continue }
+    found = true
+    if d:name < 0 { continue }
+    val declared = a:spelling(d:name)
+    if declared != expected {
+      unit:report(file, d:name, "PN3004", "Directory module '$expected' expects 'module $expected', found 'module $declared'.")
+    }
+  }
+  if not found and not has_parse_error(tree) {
+    unit:report(file, 0, "PN3004", "File in directory module '$expected' must declare 'module $expected'.")
+  }
+}
+
 # An overlay allows in-memory projects to use exactly the disk lookup rules.
-fn locate(importer string, name string, overlay map[string, SourceFile]) string {
+fn locate(importer string, name string, overlay map[string, SourceFile]) LocatedModule {
   var dir = directory(importer:replace("\\", "/"))
   val lower = name:lower()
   for {
     val prefix = if dir == "" then "modules/" else "$dir/modules/"
-    val exact = "$prefix$name.pino"
-    if exact in overlay or file_exists(exact) { return exact }
+    val exact_file = "$prefix$name.pino"
+    val exact_dir = "$prefix$name"
+    val has_file = exact_file in overlay or (file_exists(exact_file) and not is_dir(exact_file))
+    val has_dir = overlay_has_dir(exact_dir, overlay) or is_dir(exact_dir)
+    if has_file and has_dir { return LocatedModule { path: exact_dir, is_dir: true, ambiguous: true, exists: true } }
+    if has_dir { return LocatedModule { path: exact_dir, is_dir: true, ambiguous: false, exists: true } }
+    if has_file { return LocatedModule { path: exact_file, is_dir: false, ambiguous: false, exists: true } }
     val fallback = "$prefix$lower.pino"
-    if lower != name and (fallback in overlay or file_exists(fallback)) { return fallback }
+    if lower != name and (fallback in overlay or (file_exists(fallback) and not is_dir(fallback))) {
+      return LocatedModule { path: fallback, is_dir: false, ambiguous: false, exists: true }
+    }
     if dir == "" { break }
     dir = directory(dir)
   }
-  return ""
+  return LocatedModule { path: "", is_dir: false, ambiguous: false, exists: false }
+}
+
+fn load_source_file(mut unit CompiledUnit, importer_file int, token int, name string, path string, mod_id int, overlay map[string, SourceFile]) int {
+  if path in overlay { return unit:add(overlay[path], mod_id) }
+  val content = read_file(path) or {
+    unit:report(importer_file, token, "PN3004", "Cannot read module '$name'.")
+    yield ""
+  }
+  return unit:add(SourceFile::new(path, content), mod_id)
 }
 
 pub fn load(source SourceFile) CompiledUnit {
@@ -64,26 +228,57 @@ pub fn load(source SourceFile) CompiledUnit {
 pub fn load_with(source SourceFile, sources []SourceFile) CompiledUnit {
   var overlay = map[string, SourceFile]
   for file in sources { overlay[file:path:replace("\\", "/")] = file }
-  var unit = CompiledUnit { files: []ModuleFile, order: []int, diagnostics: []Diagnostic, diagnostic_files: []int }
+  var unit = CompiledUnit {
+    files: []ModuleFile, modules: []LogicalModule, order: []int, module_order: []int,
+    diagnostics: []Diagnostic, diagnostic_files: []int
+  }
   var visited = map[string, int]
-  visited[source:path:replace("\\", "/")] = unit:add(source)
+  val entry_path = source:path:replace("\\", "/")
+  val entry_dir = dir_module_of(entry_path)
+  if entry_dir != "" {
+    val entry_name = base_name(entry_dir)
+    val root_mod = unit:add_module(entry_name, entry_dir, true)
+    val entry_id = unit:add(source, root_mod)
+    val paths = collect_dir_files(entry_dir, overlay, entry_path)
+    for path in paths {
+      val fid = if path == entry_path then entry_id else load_source_file(mut unit, entry_id, 0, entry_name, path, root_mod, overlay)
+      unit:modules[root_mod]:files:push(fid)
+      validate_module_header(mut unit, fid, entry_name)
+    }
+    visited[entry_dir] = root_mod
+  } else {
+    val root_mod = unit:add_module("", entry_path, false)
+    val entry_id = unit:add(source, root_mod)
+    unit:modules[root_mod]:files:push(entry_id)
+    visited[entry_path] = root_mod
+  }
   var active = [true]
   var stack = [0]
-  var next = [0]
-  # Iterative depth-first traversal also bounds the native call stack on
-  # large import chains. Keep a separate cursor for each discovered file.
+  var cursors = [Cursor { file_idx: 0, item_idx: 0 }]
+  # Iterative depth-first traversal at logical-module granularity bounds the
+  # native call stack on large import chains and checks cycles across whole
+  # directory modules.
   for stack:len > 0 {
-    val id = stack[stack:len - 1]
-    val tree = unit:files[id]:tree
-    val items = tree:program:items
-    if next[id] == items:count {
-      unit:order:push(id)
+    val mod_id = stack[stack:len - 1]
+    val cur_file_idx = cursors[mod_id]:file_idx
+    val mod_files = unit:modules[mod_id]:files
+    if cur_file_idx >= mod_files:len {
+      unit:module_order:push(mod_id)
+      for fid in mod_files { unit:order:push(fid) }
       stack:pop()
-      active[id] = false
+      active[mod_id] = false
       continue
     }
-    val index = items:start + next[id]
-    next[id] += 1
+    val id = mod_files[cur_file_idx]
+    val tree = unit:files[id]:tree
+    val items = tree:program:items
+    if cursors[mod_id]:item_idx == items:count {
+      cursors[mod_id]:file_idx += 1
+      cursors[mod_id]:item_idx = 0
+      continue
+    }
+    val index = items:start + cursors[mod_id]:item_idx
+    cursors[mod_id]:item_idx += 1
     val a = tree:arena
     val s = a:stmts[a:int_lists[index]]
     if s:kind != StmtKind::Decl or s:decl < 0 { continue }
@@ -91,32 +286,54 @@ pub fn load_with(source SourceFile, sources []SourceFile) CompiledUnit {
     if d:name < 0 or (d:kind != DeclKind::Import and d:kind != DeclKind::From) { continue }
     val name = a:spelling(d:name)
     if name in unit:files[id]:links { continue }
-    val path = locate(a:source:path, name, overlay)
-    if path == "" {
+    val found = locate(a:source:path, name, overlay)
+    if not found:exists {
       unit:report(id, d:name, "PN3004", "Cannot find module '$name'.")
       continue
     }
-    if path in visited {
-      val dep = visited[path]
-      if active[dep] {
-        unit:report(id, d:name, "PN3005", "Importing '$name' would create a cycle.")
-      } else { unit:files[id]:links[name] = dep }
+    if found:ambiguous {
+      unit:report(id, d:name, "PN3004", "cannot resolve ambiguous module '$name': both file and directory exist")
       continue
     }
-    var dep = -1
-    if path in overlay { dep = unit:add(overlay[path]) }
-    else {
-      val content = read_file(path) or {
-        unit:report(id, d:name, "PN3004", "Cannot read module '$name'.")
-        yield ""
+    if found:path in visited {
+      val dep_mod = visited[found:path]
+      if active[dep_mod] {
+        unit:report(id, d:name, "PN3005", "Importing '$name' would create a cycle.")
+      } else {
+        unit:files[id]:links[name] = unit:modules[dep_mod]:files[0]
+        unit:files[id]:module_links[name] = dep_mod
       }
-      dep = unit:add(SourceFile::new(path, content))
+      continue
     }
-    visited[path] = dep
-    unit:files[id]:links[name] = dep
-    active:push(true)
-    next:push(0)
-    stack:push(dep)
+    if found:is_dir {
+      val paths = collect_dir_files(found:path, overlay, "")
+      if paths:len == 0 {
+        unit:report(id, d:name, "PN3004", "cannot load empty module directory '$name'")
+        continue
+      }
+      val dep_mod = unit:add_module(name, found:path, true)
+      for path in paths {
+        val fid = load_source_file(mut unit, id, d:name, name, path, dep_mod, overlay)
+        unit:modules[dep_mod]:files:push(fid)
+        validate_module_header(mut unit, fid, name)
+      }
+      visited[found:path] = dep_mod
+      unit:files[id]:links[name] = unit:modules[dep_mod]:files[0]
+      unit:files[id]:module_links[name] = dep_mod
+      active:push(true)
+      cursors:push(Cursor { file_idx: 0, item_idx: 0 })
+      stack:push(dep_mod)
+    } else {
+      val dep_mod = unit:add_module(name, found:path, false)
+      val dep_file = load_source_file(mut unit, id, d:name, name, found:path, dep_mod, overlay)
+      unit:modules[dep_mod]:files:push(dep_file)
+      visited[found:path] = dep_mod
+      unit:files[id]:links[name] = dep_file
+      unit:files[id]:module_links[name] = dep_mod
+      active:push(true)
+      cursors:push(Cursor { file_idx: 0, item_idx: 0 })
+      stack:push(dep_mod)
+    }
   }
   return unit
 }

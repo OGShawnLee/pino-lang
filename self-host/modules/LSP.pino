@@ -277,10 +277,21 @@ fn module_name_of(path string) string {
   val slash = path:last_index_of("/")
   if slash < 0 { return "" }
   val dir = path:substring(0, slash)
-  if not (dir == "modules" or dir:ends_with("/modules")) { return "" }
   val file = path:substring(slash + 1, path:len - slash - 1)
   if not file:ends_with(".pino") or file:len <= 5 { return "" }
-  return file:substring(0, file:len - 5):lower()
+  if dir == "modules" or dir:ends_with("/modules") {
+    return file:substring(0, file:len - 5):lower()
+  }
+  if file:ends_with("_test.pino") { return "" }
+  val parent_slash = dir:last_index_of("/")
+  if parent_slash < 0 { return "" }
+  val parent = dir:substring(0, parent_slash)
+  if parent == "modules" or parent:ends_with("/modules") {
+    val mod_name = dir:substring(parent_slash + 1, dir:len - parent_slash - 1)
+    if mod_name == "modules" { return "" }
+    return mod_name:lower()
+  }
+  return ""
 }
 
 pub struct LSPServer {
@@ -358,6 +369,13 @@ pub struct LSPServer {
         }
       }
     }
+    val owner_mod = module_name_of(owner)
+    if owner_mod != "" and owner_mod not in seen_imports {
+      seen_imports:add(owner_mod)
+      imports:push(owner_mod)
+      if owner_mod not in rev_imports { rev_imports[owner_mod] = set[string] }
+      rev_imports[owner_mod]:add(owner)
+    }
     view_deps[owner] = deps
     view_imports[owner] = imports
   }
@@ -415,7 +433,7 @@ pub struct LSPServer {
         }
       }
     }
-    if method == "textDocument/didOpen" {
+    if method == "textDocument/didOpen" or method == "textDocument/didClose" {
       val mod_name = module_name_of(path)
       if mod_name != "" and mod_name in rev_imports {
         for viewer in rev_imports[mod_name] {
@@ -729,6 +747,8 @@ fn member_scope(c CheckResult, typ int) int {
 fn global_symbol(c CheckResult, name string) int {
   val id = lookup(c, c:files[0]:scope, name)
   if id >= 0 { return id }
+  val mod_id = lookup(c, c:files[0]:module_scope, name)
+  if mod_id >= 0 { return mod_id }
   return lookup(c, 0, name)
 }
 
@@ -760,7 +780,7 @@ fn resolve(view Snapshot, token int) int {
       val item = a:imports[d:spec:items:start + j]
       if token == item:name or token == item:alias {
         val file = view:unit:files[0]:links[module_name]
-        return lookup(c, c:files[file]:scope, a:spelling(item:name))
+        return lookup(c, c:files[file]:module_scope, a:spelling(item:name))
       }
     }
   }
@@ -1076,31 +1096,115 @@ struct ExportIndex {
   entries []Export
 }
 
+fn less_utf8(a string, b string) bool {
+  val n = if a:byte_len < b:byte_len then a:byte_len else b:byte_len
+  for i in n {
+    val x = int(a:byte_at(i))
+    val y = int(b:byte_at(i))
+    if x != y { return x < y }
+  }
+  return a:byte_len < b:byte_len
+}
+
+fn dir_module_files(dir_path string, sources map[string, SourceFile]) []string {
+  val prefix = "$dir_path/"
+  var seen = set[string]
+  var names = []string
+  if is_dir(dir_path) {
+    val entries = list_dir(dir_path) or { yield []string }
+    for entry in entries {
+      if not entry:ends_with(".pino") or entry:len <= 5 or entry:ends_with("_test.pino") { continue }
+      val full = "$prefix$entry"
+      if full not in sources and is_dir(full) { continue }
+      if entry not in seen {
+        seen:add(entry)
+        names:push(entry)
+      }
+    }
+  }
+  for key in sources:keys() {
+    if not key:starts_with(prefix) { continue }
+    val tail = key:substring(prefix:len, key:len - prefix:len)
+    if tail:contains("/") or not tail:ends_with(".pino") or tail:len <= 5 or tail:ends_with("_test.pino") { continue }
+    if tail not in seen {
+      seen:add(tail)
+      names:push(tail)
+    }
+  }
+  var i = 1
+  for i < names:len {
+    val current = names[i]
+    var j = i
+    for j > 0 and less_utf8(current, names[j - 1]) {
+      names[j] = names[j - 1]
+      j -= 1
+    }
+    names[j] = current
+    i += 1
+  }
+  var paths = []string
+  for entry in names { paths:push("$prefix$entry") }
+  return paths
+}
+
 # Search nearest directories first, like Modules.locate. Overlay-only files
-# are candidates even when their containing directory does not exist yet.
+# and directory modules are candidates even when their containing directory
+# does not exist on disk yet.
 fn nearby(path string, sources map[string, SourceFile]) map[string, string] {
   var paths = map[string, string]
   var parent = path
   for {
     val slash = parent:last_index_of("/")
     val dir = parent:substring(0, slash + 1) + "modules"
-    var names = []string
-    if is_dir(dir) { names = list_dir(dir) or { yield []string } }
-    for key in sources:keys() {
-      if key:starts_with(dir + "/") and key:last_index_of("/") == dir:len {
-        names:push(key:substring(dir:len + 1, key:len - dir:len - 1))
+    if is_dir(dir) {
+      val entries = list_dir(dir) or { yield []string }
+      for entry in entries {
+        val full = "$dir/$entry"
+        if entry:ends_with(".pino") and entry:len > 5 and not is_dir(full) {
+          val name = entry:substring(0, entry:len - 5)
+          if full != path and name not in paths { paths[name] = full }
+        } else if is_dir(full) and not path:starts_with("$full/") {
+          if entry not in paths and dir_module_files(full, sources):len > 0 { paths[entry] = full }
+        }
       }
     }
-    for file in names {
-      if not file:ends_with(".pino") or file:len <= 5 { continue }
-      val name = file:substring(0, file:len - 5)
-      val full = "$dir/$file"
-      if full != path and name not in paths and not is_dir(full) { paths[name] = full }
+    val prefix = "$dir/"
+    for key in sources:keys() {
+      if not key:starts_with(prefix) { continue }
+      val tail = key:substring(prefix:len, key:len - prefix:len)
+      val sub = tail:index_of("/")
+      if sub < 0 {
+        if not tail:ends_with(".pino") or tail:len <= 5 { continue }
+        val name = tail:substring(0, tail:len - 5)
+        if key != path and name not in paths { paths[name] = key }
+      } else {
+        val mod_name = tail:substring(0, sub)
+        val file = tail:substring(sub + 1, tail:len - sub - 1)
+        if file:contains("/") or not file:ends_with(".pino") or file:len <= 5 or file:ends_with("_test.pino") { continue }
+        val full = "$dir/$mod_name"
+        if mod_name != "" and not path:starts_with("$full/") and mod_name not in paths { paths[mod_name] = full }
+      }
     }
     if slash <= 0 { break }
     parent = parent:substring(0, slash)
   }
   return paths
+}
+
+fn exports_of(path string, sources map[string, SourceFile], mut workspace map[string, ExportIndex]) []Export {
+  if path:ends_with(".pino") and (path in sources or not is_dir(path)) {
+    return exports(path, sources, mut workspace)
+  }
+  var merged = []Export
+  var seen = set[string]
+  for child in dir_module_files(path, sources) {
+    for item in exports(child, sources, mut workspace) {
+      if item:name in seen { continue }
+      seen:add(item:name)
+      merged:push(item)
+    }
+  }
+  return merged
 }
 
 fn exports(path string, sources map[string, SourceFile], mut workspace map[string, ExportIndex]) []Export {
@@ -1153,7 +1257,7 @@ fn import_items(a ASTArena, first int, before int, paths map[string, string], so
     }
     i += 1
   }
-  for item in exports(paths[key], sources, mut workspace) { list:add(item:name, item:kind, item:detail) }
+  for item in exports_of(paths[key], sources, mut workspace) { list:add(item:name, item:kind, item:detail) }
 }
 
 fn import_edit(a ASTArena, name string, symbol string) JSON {
@@ -1183,7 +1287,8 @@ fn literal(view Snapshot, label string, s Symbol, snippets bool) string {
   var fields = []string
   for i in d:fields:count {
     val f = a:fields[d:fields:start + i]
-    if s:file > 0 and not f:mods:exported { return "" }
+    val same_module = s:file >= 0 and view:unit:files[s:file]:module_id == view:unit:files[0]:module_id
+    if s:file > 0 and not same_module and not f:mods:exported { return "" }
     if f:default_value >= 0 { continue }
     val name = a:spelling(f:name)
     var value = name
@@ -1268,7 +1373,8 @@ fn members(view Snapshot, colon int, mut list Suggestions) {
       val s = c:symbols[id]
       if s:kind == Binding::Parameter { continue }
       if not module_access and shared != (s:kind == Binding::Variant or s:mods:shared) { continue }
-      if s:file > 0 and not s:mods:exported and not (testing and s:mods:testable) and s:kind != Binding::Variant and not is_interface { continue }
+      val same_module = s:file >= 0 and view:unit:files[s:file]:module_id == view:unit:files[0]:module_id
+      if s:file > 0 and not same_module and not s:mods:exported and not (testing and s:mods:testable) and s:kind != Binding::Variant and not is_interface { continue }
       list:symbol(view, name, s, not module_access)
     }
   }
@@ -1341,7 +1447,7 @@ fn lexical_locals(view Snapshot, offset int, mut list Suggestions) {
   for index > 0 {
     index -= 1
     val s = c:symbols[index]
-    if s:file != 0 or s:scope == c:files[0]:scope or s:kind == Binding::Variant { continue }
+    if s:file != 0 or s:scope == c:files[0]:scope or s:scope == c:files[0]:module_scope or s:kind == Binding::Variant { continue }
     if s:token < 0 or levels[s:token] > 0 { continue }
     if s:kind == Binding::Variable and a:tokens[s:token]:start >= offset { continue }
     if shared and (s:kind == Binding::Field or s:kind == Binding::Self) { continue }
@@ -1407,7 +1513,7 @@ fn completions(original Snapshot, offset int, snippets bool, sources map[string,
     }
   }
   lexical_locals(view, offset, mut list)
-  for scope in [c:files[0]:scope, 0] {
+  for scope in [c:files[0]:scope, c:files[0]:module_scope, 0] {
     for name, id in c:scopes[scope]:names { list:symbol(view, name, c:symbols[id], false) }
   }
   for word in ["val", "var", "mut", "fn", "struct", "enum", "union", "interface", "if", "then", "else", "match", "when", "for", "in",
@@ -1417,7 +1523,7 @@ fn completions(original Snapshot, offset int, snippets bool, sources map[string,
     }
   if prefix != "" {
     for name, path in nearby(a:source:path, sources) {
-      for item in exports(path, sources, mut workspace) {
+      for item in exports_of(path, sources, mut workspace) {
         if item:kind == 6 or item:name in list:seen or not item:name:lower():starts_with(prefix) { continue }
         list:items:push(JSON::Object(map[string, JSON] {
           "label" -> JSON::String(item:name), "kind" -> number(item:kind),

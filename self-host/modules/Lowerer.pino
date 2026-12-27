@@ -227,6 +227,8 @@ struct Builder {
     if t:qualifier >= 0 {
       val module_id = checked:scopes[scope]:names[names[t:qualifier]]
       scope = checked:symbols[module_id]:members
+    } else if name not in checked:scopes[scope]:names {
+      scope = checked:files[file]:module_scope
     }
     if name not in checked:scopes[scope]:names { scope = 0 }
     if name in checked:scopes[scope]:names {
@@ -260,7 +262,7 @@ struct Builder {
         }
       }
     }
-    if s:scope not in owners and s:scope != checked:files[s:file]:scope {
+    if s:scope not in owners and s:scope != checked:files[s:file]:module_scope {
       for param, actual in subst {
         if param not in replacements {
           replacements[param] = actual
@@ -284,7 +286,7 @@ struct Builder {
         j:base = base
         j:params:push(j:receiver)
       }
-    } else if s:scope != checked:files[s:file]:scope {
+    } else if s:scope != checked:files[s:file]:module_scope {
       j:captures = self:captures(d:first, d:end)
     }
     for i in d:parameters:count {
@@ -308,7 +310,7 @@ struct Builder {
         files[s:file]:implicit["$(s:token)/$(s:name)"] = id
       }
       if files[s:file]:names[s:token] == s:name { files[s:file]:symbols[s:token] = id }
-      if s:kind == Binding::Variable and s:scope == checked:files[s:file]:scope {
+      if s:kind == Binding::Variable and s:scope == checked:files[s:file]:module_scope {
         globals[id] = m:globals:len
         m:globals:push(slot(s:name, s:typ, Role::Local))
       }
@@ -334,9 +336,9 @@ struct Builder {
         base = owners[s:scope]
         if m:types:types[base]:count > 0 and not s:mods:shared { continue }
         if s:mods:shared { base = 0 }
-      } else if s:scope != checked:files[s:file]:scope { continue }
+      } else if s:scope != checked:files[s:file]:module_scope { continue }
       val index = self:named(id, s:typ, base)
-      if s:file == 0 and s:name == "main" and s:scope == checked:files[0]:scope { m:entry = index }
+      if s:file == 0 and s:name == "main" and s:scope == checked:files[0]:module_scope { m:entry = index }
     }
   }
 

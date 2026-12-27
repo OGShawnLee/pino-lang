@@ -657,3 +657,88 @@ test "incremental reverse dependencies skip unrelated open views" {
   }
   assert dep_b in close_c_uris and entry_a in close_c_uris and other not in close_c_uris
 }
+
+test "directory modules support discovery, merged exports, cross-sibling navigation, and overlay refresh" {
+  var server = LSPServer::new()
+  val entry = "file:///project%20one/dir_main.pino"
+  val types_uri = "file:///project%20one/modules/DirLib/types.pino"
+  val helpers_uri = "file:///project%20one/modules/DirLib/helpers.pino"
+  val api_uri = "file:///project%20one/modules/DirLib/api.pino"
+
+  val types_src = "module DirLib\npub struct State {\n  mut count int\n}\npub fn init_state(n int) State {\n  return State { count: n }\n}\n"
+  val helpers_src = "module DirLib\nfn bump(mut st State) {\n  st:count += 1\n}\n"
+  val api_src = "module DirLib\npub fn run_dir() int {\n  val mut st = init_state(4)\n  bump(mut st)\n  return st:count\n}\n"
+
+  val open_batch = opened(types_uri, types_src) + opened(helpers_uri, helpers_src) + opened(api_uri, api_src)
+  val opened_out = feed_framed(mut server, open_batch)
+  assert opened_out:len >= 3
+  for frame in opened_out {
+    val msg = unpack(frame)
+    val u = text(get(get(msg, "params"), "uri"))
+    assert diagnostics(msg, u):len == 0
+  }
+
+  # Sibling file sees private field and private helper declarations in sibling files.
+  val helper_hover = send(mut server, request("textDocument/hover", "{\"textDocument\":{\"uri\":\"$helpers_uri\"},\"position\":$(at(2, 5))}"))
+  assert text(get(get(get(helper_hover, "result"), "contents"), "value")):contains("mut count int")
+  val helper_def = send(mut server, request("textDocument/definition", "{\"textDocument\":{\"uri\":\"$helpers_uri\"},\"position\":$(at(2, 5))}"))
+  check_location(get(helper_def, "result"), types_uri, 2, 6, 11)
+  val helper_members = send(mut server, request("textDocument/completion", "{\"textDocument\":{\"uri\":\"$helpers_uri\"},\"position\":$(at(2, 5))}"))
+  var member_labels = []string
+  for item in items(get(helper_members, "result")) { member_labels:push(text(get(item, "label"))) }
+  assert "count" in member_labels
+
+  # Entry file discovers DirLib, aggregates pub exports from all siblings, and jumps across files.
+  val main_src = "from DirLib import init_state, run_dir\nval answer = run_dir()\n"
+  val main_open = feed_framed(mut server, opened(entry, main_src))
+  assert diagnostics(unpack(main_open[0]), entry):len == 0
+  val def_init = send(mut server, request("textDocument/definition", "{\"textDocument\":{\"uri\":\"$entry\"},\"position\":$(at(0, 19))}"))
+  check_location(get(def_init, "result"), types_uri, 4, 7, 17)
+  val def_run = send(mut server, request("textDocument/definition", "{\"textDocument\":{\"uri\":\"$entry\"},\"position\":$(at(1, 13))}"))
+  check_location(get(def_run, "result"), api_uri, 1, 7, 14)
+
+  # Module discovery and merged `from DirLib import ...` completions exclude private helpers.
+  feed_framed(mut server, changed(entry, "import Dir"))
+  val mod_comp = send(mut server, request("textDocument/completion", "{\"textDocument\":{\"uri\":\"$entry\"},\"position\":$(at(0, 10))}"))
+  var found_dir = false
+  for item in items(get(mod_comp, "result")) {
+    if text(get(item, "label")) == "DirLib" and num(get(item, "kind")) == 9 { found_dir = true }
+  }
+  assert found_dir
+
+  feed_framed(mut server, changed(entry, "from DirLib import "))
+  val from_comp = send(mut server, request("textDocument/completion", "{\"textDocument\":{\"uri\":\"$entry\"},\"position\":$(at(0, 19))}"))
+  var from_labels = []string
+  for item in items(get(from_comp, "result")) { from_labels:push(text(get(item, "label"))) }
+  for name in ["State", "init_state", "run_dir"] { assert name in from_labels }
+  assert "bump" not in from_labels
+
+  # Workspace auto-import discovers pub functions from directory module siblings.
+  feed_framed(mut server, changed(entry, "val z = run_d"))
+  val auto_comp = send(mut server, request("textDocument/completion", "{\"textDocument\":{\"uri\":\"$entry\"},\"position\":$(at(0, 13))}"))
+  var auto_found = false
+  for item in items(get(auto_comp, "result")) {
+    if text(get(item, "label")) == "run_dir" and text(get(item, "detail")):contains("from DirLib") { auto_found = true }
+  }
+  assert auto_found
+
+  # Unsaved sibling overlay change refreshes both api.pino and dependent entry file.
+  feed_framed(mut server, changed(entry, main_src))
+  val break_out = feed_framed(mut server, changed(helpers_uri, "module DirLib\nfn wrong() {}\n"))
+  var saw_api_err = false
+  var saw_entry = false
+  for frame in break_out {
+    val msg = unpack(frame)
+    val u = text(get(get(msg, "params"), "uri"))
+    if u == api_uri { saw_api_err = diagnostics(msg, u):len > 0 }
+    if u == entry { saw_entry = true }
+  }
+  assert saw_api_err and saw_entry
+
+  val fix_out = feed_framed(mut server, changed(helpers_uri, helpers_src))
+  for frame in fix_out {
+    val msg = unpack(frame)
+    val u = text(get(get(msg, "params"), "uri"))
+    assert diagnostics(msg, u):len == 0
+  }
+}
