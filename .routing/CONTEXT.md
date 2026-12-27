@@ -13,21 +13,21 @@ Central routing directory for all agents. Read this first.
 
 ## Project
 - **Pino Lang:** a small, statically typed, expression-oriented language for people and AI. It targets Go-like services and games. Values instead of shared references, no `null`, plain-sentence errors, no garbage collector.
-- **The compiler is `pino-csharp-re/`** (C#, .NET 11, NativeAOT CLI `pino`). It parses and checks, then lowers to one IR (PIR) with Perceus reference counting. Two engines read the IR:
-  1. `Pino.Vm`: the IR VM. It's the default for `pino run`, and it powers the REPL and `Pino.Wasm`.
-  2. `CodeGen/C`: C99, compiled with bundled TCC on Windows (dev) or GCC/Clang (`--release`, `-O3 -flto`) against `runtime-re/` (including `pino_alloc.c`, `pino_str.c`, `pino_io.c`, `pino_regex.c`).
+- **Active compiler (`self-host/` — pure Pino, promoted to native Stage 0 `pino.exe`):** compiles Pino directly to strict C99 targeting `runtime-re/` via bundled TCC 0.9.27 (dev), GCC/Clang (`--opt medium`/`high`), or opt-in local `tooling/ftlc.exe` (FTLC `0.4.26`). Built-in `check`, `emit-c`, `build`, `run`, `test`, `fmt`, `ir`, `explain`, `mcp`, and `lsp` (LSP 3.17 with import completions, struct snippets, auto-import, and reverse-dep incremental analysis). Verified via `tools\bootstrap-selfhost.ps1 -Cc ftlc` (byte-identical `stage2.c == stage3.c`, `0` warnings, `0` leaks).
+- **Frozen Stage 0 legacy / Playground (`pino-csharp-re/` — FROZEN after `144`):** C# / .NET 11 reference baseline (`6,556/6,556` tests, `Pino.Wasm` for Playground v0.5). **ZERO new features in C#; ZERO `.NET` builds** for `self-host/` or `runtime-re/` work (only `SpecLintTests` when regenerating `spec/rules.json`).
 - **Legacy compiler deleted:** `pino-csharp/`, `pino-csharp.tests/`, and `runtime/` were retired and deleted in `077`/`084`/`086`.
-- **Self-host:** `projects/pino-compiler/` is the owner's hand-written compiler in Pino.
+- **Owner's hand-written compiler:** `projects/pino-compiler/` is off-limits (owner writes it by hand).
 
 ## Repo Map
 - **Active:**
-  - `pino-csharp-re/`: `Pino.Compiler`, `Pino.Vm`, `Pino.Cli`, `Pino.Wasm`, `Pino.Compiler.Tests`
-  - `runtime-re/`: the C99 RC/arena/regex runtime (`-DPINO_DEBUG_RC`, `-DPINO_STATS`, Linux ASan/UBSan in CI)
-  - `spec/`, `conformance/`, `docs/guide/`
+  - `self-host/`: active pure-Pino self-hosted compiler (`modules/`, `test/`, `main.pino`)
+  - `runtime-re/`: strict C99 RC/slab/regex/JSON/TCP/HTTP/threads/encoding runtime (`-DPINO_DEBUG_RC`, `-DPINO_STATS`, `-DPINO_THREADS`, Linux ASan/UBSan in CI)
+  - `spec/` (`SPEC.md`, `rules.json`, `decisions/`, `features/`, `stdlib/{io,encoding,builtins,concurrency,http,net,json,regex,string,...}.md`), `conformance/`, `docs/guide/`
+  - `tools/`: `bootstrap-selfhost.ps1`, `verify.ps1`, `setup-worktree.ps1`
   - `games/`: the games for the new Pino
-  - `.github/workflows/`: `ci.yml`, `release.yml`
-- **Tooling (gitignored):** `tooling/tcc/` (TinyCC 0.9.27 win64; CI downloads it pinned by SHA256).
-- **Legacy, frozen:** `pino.games/` (downloaded by 0.3's `pino play update`; don't edit existing games).
+  - `.github/workflows/`: `ci.yml`, `release.yml`, `ftlc-experiment.yml`
+- **Frozen legacy:** `pino-csharp-re/` (v0.5 reference + `Pino.Wasm` Playground), `pino.games/` (0.3 legacy)
+- **Tooling (gitignored):** `tooling/tcc/` (TinyCC 0.9.27 win64; CI downloads pinned by SHA256), optional local `tooling/ftlc.exe` (FTLC `0.4.26`).
 - **Owner's, off-limits unless asked:** `projects/` (never rewrite `projects/pino-compiler/`), `main.pino`, `pino-site-next/`, `vscode-pino/`, `zed-pino/`, `benchmarks/`.
 
 ## Ground rules
@@ -61,7 +61,13 @@ Central routing directory for all agents. Read this first.
 - **Windows:**
   - Chain commands with `;` in PowerShell.
   - Run test suites and GCC **from PowerShell with stdin closed** (`cmd /c "dotnet test ... < NUL"`). From Git Bash, GCC fails silently, and with an open stdin, gcc-built test programs hang.
-- **C# style (`pino-csharp-re/`):**
+- **Pino naming & ergonomic design rules (`self-host/` & stdlib — `D-195` / `D-200` / owner rules):**
+  - **ALL-CAPS acronyms** in module filenames, module names, attributes, `struct`, `enum`, `union`, `interface`, and variant names (`AST.pino`, `IR.pino`, `RCPasses.pino`, `MCP.pino`, `LSP.pino`, `ASTArena`, `IRModule`, `LSPServer`, `ABI`, `JSON`, `@@JSON`, `HTTPHeader`, `TCPListener`, `VM`, `EOF`).
+  - **`snake_case`** for variables, fields, functions, and methods (`check_expr`, `read_stdin_bytes`, `byte_slice`).
+  - **Directory modules (`D-200`):** `modules/<Name>/*.pino` with explicit `module Name` header sharing full private module visibility — **NO `extend` and NO `partial` structs**.
+  - **Compile-time typed JSON (0.7 target, owner-approved Option B):** automatic `json_decode[T]` / `json_encode(v)` for eligible structs (zero boilerplate, zero reflection, streaming directly over `pino_json.c`) with a single optional ALL-CAPS `@@JSON(...)` attribute on fields or struct for overrides (`"custom_name"`, `rename_all`, `skip`, `omit_empty`).
+  - **Continuous `self-host/` perf tuning (owner, 2026-12-27):** interleave surgical `self-host/` optimization passes between major feature tickets whenever significant opportunities surface.
+- **C# style (`pino-csharp-re/` — FROZEN as Stage 0 / Playground v0.5 legacy after `144`):**
   - uppercase acronyms (`EOF`, `IR`, `AST`)
   - `net11.0`, `<Nullable>enable</Nullable>`, `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>`
   - error-tolerant diagnostics (never throw on invalid user code)
@@ -79,13 +85,11 @@ Central routing directory for all agents. Read this first.
   - **The site router** ([skill](../.claude/skills/site-router/SKILL.md)) owns `pino-site-next/**` and `README.md`. Its workers are Opus for UI and Neon Low for side tasks. It tracks work in [SITE.md](SITE.md) and numbers tickets `S<NN>`. The site renders `docs/guide/` at build time and never copies it.
   - Neither router edits the other's files.
 - **Compiler router & planner:** **Gemini 4 Neon (High)** (or Claude Opus 5.5). Keeps [PROGRESS.md](PROGRESS.md), answers architecture questions, writes tickets in `.tickets/` (untracked: they exist only in the main checkout, so say so in every brief), verifies every deliverable by running the tests itself, and integrates. Never writes compiler code. Instructions: [router skill](../.claude/skills/router/SKILL.md).
-- **Workers** (owner, 2026-12-26 — reserve Gemini weekly quota strictly for the planner/router; **ALL workers run on Codex `gpt-6.3-astra`**):
+- **Workers** (owner, 2026-12-27 — Codex `gpt-6.3-astra` & **Gemini Helium High/XHigh/Medium**; keep `pino-csharp-re/` frozen and run 100% of new work in `self-host/` + `runtime-re/` + `spec/` + `tools/`):
 
   | Work | Model |
   | :--- | :--- |
-  | Hardest compiler, runtime, and `self-host/` work (IR passes, emitters, RC, concurrency, designs) | **GPT-6.3 Astra (High)** (`codex`, `reasoningEffort: "high"`) |
-  | Mid-sized, well-specified features, `self-host/` stages & refactors | **GPT-6.3 Astra (Medium)** (`codex`, `reasoningEffort: "medium"`) |
-  | Small, mechanical tickets, docs, spec & quick audits | **GPT-6.3 Astra (Low)** (`codex`, `reasoningEffort: "low"`) |
-  | **Gemini (`antigravity`) workers** | **DISABLED** until owner lifts quota rule (reserve Gemini exclusively for this planner/router) |
-  | When the owner picks it (or Claude is re-enabled) | **Claude Sonnet 5.5** (`claudeAgent`), reviewed extra carefully |
+  | Hardest compiler, runtime, and `self-host/` work (IR passes, emitters, RC, concurrency, stdlib wiring) | **GPT-6.3 Astra (High)** or **Gemini Helium (High / XHigh)** |
+  | Mid-sized features, `self-host/` refactors, tooling & C99 runtime perf packs | **GPT-6.3 Astra (Medium)** or **Gemini Helium (Medium / High)** |
+  | Small mechanical tickets, docs, spec & read-only audits | **GPT-6.3 Astra (Low)** or **Gemini Helium (Low / Medium)** |
 - **Reviewer:** the owner. Approves plans and owns architecture and language decisions.
