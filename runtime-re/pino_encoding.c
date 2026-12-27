@@ -21,7 +21,7 @@ PinoString pino_hex_encode(const uint8_t* data, int64_t len) {
     out[2 * i] = enc_hex[data[i] >> 4];
     out[2 * i + 1] = enc_hex[data[i] & 15];
   }
-  return is_small ? pino_str_make_inline_ascii(small, (size_t)n) : pino_strbuf_seal(buf, n);
+  return is_small ? pino_str_make_inline_ascii(small, (size_t)n) : pino_strbuf_seal_ascii(buf, n);
 }
 
 PinoString pino_base64_encode(const uint8_t* data, int64_t len) {
@@ -40,7 +40,7 @@ PinoString pino_base64_encode(const uint8_t* data, int64_t len) {
     *out++ = i + 1 < len ? enc_base64[(v >> 6) & 63] : '=';
     *out++ = i + 2 < len ? enc_base64[v & 63] : '=';
   }
-  return is_small ? pino_str_make_inline_ascii(small, (size_t)n) : pino_strbuf_seal(buf, n);
+  return is_small ? pino_str_make_inline_ascii(small, (size_t)n) : pino_strbuf_seal_ascii(buf, n);
 }
 
 static PinoBytesResult enc_invalid(const char* msg) {

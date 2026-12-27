@@ -564,6 +564,10 @@ PinoStrBuf* pino_strbuf_alloc(int64_t cap);
 /* Finishes a buffer: writes the NUL after `len` bytes, caches the ASCII flag,
  * and returns the owned string covering data[0..len). */
 PinoString pino_strbuf_seal(PinoStrBuf* buf, int64_t len);
+/* Finishes a buffer whose data[0..len) bytes are guaranteed ASCII without
+ * rescanning. Returns PINO_STR_EMPTY or inline SSO (releasing `buf`) for
+ * len <= PINO_STR_INLINE_MAX, or a heap string with PINO_FLAG_ASCII set. */
+PinoString pino_strbuf_seal_ascii(PinoStrBuf* buf, int64_t len);
 /* Slow-path deallocator called by pino_str_release when a heap buffer's rc hits 0. */
 void pino_str_free_buf(PinoStrBuf* buf);
 

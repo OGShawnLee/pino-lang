@@ -53,6 +53,26 @@ PinoString pino_strbuf_seal(PinoStrBuf* buf, int64_t len) {
   return pino_str_make_heap(buf, buf->data, len);
 }
 
+PinoString pino_strbuf_seal_ascii(PinoStrBuf* buf, int64_t len) {
+  if (len <= 0) {
+    if (pino_rc_dec(&buf->hdr)) {
+      pino_str_free_buf(buf);
+    }
+    return PINO_STR_EMPTY;
+  }
+  if ((uint64_t)len <= PINO_STR_INLINE_MAX) {
+    PinoString s = pino_str_make_inline_ascii(buf->data, (size_t)len);
+    if (pino_rc_dec(&buf->hdr)) {
+      pino_str_free_buf(buf);
+    }
+    return s;
+  }
+  buf->used = len;
+  buf->data[len] = '\0';
+  buf->hdr.flags |= PINO_FLAG_ASCII;
+  return pino_str_make_heap(buf, buf->data, len);
+}
+
 void pino_str_free_buf(PinoStrBuf* buf) {
   pino_dealloc(pino_cur_alloc, buf, strbuf_total_size(buf->cap));
 }

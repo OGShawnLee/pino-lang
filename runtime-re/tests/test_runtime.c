@@ -133,13 +133,15 @@ static int child_raw_stdio(void) {
 #else
   int pid = (int)getpid();
 #endif
-  char input[512], output[512], bytes[5000], actual[sizeof bytes];
+  char input[512], output[512], bytes[12000], actual[sizeof bytes];
   snprintf(input, sizeof input, "pino_raw_%d.in", pid);
   snprintf(output, sizeof output, "pino_raw_%d.out", pid);
-  const char header[] = "Content-Length: 4976\r\n\r\n";
+  const char header[] = "Content-Length: 11976\r\n\r\n";
   memset(bytes, 'x', sizeof bytes);
   memcpy(bytes, header, sizeof header - 1);
   memcpy(bytes + sizeof bytes - 5, "\0\x1a\r\n!", 5);
+  bytes[4095] = '\0';
+  bytes[8192] = '\x1a';
   FILE* f = fopen(input, "wb");
   if (!f) return 1;
   size_t n = fwrite(bytes, 1, sizeof bytes, f);
@@ -150,8 +152,10 @@ static int child_raw_stdio(void) {
   PinoString head = pino_read_stdin_bytes(sizeof header - 1);
   PinoString body = pino_read_stdin_bytes(sizeof bytes - sizeof header + 1 - 5);
   PinoString tail = pino_read_stdin_bytes(INT64_MAX);
-  ok = ok && str_is(head, header) && !pino_str_is_inline(&body) && pino_str_is_inline(&tail) &&
-       pino_str_len(&tail) == 5 && str_is(pino_read_stdin_bytes(1), "");
+  ok = ok && str_is(head, header) && !pino_str_is_inline(&body) &&
+       pino_str_len(&body) == (int64_t)(sizeof bytes - sizeof header + 1 - 5) &&
+       !memcmp(pino_str_data(&body), bytes + sizeof header - 1, (size_t)pino_str_len(&body)) &&
+       pino_str_is_inline(&tail) && pino_str_len(&tail) == 5 && str_is(pino_read_stdin_bytes(1), "");
   pino_write_stdout_raw(head);
   pino_write_stdout_raw(body);
   pino_write_stdout_raw(tail);
@@ -1023,6 +1027,31 @@ static void test_sso(void) {
   pino_str_release(imin);
   pino_str_release(imax);
   pino_str_release(r4);
+
+  /* 7. pino_strbuf_seal_ascii: length 0, inline SSO (1, 22), heap (23, 64) */
+  uint64_t seal_allocs = pino_stat_alloc_count;
+  uint64_t seal_frees = pino_stat_dealloc_count;
+  const int seal_lens[] = {0, 1, 22, 23, 64};
+  for (size_t i = 0; i < sizeof(seal_lens) / sizeof(seal_lens[0]); i++) {
+    int n = seal_lens[i];
+    PinoStrBuf* sb = pino_strbuf_alloc(n);
+    for (int j = 0; j < n; j++) sb->data[j] = (char)('A' + (j % 26));
+    PinoString sealed = pino_strbuf_seal_ascii(sb, n);
+    CHECK(pino_str_len(&sealed) == n);
+    CHECK(pino_str_rune_len(sealed) == n);
+    CHECK(pino_str_is_ascii(&sealed));
+    CHECK(pino_str_data(&sealed)[n] == '\0');
+    if (n == 0) {
+      CHECK(!pino_str_is_inline(&sealed) && sealed.u.heap.owner == NULL);
+    } else if (n <= (int)PINO_STR_INLINE_MAX) {
+      CHECK(pino_str_is_inline(&sealed));
+    } else {
+      CHECK(!pino_str_is_inline(&sealed) && sealed.u.heap.owner != NULL);
+      CHECK((sealed.u.heap.owner->hdr.flags & PINO_FLAG_ASCII) != 0);
+    }
+    pino_str_release(sealed);
+  }
+  CHECK(pino_stat_alloc_count - seal_allocs == pino_stat_dealloc_count - seal_frees);
 }
 
 static int popcount64(uint64_t x) {
@@ -1821,6 +1850,126 @@ static void test_file_stream(void) {
   r = pino_file_open(path, LIT("rw"));
   CHECK(!r.ok && !r.value && r.err_tag == PINO_IOERR_NOT_FOUND && pino_str_eq(r.err_msg, path));
   pino_str_release(r.err_msg);
+
+  /* Buffered 4 KiB read_line edge cases: CRLF split at byte 4095/4096,
+   * double-CR split, CR+char split, trailing CR at EOF, >10 KiB line, embedded NUL,
+   * and mixed read_line -> read -> rw write -> flush cursor coherence. */
+  {
+    char seg[4096];
+    /* Case A: every '\r' below lands at exact index 4095 of a 4096-byte fread chunk:
+     *   chunk 1 [0..4095]:     4095 'a' + '\r'
+     *   chunk 2 [4096..8191]:  '\n' + 4094 'b' + '\r'
+     *   chunk 3 [8192..12287]: "\r\n" + 4093 'c' + '\r'
+     *   chunk 4 [12288..]:     "d\nab\0cd\r\n\0\0\n" */
+    r = pino_file_open(path, LIT("w"));
+    CHECK(r.ok);
+    if (r.ok) {
+      memset(seg, 'a', 4095);
+      seg[4095] = '\r';
+      check_file_status(pino_file_write(r.value, (const uint8_t*)seg, 4096), NULL);
+      check_file_status(pino_file_write_str(r.value, LIT("\n")), NULL);
+      memset(seg, 'b', 4094);
+      seg[4094] = '\r';
+      check_file_status(pino_file_write(r.value, (const uint8_t*)seg, 4095), NULL);
+      check_file_status(pino_file_write_str(r.value, LIT("\r\n")), NULL);
+      memset(seg, 'c', 4093);
+      seg[4093] = '\r';
+      check_file_status(pino_file_write(r.value, (const uint8_t*)seg, 4094), NULL);
+      check_file_status(pino_file_write_str(r.value, LIT("d\n")), NULL);
+      check_file_status(pino_file_write(r.value, (const uint8_t*)"ab\0cd\r\n\0\0\n", 10), NULL);
+      pino_file_release(r.value);
+    }
+    pino_str_release(r.err_msg);
+
+    r = pino_file_open(path, LIT("r"));
+    CHECK(r.ok);
+    if (r.ok) {
+      PinoFileLineResult l = pino_file_read_line(r.value);
+      CHECK(l.ok && l.has_line && pino_str_len(&l.value) == 4095);
+      memset(seg, 'a', 4095);
+      CHECK(!memcmp(pino_str_data(&l.value), seg, 4095));
+      pino_str_release(l.value);
+
+      l = pino_file_read_line(r.value);
+      CHECK(l.ok && l.has_line && pino_str_len(&l.value) == 4095);
+      memset(seg, 'b', 4094);
+      seg[4094] = '\r';
+      CHECK(!memcmp(pino_str_data(&l.value), seg, 4095));
+      pino_str_release(l.value);
+
+      l = pino_file_read_line(r.value);
+      CHECK(l.ok && l.has_line && pino_str_len(&l.value) == 4095);
+      memset(seg, 'c', 4093);
+      CHECK(!memcmp(pino_str_data(&l.value), seg, 4093));
+      CHECK(pino_str_data(&l.value)[4093] == '\r' && pino_str_data(&l.value)[4094] == 'd');
+      pino_str_release(l.value);
+
+      l = pino_file_read_line(r.value);
+      CHECK(l.ok && l.has_line && pino_str_len(&l.value) == 5 &&
+            !memcmp(pino_str_data(&l.value), "ab\0cd", 5));
+      pino_str_release(l.value);
+
+      l = pino_file_read_line(r.value);
+      CHECK(l.ok && l.has_line && pino_str_len(&l.value) == 2 &&
+            !memcmp(pino_str_data(&l.value), "\0\0", 2));
+      pino_str_release(l.value);
+
+      check_line(r.value, NULL);
+      pino_file_release(r.value);
+    }
+    pino_str_release(r.err_msg);
+
+    /* Case B: exact 4095 'e' + '\r' at byte 4095 + EOF (unterminated CR preserved). */
+    r = pino_file_open(path, LIT("w"));
+    CHECK(r.ok);
+    if (r.ok) {
+      memset(seg, 'e', 4095);
+      seg[4095] = '\r';
+      check_file_status(pino_file_write(r.value, (const uint8_t*)seg, 4096), NULL);
+      pino_file_release(r.value);
+    }
+    pino_str_release(r.err_msg);
+    r = pino_file_open(path, LIT("r"));
+    CHECK(r.ok);
+    if (r.ok) {
+      PinoFileLineResult l = pino_file_read_line(r.value);
+      CHECK(l.ok && l.has_line && pino_str_len(&l.value) == 4096 && !memcmp(pino_str_data(&l.value), seg, 4096));
+      pino_str_release(l.value);
+      check_line(r.value, NULL);
+      pino_file_release(r.value);
+    }
+    pino_str_release(r.err_msg);
+
+    /* Case C: mixed read_line -> read -> rw write -> flush (with unread buffered bytes) -> read_line. */
+    r = pino_file_open(path, LIT("w"));
+    CHECK(r.ok);
+    if (r.ok) {
+      check_file_status(pino_file_write_str(r.value, LIT("first\nsecond\nTHIRD\nFOUR\n")), NULL);
+      pino_file_release(r.value);
+    }
+    pino_str_release(r.err_msg);
+    r = pino_file_open(path, LIT("rw"));
+    CHECK(r.ok);
+    if (r.ok) {
+      check_line(r.value, "first");
+      check_bytes(pino_file_read(r.value, 3), "sec", 3);
+      check_file_status(pino_file_write_str(r.value, LIT("OND\n")), NULL);
+      check_line(r.value, "THIRD");
+      check_file_status(pino_file_flush(r.value), NULL); /* reconciles unread "FOUR\n" */
+      check_line(r.value, "FOUR");
+      check_line(r.value, NULL);
+      pino_file_release(r.value);
+    }
+    pino_str_release(r.err_msg);
+    r = pino_file_open(path, LIT("r"));
+    CHECK(r.ok);
+    if (r.ok) {
+      check_bytes(pino_file_read(r.value, 64), "first\nsecOND\nTHIRD\nFOUR\n", 24);
+      pino_file_release(r.value);
+    }
+    pino_str_release(r.err_msg);
+    CHECK(remove(pino_str_data(&path)) == 0);
+  }
   pino_str_release(path);
   CHECK(pino_stat_alloc_count - allocs == pino_stat_dealloc_count - frees);
 }
@@ -1934,6 +2083,14 @@ static void test_encoding(void) {
   for (int i = 0; i <= 256; i++) {
     PinoString a = pino_base64_encode(bytes, i);
     PinoString b = pino_hex_encode(bytes, i);
+    CHECK(pino_str_is_ascii(&a) && pino_str_rune_len(a) == pino_str_len(&a));
+    CHECK(pino_str_is_ascii(&b) && pino_str_rune_len(b) == pino_str_len(&b));
+    if ((uint64_t)pino_str_len(&a) > PINO_STR_INLINE_MAX) {
+      CHECK(!pino_str_is_inline(&a) && (a.u.heap.owner->hdr.flags & PINO_FLAG_ASCII) != 0);
+    }
+    if ((uint64_t)pino_str_len(&b) > PINO_STR_INLINE_MAX) {
+      CHECK(!pino_str_is_inline(&b) && (b.u.heap.owner->hdr.flags & PINO_FLAG_ASCII) != 0);
+    }
     check_bytes(pino_base64_decode(a), bytes, (size_t)i);
     check_bytes(pino_hex_decode(b), bytes, (size_t)i);
     pino_str_release(a);

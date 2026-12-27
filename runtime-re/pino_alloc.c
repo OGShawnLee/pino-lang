@@ -300,23 +300,35 @@ static PinoFlSlab* pino_fl_alloc_slab_mem(void) {
 
 static void pino_fl_free_slab_mem(PinoFlSlab* slab) { free(slab->raw_base); }
 
+#ifdef PINO_THREADS
+static void* pino_fl_alloc_slow(PinoLocalHeap* heap, int cls) {
+  PinoFlSlab** fl_partial = heap->partial;
+  PinoFlSlab** fl_idle = heap->idle;
+  size_t* fl_idle_count = heap->idle_count;
+#define FL_LIVE_SLABS heap->live_slabs
+#else
 static void* pino_fl_alloc_slow(int cls) {
-  PinoFlSlab* slab = pino_fl_idle[cls];
+  PinoFlSlab** fl_partial = pino_fl_partial;
+  PinoFlSlab** fl_idle = pino_fl_idle;
+  size_t* fl_idle_count = pino_fl_idle_count;
+#define FL_LIVE_SLABS pino_fl_live_slabs
+#endif
+  PinoFlSlab* slab = fl_idle[cls];
   if (slab != NULL) {
-    pino_fl_list_remove(&pino_fl_idle[cls], slab);
-    pino_fl_idle_count[cls]--;
+    pino_fl_list_remove(&fl_idle[cls], slab);
+    fl_idle_count[cls]--;
     PinoFlNode* node = slab->free_head;
     slab->free_head = node->next;
     slab->used_count = 1u;
     slab->state = PINO_FL_STATE_PARTIAL;
-    pino_fl_list_push(&pino_fl_partial[cls], slab);
+    pino_fl_list_push(&fl_partial[cls], slab);
     return (void*)node;
   }
 
   size_t slot_size = pino_fl_class_sizes[cls];
   size_t count = (PINO_FL_SLAB_BYTES - PINO_FL_HDR_BYTES) / slot_size;
   slab = pino_fl_alloc_slab_mem();
-  pino_fl_live_slabs++;
+  FL_LIVE_SLABS++;
 
   unsigned char* base = (unsigned char*)(void*)slab + PINO_FL_HDR_BYTES;
   /* Carve slots 1..count-1 in contiguous forward order for cache locality; return slot 0. */
@@ -334,8 +346,9 @@ static void* pino_fl_alloc_slow(int cls) {
   slab->capacity = (uint32_t)count;
   slab->cls = (uint32_t)cls;
   slab->state = PINO_FL_STATE_PARTIAL;
-  pino_fl_list_push(&pino_fl_partial[cls], slab);
+  pino_fl_list_push(&fl_partial[cls], slab);
   return (void*)base;
+#undef FL_LIVE_SLABS
 }
 
 static void* sys_alloc(void* ctx, size_t size) {
@@ -343,7 +356,13 @@ static void* sys_alloc(void* ctx, size_t size) {
   size_t eff = size == 0 ? 1u : size;
   int cls = pino_fl_class_for(eff);
   if (cls >= 0) {
-    PinoFlSlab* slab = pino_fl_partial[cls];
+#ifdef PINO_THREADS
+    PinoLocalHeap* heap = pino_local_heap();
+    PinoFlSlab** fl_partial = heap->partial;
+#else
+    PinoFlSlab** fl_partial = pino_fl_partial;
+#endif
+    PinoFlSlab* slab = fl_partial[cls];
     if (slab != NULL) {
       PinoFlNode* node = slab->free_head;
       PinoFlNode* next = node->next;
@@ -351,7 +370,7 @@ static void* sys_alloc(void* ctx, size_t size) {
       slab->used_count++;
       if (next == NULL) {
         PinoFlSlab* after = slab->next;
-        pino_fl_partial[cls] = after;
+        fl_partial[cls] = after;
         if (after != NULL) {
           after->prev = NULL;
         }
@@ -361,7 +380,11 @@ static void* sys_alloc(void* ctx, size_t size) {
       }
       return (void*)node;
     }
+#ifdef PINO_THREADS
+    return pino_fl_alloc_slow(heap, cls);
+#else
     return pino_fl_alloc_slow(cls);
+#endif
   }
   void* p = malloc(eff);
   if (p == NULL) {
@@ -378,6 +401,18 @@ static void sys_dealloc(void* ctx, void* ptr, size_t size) {
   size_t eff = size == 0 ? 1u : size;
   int cls = pino_fl_class_for(eff);
   if (cls >= 0) {
+#ifdef PINO_THREADS
+    PinoLocalHeap* heap = pino_local_heap();
+    PinoFlSlab** fl_partial = heap->partial;
+    PinoFlSlab** fl_idle = heap->idle;
+    size_t* fl_idle_count = heap->idle_count;
+#define FL_LIVE_SLABS heap->live_slabs
+#else
+    PinoFlSlab** fl_partial = pino_fl_partial;
+    PinoFlSlab** fl_idle = pino_fl_idle;
+    size_t* fl_idle_count = pino_fl_idle_count;
+#define FL_LIVE_SLABS pino_fl_live_slabs
+#endif
     PinoFlSlab* slab = (PinoFlSlab*)(void*)((uintptr_t)ptr & ~(uintptr_t)(PINO_FL_SLAB_BYTES - 1u));
     PinoFlNode* node = (PinoFlNode*)ptr;
     node->next = slab->free_head;
@@ -385,21 +420,22 @@ static void sys_dealloc(void* ctx, void* ptr, size_t size) {
     uint32_t used = --slab->used_count;
     if (slab->state == PINO_FL_STATE_FULL) {
       slab->state = PINO_FL_STATE_PARTIAL;
-      pino_fl_list_push(&pino_fl_partial[cls], slab);
+      pino_fl_list_push(&fl_partial[cls], slab);
       return;
     }
     if (used == 0u) {
-      pino_fl_list_remove(&pino_fl_partial[cls], slab);
-      if (pino_fl_idle_count[cls] < PINO_FL_MAX_IDLE_SLABS) {
+      pino_fl_list_remove(&fl_partial[cls], slab);
+      if (fl_idle_count[cls] < PINO_FL_MAX_IDLE_SLABS) {
         slab->state = PINO_FL_STATE_IDLE;
-        pino_fl_list_push(&pino_fl_idle[cls], slab);
-        pino_fl_idle_count[cls]++;
+        pino_fl_list_push(&fl_idle[cls], slab);
+        fl_idle_count[cls]++;
       } else {
-        pino_fl_live_slabs--;
+        FL_LIVE_SLABS--;
         pino_fl_free_slab_mem(slab);
       }
     }
     return;
+#undef FL_LIVE_SLABS
   }
   free(ptr);
 }
@@ -502,8 +538,14 @@ void* pino_alloc_at(PinoAlloc* a, size_t size, const char* type_name, const char
   (void)type_name;
   (void)file;
   (void)line;
+#ifdef PINO_THREADS
+  PinoThreadState* ts = pino_thread_state();
+  ts->counts.allocs++;
+  ts->counts.bytes += size;
+#else
   pino_stat_alloc_count++;
   pino_stat_alloc_bytes += size;
+#endif
 #ifdef PINO_STATS
   stats_on_alloc(size);
 #endif
@@ -518,15 +560,21 @@ void* pino_realloc_at(PinoAlloc* a, void* p, size_t old_size, size_t new_size, c
   if (p == NULL) {
     return pino_alloc_at(a, new_size, type_name, file, line);
   }
+#ifdef PINO_THREADS
+  PinoThreadState* ts = pino_thread_state();
+  if (new_size > old_size) {
+    ts->counts.bytes += new_size - old_size;
+  }
+#ifdef PINO_STATS
+  ts->counts.reallocs++;
+  if (new_size >= old_size) stats_on_alloc(new_size - old_size);
+  else stats_on_dealloc(old_size - new_size);
+#endif
+#else
   if (new_size > old_size) {
     pino_stat_alloc_bytes += new_size - old_size;
   }
 #ifdef PINO_STATS
-#ifdef PINO_THREADS
-  pino_stat_realloc_count++;
-  if (new_size >= old_size) stats_on_alloc(new_size - old_size);
-  else stats_on_dealloc(old_size - new_size);
-#else
   stats_registered_once();
   pino_stat_realloc_count++;
   if (new_size >= old_size) {
@@ -645,11 +693,15 @@ static void report_registered_once(void);
 #endif
 
 void* pino_alloc_at(PinoAlloc* a, size_t size, const char* type_name, const char* file, int line) {
-#ifndef PINO_THREADS
+#ifdef PINO_THREADS
+  PinoLocalHeap* heap = pino_local_heap();
+  heap->state.counts.allocs++;
+  heap->state.counts.bytes += size;
+#else
   report_registered_once();
-#endif
   pino_stat_alloc_count++;
   pino_stat_alloc_bytes += size;
+#endif
 #ifdef PINO_STATS
   stats_on_alloc(size);
 #endif
@@ -662,17 +714,27 @@ void* pino_alloc_at(PinoAlloc* a, size_t size, const char* type_name, const char
   n->size = size;
   n->alloc = a;
   n->prev = NULL;
+#ifdef PINO_THREADS
+  n->next = heap->head;
+  if (heap->head != NULL) {
+    heap->head->prev = n;
+  }
+  heap->head = n;
+  heap->live_count++;
+#else
   n->next = g_live_head;
   if (g_live_head != NULL) {
     g_live_head->prev = n;
   }
   g_live_head = n;
   g_live_count++;
+#endif
   void* p = payload_of(n);
   memset(p, PINO_DEBUG_ALLOC_FILL, size);
   return p;
 }
 
+#ifndef PINO_THREADS
 static void unlink_node(PinoDebugNode* n) {
   if (n->prev != NULL) {
     n->prev->next = n->next;
@@ -686,6 +748,7 @@ static void unlink_node(PinoDebugNode* n) {
   n->next = NULL;
   g_live_count--;
 }
+#endif
 
 void pino_dealloc(PinoAlloc* a, void* p, size_t size) {
   (void)a;
@@ -702,6 +765,33 @@ void pino_dealloc(PinoAlloc* a, void* p, size_t size) {
   if (n->size != size) {
     debug_fatal("the size given when freeing does not match the size allocated", p, "pino_dealloc");
   }
+#ifdef PINO_THREADS
+  PinoLocalHeap* heap = pino_local_heap();
+  heap->state.counts.frees++;
+#ifdef PINO_STATS
+  stats_on_dealloc(size);
+#endif
+  if (n->prev != NULL) {
+    n->prev->next = n->next;
+  } else {
+    heap->head = n->next;
+  }
+  if (n->next != NULL) {
+    n->next->prev = n->prev;
+  }
+  n->prev = NULL;
+  n->next = NULL;
+  heap->live_count--;
+  n->magic = PINO_DEBUG_FREED_MAGIC;
+  memset(p, PINO_DEBUG_POISON, n->size);
+  /* Quarantine: really release the oldest block once the ring is full. */
+  PinoDebugNode* old = heap->quarantine[heap->quarantine_next];
+  if (old != NULL) {
+    old->alloc->dealloc(old->alloc->ctx, old, PINO_DEBUG_PREFIX + old->size);
+  }
+  heap->quarantine[heap->quarantine_next] = n;
+  heap->quarantine_next = (heap->quarantine_next + 1) % PINO_DEBUG_QUARANTINE;
+#else
   pino_stat_dealloc_count++;
 #ifdef PINO_STATS
   stats_on_dealloc(size);
@@ -716,6 +806,7 @@ void pino_dealloc(PinoAlloc* a, void* p, size_t size) {
   }
   g_quarantine[g_quarantine_next] = n;
   g_quarantine_next = (g_quarantine_next + 1) % PINO_DEBUG_QUARANTINE;
+#endif
 }
 
 void* pino_realloc_at(PinoAlloc* a, void* p, size_t old_size, size_t new_size, const char* type_name,
@@ -880,17 +971,18 @@ static void pino_flush_heap(void) {
 #elif defined(PINO_USE_FREELIST)
   /* All local objects must be dropped before handoff. No packet can keep
    * even a partially occupied slab alive after the owner exits. */
+  PinoLocalHeap* heap = pino_local_heap();
   for (int cls = 0; cls < PINO_FL_CLASSES; cls++) {
-    while (pino_fl_idle[cls] != NULL) {
-      PinoFlSlab* slab = pino_fl_idle[cls];
-      pino_fl_idle[cls] = slab->next;
-      pino_fl_idle_count[cls]--;
-      pino_fl_live_slabs--;
+    while (heap->idle[cls] != NULL) {
+      PinoFlSlab* slab = heap->idle[cls];
+      heap->idle[cls] = slab->next;
+      heap->idle_count[cls]--;
+      heap->live_slabs--;
       pino_fl_free_slab_mem(slab);
     }
   }
 #ifdef PINO_TEST_THREADS
-  if (pino_fl_live_slabs != 0) abort();
+  if (heap->live_slabs != 0) abort();
 #endif
 #endif
 }

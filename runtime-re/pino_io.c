@@ -136,6 +136,23 @@ double pino_fmod_f64(double a, double b) { return fmod(a, b); }
 /* Console                                                                    */
 /* ------------------------------------------------------------------------- */
 
+static size_t strbuf_size(int64_t cap) { return sizeof(PinoStrBuf) + (size_t)cap + 1; }
+
+static PinoString finish_strbuf(PinoStrBuf* b) {
+  if (b == NULL) return PINO_STR_EMPTY;
+  int64_t len = b->used;
+  if (len <= 0) {
+    if (pino_rc_dec(&b->hdr)) pino_str_free_buf(b);
+    return PINO_STR_EMPTY;
+  }
+  if ((uint64_t)len <= PINO_STR_INLINE_MAX) {
+    PinoString s = pino_str_make_inline(b->data, (size_t)len);
+    if (pino_rc_dec(&b->hdr)) pino_str_free_buf(b);
+    return s;
+  }
+  return pino_strbuf_seal(b, len);
+}
+
 #ifdef _WIN32
 static bool stdin_binary, stdout_binary;
 #endif
@@ -148,18 +165,41 @@ PinoString pino_read_stdin_bytes(int64_t count) {
     stdin_binary = true;
   }
 #endif
-  /* Grow only as input arrives, even for an oversized frame cut short by EOF. */
-  char chunk[4096];
-  PinoString result = PINO_STR_EMPTY;
-  while (count > 0) {
-    size_t want = count > (int64_t)sizeof chunk ? sizeof chunk : (size_t)count;
-    size_t n = fread(chunk, 1, want, stdin);
-    if (!n) break;
-    if (!pino_str_len(&result)) result = pino_str_from_bytes(chunk, (int64_t)n);
-    else result = pino_str_append_owned(result, PINO_STR_STATIC(chunk, n));
-    count -= (int64_t)n;
+  if ((uint64_t)count <= PINO_STR_INLINE_MAX) {
+    char small[PINO_STR_INLINE_CAP];
+    size_t len = 0;
+    while (len < (size_t)count) {
+      size_t n = fread(small + len, 1, (size_t)count - len, stdin);
+      if (!n) break;
+      len += n;
+    }
+    return len ? pino_str_make_inline(small, len) : PINO_STR_EMPTY;
   }
-  return result;
+  /* Grow only as input arrives, even for an oversized frame cut short by EOF. */
+  int64_t cap = count < 4096 ? count : 4096;
+  int64_t len = 0;
+  int64_t rem = count;
+  PinoStrBuf* buf = pino_strbuf_alloc(cap);
+  while (rem > 0) {
+    if (len == cap) {
+      int64_t max_add = rem < (PINO_STR_MAX_BYTES - len) ? rem : (PINO_STR_MAX_BYTES - len);
+      if (max_add <= 0) break;
+      int64_t grow = cap < 4096 ? 4096 : cap;
+      if (grow > max_add) grow = max_add;
+      int64_t next_cap = cap + grow;
+      buf = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, buf, strbuf_size(cap), strbuf_size(next_cap), "string buffer");
+      cap = next_cap;
+      buf->cap = cap;
+    }
+    int64_t avail = cap - len;
+    int64_t want = rem < avail ? rem : avail;
+    size_t n = fread(buf->data + len, 1, (size_t)want, stdin);
+    if (!n) break;
+    len += (int64_t)n;
+    rem -= (int64_t)n;
+  }
+  buf->used = len;
+  return finish_strbuf(buf);
 }
 
 void pino_write_stdout_raw(PinoString s) {
@@ -343,12 +383,17 @@ static PinoFileResult file_failure(int err, PinoString path) {
   return r;
 }
 
+#define PINO_FILE_BUF_SIZE 4096u
+
 /* Streaming binary files. All aliases share one cursor and close state. */
 struct PinoFile {
   PinoRcHeader hdr;
   FILE* stream;
+  size_t rbuf_pos;
+  size_t rbuf_len;
   bool readable, writable;
   enum { FILE_IDLE, FILE_READING, FILE_WRITING } last;
+  char rbuf[PINO_FILE_BUF_SIZE];
 };
 
 PinoFileHandleResult pino_file_open(PinoString path, PinoString mode) {
@@ -375,6 +420,8 @@ PinoFileHandleResult pino_file_open(PinoString path, PinoString mode) {
   }
   PinoFile* f = PINO_RC_ALLOC(pino_cur_alloc, sizeof *f, 0, 0, "file");
   f->stream = stream;
+  f->rbuf_pos = 0;
+  f->rbuf_len = 0;
   f->readable = flags[0] == 'r';
   f->writable = flags[0] != 'r' || flags[1] == '+';
   f->last = FILE_IDLE;
@@ -393,6 +440,8 @@ void pino_file_close(PinoFile* f) {
     fclose(f->stream);
     f->stream = NULL;
   }
+  f->rbuf_pos = 0;
+  f->rbuf_len = 0;
 }
 
 void pino_file_release(PinoFile* f) {
@@ -421,10 +470,26 @@ PinoBytesResult pino_file_read(PinoFile* f, int64_t max_bytes) {
   if (error == NULL) {
     size_t cap = (size_t)max_bytes;
     uint8_t* data = PINO_ALLOC(pino_cur_alloc, cap, "file bytes");
-    size_t n = fread(data, 1, cap, f->stream);
-    if (n == 0 || ferror(f->stream)) {
+    size_t n = 0;
+    size_t avail = f->rbuf_len - f->rbuf_pos;
+    if (avail > 0) {
+      size_t take = avail < cap ? avail : cap;
+      memcpy(data, f->rbuf + f->rbuf_pos, take);
+      f->rbuf_pos += take;
+      if (f->rbuf_pos == f->rbuf_len) {
+        f->rbuf_pos = 0;
+        f->rbuf_len = 0;
+      }
+      n = take;
+    }
+    bool read_err = false;
+    if (n < cap) {
+      n += fread(data + n, 1, cap - n, f->stream);
+      read_err = ferror(f->stream) != 0;
+    }
+    if (n == 0 || read_err) {
       pino_dealloc(pino_cur_alloc, data, cap);
-      if (ferror(f->stream)) error = "Could not read the file.";
+      if (read_err) error = "Could not read the file.";
     } else {
       result.data = n == cap ? data : PINO_REALLOC(pino_cur_alloc, data, cap, n, "file bytes");
       result.len = (int64_t)n;
@@ -438,37 +503,81 @@ PinoBytesResult pino_file_read(PinoFile* f, int64_t max_bytes) {
   return result;
 }
 
+static bool file_append_line_bytes(PinoString* dst, const char* data, size_t n) {
+  if (n == 0) return true;
+  int64_t used = pino_str_len(dst);
+  if (used > PINO_STR_MAX_BYTES - (int64_t)n) return false;
+  if (!used) *dst = pino_str_from_bytes(data, (int64_t)n);
+  else *dst = pino_str_append_owned(*dst, PINO_STR_STATIC(data, n));
+  return true;
+}
+
 PinoFileLineResult pino_file_read_line(PinoFile* f) {
   PinoFileLineResult result = {0};
   const char* error = file_begin_read(f);
   if (error == NULL) {
-    char chunk[4096];
-    size_t n = 0;
+    bool pending_cr = false;
     for (;;) {
-      int c = fgetc(f->stream);
-      if (c == EOF && ferror(f->stream)) {
-        error = "Could not read the file.";
-        break;
+      if (f->rbuf_pos == f->rbuf_len) {
+        f->rbuf_pos = 0;
+        f->rbuf_len = fread(f->rbuf, 1, PINO_FILE_BUF_SIZE, f->stream);
+        if (f->rbuf_len == 0) {
+          if (ferror(f->stream)) {
+            error = "Could not read the file.";
+            break;
+          }
+          if (pending_cr && !file_append_line_bytes(&result.value, "\r", 1)) {
+            error = "The line is too long.";
+            break;
+          }
+          result.ok = true;
+          result.has_line = pino_str_len(&result.value) > 0;
+          return result;
+        }
       }
-      /* Delay spilling a full chunk until we know whether LF follows CR. */
-      bool done = c == EOF || c == '\n';
-      if (done || n == sizeof chunk) {
-        if (c == '\n' && n && chunk[n - 1] == '\r') n--;
-        int64_t used = pino_str_len(&result.value);
-        if (used > PINO_STR_MAX_BYTES - (int64_t)n) {
+      const char* p = f->rbuf + f->rbuf_pos;
+      size_t avail = f->rbuf_len - f->rbuf_pos;
+      const char* nl = (const char*)memchr(p, '\n', avail);
+      if (nl != NULL) {
+        size_t chunk_len = (size_t)(nl - p);
+        f->rbuf_pos += chunk_len + 1u;
+        if (f->rbuf_pos == f->rbuf_len) {
+          f->rbuf_pos = 0;
+          f->rbuf_len = 0;
+        }
+        if (chunk_len > 0) {
+          if (pending_cr && !file_append_line_bytes(&result.value, "\r", 1)) {
+            error = "The line is too long.";
+            break;
+          }
+          if (p[chunk_len - 1] == '\r') chunk_len--;
+          if (!file_append_line_bytes(&result.value, p, chunk_len)) {
+            error = "The line is too long.";
+            break;
+          }
+        }
+        result.ok = true;
+        result.has_line = true;
+        return result;
+      }
+      f->rbuf_pos = 0;
+      f->rbuf_len = 0;
+      if (pending_cr) {
+        if (!file_append_line_bytes(&result.value, "\r", 1)) {
           error = "The line is too long.";
           break;
         }
-        if (!used) result.value = pino_str_from_bytes(chunk, (int64_t)n);
-        else result.value = pino_str_append_owned(result.value, PINO_STR_STATIC(chunk, n));
-        if (done) {
-          result.ok = true;
-          result.has_line = c == '\n' || used || n;
-          return result;
-        }
-        n = 0;
+        pending_cr = false;
       }
-      chunk[n++] = (char)c;
+      size_t chunk_len = avail;
+      if (p[chunk_len - 1] == '\r') {
+        pending_cr = true;
+        chunk_len--;
+      }
+      if (!file_append_line_bytes(&result.value, p, chunk_len)) {
+        error = "The line is too long.";
+        break;
+      }
     }
     pino_str_release(result.value);
   }
@@ -488,13 +597,26 @@ static PinoFileResult file_status(const char* error) {
   return result;
 }
 
+static const char* file_reconcile_read(PinoFile* f, bool always_seek) {
+  size_t unread = f->rbuf_len - f->rbuf_pos;
+  if (unread > 0) {
+    if (fseek(f->stream, -(long)unread, SEEK_CUR) != 0) return "Could not position the file.";
+    f->rbuf_pos = 0;
+    f->rbuf_len = 0;
+    return NULL;
+  }
+  if (always_seek && fseek(f->stream, 0, SEEK_CUR) != 0) return "Could not position the file.";
+  return NULL;
+}
+
 PinoFileResult pino_file_write(PinoFile* f, const uint8_t* data, int64_t len) {
   if (!f->stream) return file_status("This file is closed.");
   if (!f->writable) return file_status("This file is not open for writing.");
   if (len < 0 || (uint64_t)len > SIZE_MAX || (len && !data)) return file_status("Invalid file data.");
   if (len == 0) return file_status(NULL);
-  if (f->last == FILE_READING && fseek(f->stream, 0, SEEK_CUR) != 0) {
-    return file_status("Could not position the file.");
+  if (f->last == FILE_READING) {
+    const char* err = file_reconcile_read(f, true);
+    if (err != NULL) return file_status(err);
   }
   f->last = FILE_WRITING;
   if (fwrite(data, 1, (size_t)len, f->stream) != (size_t)len) return file_status("Could not write the file.");
@@ -508,10 +630,12 @@ PinoFileResult pino_file_write_str(PinoFile* f, PinoString s) {
 PinoFileResult pino_file_flush(PinoFile* f) {
   if (!f->stream) return file_status("This file is closed.");
   if (f->last == FILE_WRITING && fflush(f->stream) != 0) return file_status("Could not flush the file.");
+  if (f->last == FILE_READING && f->writable) {
+    const char* err = file_reconcile_read(f, false);
+    if (err != NULL) return file_status(err);
+  }
   return file_status(NULL);
 }
-
-static size_t strbuf_size(int64_t cap) { return sizeof(PinoStrBuf) + (size_t)cap + 1; }
 
 PinoFileResult pino_read_file(PinoString path) {
   PinoString cpath = pino_str_to_cstring(path);
@@ -649,10 +773,34 @@ PinoString pino_temp_dir(void) {
   return pino_str_from_bytes(path, (int64_t)len);
 }
 
-static void append_output(PinoString* text, const char* buf, size_t n) {
-  PinoString chunk = pino_str_from_bytes(buf, (int64_t)n);
-  *text = pino_str_append_owned(*text, chunk);
-  pino_str_release(chunk);
+static bool append_output(PinoStrBuf** bp, const char* data, size_t n) {
+  if (n == 0) return true;
+  PinoStrBuf* b = *bp;
+  int64_t used = b != NULL ? b->used : 0;
+  if ((int64_t)n > PINO_STR_MAX_BYTES - used) return false;
+  int64_t needed = used + (int64_t)n;
+  if (b == NULL) {
+    int64_t cap = needed < 4096 ? 4096 : needed;
+    b = pino_strbuf_alloc(cap);
+    *bp = b;
+  } else if (needed > b->cap) {
+    int64_t old_cap = b->cap;
+    int64_t new_cap = old_cap < 4096 ? 4096 : (old_cap > PINO_STR_MAX_BYTES / 2 ? PINO_STR_MAX_BYTES : old_cap * 2);
+    while (new_cap < needed) {
+      new_cap = new_cap > PINO_STR_MAX_BYTES / 2 ? PINO_STR_MAX_BYTES : new_cap * 2;
+    }
+    b = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, b, strbuf_size(old_cap), strbuf_size(new_cap), "string buffer");
+    b->cap = new_cap;
+    *bp = b;
+  }
+  memcpy(b->data + used, data, n);
+  b->used = needed;
+  b->data[needed] = '\0';
+  return true;
+}
+
+static void drop_output_buf(PinoStrBuf* b) {
+  if (b != NULL && pino_rc_dec(&b->hdr)) pino_str_free_buf(b);
 }
 
 #ifdef _WIN32
@@ -693,6 +841,7 @@ static int run_process(PinoString cmd, const PinoVec_string* args, PinoProcessRe
   STARTUPINFOA si = {0};
   PROCESS_INFORMATION pi = {0};
   HANDLE reads[2] = {NULL, NULL}, writes[2] = {NULL, NULL};
+  PinoStrBuf* bufs[2] = {NULL, NULL};
   HANDLE input = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
   int err = EIO;
@@ -760,8 +909,11 @@ static int run_process(PinoString cmd, const PinoVec_string* args, PinoProcessRe
           err = EIO;
           CloseHandle(reads[i]);
           reads[i] = NULL;
+        } else if (!append_output(&bufs[i], buf, got)) {
+          err = EIO;
+          CloseHandle(reads[i]);
+          reads[i] = NULL;
         } else {
-          append_output(i ? &out->err_text : &out->out_text, buf, got);
           progress = true;
         }
       }
@@ -782,6 +934,13 @@ cleanup:
   for (int i = 0; i < 2; i++) {
     if (reads[i]) CloseHandle(reads[i]);
     if (writes[i]) CloseHandle(writes[i]);
+  }
+  if (err) {
+    drop_output_buf(bufs[0]);
+    drop_output_buf(bufs[1]);
+  } else {
+    out->out_text = finish_strbuf(bufs[0]);
+    out->err_text = finish_strbuf(bufs[1]);
   }
   pino_dealloc(pino_cur_alloc, line, cap);
   return err;
@@ -809,10 +968,13 @@ static int process_pipe(int fds[2]) {
 
 static int capture_pipes(int output, int errors, PinoProcessResult* out) {
   struct pollfd streams[2] = {{output, POLLIN, 0}, {errors, POLLIN, 0}};
+  PinoStrBuf* bufs[2] = {NULL, NULL};
+  int err = 0;
   while (streams[0].fd >= 0 || streams[1].fd >= 0) {
     if (poll(streams, 2, -1) < 0) {
       if (errno == EINTR) continue;
-      return errno;
+      err = errno;
+      break;
     }
     for (int i = 0; i < 2; i++) {
       if (!streams[i].revents) continue;
@@ -820,12 +982,24 @@ static int capture_pipes(int output, int errors, PinoProcessResult* out) {
       ssize_t got = read(streams[i].fd, buf, sizeof buf);
       if (got < 0) {
         if (errno == EINTR) continue;
-        return errno;
+        err = errno;
+        break;
       }
       if (!got) streams[i].fd = -1;
-      else append_output(i ? &out->err_text : &out->out_text, buf, (size_t)got);
+      else if (!append_output(&bufs[i], buf, (size_t)got)) {
+        err = EFBIG;
+        break;
+      }
     }
+    if (err) break;
   }
+  if (err) {
+    drop_output_buf(bufs[0]);
+    drop_output_buf(bufs[1]);
+    return err;
+  }
+  out->out_text = finish_strbuf(bufs[0]);
+  out->err_text = finish_strbuf(bufs[1]);
   return 0;
 }
 
