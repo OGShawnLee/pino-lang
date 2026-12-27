@@ -56,6 +56,132 @@ try {
     }
   }
 
+  function Invoke-ParallelProcesses {
+    param(
+      [Parameter(Mandatory = $true)][object[]]$Jobs,
+      [int]$MaxConcurrency = [Math]::Min([Math]::Max([Environment]::ProcessorCount, 1), 8)
+    )
+    if ($Jobs.Count -eq 0) {
+      return
+    }
+    if ($MaxConcurrency -lt 1) {
+      $MaxConcurrency = 1
+    }
+
+    Write-Host "==> Running $($Jobs.Count) compile checks (concurrency=$MaxConcurrency)"
+    $results = New-Object 'System.Collections.Generic.List[object]'
+    $running = New-Object 'System.Collections.Generic.List[object]'
+    $nextIndex = 0
+
+    try {
+      while ($nextIndex -lt $Jobs.Count -or $running.Count -gt 0) {
+        while ($nextIndex -lt $Jobs.Count -and $running.Count -lt $MaxConcurrency) {
+          $job = $Jobs[$nextIndex]
+          $jobIdx = $nextIndex
+          $nextIndex++
+
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $job.FileName
+          $psi.Arguments = $job.Arguments
+          $psi.WorkingDirectory = $RepoRoot
+          $psi.UseShellExecute = $false
+          $psi.CreateNoWindow = $true
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+
+          $proc = New-Object System.Diagnostics.Process
+          $proc.StartInfo = $psi
+          [void]$proc.Start()
+          $proc.StandardInput.Close()
+
+          $outTask = $proc.StandardOutput.ReadToEndAsync()
+          $errTask = $proc.StandardError.ReadToEndAsync()
+
+          [void]$running.Add([pscustomobject]@{
+            Index = $jobIdx
+            Description = $job.Description
+            Process = $proc
+            OutTask = $outTask
+            ErrTask = $errTask
+          })
+        }
+
+        if ($running.Count -eq 0) {
+          continue
+        }
+
+        $completedAny = $false
+        for ($i = $running.Count - 1; $i -ge 0; $i--) {
+          $entry = $running[$i]
+          if ($entry.Process.HasExited) {
+            $entry.Process.WaitForExit()
+            $stdout = $entry.OutTask.GetAwaiter().GetResult()
+            $stderr = $entry.ErrTask.GetAwaiter().GetResult()
+            $exitCode = $entry.Process.ExitCode
+            $entry.Process.Dispose()
+            [void]$results.Add([pscustomobject]@{
+              Index = $entry.Index
+              Description = $entry.Description
+              ExitCode = $exitCode
+              StdOut = $stdout
+              StdErr = $stderr
+            })
+            $running.RemoveAt($i)
+            $completedAny = $true
+          }
+        }
+
+        if (-not $completedAny -and $running.Count -gt 0) {
+          Start-Sleep -Milliseconds 15
+        }
+      }
+    } finally {
+      foreach ($entry in $running) {
+        try {
+          if (-not $entry.Process.HasExited) {
+            $entry.Process.Kill()
+          }
+        } catch {
+        }
+        try {
+          $entry.Process.Dispose()
+        } catch {
+        }
+      }
+    }
+
+    $sorted = @($results | Sort-Object Index)
+    $failures = @($sorted | Where-Object { $_.ExitCode -ne 0 })
+
+    foreach ($res in $sorted) {
+      if ($res.ExitCode -eq 0) {
+        Write-Host "    OK: $($res.Description)"
+        if ($res.StdOut.Length -gt 0) {
+          Write-Host $res.StdOut.TrimEnd()
+        }
+        if ($res.StdErr.Length -gt 0) {
+          Write-Host $res.StdErr.TrimEnd()
+        }
+      }
+    }
+
+    if ($failures.Count -gt 0) {
+      $lines = New-Object 'System.Collections.Generic.List[string]'
+      [void]$lines.Add("$($failures.Count) parallel compile check(s) failed:")
+      foreach ($f in $failures) {
+        [void]$lines.Add("  FAILED (exit $($f.ExitCode)): $($f.Description)")
+        if ($f.StdOut.Length -gt 0) {
+          [void]$lines.Add("    stdout: $($f.StdOut.TrimEnd())")
+        }
+        if ($f.StdErr.Length -gt 0) {
+          [void]$lines.Add("    stderr: $($f.StdErr.TrimEnd())")
+        }
+      }
+      throw ($lines -join "`n")
+    }
+  }
+
   function Invoke-CRuntimeVerify {
     Write-Host '--- C Runtime Verification ---'
 
@@ -120,26 +246,37 @@ try {
     New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 
     try {
-      # 2. GCC 3-mode strict C99 syntax checks on every runtime-re/*.c.
+      # 2 & 3. GCC 3-mode strict C99 syntax checks + TCC -c compile checks in bounded parallel batches.
+      $gccExe = $gccCmd.Source
       $modes = @(
         @{ Name = 'default'; Flag = '' },
         @{ Name = '-DPINO_DEBUG_RC'; Flag = '-DPINO_DEBUG_RC' },
         @{ Name = '-DPINO_STATS'; Flag = '-DPINO_STATS' }
       )
+      $compileJobs = New-Object 'System.Collections.Generic.List[object]'
       foreach ($mode in $modes) {
         foreach ($cf in $cFiles) {
           $relC = "runtime-re/$($cf.Name)"
           $extra = if ($mode.Flag -ne '') { "$($mode.Flag) " } else { '' }
-          Invoke-CmdClosedStdin -CommandLine "gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror -fsyntax-only $extra-Iruntime-re `"$relC`"" -Description "GCC syntax check ($($mode.Name)): $relC"
+          [void]$compileJobs.Add([pscustomobject]@{
+            FileName = $gccExe
+            Arguments = "-std=c99 -pedantic-errors -Wall -Wextra -Werror -fsyntax-only $extra-Iruntime-re `"$relC`""
+            Description = "GCC syntax check ($($mode.Name)): $relC"
+          })
         }
       }
-
-      # 3. TCC -c compile check on every runtime-re/*.c.
+      $tccJobIdx = 0
       foreach ($cf in $cFiles) {
         $relC = "runtime-re/$($cf.Name)"
-        $objOut = Join-Path $tmpDir "$($cf.BaseName).o"
-        Invoke-CmdClosedStdin -CommandLine "`"$tcc`" -Iruntime-re -c `"$relC`" -o `"$objOut`"" -Description "TCC compile check: $relC"
+        $objOut = Join-Path $tmpDir "tcc_${tccJobIdx}_$($cf.BaseName).o"
+        $tccJobIdx++
+        [void]$compileJobs.Add([pscustomobject]@{
+          FileName = $tcc
+          Arguments = "-Iruntime-re -c `"$relC`" -o `"$objOut`""
+          Description = "TCC compile check: $relC"
+        })
       }
+      Invoke-ParallelProcesses -Jobs $compileJobs.ToArray()
 
       # 4. Build and run runtime-re/tests/test_runtime.c in all 4 modes.
       $allCArgs = (@('runtime-re/tests/test_runtime.c') + ($cFiles | ForEach-Object { "runtime-re/$($_.Name)" })) -join ' '

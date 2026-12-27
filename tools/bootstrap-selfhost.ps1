@@ -2,7 +2,8 @@
 param(
   [ValidateSet('tcc', 'gcc', 'ftlc')]
   [string]$Cc = 'tcc',
-  [switch]$RunConformance
+  [switch]$RunConformance,
+  [switch]$KeepTemp
 )
 
 Set-StrictMode -Version Latest
@@ -96,7 +97,11 @@ try {
 } finally {
   $env:PINO_FAIL_ON_LEAK = $previousLeakSetting
   if ((Split-Path -Parent (Resolve-Path -LiteralPath $work).Path) -eq $tempRoot.TrimEnd('\')) {
-    Remove-Item -LiteralPath $work -Recurse -Force
+    if ($KeepTemp) {
+      Write-Host "Kept bootstrap directory: $work"
+    } else {
+      Remove-Item -LiteralPath $work -Recurse -Force
+    }
   } else {
     throw "Unexpected bootstrap directory '$work'."
   }
