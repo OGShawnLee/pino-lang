@@ -1,0 +1,158 @@
+from Mcp import handle_line
+
+fn parse_json(text string) JSON {
+  return json_parse(text) or { panic("Invalid response JSON: $text") }
+}
+
+fn get(obj JSON, key string) JSON {
+  if obj is JSON::Object(fields) {
+    if key in fields { return fields[key] }
+  }
+  panic("Missing $key in $(json_stringify(obj))")
+}
+
+fn items(value JSON) []JSON {
+  if value is JSON::Array(xs) { return xs }
+  panic("Expected an array")
+}
+
+fn text(value JSON) string {
+  if value is JSON::String(s) { return s }
+  panic("Expected a string")
+}
+
+fn num(value JSON) int {
+  if value is JSON::Number(n) { return int(n) }
+  panic("Expected a number")
+}
+
+fn flag(value JSON) bool {
+  if value is JSON::Bool(b) { return b }
+  panic("Expected a boolean")
+}
+
+fn response(line string) JSON {
+  if handle_line(line) is Option::Some(s) {
+    assert not s:contains("\n")
+    val obj = parse_json(s)
+    assert text(get(obj, "jsonrpc")) == "2.0"
+    return obj
+  }
+  panic("Missing response")
+}
+
+fn request(method string, params string) JSON {
+  val obj = response("{\"jsonrpc\":\"2.0\",\"id\":\"req-1\",\"method\":\"$method\",\"params\":$params}")
+  assert text(get(obj, "id")) == "req-1"
+  return obj
+}
+
+fn invoke(name string, args string) JSON {
+  return request("tools/call", "{\"name\":\"$name\",\"arguments\":$args}")
+}
+
+fn payload(name string, args string, ok bool) JSON {
+  val result = get(invoke(name, args), "result")
+  assert flag(get(result, "isError")) != ok
+  val blocks = items(get(result, "content"))
+  assert blocks:len == 1 and text(get(blocks[0], "type")) == "text"
+  val data = parse_json(text(get(blocks[0], "text")))
+  assert flag(get(data, "ok")) == ok
+  return data
+}
+
+fn error_code(obj JSON) int { return num(get(get(obj, "error"), "code")) }
+
+test "initialize, ping and notifications" {
+  val init = get(request("initialize", "{}"), "result")
+  assert text(get(init, "protocolVersion")) == "2024-11-05"
+  assert text(get(get(init, "serverInfo"), "name")) == "pino"
+  assert text(get(get(init, "serverInfo"), "version")) == "0.5.0"
+  assert json_stringify(get(get(init, "capabilities"), "tools")) == "{}"
+  val ping = response("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}")
+  assert num(get(ping, "id")) == 42 and json_stringify(get(ping, "result")) == "{}"
+  val explicit = response("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}")
+  assert get(explicit, "id") is JSON::Null
+  assert handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is Option::None
+  assert handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}") is Option::None
+}
+
+test "discovery publishes all five input schemas" {
+  val tools = items(get(get(request("tools/list", "{}"), "result"), "tools"))
+  val names = ["pino_check", "pino_fmt", "pino_ir", "pino_explain", "pino_spec_lookup"]
+  assert tools:len == names:len
+  for i, tool in tools {
+    assert text(get(tool, "name")) == names[i]
+    val schema = get(tool, "inputSchema")
+    assert text(get(schema, "type")) == "object"
+    val key = if i == 4 then "query" else "code"
+    assert text(get(get(get(schema, "properties"), key), "type")) == "string"
+  }
+}
+
+test "check accepts source or file and reports syntax and type errors" {
+  val valid = payload("pino_check", "{\"code\":\"val n = 1\"}", true)
+  assert items(get(valid, "diagnostics")):len == 0
+  payload("pino_check", "{\"path\":\"self-host/modules/Mcp.pino\"}", true)
+  val missing = payload("pino_check", "{\"path\":\"self-host/modules/MissingFile.pino\"}", false)
+  assert text(get(missing, "error")):contains("MissingFile.pino")
+  val broken = payload("pino_check", "{\"code\":\"fn f {\"}", false)
+  assert num(get(broken, "errorCount")) > 0
+  val bad = payload("pino_check", "{\"code\":\"val n int = true\",\"filename\":\"bad.pino\"}", false)
+  val d = items(get(bad, "diagnostics"))[0]
+  assert text(get(d, "code")) == "PN3102"
+  assert text(get(d, "severity")) == "error" and text(get(d, "message")) != ""
+  assert text(get(d, "file")) == "bad.pino"
+  assert num(get(d, "line")) == 1 and num(get(d, "col")) > 0
+}
+
+test "format preserves invalid input and distinguishes clean and dirty source" {
+  val dirty = payload("pino_fmt", "{\"code\":\"val n=1\"}", true)
+  assert flag(get(dirty, "changed")) and text(get(dirty, "formatted")) == "val n = 1\n"
+  val clean = payload("pino_fmt", "{\"code\":\"val n = 1\\n\"}", true)
+  assert not flag(get(clean, "changed")) and not flag(get(clean, "skipped"))
+  val broken = payload("pino_fmt", "{\"code\":\"fn f{\\r\\n\"}", false)
+  assert flag(get(broken, "skipped")) and not flag(get(broken, "changed"))
+  assert text(get(broken, "formatted")) == "fn f{\r\n"
+}
+
+test "IR exposes the selected RC stage and rejects invalid programs" {
+  for pass in ["pre-rc", "rc", "all"] {
+    val data = payload("pino_ir", "{\"code\":\"println(1)\",\"pass\":\"$pass\"}", true)
+    val ir = text(get(data, "ir"))
+    assert ir:starts_with("pir rc=$(pass != "pre-rc") ") and ir:contains("bb0:")
+  }
+  val bad = payload("pino_ir", "{\"code\":\"println(missing)\"}", false)
+  assert num(get(bad, "errorCount")) > 0
+}
+
+test "explain handles known and unknown codes" {
+  val known = payload("pino_explain", "{\"code\":\"pn1018\"}", true)
+  assert text(get(known, "explanation")):contains("semicolon")
+  val missing = payload("pino_explain", "{\"code\":\"PN9999\"}", false)
+  assert text(get(missing, "error")):contains("PN9999")
+}
+
+test "real spec index supports exact IDs and limited case-insensitive searches" {
+  val exact = payload("pino_spec_lookup", "{\"id\":\"if-1\"}", true)
+  assert num(get(exact, "totalMatches")) == 1
+  val rule = items(get(exact, "rules"))[0]
+  assert text(get(rule, "id")) == "IF-1"
+  assert text(get(rule, "file")) == "spec/features/conditionals.md"
+  assert num(get(rule, "line")) > 0 and text(get(rule, "summary")) != ""
+  val found = payload("pino_spec_lookup", "{\"query\":\"VeCtOr\",\"limit\":2}", true)
+  assert num(get(found, "totalMatches")) > 2 and items(get(found, "rules")):len == 2
+}
+
+test "malformed requests, unknown methods and bad arguments use JSON-RPC errors" {
+  val broken = response("{")
+  assert error_code(broken) == -32700 and get(broken, "id") is JSON::Null
+  assert error_code(response("[]")) == -32600
+  assert error_code(request("unknown", "{}")) == -32601
+  assert error_code(request("tools/call", "{}")) == -32602
+  assert error_code(invoke("unknown", "{\"code\":\"\"}")) == -32602
+  assert error_code(invoke("pino_check", "{\"code\":42}")) == -32602
+  assert error_code(invoke("pino_fmt", "{}")) == -32602
+  assert error_code(invoke("pino_ir", "{\"code\":\"\",\"pass\":\"bad\"}")) == -32602
+  assert error_code(invoke("pino_spec_lookup", "{\"query\":\"x\",\"limit\":1.5}")) == -32602
+}

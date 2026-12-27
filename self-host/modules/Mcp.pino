@@ -1,0 +1,258 @@
+module Mcp
+
+from Source import SourceFile, Severity
+from Modules import load
+from Checker import check_unit
+from Lowerer import lower
+from RcPasses import run_passes
+from Ir import print_module
+from Formatter import format_source
+
+fn field(value JSON, key string) JSON {
+  if value is JSON::Object(obj) {
+    if key in obj { return obj[key] }
+  }
+  return JSON::Null
+}
+
+fn string_field(value JSON, key string) string {
+  if field(value, key) is JSON::String(s) { return s }
+  return ""
+}
+
+fn number(n int) JSON { return JSON::Number(float(n)) }
+
+fn reply(id JSON, key string, value JSON) Option[string] {
+  val result = JSON::Object(map[string, JSON] { "jsonrpc" -> JSON::String("2.0"), "id" -> id, key -> value })
+  return Option::Some(json_stringify(result))
+}
+
+fn error_reply(id JSON, code int, message string) Option[string] {
+  return reply(id, "error", JSON::Object(map[string, JSON] { "code" -> number(code), "message" -> JSON::String(message) }))
+}
+
+fn invalid(id JSON) Option[string] { return error_reply(id, -32602, "Invalid params") }
+
+# MCP 2024-11-05 carries the tool's JSON payload inside a text block.
+# A compiler diagnostic is a tool result, not a JSON-RPC error.
+fn content(id JSON, ok bool, fields map[string, JSON]) Option[string] {
+  var payload = fields
+  payload["ok"] = JSON::Bool(ok)
+  val block = JSON::Object(map[string, JSON] {
+    "type" -> JSON::String("text"), "text" -> JSON::String(json_stringify(JSON::Object(payload)))
+  })
+  return reply(id, "result", JSON::Object(map[string, JSON] {
+    "content" -> JSON::Array([block]), "isError" -> JSON::Bool(not ok)
+  }))
+}
+
+fn failure(id JSON, message string) Option[string] {
+  return content(id, false, map[string, JSON] { "error" -> JSON::String(message) })
+}
+
+fn tools() JSON {
+  return json_parse("""
+{"tools":[
+  {"name":"pino_check","description":"Check Pino source or a local file and return diagnostics.",
+   "inputSchema":{"type":"object","oneOf":[{"required":["code"]},{"required":["path"]}],
+     "properties":{"code":{"type":"string"},"path":{"type":"string"},"filename":{"type":"string"}}}},
+  {"name":"pino_fmt","description":"Format Pino source without writing files.",
+   "inputSchema":{"type":"object","required":["code"],"properties":{"code":{"type":"string"}}}},
+  {"name":"pino_ir","description":"Print Pino IR before or after reference counting.",
+   "inputSchema":{"type":"object","required":["code"],"properties":{"code":{"type":"string"},
+     "pass":{"type":"string","enum":["pre-rc","rc","all"],"default":"all"}}}},
+  {"name":"pino_explain","description":"Explain a Pino diagnostic code.",
+   "inputSchema":{"type":"object","required":["code"],"properties":{"code":{"type":"string"}}}},
+  {"name":"pino_spec_lookup","description":"Look up an exact rule ID or search rule IDs, files and summaries.",
+   "inputSchema":{"type":"object","oneOf":[{"required":["id"]},{"required":["query"]}],
+     "properties":{"id":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"default":20}}}}
+]}
+""") or { panic("Invalid built-in tool schema.") }
+}
+
+fn compile_source(id JSON, path string, code string, pass string) Option[string] {
+  val unit = load(SourceFile::new(path, code))
+  val checked = check_unit(unit)
+  var diagnostics = []JSON
+  var errors = 0
+  for i, d in checked:diagnostics {
+    val file = checked:diagnostic_files[i]
+    val source = if file < 0 then "<prelude>" else unit:files[file]:tree:arena:source:path
+    val bad = d:severity == Severity::Error
+    if bad { errors += 1 }
+    diagnostics:push(JSON::Object(map[string, JSON] {
+      "code" -> JSON::String(d:code), "severity" -> JSON::String(if bad then "error" else "hint"),
+      "message" -> JSON::String(d:message), "file" -> JSON::String(source),
+      "line" -> number(d:span:line), "col" -> number(d:span:col)
+    }))
+  }
+  var payload = map[string, JSON] { "diagnostics" -> JSON::Array(diagnostics), "errorCount" -> number(errors) }
+  if errors == 0 and pass != "" {
+    var m = lower(unit, checked)
+    if pass != "pre-rc" { run_passes(mut m) }
+    payload["ir"] = JSON::String(print_module(m))
+  }
+  return content(id, errors == 0, payload)
+}
+
+fn explain(id JSON, code string) Option[string] {
+  val message = match code:upper() {
+    when "PN1001" -> "Remove the unexpected character or put it inside a string."
+    when "PN1018" -> "Pino ignores semicolons. You can remove them without changing the program."
+    when "PN2001" -> "A required token is missing. Check the punctuation near the reported location."
+    when "PN2002" -> "Supply an expression at the reported location."
+    when "PN3001" -> "This name is undeclared. Check its spelling and scope or import it."
+    when "PN3002" -> "Another declaration already uses this name in the same scope."
+    when "PN3003" -> "Pino cannot find this type. Check its spelling and imports."
+    when "PN3004" -> "Check that the imported module exists in a modules directory."
+    when "PN3102" -> "The value has a different type from the one required here."
+    when "PN3552" -> "Changing a copied value leaves the original unchanged. Update the original or write the copy back."
+    else -> ""
+  }
+  var payload = map[string, JSON] { "code" -> JSON::String(code) }
+  if message == "" { payload["error"] = JSON::String("There's no explanation for '$code' yet.") }
+  else { payload["explanation"] = JSON::String(message) }
+  return content(id, message != "", payload)
+}
+
+fn rules_path() string {
+  val root = cwd() or { yield "." }
+  var dir = root:replace("\\", "/")
+  for {
+    val path = "$dir/spec/rules.json"
+    if file_exists(path) { return path }
+    val slash = dir:last_index_of("/")
+    if slash < 0 { break }
+    dir = dir:substring(0, slash)
+  }
+  return ""
+}
+
+fn lookup(id JSON, query string, exact bool, limit int) Option[string] {
+  val path = rules_path()
+  if path == "" { return failure(id, "Start the server in a Pino repository containing spec/rules.json.") }
+  val text = read_file(path) or { return failure(id, "Pino could not read spec/rules.json.") }
+  val index = json_parse(text) or { return failure(id, "Pino could not parse spec/rules.json.") }
+  val needle = query:lower()
+  var matches = []JSON
+  var total = 0
+  if field(index, "rules") is JSON::Array(rules) {
+    # An exact ID takes priority even if earlier summaries mention it.
+    var best = JSON::Null
+    for rule in rules {
+      val name = string_field(rule, "id"):lower()
+      if name == needle {
+        best = rule
+        total += 1
+      } else if not exact and (name:contains(needle) or string_field(rule, "file"):lower():contains(needle)
+          or string_field(rule, "summary"):lower():contains(needle)) {
+            total += 1
+            if matches:len < limit { matches:push(rule) }
+          }
+    }
+    if best is not JSON::Null {
+      var ordered = [best]
+      for item in matches {
+        if ordered:len == limit { break }
+        ordered:push(item)
+      }
+      matches = ordered
+    }
+  } else { return failure(id, "The spec index has no rules array.") }
+  return content(id, true, map[string, JSON] {
+    "query" -> JSON::String(query), "totalMatches" -> number(total), "rules" -> JSON::Array(matches)
+  })
+}
+
+fn call(id JSON, name string, args map[string, JSON]) Option[string] {
+  if name == "pino_spec_lookup" {
+    val exact = "id" in args
+    if exact == ("query" in args) { return invalid(id) }
+    var limit = 20
+    if "limit" in args {
+      if args["limit"] is JSON::Number(n) {
+        if n < 1 or n > 2147483647 or float(int(n)) != n { return invalid(id) }
+        limit = if n > 100 then 100 else int(n)
+      } else { return invalid(id) }
+    }
+    val key = if exact then "id" else "query"
+    if args[key] is JSON::String(query) { return lookup(id, query, exact, limit) }
+    return invalid(id)
+  }
+  var path = "<mcp>"
+  if name == "pino_check" {
+    if "filename" in args {
+      if args["filename"] is JSON::String(file) { path = file } else { return invalid(id) }
+    }
+    if "path" in args {
+      if "code" in args { return invalid(id) }
+      if args["path"] is JSON::String(file) {
+        val source = read_file(file) or { return failure(id, "Pino could not read '$file'.") }
+        return compile_source(id, file, source, "")
+      }
+      return invalid(id)
+    }
+  }
+  if "code" in args {
+    if args["code"] is JSON::String(code) {
+      match name {
+        when "pino_check" { return compile_source(id, path, code, "") }
+        when "pino_explain" { return explain(id, code) }
+        when "pino_fmt" {
+          val result = format_source(path, code)
+          return content(id, not result:skipped, map[string, JSON] {
+            "formatted" -> JSON::String(result:formatted), "changed" -> JSON::Bool(result:changed),
+            "skipped" -> JSON::Bool(result:skipped)
+          })
+        }
+        when "pino_ir" {
+          var pass = "all"
+          if "pass" in args { pass = string_field(JSON::Object(args), "pass") }
+          if pass != "pre-rc" and pass != "rc" and pass != "all" { return invalid(id) }
+          return compile_source(id, path, code, pass)
+        }
+        else {}
+      }
+    }
+  }
+  return invalid(id)
+}
+
+pub fn handle_line(line string) Option[string] {
+  val request = json_parse(line) or { return error_reply(JSON::Null, -32700, "Parse error") }
+  val id = field(request, "id")
+  match id {
+    when JSON::Null, JSON::Number, JSON::String {}
+    else { return error_reply(JSON::Null, -32600, "Invalid Request") }
+  }
+  val method = field(request, "method")
+  if string_field(request, "jsonrpc") != "2.0" or method is not JSON::String {
+    return error_reply(id, -32600, "Invalid Request")
+  }
+  if request is JSON::Object(obj) {
+    if "id" not in obj { return Option::None }
+  }
+  match string_field(request, "method") {
+    when "initialize" {
+      val info = json_parse("""
+{"protocolVersion":"2024-11-05","serverInfo":{"name":"pino","version":"0.5.0"},"capabilities":{"tools":{}}}
+""") or { panic("Invalid built-in server information.") }
+      return reply(id, "result", info)
+    }
+    when "ping" { return reply(id, "result", JSON::Object(map[string, JSON])) }
+    when "tools/list" { return reply(id, "result", tools()) }
+    when "tools/call" {
+      val params = field(request, "params")
+      if field(params, "arguments") is JSON::Object(args) { return call(id, string_field(params, "name"), args) }
+      return invalid(id)
+    }
+    else { return error_reply(id, -32601, "Method not found") }
+  }
+}
+
+pub fn serve_stdio() {
+  for {
+    val line = readline() or { return }
+    if handle_line(line) is Option::Some(response) { println(response) }
+  }
+}
