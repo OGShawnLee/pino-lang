@@ -8,10 +8,11 @@ Use Windows PowerShell 5.1 with TCC and GCC available. The native code generatio
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap-selfhost.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap-selfhost.ps1 -Cc ftlc
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap-selfhost.ps1 -RunConformance
 ```
 
-The installed compiler (Stage 0) builds Stage 1 with low optimization. Stage 1 builds Stage 2 and Stage 2 builds Stage 3 from the same entry point. The gate hashes the actual unity C inputs saved by `build --emit-c <path>` and fails on a SHA-256 mismatch. It checks the Stage 3 version, checks Stage 2 smoke output, and runs the five strict suites with Stage 2. All stages use debug RC and inherit `PINO_FAIL_ON_LEAK=1`. The script restores the previous setting, removes its private temporary directory on success or failure, and reports elapsed milliseconds and binary sizes.
+The installed compiler (Stage 0) builds Stage 1 with low optimization. Stage 1 builds Stage 2 and Stage 2 builds Stage 3 from the same entry point. The gate hashes the actual unity C inputs saved by `build --emit-c <path>` and fails on a SHA-256 mismatch. It checks the Stage 3 version and exercises Stage 2 with a sample program, help, formatting, both IR modes, diagnostic explanations, JSON checking and an MCP ping. Stage 2 runs eight strict suites covering the lexer, parser, checker, IR, code generation, formatter, MCP and LSP. All stages use debug RC and inherit `PINO_FAIL_ON_LEAK=1`. The script restores the previous setting, removes its private temporary directory on success or failure, and reports elapsed milliseconds and binary sizes.
 
 The default is `-Cc tcc`. Select `-Cc gcc` or `-Cc ftlc` for optimized Stages 2 and 3. This choice also selects the compiler for the smoke test, suites and optional conformance run.
 
@@ -23,7 +24,7 @@ With `-RunConformance`, Stage 2 builds [the runner](test/conformance_runner.pino
 pino run --c --check-memory self-host/test/conformance_runner.pino -- --cc tcc
 ```
 
-The runner calls the self-host driver's `file` entry point and visits all 748 sources. The 468 ordinary programs must exit successfully and match stdout. The 10 testing fixtures control run mode, filtering, strictness and expected exit status through their headers. The comparison preserves spaces and blank lines, allowing CRLF, a final newline and a measured test duration in place of `<time>`. Two fixtures deliberately create closure cycles. Their exact warning or strict failure and list of live objects must match before the runner counts them as passes.
+The runner calls the self-host driver's `file` entry point and visits all 749 sources. The 469 ordinary programs must exit successfully and match stdout. The 10 testing fixtures control run mode, filtering, strictness and expected exit status through their headers. The comparison preserves spaces and blank lines, allowing CRLF, a final newline and a measured test duration in place of `<time>`. Two fixtures deliberately create closure cycles. Their exact warning or strict failure and list of live objects must match before the runner counts them as passes.
 
 For the 221 compile errors, the runner shares [the reference diagnostic codes](test/modules/Conformance.pino) with the checker suite. The 37 runtime errors require a failed main (1) or a panic (101) and the corresponding error text or explicit exit expectation. The other 12 files are helper modules without standalone expectations. The runner checks them individually in addition to their use in import cases. Missing or conflicting case expectations fail the run.
 
@@ -41,6 +42,9 @@ pino test --vm --strict self-host/test/ir_test.pino
 pino test --c --strict self-host/test/ir_test.pino
 pino run --c --check-memory self-host/test/ir_test.pino
 pino test --c --strict self-host/test/codegen_test.pino
+pino test --c --strict self-host/test/formatter_test.pino
+pino test --c --strict self-host/test/mcp_test.pino
+pino test --c --strict self-host/test/lsp_test.pino
 pino build --opt medium self-host/test/lexer_test.pino -o self-host/lexer-bench.exe
 self-host/lexer-bench.exe
 pino build --opt medium self-host/test/parser_test.pino -o self-host/parser-bench.exe
@@ -124,20 +128,35 @@ Each function starts at block zero. Walk the instruction IDs in `block:code`, th
 
 The IR tests lower every accepted conformance input and a single import graph containing all self-host modules. Both pre-RC and optimized IR must verify. The native benchmark times five rounds of lowering and ownership passes separately, excluding reading, parsing, checking and verification.
 
-## Building and using the Stage 5 CLI
+## Building and using the self-hosted CLI
 
 Run the following from the repository root in PowerShell with Pino 0.5.0, TCC and GCC available.
 
 ```powershell
 $stage = Join-Path $env:TEMP "pino-stage1.exe"
 pino build --opt medium self-host/main.pino -o $stage
+& $stage help
 & $stage version
 & $stage check self-host/main.pino
+& $stage check --json self-host/main.pino
+& $stage explain PN3102
+& $stage fmt --check self-host
+& $stage ir conformance/tuples/order-literal.pino --pass pre-rc
+& $stage ir conformance/tuples/order-literal.pino --pass all
+'{"jsonrpc":"2.0","id":"probe","method":"ping"}' | & $stage mcp
 & $stage emit-c conformance/stdlib-json/slice.pino --unity -o "$env:TEMP/slice.c"
 & $stage build conformance/stdlib-json/slice.pino --cc gcc --opt medium -o "$env:TEMP/slice.exe"
 & $stage run conformance/stdlib-builtins/args.pino --cc tcc --check-memory -- "two words" 42
 & $stage test conformance/testing/passing.pino --unity --check-memory
 ```
+
+`help` and `--help` list the commands. `check --json` writes the same payload as the MCP `pino_check` tool, including `ok`, `errorCount` and `diagnostics`. Each diagnostic includes a code, severity, message, file, one-based line and one-based byte column. An unreadable file produces an error payload. `explain` looks up diagnostic codes in the MCP catalog and accepts lowercase codes.
+
+`fmt [--check] [path...]` accepts files and recursively searches directories for `*.pino`. Without a path it starts in the current directory. Use `--check` to list files that need formatting and exit 1 without writing them. Omit the flag to update changed files in place. Files with syntax errors stay untouched and cause exit 1.
+
+`ir <file>` prints verified PIR after ownership passes. Use `--pass pre-rc` to inspect the initial lowering or `--pass all` for the default result.
+
+`mcp` reads one JSON-RPC message per line until EOF. It serves `pino_check`, `pino_fmt`, `pino_ir`, `pino_explain` and `pino_spec_lookup`. The LSP engine remains available through the [Lsp module](modules/Lsp.pino) and its framed API.
 
 `compile` is an alias for `emit-c`. Both write C to stdout unless given `-o`. A build without `-o` writes the executable alongside the source. Only `run` forwards arguments after `--`. It captures the program's stdout and stderr through `exec_process`, which supplies closed stdin. Use `build` and launch the executable directly for interactive input.
 
@@ -147,7 +166,7 @@ pino build --opt medium self-host/main.pino -o $stage
 
 The driver looks for `runtime-re/` and `tooling/tcc/tcc.exe` in the working directory, then under `~/.pino/`. FTLC discovery searches `tooling/ftlc/ftlc.exe` and `tooling/ftlc.exe` under the same two roots, then `ftlc-x64-windows.exe`, `ftlc.exe` and `ftlc` on `PATH`. Worktree setup copies either local layout when available. Other compilers and the TCC fallback use `PATH`. Set `--cc tcc|gcc|clang|ftlc` to choose a compiler. Low optimization defaults to TCC. Medium and high default to GCC. GCC and Clang use strict C99 with warnings as errors, and use `-O0`, `-O2` or `-O3 -flto` according to `--opt low|medium|high`. FTLC uses unity mode and selects `-O0` for low optimization or `-O3` otherwise. Generated programs use `posix_spawnp` on experimental FTLC 0.4.26 for Windows. The driver caches compiler paths for the lifetime of the process.
 
-With `--unity` the emitted C includes the runtime sources and needs the runtime include directory. Otherwise the driver compiles them as separate translation units. JSON and TCP support are included on demand. `--check-memory` enables `PINO_DEBUG_RC` and fails the generated program on live allocations at normal exit. Set `$env:PINO_FAIL_ON_LEAK = "1"` to enable the runtime's own failure check as well.
+With `--unity` the emitted C includes the runtime sources and needs the runtime include directory. Otherwise the driver compiles them as separate translation units. JSON and TCP support are included on demand. Calls and references to `http_get` or `http_request` also include the HTTP codec and TCP runtime. The checker recognizes the `http_serve` signature, but server execution is still pending. `--check-memory` enables `PINO_DEBUG_RC` and fails the generated program on live allocations at normal exit. Set `$env:PINO_FAIL_ON_LEAK = "1"` to enable the runtime's own failure check as well.
 
 `CEmitter.emit_c` consumes verified post-RC PIR. Each function becomes a C function with a switch over its block IDs. Type descriptors, fields, methods, prototypes and bodies follow PIR order. The call ABI uses tagged values for runtime strings, handles, scalars and RC-managed objects. Local scalars without address uses or captured cells use C variables. Known arithmetic, comparisons, record offsets and vector reads use direct operations. Integer arithmetic preserves wrapping and checked division. Small frames use automatic storage. The emitter reuses SSA storage after the last use within a block, reserving stable slots for values crossing blocks and keys in deferred addresses.
 

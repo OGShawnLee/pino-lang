@@ -45,6 +45,7 @@ pub struct SourceFile {
 
   # substring takes rune indices. Convert byte boundaries only for display.
   pub fn slice(start int, size int) string {
+    if text:len == text:byte_len { return text:substring(start, size) }
     var first = 0
     var count = 0
     for i in start + size {

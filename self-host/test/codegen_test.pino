@@ -1,7 +1,7 @@
 from Source import SourceFile
 from Modules import load_with, load
 from Ir import IrModule
-from Driver import generate, execute, defaults, Output
+from Driver import generate, execute, defaults, Output, cli, file
 from CEmitter import emit_c
 from Conformance import normalize_test
 
@@ -29,6 +29,53 @@ fn expect(output Output, expected string) {
   }
   assert output:code == 0 and output:stderr == ""
   assert output:stdout:replace("\r\n", "\n") == expected
+}
+
+test "fmt checks multiple paths without writing and preserves broken files" {
+  val path = "$(temp_dir())/pino-fmt-$(int(time()))-$(rand(1000000000)).pino"
+  assert not file_exists(path)
+  write_file(path, "val x=1") or { panic("Cannot create the formatting fixture.") }
+  val dirty = cli(["fmt", "--check", "self-host/main.pino", path])
+  val original = read_file(path) or { panic("Missing formatting fixture.") }
+  val formatted = cli(["fmt", path])
+  val clean = cli(["fmt", path, "--check"])
+  val result = read_file(path) or { panic("Cannot read the formatted file.") }
+  write_file(path, "fn broken(") or { panic("Cannot update the formatting fixture.") }
+  val skipped = cli(["fmt", path])
+  val broken = read_file(path) or { panic("Missing broken fixture.") }
+  remove_file(path) or { panic("Cannot remove the formatting fixture.") }
+  assert dirty == 1 and original == "val x=1"
+  assert formatted == 0 and clean == 0 and result == "val x = 1\n"
+  assert skipped == 1 and broken == "fn broken("
+}
+
+test "ir prints both verified passes and check emits MCP diagnostics JSON" {
+  val path = "conformance/tuples/order-literal.pino"
+  var opts = defaults()
+  for before in [true, false] {
+    opts:pre_rc = before
+    val result = file("ir", path, opts)
+    assert result:code == 0 and result:stdout:starts_with("pir rc=$(not before) ")
+    assert result:stdout:contains("bb0:")
+  }
+  opts:json = true
+  val valid = file("check", path, opts)
+  assert valid:code == 0 and valid:stdout:contains("\"diagnostics\":[]")
+  val invalid = file("check", "conformance/variables/var-type-mismatch-rejected.pino", opts)
+  assert invalid:code == 1 and invalid:stderr == ""
+  assert invalid:stdout:contains("\"code\":\"PN3102\"") and invalid:stdout:contains("\"severity\":\"error\"")
+  assert invalid:stdout:contains("\"errorCount\":1") and invalid:stdout:contains("\"ok\":false")
+  val missing = file("check", "self-host/modules/MissingFile.pino", opts)
+  assert missing:code == 1 and missing:stdout:contains("\"ok\":false")
+  assert missing:stderr == ""
+  assert cli(["ir", path, "--pass", "invalid"]) == 2
+}
+
+test "help, explain and mcp validate their arguments" {
+  assert cli(["help"]) == 0 and cli(["--help"]) == 0
+  assert cli(["explain", "pn3001"]) == 0
+  assert cli(["explain", "PN9999"]) == 1
+  assert cli(["explain"]) == 2 and cli(["mcp", "unexpected"]) == 2
 }
 
 fn sample() string {
@@ -170,12 +217,28 @@ test "strings" { val xs = ["hello", "world"] assert xs:join(" ") == "hello world
   }
 }
 
+test "HTTP clients lower to native calls with checked ownership" {
+  val source = read_file("conformance/stdlib-http/client.pino") or { panic("Cannot read HTTP client.") }
+  val expected = read_file("conformance/stdlib-http/client.out") or { panic("Missing HTTP output.") }
+  val m = lower_source(source)
+  expect(run(m, "run", "tcc", false, []string), expected:replace("\r\n", "\n"))
+  expect(run(m, "run", "gcc", true, []string), expected:replace("\r\n", "\n"))
+  val indirect = lower_source("""
+val get = http_get
+println(get("https://example.invalid"):is_failure())
+""")
+  val code = emit_c(indirect, true, false)
+  assert code:contains("#include \"pino_http.c\"") and code:contains("#include \"pino_net.c\"")
+  expect(run(indirect, "run", "tcc", true, []string), "true\n")
+}
+
 test "deterministic C and optional runtime files" {
   val first = emit_c(lower_source(sample()), true, false)
   assert first == emit_c(lower_source(sample()), true, false)
   for unit in ["alloc", "io", "str", "regex", "json"] { assert first:contains("#include \"pino_$unit.c\"") }
   val small = lower_source("println(1)")
   assert not emit_c(small, true, false):contains("#include \"pino_json.c\"")
+  assert not emit_c(small, true, false):contains("#include \"pino_http.c\"")
   assert not emit_c(small, false, false):contains("#include \"pino_alloc.c\"")
   assert not first:contains("\r")
 }

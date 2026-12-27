@@ -56,6 +56,9 @@ fn prelude() ParseResult {
 @@Generic[T E] pub union Result { Success(T) Failure(E) }
 pub union IOError { NotFound(string) PermissionDenied(string) AlreadyExists(string) Gremlin(string) }
 pub struct ProcessResult { pub exit_code int pub stdout string pub stderr string }
+pub struct HTTPHeader { pub name string pub value string }
+pub struct HTTPRequest { pub method string pub target string pub headers []HTTPHeader pub body string }
+pub struct HTTPResponse { pub status int pub headers []HTTPHeader pub body string }
 pub union JSON { Null Bool(bool) Number(float) String(string) Array([]JSON) Object(map[string, JSON]) }
 """))
 }
@@ -76,6 +79,7 @@ struct Frame {
   mut target int
   mut inferred int
   mut loops int
+  mut breaks bool
   mut yield_type int
   mut returned bool
   mut function bool
@@ -87,7 +91,7 @@ struct Frame {
 }
 
 fn frame() Frame {
-  return Frame { target: unknown, inferred: unknown, loops: 0, yield_type: -1, returned: false, function: false, receiver: -1, static_context: false, writable: false, tuple: -1, boundary: -1 }
+  return Frame { target: unknown, inferred: unknown, loops: 0, breaks: false, yield_type: -1, returned: false, function: false, receiver: -1, static_context: false, writable: false, tuple: -1, boundary: -1 }
 }
 
 fn make_seed() State {
@@ -771,7 +775,7 @@ struct State {
       "min", "max", "abs", "floor", "ceil", "sqrt", "round", "sin", "cos", "pow", "log", "rand", "rand_int", "rand_seed",
       "time", "sleep", "clear", "panic", "regex", "json_parse", "json_stringify", "read_file", "write_file", "append_file",
       "file_exists", "make_dir", "remove_file", "is_dir", "args", "env", "exit", "cwd", "temp_dir", "list_dir", "exec_process",
-      "tcp_listen", "tcp_connect"
+      "tcp_listen", "tcp_connect", "http_get", "http_request", "http_serve"
     ] {
       val sig = self:builtin(name, 1, unknown, unknown)
       self:define(name, Binding::Builtin, -1, sig)
@@ -833,6 +837,21 @@ struct State {
       when "tcp_listen", "tcp_connect" {
         val ret = self:result(if name == "tcp_listen" then tcp_listener else tcp_stream, io)
         return self:sig([text_type], ret)
+      }
+      when "http_get", "http_request" {
+        val response = self:builtin_type("HTTPResponse")
+        val ret = self:result(response, io)
+        if name == "http_get" { return self:sig([text_type], ret) }
+        val header = self:builtin_type("HTTPHeader")
+        val headers = types:vector(header)
+        return self:sig([text_type, text_type, headers, text_type], ret)
+      }
+      when "http_serve" {
+        val request = self:builtin_type("HTTPRequest")
+        val response = self:builtin_type("HTTPResponse")
+        val handler = self:sig([request], response)
+        val ret = self:result(unit_type, io)
+        return self:sig([text_type, handler], ret)
       }
       when "json_stringify" { return self:sig([json], text_type) }
       when "json_parse" {
@@ -1962,7 +1981,11 @@ struct State {
           self:error(s:first, "PN3410", "This top-level statement is not allowed with main.")
         }
       }
-      if self:statement(s) { done = true }
+      # Still check unreachable code, but its breaks cannot exit a loop.
+      val previous = ctx:breaks
+      val exits = self:statement(s)
+      if done { ctx:breaks = previous }
+      else { done = exits }
     }
     return done
   }
@@ -1976,7 +1999,7 @@ struct State {
     return done
   }
 
-  mut fn loop(s Stmt) {
+  mut fn loop(s Stmt) bool {
     val base = self:eval(s:value, unknown)
     val info = types:types[base]
     val outer = scope
@@ -1997,10 +2020,15 @@ struct State {
       self:define(words[s:binding], Binding::Variable, s:binding, if s:second >= 0 then key else value)
       if s:second >= 0 { self:define(words[s:second], Binding::Variable, s:second, value) }
     } else if base == integer { self:define("it", Binding::Variable, s:first, integer) }
+    val outer_breaks = ctx:breaks
+    ctx:breaks = false
     ctx:loops += 1
     self:statements(a:stmts[s:body]:items)
     ctx:loops -= 1
+    val diverges = s:value < 0 and not ctx:breaks
+    ctx:breaks = outer_breaks
     scope = outer
+    return diverges
   }
 
   mut fn statement(s Stmt) bool {
@@ -2056,9 +2084,11 @@ struct State {
         if s:alternate >= 0 { no = self:statement(a:stmts[s:alternate]) }
         return yes and no
       }
-      when StmtKind::For { self:loop(s) }
+      when StmtKind::For { return self:loop(s) }
       when StmtKind::Break, StmtKind::Continue {
         if ctx:loops == 0 { self:error(s:first, "PN3401", "This statement needs an enclosing loop.") }
+        else if s:kind == StmtKind::Break { ctx:breaks = true }
+        return true
       }
       when StmtKind::Assert {
         val value = self:eval(s:value, boolean)

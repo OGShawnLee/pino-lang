@@ -13,12 +13,14 @@ $clock = [Diagnostics.Stopwatch]::StartNew()
 $rows = New-Object System.Collections.ArrayList
 
 function Invoke-BootstrapStep {
-  param([string]$Name, [string]$Program, [string[]]$Arguments, [string]$Binary = '', [string]$Expected = '')
+  param(
+    [string]$Name, [string]$Program, [string[]]$Arguments, [string]$Binary = '',
+    [string]$Expected = '', [string]$Pattern = '', [string]$InputLine = ''
+  )
 
   Write-Host "==> $Name"
   $timer = [Diagnostics.Stopwatch]::StartNew()
-  # All arguments are fixed flags or paths to files. Close stdin even when
-  # invoked interactively and inherit both output streams without buffering.
+  # Only smoke checks capture stdout. Always deliver EOF to native children.
   $process = New-Object Diagnostics.Process
   try {
     $process.StartInfo.FileName = $Program
@@ -26,16 +28,18 @@ function Invoke-BootstrapStep {
     $process.StartInfo.Arguments = ($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
     $process.StartInfo.UseShellExecute = $false
     $process.StartInfo.RedirectStandardInput = $true
-    $process.StartInfo.RedirectStandardOutput = $Expected -ne ''
+    $process.StartInfo.RedirectStandardOutput = $Expected -ne '' -or $Pattern -ne ''
     [void]$process.Start()
+    if ($InputLine) { $process.StandardInput.WriteLine($InputLine) }
     $process.StandardInput.Close()
-    if ($Expected) {
+    if ($process.StartInfo.RedirectStandardOutput) {
       $actual = $process.StandardOutput.ReadToEnd().Replace("`r`n", "`n")
-      Write-Host -NoNewline $actual
+      if ($Expected) { Write-Host -NoNewline $actual }
     }
     $process.WaitForExit()
     if ($process.ExitCode -ne 0) { throw "$Name failed with exit code $($process.ExitCode)." }
     if ($Expected -and $actual -cne $Expected) { throw "$Name produced unexpected output." }
+    if ($Pattern -and $actual -cnotmatch $Pattern) { throw "$Name produced unexpected output: $actual" }
   } finally {
     $process.Dispose()
   }
@@ -71,7 +75,17 @@ try {
 
   Invoke-BootstrapStep 'Stage 3 version' $three @('version')
   Invoke-BootstrapStep 'Stage 2 smoke' $two (@('run', 'conformance/tuples/order-literal.pino') + $native) -Expected "10`n20`n"
-  foreach ($suite in 'lexer', 'parser', 'checker', 'ir', 'codegen') {
+  $httpExpected = [IO.File]::ReadAllText((Join-Path $root 'conformance/stdlib-http/client.out')).Replace("`r`n", "`n")
+  Invoke-BootstrapStep 'Stage 2 HTTP client' $two (@('run', 'conformance/stdlib-http/client.pino') + $native) -Expected $httpExpected
+  $sample = 'conformance/tuples/order-literal.pino'
+  Invoke-BootstrapStep 'Stage 2 help' $two @('help') -Pattern '(?s)^Usage: pino .*check .*fmt .*ir .*explain .*mcp '
+  Invoke-BootstrapStep 'Stage 2 fmt --check' $two @('fmt', '--check', 'self-host')
+  Invoke-BootstrapStep 'Stage 2 ir pre-rc' $two @('ir', $sample, '--pass', 'pre-rc') -Pattern '^pir rc=false '
+  Invoke-BootstrapStep 'Stage 2 ir all' $two @('ir', $sample) -Pattern '^pir rc=true '
+  Invoke-BootstrapStep 'Stage 2 explain' $two @('explain', 'PN3001') -Pattern 'undeclared'
+  Invoke-BootstrapStep 'Stage 2 check --json' $two @('check', '--json', $sample) -Pattern '"ok":true'
+  Invoke-BootstrapStep 'Stage 2 mcp ping' $two @('mcp') -InputLine '{"jsonrpc":"2.0","id":"probe","method":"ping"}' -Pattern '"result":\{\}'
+  foreach ($suite in 'lexer', 'parser', 'checker', 'ir', 'codegen', 'formatter', 'mcp', 'lsp') {
     Invoke-BootstrapStep "Stage 2 $suite" $two (@('test', "self-host/test/$($suite)_test.pino", '--strict') + $native)
   }
   if ($RunConformance) {

@@ -98,6 +98,27 @@ fn binding_type(result CheckResult, name string) string {
   return type_name(result:types, result:symbols[id]:typ)
 }
 
+test "only reachable breaks targeting an unconditional loop permit fallthrough" {
+  good("fn wait(ok bool) int { for { if ok { return 1 } } }")
+  good("fn spin() int { for {} }")
+  good("fn nested() int { for { for { break } continue } }")
+  good("fn done() int { for { return 1 break } }")
+  rejects("fn stop(ok bool) int { for { if ok { break } return 1 } }", "PN3404")
+  rejects("fn outer(ok bool) int { for { if ok { break } for { continue } } }", "PN3404")
+  rejects("fn conditional(ok bool) int { for ok { return 1 } }", "PN3404")
+  rejects("fn counted(n int) int { for n { return 1 } }", "PN3404")
+}
+
+test "source slices use byte offsets for ASCII and UTF-8" {
+  val ascii = SourceFile::new("a", "prefix text that exceeds SSO: hello!")
+  assert ascii:slice(30, 5) == "hello"
+  assert ascii:slice(ascii:text:byte_len, 0) == ""
+  val unicode = SourceFile::new("b", "é🌲hello東京")
+  assert unicode:slice(2, 4) == "🌲"
+  assert unicode:slice(6, 5) == "hello"
+  assert unicode:slice(11, 6) == "東京"
+}
+
 test "interning, nested substitution, mut signatures and scalar classification" {
   var t = TypeTable::new()
   val param = t:intern(TypeTag::Parameter, "T", 10, []int, []string)
@@ -200,6 +221,23 @@ test "exhaustiveness and variant payloads" {
   rejects("enum E { A B } match E::A { when E::A {} }", "PN3306")
   rejects("union U { A(int) B } match U::A(1) { when U::A(a b) {} else {} }", "PN3302")
   rejects("union U { A(int) } val x = U::A(true)", "PN3313")
+}
+
+test "HTTP prelude checks client and server signatures" {
+  val r = good("""
+fn echo(req HTTPRequest) HTTPResponse {
+  return HTTPResponse { status: 200, headers: req:headers, body: req:body }
+}
+val get = http_get
+val post = http_request("POST", "http://localhost/", []HTTPHeader, "")
+val server = http_serve("127.0.0.1:0", echo)
+""")
+  assert binding_type(r, "get") == "fn(string) -> Result[HTTPResponse, IOError]"
+  assert binding_type(r, "post") == "Result[HTTPResponse, IOError]"
+  assert binding_type(r, "server") == "Result[void, IOError]"
+  rejects("http_get(1)", "PN3102")
+  rejects("http_request(\"GET\", \"url\", []string, \"\")", "PN3102")
+  rejects("fn bad(req HTTPRequest) int { return 0 } http_serve(\"addr\", bad)", "PN3102")
 }
 
 test "prelude, I/O, process, JSON and collection signatures" {

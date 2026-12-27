@@ -4,9 +4,11 @@ from Source import SourceFile, Severity
 from Modules import load, CompiledUnit
 from Checker import check_unit, CheckResult
 from Lowerer import lower
-from Ir import verify_module, IrModule
+from Ir import verify_module, IrModule, print_module
 from RcPasses import run_passes
 from CEmitter import emit_c, features, runtime_files, Features
+import Formatter
+import Mcp
 
 pub struct Options {
   pub mut cc string
@@ -17,11 +19,13 @@ pub struct Options {
   pub mut emit_path string
   pub mut strict bool
   pub mut filter string
+  pub mut json bool
+  pub mut pre_rc bool
   pub mut arguments []string
 }
 
 pub fn defaults() Options {
-  return Options { cc: "", opt: "low", unity: false, memory: false, output: "", emit_path: "", strict: false, filter: "", arguments: []string }
+  return Options { cc: "", opt: "low", unity: false, memory: false, output: "", emit_path: "", strict: false, filter: "", json: false, pre_rc: false, arguments: []string }
 }
 
 pub struct Output {
@@ -154,17 +158,22 @@ fn diagnostics(unit CompiledUnit, checked CheckResult) string {
   return lines:join("\n")
 }
 
-pub fn generate(unit CompiledUnit) Result[IrModule, string] {
+fn generate_ir(unit CompiledUnit, pre_rc bool) Result[IrModule, string] {
   val checked = check_unit(unit)
   val problems = diagnostics(unit, checked)
   if problems != "" { return Result::Failure(problems) }
   var m = lower(unit, checked)
   val before = verify_module(m)
   if before:len > 0 { return Result::Failure(before:join("\n")) }
+  if pre_rc { return Result::Success(m) }
   run_passes(mut m)
   val after = verify_module(m)
   if after:len > 0 { return Result::Failure(after:join("\n")) }
   return Result::Success(m)
+}
+
+pub fn generate(unit CompiledUnit) Result[IrModule, string] {
+  return generate_ir(unit, false)
 }
 
 fn basename(path string) string {
@@ -261,7 +270,41 @@ pub fn execute(m IrModule, action string, options Options) Output {
   return Output { code: run:code, stdout: build:stdout + run:stdout, stderr: build:stderr + run:stderr }
 }
 
+fn field(value JSON, name string) JSON {
+  if value is JSON::Object(fields) {
+    if name in fields { return fields[name] }
+  }
+  return JSON::Null
+}
+
+# Use the in-process MCP tools as the single source of diagnostics JSON and
+# explanations. Only the inner text payload belongs on the command line.
+fn tool(name string, key string, value string) Output {
+  val args = JSON::Object(map[string, JSON] { key -> JSON::String(value) })
+  val params = JSON::Object(map[string, JSON] { "name" -> JSON::String(name), "arguments" -> args })
+  val request = JSON::Object(map[string, JSON] {
+    "jsonrpc" -> JSON::String("2.0"), "id" -> JSON::String("cli"), "method" -> JSON::String("tools/call"), "params" -> params
+  })
+  val invalid = error("Cannot read the result of '$name'.")
+  val line = Mcp::handle_line(json_stringify(request)) or { return invalid }
+  val reply = json_parse(line) or { return invalid }
+  if field(field(reply, "result"), "content") is JSON::Array(blocks) {
+    if blocks:len == 0 { return invalid }
+    if field(blocks[0], "text") is JSON::String(text) {
+      val data = json_parse(text) or { return invalid }
+      if name == "pino_explain" {
+        if field(data, "explanation") is JSON::String(message) { return ok(message) }
+        if field(data, "error") is JSON::String(message) { return error(message) }
+      } else if field(data, "ok") is JSON::Bool(success) {
+        return Output { code: if success then 0 else 1, stdout: text, stderr: "" }
+      }
+    }
+  }
+  return invalid
+}
+
 pub fn file(action string, path string, options Options) Output {
+  if action == "check" and options:json { return tool("pino_check", "path", path) }
   val source = read_file(path) or { return error("Cannot read '$path'. $(str(err))") }
   val unit = load(SourceFile::new(path, source))
   if action == "check" {
@@ -279,7 +322,8 @@ pub fn file(action string, path string, options Options) Output {
   if opts:emit_path != "" and (opts:emit_path == path or opts:emit_path == opts:output) {
     return error("Use a different file for C output.")
   }
-  val m = generate(unit) or { return error(err) }
+  val m = generate_ir(unit, action == "ir" and opts:pre_rc) or { return error(err) }
+  if action == "ir" { return ok(print_module(m)) }
   return execute(m, action, opts)
 }
 
@@ -311,9 +355,64 @@ fn directory(path string, options Options) int {
   return status
 }
 
+fn format_path(path string, check_only bool) int {
+  if is_dir(path) {
+    val entries = list_dir(path) or { eprintln("Cannot list '$path'. $(str(err))") return 1 }
+    var status = 0
+    for name in entries {
+      val child = "$path/$name"
+      if is_dir(child) or name:ends_with(".pino") {
+        if format_path(child, check_only) != 0 { status = 1 }
+      }
+    }
+    return status
+  }
+  val source = read_file(path) or { eprintln("Cannot read '$path'. $(str(err))") return 1 }
+  val result = Formatter::format_source(path, source)
+  if result:skipped { eprintln("Cannot format '$path' because it has syntax errors.") return 1 }
+  if not result:changed { return 0 }
+  if check_only { println(path) return 1 }
+  write_file(path, result:formatted) or { eprintln("Cannot write '$path'. $(str(err))") return 1 }
+  return 0
+}
+
+fn format_paths(argv []string) int {
+  var check_only = false
+  var paths = []string
+  for i, arg in argv {
+    if i == 0 { continue }
+    if arg == "--check" { check_only = true }
+    else if arg == "" or arg:starts_with("-") { return usage() }
+    else { paths:push(arg) }
+  }
+  if paths:len == 0 { paths:push(".") }
+  var status = 0
+  for path in paths {
+    if format_path(path, check_only) != 0 { status = 1 }
+  }
+  return status
+}
+
+fn help_text() string {
+  return """Usage: pino <command> [options]
+
+  check [--json] <file>          Check a source file and its imports
+  fmt [--check] [path...]        Format files or directories (default .)
+  ir <file> [--pass pre-rc|all]  Print PIR (default all)
+  explain <code>                 Explain a diagnostic code
+  mcp                            Serve MCP over standard input and output
+  emit-c <file> [-o path]        Emit C (alias compile)
+  build <file> [-o path] [--emit-c path]
+  run <file> [-- args...]
+  test <path> [--strict] [--filter text]
+  version                        Print the compiler version
+  help, --help                   Show this help
+
+Native options: --cc tcc|gcc|clang|ftlc --opt low|medium|high --unity --check-memory"""
+}
+
 fn usage() int {
-  eprintln("Usage: pino check|emit-c|compile|build|run|test <path> [-o output] [--emit-c path] [--strict] [--filter text] [--cc tcc|gcc|clang|ftlc] [--opt low|medium|high] [--unity] [--check-memory] [-- args...]")
-  eprintln("       pino version")
+  eprintln(help_text())
   return 2
 }
 
@@ -321,7 +420,11 @@ pub fn cli(argv []string) int {
   if argv:len == 0 { return usage() }
   val action = argv[0]
   if action == "version" and argv:len == 1 { println("pino 0.5.0 (self-host)") return 0 }
-  if action not in ["check", "emit-c", "compile", "run", "test", "build"] { return usage() }
+  if (action == "help" or action == "--help") and argv:len == 1 { println(help_text()) return 0 }
+  if action == "fmt" { return format_paths(argv) }
+  if action == "mcp" and argv:len == 1 { Mcp::serve_stdio() return 0 }
+  if action == "explain" and argv:len == 2 { return report(tool("pino_explain", "code", argv[1])) }
+  if action not in ["check", "ir", "emit-c", "compile", "run", "test", "build"] { return usage() }
   var options = defaults()
   var path = ""
   var i = 1
@@ -336,7 +439,13 @@ pub fn cli(argv []string) int {
       }
       break
     }
-    if arg == "--unity" { options:unity = true }
+    if arg == "--json" and action == "check" { options:json = true }
+    else if arg == "--pass" and action == "ir" {
+      if i >= argv:len or argv[i] not in ["pre-rc", "all"] { return usage() }
+      options:pre_rc = argv[i] == "pre-rc"
+      i += 1
+    } else if action == "ir" and arg:starts_with("-") { return usage() }
+    else if arg == "--unity" { options:unity = true }
     else if arg == "--check-memory" { options:memory = true }
     else if arg == "--strict" and action == "test" { options:strict = true }
     else if arg in ["-o", "--cc", "--opt", "--emit-c", "--filter"] {
