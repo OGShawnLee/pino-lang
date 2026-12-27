@@ -1,0 +1,236 @@
+module Formatter
+
+from Source import SourceFile, Severity
+from Tokens import Token, TokenKind
+from Parser import parse
+from Ast import AstArena, ExprKind, TypeKind, PatternKind
+
+pub struct FormatResult {
+  pub formatted string
+  pub changed bool
+  pub skipped bool
+}
+
+pub fn format_source(path string, text string) FormatResult {
+  val parsed = parse(SourceFile::new(path, text))
+  for d in parsed:diagnostics {
+    if d:severity == Severity::Error {
+      return FormatResult { formatted: text, changed: false, skipped: true }
+    }
+  }
+  val formatted = emit(text, parsed:arena:tokens, classify(parsed:arena))
+  return FormatResult { formatted: formatted, changed: formatted != text, skipped: false }
+}
+
+pub fn format_text(text string) string {
+  return format_source("", text):formatted
+}
+
+# Token indices in the arena exclude newlines. Only ambiguous punctuation
+# needs a role. All other brackets open an index or type argument list.
+enum Role { Plain Label Unary VectorOpen VectorClose ConditionalElse }
+
+fn classify(a AstArena) []Role {
+  var roles = []Role
+  roles:reserve(a:tokens:len)
+  for a:tokens:len { roles:push(Role::Plain) }
+  for e in a:exprs {
+    match e:kind {
+      when ExprKind::Unary { roles[e:first] = Role::Unary }
+      when ExprKind::Vector { roles[e:first] = Role::VectorOpen }
+      when ExprKind::If { roles[a:exprs[e:right]:end] = Role::ConditionalElse }
+      else {}
+    }
+  }
+  for t in a:types {
+    if t:kind == TypeKind::Vector {
+      roles[t:first] = Role::VectorOpen
+      roles[t:first + 1] = Role::VectorClose
+    }
+  }
+  for field in a:struct_fields {
+    if a:tokens[field:name + 1]:kind == TokenKind::Colon { roles[field:name + 1] = Role::Label }
+  }
+  for p in a:patterns {
+    if p:kind == PatternKind::Label and p:name != p:label { roles[p:label + 1] = Role::Label }
+  }
+  return roles
+}
+
+fn space(prev TokenKind, cur TokenKind, before Role, after Role) bool {
+  match prev {
+    when TokenKind::InterpStart, TokenKind::InterpText, TokenKind::InterpExprStart, TokenKind::InterpExprEnd,
+    TokenKind::OpenParen, TokenKind::OpenBracket { return false }
+    else {}
+  }
+  match cur {
+    when TokenKind::InterpEnd, TokenKind::InterpText, TokenKind::InterpExprStart, TokenKind::InterpExprEnd,
+    TokenKind::CloseParen, TokenKind::CloseBracket { return false }
+    else {}
+  }
+  if prev == TokenKind::OpenBrace { return cur != TokenKind::CloseBrace }
+  if cur == TokenKind::CloseBrace { return true }
+  match cur {
+    when TokenKind::Comma, TokenKind::Question, TokenKind::Colon, TokenKind::ColonColon { return false }
+    else {}
+  }
+  if prev == TokenKind::ColonColon or prev == TokenKind::At or prev == TokenKind::AtAt { return false }
+  if prev == TokenKind::Colon { return before == Role::Label }
+  if prev == TokenKind::Minus and before == Role::Unary { return false }
+  if before == Role::VectorClose { return false }
+  if prev == TokenKind::CloseBrace { return true }
+  if cur == TokenKind::OpenParen {
+    return match prev {
+      when TokenKind::Ident, TokenKind::AssertKeyword, TokenKind::CloseParen, TokenKind::CloseBracket, TokenKind::Question -> false
+      else -> true
+    }
+  }
+  return cur != TokenKind::OpenBracket or after == Role::VectorOpen
+}
+
+fn continues(k TokenKind, role Role, leading bool) bool {
+  return match k {
+    when TokenKind::ElseKeyword -> role == Role::ConditionalElse
+    when TokenKind::Colon -> leading and role != Role::Label
+    when TokenKind::Minus -> not leading or role != Role::Unary
+    when TokenKind::Assign, TokenKind::PlusAssign, TokenKind::MinusAssign, TokenKind::StarAssign,
+    TokenKind::SlashAssign, TokenKind::SlashSlashAssign, TokenKind::PercentAssign -> not leading
+    when TokenKind::Plus, TokenKind::Star, TokenKind::Slash, TokenKind::SlashSlash, TokenKind::Percent,
+    TokenKind::And, TokenKind::Or, TokenKind::EqualEqual, TokenKind::BangEqual, TokenKind::Less,
+    TokenKind::LessEqual, TokenKind::Greater, TokenKind::GreaterEqual, TokenKind::Arrow, TokenKind::ThenKeyword -> true
+    else -> false
+  }
+}
+
+fn opens(t Token) bool {
+  return t:kind == TokenKind::OpenBrace or t:kind == TokenKind::OpenBracket or t:kind == TokenKind::OpenParen
+    or (t:kind == TokenKind::InterpExprStart and t:len == 2)
+}
+
+fn closes(t Token) bool {
+  return t:kind == TokenKind::CloseBrace or t:kind == TokenKind::CloseBracket or t:kind == TokenKind::CloseParen
+    or (t:kind == TokenKind::InterpExprEnd and t:len == 1)
+}
+
+struct Frame {
+  indent int
+  restore int
+}
+
+struct Writer {
+  text string
+  ascii bool
+  mut offset int
+  mut rune_index int
+  mut parts []string
+  mut stack []Frame
+  mut depth int
+  mut continuation bool
+  mut blank bool
+
+  # Parser spans count bytes, substring counts runes. Walk non-ASCII
+  # input in order so each byte contributes to the conversion only once.
+  mut fn position(end int) int {
+    if ascii { return end }
+    for offset < end {
+      val b = int(text:byte_at(offset))
+      if b < 128 or b >= 192 { rune_index += 1 }
+      offset += 1
+    }
+    return rune_index
+  }
+
+  mut fn copy(start int, end int) {
+    val first = self:position(start)
+    val last = self:position(end)
+    parts:push(text:substring(first, last - first))
+  }
+
+  mut fn close() int {
+    if stack:len == 0 { return -1 }
+    val frame = stack[stack:len - 1]
+    stack:pop()
+    depth = frame:restore
+    return frame:indent
+  }
+
+  mut fn line(tokens []Token, roles []Role, first int, end int, comment int, limit int) {
+    if first == end and comment < 0 {
+      blank = parts:len > 0
+      return
+    }
+    if blank {
+      parts:push("\n")
+      blank = false
+    }
+    var indent = depth
+    var code = first
+    for code < end and closes(tokens[code]) {
+      val target = self:close()
+      if target >= 0 { indent = target }
+      code += 1
+    }
+    if first < end and code == first and (continuation or continues(tokens[first]:kind, roles[first], true)) { indent += 1 }
+    for indent { parts:push("  ") }
+
+    # Cancel local pairs as we print. Unmatched closers pop older lines,
+    # and the surviving openers share one indentation increment.
+    var pending = 0
+    for index in end - first {
+      val i = first + index
+      val t = tokens[i]
+      if i > first and space(tokens[i - 1]:kind, t:kind, roles[i - 1], roles[i]) { parts:push(" ") }
+      self:copy(t:start, t:start + t:len)
+      if i < code { continue }
+      if opens(t) { pending += 1 }
+      else if closes(t) {
+        if pending > 0 { pending -= 1 } else { self:close() }
+      }
+    }
+    for i in pending {
+      stack:push(Frame { indent: if i == 0 then indent else -1, restore: depth })
+      depth = indent + 1
+    }
+    if first < end { continuation = continues(tokens[end - 1]:kind, roles[end - 1], false) }
+    if comment >= 0 {
+      if first < end { parts:push(" ") }
+      var stop = limit
+      for stop > comment {
+        val b = int(text:byte_at(stop - 1))
+        if b != 32 and b != 9 { break }
+        stop -= 1
+      }
+      self:copy(comment, stop)
+    }
+    parts:push("\n")
+  }
+}
+
+# Inspect only gaps between lexer tokens for comments and line endings.
+# Embedded newlines and hashes inside string tokens stay in their spans.
+fn emit(text string, tokens []Token, roles []Role) string {
+  var w = Writer {
+    text: text, ascii: text:byte_len == text:len, offset: 0, rune_index: 0,
+    parts: []string, stack: []Frame, depth: 0, continuation: false, blank: false
+  }
+  w:parts:reserve(tokens:len * 2)
+  var first = 0
+  var pos = 0
+  var comment = -1
+  for i, t in tokens {
+    for pos < t:start {
+      val b = int(text:byte_at(pos))
+      if b == 35 and comment < 0 { comment = pos }
+      if b == 10 or b == 13 {
+        w:line(tokens, roles, first, i, comment, pos)
+        first = i
+        comment = -1
+        if b == 13 and pos + 1 < t:start and int(text:byte_at(pos + 1)) == 10 { pos += 1 }
+      }
+      pos += 1
+    }
+    pos = t:start + t:len
+  }
+  w:line(tokens, roles, first, tokens:len - 1, comment, pos)
+  return w:parts:join(""):replace("\r\n", "\n"):replace("\r", "\n")
+}

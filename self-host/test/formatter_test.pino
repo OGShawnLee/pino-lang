@@ -1,0 +1,101 @@
+from Formatter import format_source, format_text
+
+fn golden(input string, expected string) {
+  val result = format_source("example.pino", input)
+  assert not result:skipped
+  assert result:changed == (input != expected)
+  if result:formatted != expected { panic("Expected:\n$expected\nGot:\n$(result:formatted)") }
+  assert format_text(expected) == expected
+}
+
+test "blank lines, trailing whitespace and Unicode comments" {
+  golden("", "")
+  golden(" \r\n\t\r", "")
+  golden("\n# café  \n\n\nfn main{ # start\t\r\n# body\nval x=1;# inline\n\n\n}\n\n# end", "# café\n\nfn main { # start\n  # body\n  val x = 1 # inline\n\n}\n\n# end\n")
+}
+
+test "strings, raw text, regex, runes and interpolation" {
+  golden("val s=\"é # \$name \$( n*2 )\" val r=r\"#  \\d\" val p=re\"a+\" val c='ñ'",
+    "val s = \"é # \$name \$(n * 2)\" val r = r\"#  \\d\" val p = re\"a+\" val c = 'ñ'\n")
+  golden("val m=\"\"\"\r\n  # keep   \r\n  \$(x+1)\r\n  \"\"\"", "val m = \"\"\"\n  # keep   \n  \$(x + 1)\n  \"\"\"\n")
+}
+
+test "declarations, patterns, loops and member access" {
+  golden("enum K{A,B}\n@@Generic[ T ]\nstruct Box{item T}\nunion U{A(n int) B}\ninterface I{fn f(x int) int}",
+    "enum K { A, B }\n@@Generic[T]\nstruct Box { item T }\nunion U { A(n int) B }\ninterface I { fn f(x int) int }\n")
+  golden("fn f(xs []U){\nfor x in xs{\nval y=match x{\nwhen U::A(@n:v)->v\nelse->0\n}\n}\n}",
+    "fn f(xs []U) {\n  for x in xs {\n    val y = match x {\n      when U::A(@n: v) -> v\n      else -> 0\n    }\n  }\n}\n")
+  golden("val @(x:y)=@(x:xs[0]:item) val z=[]int{len:1,init:-y}",
+    "val @(x: y) = @(x: xs[0]:item) val z = []int { len: 1, init: -y }\n")
+}
+
+test "continuations and multiple openers share indentation" {
+  golden("fn f{\nxs:push(P{\nx:1+\n# note\n2\n})\nval y=if ok then 1\nelse -2\nif ok{}\nelse{}\n}",
+    "fn f {\n  xs:push(P {\n    x: 1 +\n    # note\n      2\n  })\n  val y = if ok then 1\n    else -2\n  if ok {}\n  else {}\n}\n")
+  golden("val xs=[\n-1,\n-2\n]", "val xs = [\n  -1,\n  -2\n]\n")
+}
+
+test "lexical and parse errors preserve every byte" {
+  for input in ["fn   broken(a int{\r\n  val   x=1\r\n", "val s=\"bad\\qescape\"\r\n"] {
+    val r = format_source("broken.pino", input)
+    assert r:skipped and not r:changed and r:formatted == input
+  }
+}
+
+fn collect(dir string, mut paths []string) {
+  val names = list_dir(dir) or { panic("Cannot list $dir") }
+  for name in names {
+    val path = "$dir/$name"
+    if is_dir(path) { collect(path, mut paths) }
+    else if name:ends_with(".pino") { paths:push(path) }
+  }
+}
+
+fn sweep(dir string, minimum int, expected_errors int, canonical bool) {
+  var paths = []string
+  collect(dir, mut paths)
+  assert paths:len >= minimum
+  var skipped = 0
+  var changed = 0
+  var bytes = 0
+  var elapsed = 0.0
+  for path in paths {
+    val text = read_file(path) or { panic("Cannot read $path") }
+    bytes += text:byte_len
+    val start = time()
+    val once = format_source(path, text)
+    elapsed += time() - start
+    if once:skipped {
+      assert not once:changed and once:formatted == text
+      skipped += 1
+      continue
+    }
+    # format_source parses before emitting. Check skipped explicitly so
+    # broken output cannot pass as a fixed point.
+    val twice = format_source(path, once:formatted)
+    if twice:skipped { panic("Reparse failed in $path") }
+    if twice:formatted != once:formatted { panic("Second pass changed $path") }
+    assert once:formatted == "" or once:formatted:ends_with("\n")
+    assert not once:formatted:contains("\r")
+    if once:changed {
+      changed += 1
+      if canonical {
+        val before = text:split("\n")
+        val after = once:formatted:split("\n")
+        for i in before:len {
+          if i >= after:len { panic("Missing line $(i + 1) in $path") }
+          if before[i] != after[i] { panic("$path line $(i + 1): $(before[i]) versus $(after[i])") }
+        }
+        panic("Unexpected change in $path")
+      }
+    }
+  }
+  println("$dir $(paths:len) files, $(paths:len - skipped) valid, $skipped skipped, $changed changed, $bytes bytes in $elapsed ms")
+  assert skipped == expected_errors
+}
+
+test "corpus idempotency, clean reparse and canonical module parity" {
+  sweep("conformance", 700, 33, false)
+  sweep("benchmarks", 10, 0, false)
+  sweep("self-host/modules", 14, 0, true)
+}
