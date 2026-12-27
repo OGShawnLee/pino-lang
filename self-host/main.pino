@@ -1,0 +1,6 @@
+from Driver import cli
+
+fn main {
+  val status = cli(args())
+  if status != 0 { exit(status) }
+}

@@ -1,0 +1,1171 @@
+module CEmitter
+
+from Ir import IrModule, IrFunc, IrInst, Op, End, Role, MemberKind, address
+from Types import TypeTag, integer, decimal, octet, character, boolean, text_type, regex_type, unit_type
+
+# Each function is emitted as C control flow. Values use one common ABI
+# so callbacks, structural interfaces and recursive types can share the
+# same ownership helpers. IDs and member offsets are fixed by PIR.
+
+fn prelude() string {
+  return """
+#include "pino_rt.h"
+#include "pino_regex.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#ifdef SH_NET
+#include "pino_net.h"
+#endif
+enum { SH_SCALAR, SH_ENUM, SH_HANDLE, SH_VECTOR, SH_MAP, SH_SET, SH_POOL,
+       SH_STRUCT, SH_TUPLE, SH_UNION, SH_FUNCTION, SH_INTERFACE, SH_CELL };
+typedef struct ShObj ShObj;
+typedef struct {
+  int t;
+  union { int64_t i; double d; PinoString s; PinoHandle h; PinoRegex *re; ShObj *o; void *ptr; } u;
+} ShValue;
+typedef ShValue SV;
+struct ShObj {
+  PinoRcHeader hdr;
+  int tag;
+  const char *name;
+  int64_t len, cap, free_head;
+  SV *a;
+};
+typedef struct {
+  int kind, first, second, arity, count;
+  const char *name, *display;
+  const char *const *fields;
+  const int *types;
+} ShType;
+extern const ShType sh_types[];
+SV sh_call(int id, SV **args);
+int sh_method_id(int t, const char *name);
+SV sh_native(const char *name, int t, int n, SV **args, PinoLoc loc);
+SV sh_method(const char *name, int t, int n, SV **args, PinoLoc loc);
+#define SH_S(x) PINO_STR_LIT(x)
+#define SH_ALLOC(n) PINO_ALLOC(pino_cur_alloc,(n),"PIR storage")
+#define SH_FREE(p,n) pino_dealloc(pino_cur_alloc,(p),(n))
+#define SH_IS(x) (strcmp(name,(x))==0)
+#define SH_ZERO ((SV){0})
+int sh_kind(int t) { return t < 0 ? SH_CELL : sh_types[t].kind; }
+SV sh_int(int t, int64_t i) { SV v = {0}; v.t=t; v.u.i=i; return v; }
+SV sh_float(double d) { SV v = {0}; v.t=4; v.u.d=d; return v; }
+SV sh_str(PinoString s) { SV v = {0}; v.t=8; v.u.s=s; return v; }
+SV sh_bool(bool b) { return sh_int(5,b); }
+SV sh_handle(int t, uint32_t index, uint32_t gen) {
+  SV v = {0}; v.t=t; v.u.h.index=index; v.u.h.gen=gen; return v;
+}
+SV sh_regex(PinoString s, PinoLoc loc) {
+  SV v = {0}; v.t=9; v.u.re=pino_regex_compile(s,loc); return v;
+}
+double sh_num(SV v) { return v.t==4 ? v.u.d : (double)v.u.i; }
+PinoString sh_text(const char *s) { return PINO_STR_STATIC(s,strlen(s)); }
+SV sh_new(int t, int tag, int64_t cap) {
+  SV v = {0};
+  ShObj *o=PINO_RC_ALLOC(pino_cur_alloc,sizeof *o,0,0,"PIR object");
+  if (cap<0 || (uint64_t)cap>SIZE_MAX/sizeof(SV)) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
+  o->tag=tag; o->name=""; o->len=0; o->cap=cap; o->free_head=-1;
+  o->a=cap ? SH_ALLOC((size_t)cap*sizeof(SV)) : NULL;
+  v.t=t; v.u.o=o; return v;
+}
+SV sh_copy(SV v) {
+  if (v.t==8) v.u.s=pino_str_retain(v.u.s);
+  else if (v.t==9) pino_rc_inc(&v.u.re->hdr);
+#ifdef SH_NET
+  else if (v.t==10) pino_tcp_listener_retain(v.u.ptr);
+  else if (v.t==11) pino_tcp_stream_retain(v.u.ptr);
+#endif
+  else if (sh_kind(v.t)>=SH_VECTOR) pino_rc_inc(&v.u.o->hdr);
+  return v;
+}
+void sh_drop(SV v) {
+  if (v.t==8) pino_str_release(v.u.s);
+  else if (v.t==9) pino_regex_release(v.u.re);
+#ifdef SH_NET
+  else if (v.t==10) pino_tcp_listener_release(v.u.ptr);
+  else if (v.t==11) pino_tcp_stream_release(v.u.ptr);
+#endif
+  else if (sh_kind(v.t)>=SH_VECTOR && pino_rc_dec(&v.u.o->hdr)) {
+    ShObj *o=v.u.o;
+    for (int64_t i=0;i<o->len;i++) sh_drop(o->a[i]);
+    if (o->a) SH_FREE(o->a,(size_t)o->cap*sizeof(SV));
+    SH_FREE(o,sizeof *o);
+  }
+}
+SV sh_take(SV *p) { SV v=*p; *p=SH_ZERO; return v; }
+void sh_store(SV *p, SV v) { sh_drop(*p); *p=v; }
+ShObj *sh_unique(SV *p) {
+  ShObj *old=p->u.o;
+  if (old->hdr.rc==1) return old;
+  SV v=sh_new(p->t,old->tag,old->cap);
+  ShObj *o=v.u.o;
+  o->len=old->len; o->name=old->name; o->free_head=old->free_head;
+  for (int64_t i=0;i<old->len;i++) o->a[i]=sh_copy(old->a[i]);
+  sh_store(p,v);
+  return o;
+}
+void sh_reserve(ShObj *o,int64_t cap) {
+  if (cap<=o->cap) return;
+  if ((uint64_t)cap>SIZE_MAX/sizeof(SV)) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
+  size_t bytes=(size_t)cap*sizeof(SV);
+  o->a=o->a ? PINO_REALLOC(pino_cur_alloc,o->a,(size_t)o->cap*sizeof(SV),bytes,"PIR items") : SH_ALLOC(bytes);
+  o->cap=cap;
+}
+void sh_push(ShObj *o, SV v) {
+  if (o->len==o->cap) sh_reserve(o,o->cap ? 2*o->cap : 4);
+  o->a[o->len++]=v;
+}
+SV sh_wrap(int t,int tag,SV value) {
+  SV v=sh_new(t,tag,1);
+  if (value.t!=0) sh_push(v.u.o,value);
+  return v;
+}
+int sh_tag(SV v) { return sh_kind(v.t)==SH_ENUM ? (int)v.u.i : v.u.o->tag; }
+int sh_field_id(int t,const char *name) {
+  for (int i=0;i<sh_types[t].count;i++) if (SH_IS(sh_types[t].fields[i])) return i;
+  pino_panic_cstr_at("Missing field.",PINO_HERE); return 0;
+}
+SV *sh_field_ptr(SV *v,const char *name) { return &sh_unique(v)->a[sh_field_id(v->t,name)]; }
+int64_t sh_len(SV v) {
+  if (v.t==8) return pino_str_rune_len(v.u.s);
+  if (v.t==3) return v.u.i;
+  ShObj *o=v.u.o;
+  if (sh_kind(v.t)==SH_MAP) return o->len/2;
+  if (sh_kind(v.t)!=SH_POOL) return o->len;
+  int64_t n=0;
+  for (int64_t i=1;i<o->len;i+=2) n+=o->a[i].t!=0;
+  return n;
+}
+SV sh_field(SV v,const char *name) {
+  if (sh_kind(v.t)==SH_STRUCT || sh_kind(v.t)==SH_TUPLE) return sh_copy(v.u.o->a[sh_field_id(v.t,name)]);
+  if (SH_IS("pattern")) return sh_str(pino_regex_pattern(v.u.re));
+  if (SH_IS("byte_len")) return sh_int(3,pino_str_len(&v.u.s));
+  if (SH_IS("cap") || SH_IS("capacity")) return sh_int(3,v.u.o->cap);
+  return sh_int(3,sh_len(v));
+}
+bool sh_eq(SV a,SV b);
+int64_t sh_find(SV v,SV key) {
+  ShObj *o=v.u.o;
+  int kind=sh_kind(v.t);
+  if (kind==SH_POOL) {
+    int64_t i=2*(int64_t)key.u.h.index;
+    return i<o->len && o->a[i+1].t && o->a[i].u.h.gen==key.u.h.gen ? i : -1;
+  }
+  for (int64_t i=0;i<o->len;i+=kind==SH_MAP ? 2 : 1) if (sh_eq(o->a[i],key)) return i;
+  return -1;
+}
+bool sh_eq(SV a,SV b) {
+  if (a.t!=b.t) return (a.t==3 || a.t==4) && (b.t==3 || b.t==4) && sh_num(a)==sh_num(b);
+  if (a.t==8) return pino_str_eq(a.u.s,b.u.s);
+  if (a.t==9) return pino_str_eq(a.u.re->pattern,b.u.re->pattern);
+  if (a.t==4) return a.u.d==b.u.d;
+  int k=sh_kind(a.t);
+  if (k==SH_HANDLE) return a.u.h.index==b.u.h.index && a.u.h.gen==b.u.h.gen;
+  if (k<SH_VECTOR) return a.u.i==b.u.i;
+  ShObj *x=a.u.o,*y=b.u.o;
+  if (x==y) return true;
+  if (x->len!=y->len || x->tag!=y->tag || k==SH_FUNCTION) return false;
+  for (int64_t i=0;i<x->len;i++) {
+    if (k==SH_SET || k==SH_MAP) {
+      int64_t j=sh_find(b,x->a[i]);
+      if (j<0) return false;
+      if (k==SH_MAP && !sh_eq(x->a[++i],y->a[j+1])) return false;
+    } else if (!sh_eq(x->a[i],y->a[i])) return false;
+  }
+  return true;
+}
+SV sh_show(SV v,bool nested);
+SV *sh_at(SV *v,SV key,bool write,bool add,PinoLoc loc) {
+  ShObj *o=write ? sh_unique(v) : v->u.o;
+  int k=sh_kind(v->t);
+  if (k==SH_VECTOR) {
+    if (key.u.i<0 || key.u.i>=o->len) pino_panic_vec_index(key.u.i,o->len,loc);
+    return &o->a[key.u.i];
+  }
+  int64_t pos=sh_find(*v,key);
+  if (pos<0) {
+    if (k==SH_POOL) pino_panic_stale_handle(sh_types[v->t].display,loc);
+    if (!add) pino_panic_map_key(sh_show(key,false).u.s,loc);
+    pos=o->len;
+    sh_push(o,sh_copy(key)); sh_push(o,SH_ZERO);
+  }
+  return &o->a[pos+1];
+}
+SV sh_index(SV v,SV key,PinoLoc loc) {
+  if (v.t==8) return sh_int(7,pino_str_get_rune(v.u.s,key.u.i,loc));
+  return sh_copy(*sh_at(&v,key,false,false,loc));
+}
+SV sh_iter(SV v,int64_t i,bool key) {
+  ShObj *o=v.u.o;
+  if (sh_kind(v.t)==SH_SET) return sh_copy(o->a[i]);
+  if (sh_kind(v.t)==SH_MAP) return sh_copy(o->a[i*2+!key]);
+  for (int64_t j=0;j<o->len;j+=2) {
+    if (o->a[j+1].t && i--==0) return sh_copy(o->a[j+!key]);
+  }
+  pino_panic_cstr_at("Invalid iteration.",PINO_HERE); return SH_ZERO;
+}
+"""
+}
+
+fn operations() string {
+  return """
+void sh_append(PinoString *s,PinoString part) { *s=pino_str_append_owned(*s,part); }
+void sh_render(PinoString *s,SV v,bool nested) {
+  SV text=sh_show(v,nested); sh_append(s,text.u.s); sh_drop(text);
+}
+SV sh_show(SV v,bool nested) {
+  int k=sh_kind(v.t);
+  if (v.t==8) {
+    if (!nested) return sh_copy(v);
+    PinoString s=SH_S("\\"");
+    sh_append(&s,v.u.s); sh_append(&s,SH_S("\\"")); return sh_str(s);
+  }
+  if (v.t==9) return sh_str(pino_regex_pattern(v.u.re));
+  if (v.t==4) return sh_str(pino_f64_to_str(v.u.d));
+  if (v.t==5) return sh_str(pino_bool_to_str(v.u.i!=0));
+  if (v.t==7) return sh_str(pino_rune_to_str((int32_t)v.u.i));
+  if (k==SH_HANDLE) return sh_str(pino_handle_to_str(v.u.h));
+  if (k==SH_SCALAR) return sh_str(pino_i64_to_str(v.u.i));
+  if (k==SH_FUNCTION) return sh_str(SH_S("<fn>"));
+  const ShType *d=&sh_types[v.t];
+  PinoString s=PINO_STR_EMPTY;
+  if (k==SH_ENUM || k==SH_UNION) {
+    sh_append(&s,sh_text(d->name)); sh_append(&s,SH_S("::"));
+    sh_append(&s,sh_text(d->fields[sh_tag(v)]));
+    if (k==SH_ENUM || !v.u.o->len) return sh_str(s);
+    sh_append(&s,SH_S("("));
+  } else if (k==SH_VECTOR) sh_append(&s,SH_S("["));
+  else if (k==SH_TUPLE) sh_append(&s,SH_S("@("));
+  else {
+    sh_append(&s,sh_text(d->display)); sh_append(&s,SH_S(" {"));
+  }
+  ShObj *o=v.u.o;
+  bool first=true;
+  for (int64_t i=0;i<o->len;i++) {
+    if (k==SH_POOL && !o->a[i+1].t) { i++; continue; }
+    if (!first) sh_append(&s,SH_S(", "));
+    else if (k!=SH_VECTOR && k!=SH_UNION && k!=SH_TUPLE) sh_append(&s,SH_S(" "));
+    first=false;
+    if (k==SH_STRUCT || k==SH_TUPLE) {
+      sh_append(&s,sh_text(d->fields[i])); sh_append(&s,SH_S(": "));
+    }
+    if (k==SH_MAP || k==SH_POOL) {
+      sh_render(&s,o->a[i++],true); sh_append(&s,SH_S(" -> "));
+    }
+    sh_render(&s,o->a[i],true);
+  }
+  if (k==SH_VECTOR) sh_append(&s,SH_S("]"));
+  else if (k==SH_UNION || k==SH_TUPLE) sh_append(&s,SH_S(")"));
+  else sh_append(&s,SH_S(" }"));
+  return sh_str(s);
+}
+SV sh_convert(SV v,int t) {
+  if (t==4) return sh_float(sh_num(v));
+  if (t==6) return sh_int(6,(uint8_t)v.u.i);
+  if (v.t==t || sh_kind(t)==SH_INTERFACE) return sh_copy(v);
+  if (sh_kind(t)==SH_TUPLE) {
+    const ShType *d=&sh_types[t];
+    SV tuple=sh_new(t,0,d->count);
+    for (int i=0;i<d->count;i++) {
+      SV field=v.u.o->a[sh_field_id(v.t,d->fields[i])];
+      sh_push(tuple.u.o,sh_convert(field,d->types[i]));
+    }
+    return tuple;
+  }
+  SV r=sh_copy(v);
+  if (sh_kind(v.t)==sh_kind(t)) r.t=t;
+  return r;
+}
+SV sh_binary(const char *name,int t,SV a,SV b,PinoLoc loc) {
+  if (SH_IS("==")) return sh_bool(sh_eq(a,b));
+  if (SH_IS("!=")) return sh_bool(!sh_eq(a,b));
+  if (SH_IS("in") || SH_IS("not in")) {
+    bool has=b.t==8 ? pino_str_contains(b.u.s,a.u.s) : sh_find(b,a)>=0;
+    return sh_bool(SH_IS("in") ? has : !has);
+  }
+  if (t==8) {
+    if (a.t==7) return sh_str(pino_rune_concat_str((int32_t)a.u.i,b.u.s));
+    if (b.t==7) return sh_str(pino_str_concat_rune(a.u.s,(int32_t)b.u.i));
+    return sh_str(pino_str_concat(a.u.s,b.u.s));
+  }
+  if (t==5) {
+    int cmp;
+    if (a.t==8) cmp=pino_str_cmp(a.u.s,b.u.s);
+    else if (a.t==4 || b.t==4) {
+      double x=sh_num(a),y=sh_num(b);
+      if (x!=x || y!=y) return sh_bool(false);
+      cmp=(x>y)-(x<y);
+    } else cmp=(a.u.i>b.u.i)-(a.u.i<b.u.i);
+    return sh_bool(SH_IS("<") ? cmp<0 : SH_IS(">") ? cmp>0 : SH_IS("<=") ? cmp<=0 : cmp>=0);
+  }
+  if (t==4) {
+    double x=sh_num(a),y=sh_num(b);
+    if (SH_IS("+")) return sh_float(x+y);
+    if (SH_IS("-")) return sh_float(x-y);
+    if (SH_IS("*")) return sh_float(x*y);
+    if (SH_IS("/")) return sh_float(pino_div_f64(x,y,loc));
+    if (SH_IS("//")) return sh_float(pino_floordiv_f64(x,y,loc));
+    return sh_float(pino_floormod_f64(x,y,loc));
+  }
+  int64_t x=a.u.i,y=b.u.i,z;
+  if (SH_IS("..") || SH_IS("..=")) {
+    SV r=sh_new(t,0,0);
+    for (int64_t i=x;i<y;i++) sh_push(r.u.o,sh_int(3,i));
+    if (x<=y && SH_IS("..=")) sh_push(r.u.o,sh_int(3,y));
+    return r;
+  }
+  if (SH_IS("+")) z=(int64_t)((uint64_t)x+(uint64_t)y);
+  else if (SH_IS("-")) z=(int64_t)((uint64_t)x-(uint64_t)y);
+  else if (SH_IS("*")) z=(int64_t)((uint64_t)x*(uint64_t)y);
+  else if (SH_IS("//")) z=pino_floordiv_i64(x,y,loc);
+  else z=pino_floormod_i64(x,y,loc);
+  return sh_int(t,t==6 ? (int64_t)(uint8_t)z : z);
+}
+SV sh_strings(int t,PinoVec_string *list) {
+  SV v=sh_new(t,0,list->len);
+  for (int64_t i=0;i<list->len;i++) sh_push(v.u.o,sh_str(pino_str_retain(list->data[i])));
+  pino_vec_string_release(list); return v;
+}
+SV sh_invoke(SV fn,int t,int n,SV **args,PinoLoc loc) {
+  ShObj *o=fn.u.o;
+  size_t size=(size_t)(o->len+n+1)*sizeof(SV*);
+  SV **all=SH_ALLOC(size);
+  for (int64_t i=0;i<o->len;i++) all[i]=&o->a[i];
+  for (int i=0;i<n;i++) all[o->len+i]=args[i];
+  SV r;
+  if (o->tag>=0) r=sh_call(o->tag,all);
+  else if (o->len) {
+    int id=sh_method_id(all[0]->t,o->name);
+    r=id>=0 ? sh_call(id,all) : sh_method(o->name,t,n+1,all,loc);
+  } else r=sh_native(o->name,t,n,all,loc);
+  SH_FREE(all,size); return r;
+}
+SV sh_init(int t,int64_t len,int64_t cap,SV *fn,PinoLoc loc) {
+  if (len<0) { pino_warn_stderr("Negative vector length adjusted to zero."); len=0; }
+  if (cap<len) { pino_warn_stderr("Vector capacity adjusted to its length."); cap=len; }
+  if (cap<4) cap=4;
+  SV v=sh_new(t,0,cap);
+  for (int64_t i=0;i<len;i++) {
+    SV index=sh_int(3,i),*a=&index;
+    int item=sh_types[t].first;
+    SV x=fn ? sh_invoke(*fn,item,1,&a,loc) : sh_int(item,0);
+    if (!fn && sh_kind(item)>=SH_VECTOR) x=sh_new(item,0,0);
+    sh_push(v.u.o,x);
+  }
+  return v;
+}
+SV sh_callback(const char *name,int t,SV seq,SV fn,PinoLoc loc) {
+  ShObj *o=seq.u.o;
+  SV result=SH_ZERO;
+  if (SH_IS("map") || SH_IS("filter")) result=sh_new(t,0,o->len);
+  int64_t count=0;
+  for (int64_t i=0;i<o->len;i++) {
+    SV index=sh_int(3,i), *a[]={&o->a[i],&index};
+    SV v=sh_invoke(fn,sh_types[fn.t].second,sh_types[fn.t].arity,a,loc);
+    if (SH_IS("map")) { sh_push(result.u.o,v); continue; }
+    if (v.u.i) {
+      if (SH_IS("any")) return sh_bool(true);
+      if (SH_IS("find")) return sh_wrap(t,0,sh_copy(o->a[i]));
+      if (SH_IS("find_index")) return index;
+      if (SH_IS("filter")) sh_push(result.u.o,sh_copy(o->a[i]));
+      count++;
+    } else if (SH_IS("all")) return sh_bool(false);
+    sh_drop(v);
+  }
+  if (SH_IS("find_index")) return sh_int(3,-1);
+  if (SH_IS("find")) return sh_new(t,1,0);
+  if (SH_IS("count")) return sh_int(3,count);
+  if (SH_IS("any") || SH_IS("all")) return sh_bool(SH_IS("all"));
+  return result;
+}
+void sh_free_slot(ShObj *o,int64_t pos) {
+  if (o->a[pos].u.h.gen==UINT32_MAX) return;
+  o->a[pos+1].u.i=o->free_head;
+  o->free_head=pos;
+}
+SV sh_collection(const char *name,int t,SV **a,PinoLoc loc) {
+  SV *seq=a[0];
+  int kind=sh_kind(seq->t);
+  ShObj *o=seq->u.o;
+  if (SH_IS("join")) {
+    PinoString s=PINO_STR_EMPTY;
+    for (int64_t i=0;i<o->len;i++) {
+      if (i) sh_append(&s,a[1]->u.s);
+      sh_render(&s,o->a[i],false);
+    }
+    return sh_str(s);
+  }
+  if (SH_IS("keys") || SH_IS("values") || SH_IS("handles")) {
+    SV v=sh_new(t,0,o->len/2);
+    for (int64_t i=0;i<o->len;i+=2) {
+      if (o->a[i+1].t) sh_push(v.u.o,sh_copy(o->a[i+SH_IS("values")]));
+    }
+    return v;
+  }
+  if (SH_IS("get")) {
+    int64_t i=sh_find(*seq,*a[1]);
+    return i<0 ? sh_new(t,1,0) : sh_wrap(t,0,sh_copy(o->a[i+1]));
+  }
+  if (SH_IS("map") || SH_IS("filter") || SH_IS("find") || SH_IS("find_index") ||
+      SH_IS("each") || SH_IS("any") || SH_IS("all") || SH_IS("count")) return sh_callback(name,t,*seq,*a[1],loc);
+  o=sh_unique(seq);
+  if (SH_IS("reserve")) { sh_reserve(o,a[1]->u.i*(kind==SH_MAP ? 2 : 1)); return SH_ZERO; }
+  if (SH_IS("clear")) {
+    if (kind==SH_POOL) {
+      o->free_head=-1;
+      for (int64_t i=o->len-2;i>=0;i-=2) {
+        if (o->a[i+1].t) { sh_drop(sh_take(&o->a[i+1])); o->a[i].u.h.gen++; }
+        sh_free_slot(o,i);
+      }
+    } else while (o->len) sh_drop(o->a[--o->len]);
+    return SH_ZERO;
+  }
+  if (SH_IS("swap")) {
+    SV *x=sh_at(seq,*a[1],false,false,loc),*y=sh_at(seq,*a[2],false,false,loc);
+    SV tmp=*x; *x=*y; *y=tmp; return SH_ZERO;
+  }
+  if (SH_IS("pop")) return o->len ? sh_wrap(t,0,o->a[--o->len]) : sh_new(t,1,0);
+  if (SH_IS("remove")) {
+    int64_t pos=sh_find(*seq,*a[1]);
+    if (pos<0) return kind==SH_SET ? SH_ZERO : sh_new(t,1,0);
+    if (kind==SH_POOL) {
+      o->a[pos].u.h.gen++;
+      SV removed=sh_take(&o->a[pos+1]);
+      sh_free_slot(o,pos);
+      return sh_wrap(t,0,removed);
+    }
+    int size=kind==SH_MAP ? 2 : 1;
+    SV result=kind==SH_MAP ? sh_wrap(t,0,o->a[pos+1]) : SH_ZERO;
+    sh_drop(o->a[pos]); o->len-=size;
+    memmove(o->a+pos,o->a+pos+size,(size_t)(o->len-pos)*sizeof(SV));
+    return result;
+  }
+  if (kind==SH_POOL) {
+    if (o->free_head>=0) {
+      int64_t i=o->free_head;
+      o->free_head=o->a[i+1].u.i;
+      o->a[i+1]=sh_copy(*a[1]); return o->a[i];
+    }
+    SV key=sh_handle(t,(uint32_t)(o->len/2),0);
+    sh_push(o,key); sh_push(o,sh_copy(*a[1])); return key;
+  }
+  if (kind!=SH_SET || sh_find(*seq,*a[1])<0) sh_push(o,sh_copy(*a[1]));
+  return SH_ZERO;
+}
+"""
+}
+
+fn natives() string {
+  return """
+SV sh_error(int t,int tag,PinoString msg) {
+  return sh_wrap(t,1,sh_wrap(sh_types[t].second,tag,sh_str(msg)));
+}
+SV sh_file(int t,PinoFileResult r) {
+  return r.ok ? sh_wrap(t,0,sh_str(r.value)) : sh_error(t,r.err_tag,r.value);
+}
+SV sh_process(int t,PinoString cmd,SV argv) {
+  ShObj *o=argv.u.o;
+  PinoVec_string *args=pino_vec_string_new(o->len);
+  for (int64_t i=0;i<o->len;i++) pino_vec_string_push(&args,pino_str_retain(o->a[i].u.s));
+  PinoProcessResult out={0};
+  PinoFileResult result=pino_exec_process(cmd,args,&out);
+  pino_vec_string_release(args);
+  if (!result.ok) return sh_file(t,result);
+  SV p=sh_new(sh_types[t].first,0,3);
+  sh_push(p.u.o,sh_int(3,out.exit_code)); sh_push(p.u.o,sh_str(out.out_text)); sh_push(p.u.o,sh_str(out.err_text));
+  return sh_wrap(t,0,p);
+}
+SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
+  SV x=n ? *a[0] : SH_ZERO,y=n>1 ? *a[1] : SH_ZERO;
+  if (SH_IS("println") || SH_IS("eprintln") || SH_IS("print")) {
+    size_t size=((size_t)n+1)*sizeof(PinoString);
+    PinoString *parts=SH_ALLOC(size);
+    for (int i=0;i<n;i++) parts[i]=sh_show(*a[i],false).u.s;
+    if (SH_IS("eprintln")) pino_eprintln(parts,n);
+    else if (SH_IS("println")) pino_println_n(parts,n);
+    else for (int i=0;i<n;i++) fwrite(pino_str_data(parts+i),1,(size_t)pino_str_len(parts+i),stdout);
+    for (int i=0;i<n;i++) pino_str_release(parts[i]);
+    SH_FREE(parts,size); return SH_ZERO;
+  }
+  if (SH_IS("str")) return sh_show(x,false);
+  if (SH_IS("type")) {
+    const char *s=x.t==9 ? "regex" : sh_types[x.t].name;
+    switch (sh_kind(x.t)) {
+      case SH_VECTOR: s="vector"; break;
+      case SH_ENUM: s="enum"; break;
+      case SH_STRUCT: s="struct"; break;
+      case SH_UNION: s="union"; break;
+      case SH_FUNCTION: s="function"; break;
+      case SH_TUPLE: s="tuple"; break;
+      default: break;
+    }
+    return sh_str(sh_text(s));
+  }
+  if (SH_IS("len")) return sh_int(3,sh_len(x));
+  if (SH_IS("panic")) pino_panic_at(x.u.s,loc);
+  if (SH_IS("exit")) pino_exit(x.u.i);
+  if (SH_IS("time")) return sh_float(pino_time());
+  if (SH_IS("sleep")) { pino_sleep(x.u.i); return SH_ZERO; }
+  if (SH_IS("clear")) { pino_clear(); return SH_ZERO; }
+  if (SH_IS("regex")) return sh_regex(x.u.s,loc);
+  if (SH_IS("rand_seed")) { pino_rand_seed((uint64_t)x.u.i); return SH_ZERO; }
+  if (SH_IS("rand") || SH_IS("rand_int")) return n ? sh_int(3,pino_rand_int(x.u.i)) : sh_float(pino_rand_float());
+  if (SH_IS("int")) {
+    if (x.t!=8) return sh_int(3,x.t==4 ? (int64_t)x.u.d : x.u.i);
+    int64_t i=0;
+    if (pino_parse_int(x.u.s,&i)) return sh_wrap(t,0,sh_int(3,i));
+    return sh_wrap(t,1,sh_str(pino_parse_int_error(x.u.s)));
+  }
+  if (SH_IS("float")) {
+    if (x.t!=8) return sh_float(sh_num(x));
+    double d=0;
+    if (pino_parse_float(x.u.s,&d)) return sh_wrap(t,0,sh_float(d));
+    return sh_wrap(t,1,sh_str(pino_parse_float_error(x.u.s)));
+  }
+  if (SH_IS("bool")) return sh_bool(x.t==8 ? pino_str_len(&x.u.s)!=0 : sh_num(x)!=0);
+  if (SH_IS("byte")) return sh_int(6,(uint8_t)x.u.i);
+  if (SH_IS("rune")) return sh_int(7,x.t==8 ? (int64_t)pino_str_first_rune(x.u.s) : x.u.i);
+  if (SH_IS("abs")) return t==4 ? sh_float(fabs(sh_num(x))) : sh_int(3,x.u.i<0 ? (int64_t)(0-(uint64_t)x.u.i) : x.u.i);
+  if (SH_IS("floor")) return sh_float(floor(sh_num(x)));
+  if (SH_IS("ceil")) return sh_float(ceil(sh_num(x)));
+  if (SH_IS("round")) return sh_float(sh_num(x)<0 ? ceil(sh_num(x)-0.5) : floor(sh_num(x)+0.5));
+  if (SH_IS("sqrt")) return sh_float(sqrt(sh_num(x)));
+  if (SH_IS("pow")) return sh_float(pow(sh_num(x),sh_num(y)));
+  if (SH_IS("sin")) return sh_float(sin(sh_num(x)));
+  if (SH_IS("cos")) return sh_float(cos(sh_num(x)));
+  if (SH_IS("log")) return sh_float(log(sh_num(x)));
+  if (SH_IS("min") || SH_IS("max")) {
+    if (t==3) return (x.u.i<y.u.i)==SH_IS("min") ? x : y;
+    return sh_float((sh_num(x)<sh_num(y))==SH_IS("min") ? sh_num(x) : sh_num(y));
+  }
+  if (SH_IS("args")) return sh_strings(t,pino_args());
+  if (SH_IS("temp_dir")) return sh_str(pino_temp_dir());
+  if (SH_IS("env") || SH_IS("readline")) {
+    PinoString out=PINO_STR_EMPTY;
+    if (SH_IS("env")) return pino_env(x.u.s,&out) ? sh_wrap(t,0,sh_str(out)) : sh_new(t,1,0);
+    bool ok=pino_readline(n ? x.u.s : PINO_STR_EMPTY,&out);
+    return sh_wrap(t,!ok,sh_str(out));
+  }
+  if (SH_IS("exec_process")) return sh_process(t,x.u.s,y);
+  if (SH_IS("cwd")) return sh_file(t,pino_cwd());
+  if (SH_IS("is_dir")) return sh_bool(pino_is_dir(x.u.s));
+  if (SH_IS("file_exists")) return sh_bool(pino_file_exists(x.u.s));
+  if (SH_IS("make_dir")) return sh_file(t,pino_make_dir(x.u.s));
+  if (SH_IS("remove_file")) return sh_file(t,pino_remove_file(x.u.s));
+  if (SH_IS("read_file")) return sh_file(t,pino_read_file(x.u.s));
+  if (SH_IS("write_file")) return sh_file(t,pino_write_file(x.u.s,y.u.s));
+  if (SH_IS("append_file")) return sh_file(t,pino_append_file(x.u.s,y.u.s));
+  if (SH_IS("list_dir")) {
+    PinoVec_string *list=NULL;
+    PinoFileResult r=pino_list_dir(x.u.s,&list);
+    if (!r.ok) return sh_file(t,r);
+    return sh_wrap(t,0,sh_strings(sh_types[t].first,list));
+  }
+#ifdef SH_JSON
+  if (SH_IS("json_parse")) return sh_parse(t,x.u.s);
+  if (SH_IS("json_stringify")) return sh_stringify(x,loc);
+#endif
+#ifdef SH_NET
+  if (SH_IS("tcp_connect") || SH_IS("tcp_listen")) return sh_network(name,t,n,a);
+#endif
+  pino_panic_cstr_at("Unknown built-in.",loc); return SH_ZERO;
+}
+SV sh_method(const char *name,int t,int n,SV **a,PinoLoc loc) {
+  SV x=*a[0],y=n>1 ? *a[1] : SH_ZERO,z=n>2 ? *a[2] : SH_ZERO;
+  if (x.t==8) {
+    PinoString s=x.u.s;
+    if (SH_IS("upper")) return sh_str(pino_str_upper(s));
+    if (SH_IS("lower")) return sh_str(pino_str_lower(s));
+    if (SH_IS("trim")) return sh_str(pino_str_trim(s));
+    if (SH_IS("trim_start")) return sh_str(pino_str_trim_start(s));
+    if (SH_IS("trim_end")) return sh_str(pino_str_trim_end(s));
+    if (SH_IS("to_owned")) return sh_str(pino_str_to_owned(s));
+    if (SH_IS("clone")) return sh_str(pino_str_clone(s));
+    if (SH_IS("cstr") || SH_IS("to_cstring")) return sh_str(pino_str_to_cstring(s));
+    if (SH_IS("starts_with")) return sh_bool(pino_str_starts_with(s,y.u.s));
+    if (SH_IS("ends_with")) return sh_bool(pino_str_ends_with(s,y.u.s));
+    if (SH_IS("contains")) return sh_bool(pino_str_contains(s,y.u.s));
+    if (SH_IS("index_of")) return sh_int(3,pino_str_index_of(s,y.u.s));
+    if (SH_IS("last_index_of")) return sh_int(3,pino_str_last_index_of(s,y.u.s));
+    if (SH_IS("substring")) return sh_str(pino_str_substring(s,y.u.i,z.u.i,loc));
+    if (SH_IS("replace")) return sh_str(pino_str_replace(s,y.u.s,z.u.s));
+    if (SH_IS("split")) return sh_strings(t,pino_str_split(s,y.u.s));
+    if (SH_IS("byte_at")) {
+      if (y.u.i<0 || y.u.i>=pino_str_len(&s)) pino_panic_vec_index(y.u.i,pino_str_len(&s),loc);
+      return sh_int(6,(uint8_t)pino_str_data(&s)[y.u.i]);
+    }
+    SV v=sh_new(t,0,pino_str_len(&s));
+    for (int64_t i=0;i<pino_str_len(&s);i++) sh_push(v.u.o,sh_int(6,(uint8_t)pino_str_data(&s)[i]));
+    return v;
+  }
+  if (x.t==9) {
+    if (SH_IS("find_all")) return sh_strings(t,pino_regex_find_all(x.u.re,y.u.s));
+    if (SH_IS("find")) return sh_str(pino_regex_find(x.u.re,y.u.s));
+    if (SH_IS("count")) return sh_int(3,pino_regex_count(x.u.re,y.u.s));
+    if (SH_IS("replace")) return sh_str(pino_regex_replace(x.u.re,y.u.s,z.u.s));
+    if (SH_IS("match_prefix")) return sh_str(pino_regex_match_prefix(x.u.re,y.u.s));
+    return sh_bool(pino_regex_has_match(x.u.re,y.u.s));
+  }
+  if (sh_kind(x.t)==SH_UNION) {
+    bool ok=sh_tag(x)==0;
+    if (SH_IS("is_some") || SH_IS("is_success")) return sh_bool(ok);
+    if (SH_IS("is_none") || SH_IS("is_failure")) return sh_bool(!ok);
+    if (ok) return x.u.o->len ? sh_copy(x.u.o->a[0]) : SH_ZERO;
+    if (SH_IS("unwrap_or")) return sh_copy(y);
+    pino_panic_cstr_at("Cannot unwrap a failed result or empty option.",loc);
+  }
+#ifdef SH_NET
+  if (x.t==10 || x.t==11) return sh_network(name,t,n,a);
+#endif
+  return sh_collection(name,t,a,loc);
+}
+"""
+}
+
+fn json_helpers() string {
+  return """
+#include "pino_json.h"
+typedef struct {
+  SV root, key;
+  ShObj *levels[PINO_JSON_MAX_DEPTH];
+  int depth;
+} ShJson;
+bool sh_json_add(ShJson *s,SV v) {
+  if (!s->depth) s->root=v;
+  else {
+    ShObj *o=s->levels[s->depth-1];
+    if (s->key.t) {
+      SV map=SH_ZERO; map.t=SH_OBJECT; map.u.o=o;
+      int64_t i=sh_find(map,s->key);
+      if (i>=0) {
+        sh_drop(sh_take(&s->key)); sh_store(&o->a[i+1],v); return true;
+      }
+      sh_push(o,sh_take(&s->key));
+    }
+    sh_push(o,v);
+  }
+  return true;
+}
+bool sh_jnull(void *ctx) { return sh_json_add(ctx,sh_new(SH_JSON,0,0)); }
+bool sh_jbool(void *ctx,bool v) { return sh_json_add(ctx,sh_wrap(SH_JSON,1,sh_bool(v))); }
+bool sh_jnumber(void *ctx,double v) { return sh_json_add(ctx,sh_wrap(SH_JSON,2,sh_float(v))); }
+bool sh_jstring(void *ctx,const char *p,size_t n) {
+  return sh_json_add(ctx,sh_wrap(SH_JSON,3,sh_str(pino_str_from_bytes(p,(int64_t)n))));
+}
+bool sh_jkey(void *ctx,const char *p,size_t n) {
+  ShJson *s=ctx; s->key=sh_str(pino_str_from_bytes(p,(int64_t)n)); return true;
+}
+bool sh_jbegin(ShJson *s,int tag,int t) {
+  if (s->depth>=PINO_JSON_MAX_DEPTH) return false;
+  SV v=sh_new(t,0,0);
+  sh_json_add(s,sh_wrap(SH_JSON,tag,v)); s->levels[s->depth++]=v.u.o; return true;
+}
+bool sh_jarray(void *ctx) { return sh_jbegin(ctx,4,SH_ARRAY); }
+bool sh_jobject(void *ctx) { return sh_jbegin(ctx,5,SH_OBJECT); }
+bool sh_jend(void *ctx) { ShJson *s=ctx; s->depth--; return true; }
+SV sh_parse(int t,PinoString text) {
+  ShJson s={0};
+  const PinoJsonCallbacks cb={sh_jnull,sh_jbool,sh_jnumber,sh_jstring,sh_jarray,sh_jend,sh_jobject,sh_jkey,sh_jend};
+  if (pino_json_parse_str(text,&cb,&s)) return sh_wrap(t,0,s.root);
+  sh_drop(s.root); sh_drop(s.key);
+  return sh_wrap(t,1,sh_str(SH_S(PINO_JSON_INVALID_ERR)));
+}
+bool sh_write_json(PinoJsonWriter *w,SV v,int depth) {
+  int tag=sh_tag(v);
+  if (tag==0) return pino_json_write_null(w);
+  SV x=v.u.o->a[0];
+  if (tag==1) return pino_json_write_bool(w,x.u.i!=0);
+  if (tag==2) return pino_json_write_number(w,sh_num(x));
+  if (tag==3) return pino_json_write_pino_str(w,x.u.s);
+  if (depth>=PINO_JSON_MAX_DEPTH || !pino_json_write_char(w,tag==4 ? '[' : '{')) return false;
+  for (int64_t i=0;i<x.u.o->len;i++) {
+    if (i && !pino_json_write_comma(w)) return false;
+    if (tag==5 && (!pino_json_write_pino_str(w,x.u.o->a[i++].u.s) || !pino_json_write_colon(w))) return false;
+    if (!sh_write_json(w,x.u.o->a[i],depth+1)) return false;
+  }
+  return pino_json_write_char(w,tag==4 ? ']' : '}');
+}
+SV sh_stringify(SV v,PinoLoc loc) {
+  PinoJsonWriter w; pino_json_writer_init(&w);
+  if (!sh_write_json(&w,v,0)) {
+    pino_json_writer_free(&w); pino_panic_cstr_at(PINO_JSON_WRITE_PANIC,loc);
+  }
+  return sh_str(pino_json_writer_finish(&w));
+}
+"""
+}
+
+fn network_helpers() string {
+  return """
+SV sh_network(const char *name,int t,int n,SV **a) {
+  SV x=*a[0],v=SH_ZERO;
+  (void)n;
+  if (SH_IS("close")) {
+    if (x.t==10) pino_tcp_listener_close(x.u.ptr);
+    else pino_tcp_stream_close(x.u.ptr);
+    return SH_ZERO;
+  }
+  if (SH_IS("tcp_listen")) {
+    PinoTcpListenerResult r=pino_net_listen(x.u.s);
+    if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+    v.t=10; v.u.ptr=r.value;
+  } else if (SH_IS("tcp_connect") || SH_IS("accept")) {
+    PinoTcpStreamResult r=SH_IS("accept") ? pino_tcp_listener_accept(x.u.ptr) : pino_net_connect(x.u.s);
+    if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+    v.t=11; v.u.ptr=r.value;
+  } else if (SH_IS("local_addr")) {
+    PinoNetAddrResult r=pino_tcp_listener_local_addr(x.u.ptr);
+    if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+    v=sh_str(r.value);
+  } else if (SH_IS("read")) {
+    PinoNetReadResult r=pino_tcp_stream_read(x.u.ptr,a[1]->u.i);
+    if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+    v=sh_new(sh_types[t].first,0,r.len);
+    for (int64_t i=0;i<r.len;i++) sh_push(v.u.o,sh_int(6,r.data[i]));
+    if (r.data) SH_FREE(r.data,(size_t)r.len);
+  } else {
+    ShObj *o=a[1]->u.o;
+    size_t size=(size_t)o->len+1;
+    uint8_t *bytes=SH_ALLOC(size);
+    for (int64_t i=0;i<o->len;i++) bytes[i]=(uint8_t)o->a[i].u.i;
+    PinoNetResult r=pino_tcp_stream_write(x.u.ptr,bytes,o->len);
+    SH_FREE(bytes,size);
+    if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+  }
+  return sh_wrap(t,0,v);
+}
+"""
+}
+
+# C99 trigraphs are processed even inside literals. Escape question marks
+# and keep each token below the portable translation limit.
+fn quote(value string) string {
+  var result = "\""
+  var pieces = []string
+  for ch in value {
+    match ch {
+      when '"' { result += "\\\"" }
+      when '\\' { result += "\\\\" }
+      when '\n' { result += "\\n" }
+      when '\r' { result += "\\r" }
+      when '\t' { result += "\\t" }
+      when '?' { result += "\\?" }
+      else { result += ch }
+    }
+    if result:byte_len >= 2000 {
+      pieces:push(result + "\"")
+      result = "\""
+    }
+  }
+  pieces:push(result + "\"")
+  return pieces:join("\n")
+}
+
+fn spelling(x IrInst) string {
+  val s = x:text
+  if s:starts_with("re\"") and x:aux != 1 { return s:substring(3, s:len - 4) }
+  if s:starts_with("r\"") and x:aux != 1 { return s:substring(2, s:len - 3) }
+  var width = 1
+  if s:starts_with("\"\"\"") { width = 3 }
+  if x:aux == 1 { width = 0 }
+  var result = ""
+  var escape = false
+  for ch in s:substring(width, s:len - width * 2) {
+    if escape {
+      result += match ch {
+        when 'n' -> '\n'
+        when 'r' -> '\r'
+        when 't' -> '\t'
+        else -> ch
+      }
+      escape = false
+    } else if ch == '\\' { escape = true }
+    else { result += ch }
+  }
+  return result
+}
+
+fn literal(x IrInst) string {
+  val typ = x:typ
+  if typ == unit_type { return "SH_ZERO" }
+  if typ == text_type or typ == character or typ == regex_type {
+    val value = quote(spelling(x))
+    if typ == character { return "sh_int(7,pino_str_first_rune(SH_S($value)))" }
+    if typ == regex_type { return "sh_regex(SH_S($value),loc)" }
+    return "sh_str(SH_S($value))"
+  }
+  var number = x:text:replace("_", "")
+  if typ == boolean { return "sh_bool($number)" }
+  if typ == decimal { return "sh_float($number)" }
+  for number:len > 1 and number:starts_with("0") { number = number:substring(1, number:len - 1) }
+  return "sh_int($typ,(int64_t)$(number)ULL)"
+}
+
+fn kind(tag TypeTag) string {
+  return match tag {
+    when TypeTag::Struct -> "SH_STRUCT"
+    when TypeTag::Tuple -> "SH_TUPLE"
+    when TypeTag::Enum -> "SH_ENUM"
+    when TypeTag::Union -> "SH_UNION"
+    when TypeTag::Interface -> "SH_INTERFACE"
+    when TypeTag::Vector -> "SH_VECTOR"
+    when TypeTag::Set -> "SH_SET"
+    when TypeTag::Map -> "SH_MAP"
+    when TypeTag::Pool -> "SH_POOL"
+    when TypeTag::Handle -> "SH_HANDLE"
+    when TypeTag::Function -> "SH_FUNCTION"
+    else -> "SH_SCALAR"
+  }
+}
+
+pub struct Features {
+  pub mut json bool
+  pub mut net bool
+}
+
+pub fn features(m IrModule) Features {
+  var result = Features { json: false, net: false }
+  for f in m:funcs {
+    for x in f:insts {
+      if x:op != Op::Intrinsic and x:op != Op::Closure { continue }
+      if x:text == "json_parse" or x:text == "json_stringify" { result:json = true }
+      if x:text == "tcp_listen" or x:text == "tcp_connect" { result:net = true }
+    }
+  }
+  return result
+}
+
+pub fn runtime_files(options Features) []string {
+  var files = ["pino_alloc.c", "pino_str.c", "pino_io.c", "pino_regex.c"]
+  if options:json { files:push("pino_json.c") }
+  if options:net { files:push("pino_net.c") }
+  return files
+}
+
+fn offset(m IrModule, typ int, name string) int {
+  if m:types:types[typ]:kind == TypeTag::Tuple {
+    for i in m:types:types[typ]:count { if m:types:label(typ, i) == name { return i } }
+  }
+  var i = 0
+  for member in m:defs[typ]:members {
+    if member:kind == MemberKind::Method { continue }
+    if member:name == name { return i }
+    i += 1
+  }
+  panic("No field '$name' in $(m:types:types[typ]:display)")
+}
+
+fn metadata(m IrModule, options Features) string {
+  var lines = []string
+  var descriptors = ["const ShType sh_types[]={"]
+  var methods = ["int sh_method_id(int t,const char *name){", "(void)name; switch(t){"]
+  for id, info in m:types:types {
+    var fields = []string
+    var opened = false
+    for member in m:defs[id]:members {
+      val name = quote(member:name)
+      if member:kind == MemberKind::Method {
+        if member:target < 0 { continue }
+        if not opened { methods:push("case $id:") opened = true }
+        methods:push("if(SH_IS($name)) return $(member:target);")
+      } else {
+        fields:push(name)
+        if options:json and info:name == "JSON" {
+          if member:name == "Array" { lines:push("#define SH_ARRAY $(m:types:arg(member:typ, 0))") }
+          if member:name == "Object" { lines:push("#define SH_OBJECT $(m:types:arg(member:typ, 0))") }
+        }
+      }
+    }
+    if opened { methods:push("break;") }
+    var tuple_types = "NULL"
+    if info:kind == TypeTag::Tuple and info:count > 0 {
+      var types = []string
+      for i in info:count {
+        fields:push(quote(m:types:label(id, i)))
+        types:push(str(m:types:arg(id, i)))
+      }
+      tuple_types = "sh_tuple_$id"
+      val data = types:join(",")
+      lines:push("static const int $tuple_types" + "[]={$data};")
+    }
+    if options:json and info:name == "JSON" and info:kind == TypeTag::Union { lines:push("#define SH_JSON $id") }
+    var names = "NULL"
+    if fields:len > 0 {
+      names = "sh_names_$id"
+      val data = fields:join(",")
+      lines:push("static const char *const $names" + "[]={$data};")
+    }
+    val first = m:types:arg(id, 0)
+    val second = if info:kind == TypeTag::Function then m:types:result(id) else m:types:arg(id, 1)
+    val tag = kind(info:kind)
+    descriptors:push("{$tag,$first,$second,$(info:count - 1),$(fields:len),$(quote(info:name)),$(quote(info:display)),$names,$tuple_types},")
+  }
+  descriptors:push("};")
+  methods:push("default: break;} return -1; }")
+  return lines:join("\n") + "\n" + descriptors:join("\n") + "\n" + methods:join("\n")
+}
+
+fn slot_ptr(f IrFunc, i int, capture bool) string {
+  val s = f:slots[i]
+  if s:role == Role::Inout { return "params[$i]" }
+  if s:cell and not capture { return "s[$i].u.o->a" }
+  return "&s[$i]"
+}
+
+# Delay projection until all other arguments have been evaluated. This
+# preserves simultaneous read snapshots such as v:push(v[0]).
+fn pointer(f IrFunc, id int, capture bool, insert bool) string {
+  val x = f:insts[id]
+  if x:op == Op::Addr { return slot_ptr(f, x:aux, capture) }
+  if x:op == Op::GlobalAddr { return "&sh_globals[$(x:aux)]" }
+  if x:op == Op::FieldAddr or x:op == Op::IndexAddr {
+    val base = pointer(f, x:args[0], false, false)
+    if x:op == Op::FieldAddr { return "sh_field_ptr($base,$(quote(x:text)))" }
+    return "sh_at($base,v[$(x:args[1])],true,$insert,loc)"
+  }
+  return "&v[$id]"
+}
+
+struct Writer {
+  m IrModule
+  mut lines []string
+
+  mut fn add(line string) { lines:push(line) }
+
+  mut fn aggregate(x IrInst, dst string) {
+    val t = x:typ
+    val n = x:args:len
+    var tag = 0
+    if x:op == Op::Variant {
+      tag = offset(m, t, x:text)
+      if m:types:types[t]:kind == TypeTag::Enum {
+        self:add("$dst=sh_int($t,$tag);")
+        return
+      }
+    }
+    if x:op == Op::VectorInit {
+      var length = "0"
+      var cap = ""
+      var callback = "NULL"
+      for i, label in x:labels {
+        val src = "v[$(x:args[i])]"
+        if label == "init" { callback = "&$src" }
+        else if label == "len" or label == "length" { length = "$src.u.i" }
+        else { cap = "$src.u.i" }
+      }
+      if cap == "" { cap = length }
+      self:add("$dst=sh_init($t,$length,$cap,$callback,loc);")
+      return
+    }
+    if x:op == Op::Closure { tag = x:aux }
+    self:add("$dst=sh_new($t,$tag,$n);")
+    val o = "$dst.u.o"
+    if x:op == Op::Closure { self:add("$o->name=$(quote(x:text));") }
+    if x:op == Op::Struct or x:op == Op::Tuple {
+      for i, label in x:labels {
+        val pos = offset(m, t, label)
+        self:add("$o->a[$pos]=sh_copy(*av[$i]);")
+      }
+      self:add("$o->len=$n;")
+    } else if x:op == Op::Map {
+      for i in n // 2 {
+        self:add("sh_store(sh_at(&$dst,*av[$(i * 2)],true,true,loc),sh_copy(*av[$(i * 2 + 1)]));")
+      }
+    } else if x:op == Op::Set {
+      for i in n { self:add("if(sh_find($dst,*av[$i])<0) sh_push($o,sh_copy(*av[$i]));") }
+    } else {
+      for i in n { self:add("sh_push($o,sh_copy(*av[$i]));") }
+    }
+  }
+
+  mut fn instruction(f IrFunc, id int) {
+    val x = f:insts[id]
+    val op = x:op
+    if address(op) or op == Op::Keep { return }
+    val dst = "v[$id]"
+    val n = x:args:len
+    val t = x:typ
+    val k = x:aux
+    val a = if n > 0 then "v[$(x:args[0])]" else "SH_ZERO"
+    val b = if n > 1 then "v[$(x:args[1])]" else "SH_ZERO"
+    var rhs = ""
+    match op {
+      when Op::Literal {
+        # Adjacent C string literals are concatenated before GCC checks
+        # the 4095-byte translation limit. Join large literals at run time.
+        if (t == text_type or t == regex_type) and x:text:byte_len > 4000 {
+          val text = spelling(x)
+          self:add("{ PinoString chunk=PINO_STR_EMPTY;")
+          var part = ""
+          for ch in text {
+            part += ch
+            if part:byte_len >= 3000 {
+              self:add("sh_append(&chunk,SH_S($(quote(part))));")
+              part = ""
+            }
+          }
+          if part != "" { self:add("sh_append(&chunk,SH_S($(quote(part))));") }
+          if t == text_type { self:add("$dst=sh_str(chunk); }") }
+          else { self:add("$dst=sh_regex(chunk,loc); pino_str_release(chunk); }") }
+        } else { rhs = literal(x) }
+      }
+      when Op::Load, Op::Borrow, Op::Move {
+        val ptr = slot_ptr(f, k, false)
+        rhs = if op == Op::Move then "sh_take($ptr)" else if op == Op::Borrow then "*$ptr" else "sh_copy(*$ptr)"
+      }
+      when Op::Store {
+        if f:slots[k]:cell { self:add("sh_store(&s[$k],sh_wrap(-1,0,$a));") }
+        else { self:add("sh_store($(slot_ptr(f, k, false)),$a);") }
+      }
+      when Op::Global { rhs = "sh_copy(sh_globals[$k])" }
+      when Op::SetGlobal { self:add("sh_store(&sh_globals[$k],$a);") }
+      when Op::DropSlot { self:add("sh_drop(sh_take(&s[$k]));") }
+      when Op::Inc, Op::Box { rhs = "sh_copy($a)" }
+      when Op::Dec { self:add("sh_drop($a);") }
+      when Op::Read { rhs = "sh_copy(*$(pointer(f, x:args[0], false, false)))" }
+      when Op::Write { self:add("sh_store($(pointer(f, x:args[0], false, true)),$b);") }
+      when Op::Field { rhs = "sh_field($a,$(quote(x:text)))" }
+      when Op::Index {
+        if x:unchecked and m:types:types[f:insts[x:args[0]]:typ]:kind == TypeTag::Vector {
+          rhs = "sh_copy($a.u.o->a[$b.u.i])"
+        } else { rhs = "sh_index($a,$b,loc)" }
+      }
+      when Op::Unary {
+        if x:text == "not" { rhs = "sh_bool(!$a.u.i)" }
+        else if x:text == "+" { rhs = a }
+        else if t == decimal { rhs = "sh_float(-$a.u.d)" }
+        else { rhs = "sh_int($t,(int64_t)(0-(uint64_t)$a.u.i))" }
+      }
+      when Op::Binary { rhs = "sh_binary($(quote(x:text)),$t,$a,$b,loc)" }
+      when Op::Convert { rhs = "sh_convert($a,$t)" }
+      when Op::Tag {
+        val tag = offset(m, f:insts[x:args[0]]:typ, x:text)
+        self:add("switch(sh_tag($a)){case $tag: $dst=sh_bool(true); break; default: $dst=sh_bool(false); break;}")
+      }
+      when Op::Payload { rhs = "sh_copy($a.u.o->a[$k])" }
+      when Op::HasNext { rhs = "sh_bool($b.u.i<sh_len($a))" }
+      when Op::IterKey, Op::IterValue { rhs = "sh_iter($a,$b.u.i,$(op == Op::IterKey))" }
+      when Op::Assert {
+        val msg = if n == 0 then "SH_S(\"Assertion failed.\")" else "$a.u.s"
+        self:add("pino_assert_fail_at($msg,loc);")
+      }
+      when Op::Interpolate {
+        self:add("$dst=sh_str(PINO_STR_EMPTY);")
+        for arg in x:args { self:add("sh_render(&$dst.u.s,v[$arg],false);") }
+      }
+      else {
+        for i, arg in x:args {
+          var capture = op == Op::Closure
+          if op == Op::Call and m:funcs[k]:slots[i]:role == Role::Capture { capture = true }
+          self:add("av[$i]=$(pointer(f, arg, capture, false));")
+        }
+        val name = quote(x:text)
+        match op {
+          when Op::Call { rhs = "sh_f$k(av)" }
+          when Op::Invoke { rhs = "sh_invoke($a,$t,$(n - 1),av+1,loc)" }
+          when Op::Intrinsic { rhs = "sh_native($name,$t,$n,av,loc)" }
+          when Op::Method { rhs = "sh_method($name,$t,$n,av,loc)" }
+          when Op::Dispatch { rhs = "sh_call(sh_method_id(av[0]->t,$name),av)" }
+          else { self:aggregate(x, dst) }
+        }
+      }
+    }
+    if rhs != "" { self:add("$dst=$rhs;") }
+  }
+
+  mut fn body(id int, f IrFunc) {
+    var width = 1
+    for x in f:insts { if x:args:len > width { width = x:args:len } }
+    val size = f:insts:len + f:slots:len + 1
+    self:add("SV sh_f$id(SV **params){")
+    self:add("PINO_FRAME_PUSH($(quote(f:name)));")
+    self:add("SV *v=SH_ALLOC($size*sizeof(SV)),*s=v+$(f:insts:len),*av[$width],result={0};")
+    self:add("PinoLoc loc=PINO_LOC($(quote(m:paths[f:file])),1,1); int pc=0;")
+    self:add("(void)av; (void)params; (void)result; memset(s,0,$(f:slots:len)*sizeof(SV));")
+    for i, slot in f:slots {
+      if slot:role == Role::Local { break }
+      if slot:role == Role::Inout { continue }
+      val src = if slot:borrowed then "*params[$i]" else "sh_copy(*params[$i])"
+      self:add("s[$i]=$src;")
+    }
+    self:add("for(;;){switch(pc){")
+    for i, block in f:blocks {
+      self:add("case $i:")
+      var line = -1
+      for n in block:code {
+        val next = f:insts[n]:line
+        if next != line and next > 0 {
+          self:add("loc.line=$next;")
+          line = next
+        }
+        self:instruction(f, n)
+      }
+      val exit = block:exit
+      match exit:kind {
+        when End::Return {
+          if exit:value >= 0 { self:add("result=v[$(exit:value)];") }
+          self:add("SH_FREE(v,$size*sizeof(SV)); PINO_FRAME_POP(); return result;")
+        }
+        when End::Branch { self:add("pc=v[$(exit:value)].u.i ? $(exit:yes) : $(exit:no); break;") }
+        when End::Jump { self:add("pc=$(exit:yes); break;") }
+        else { self:add("pino_panic_cstr_at(\"Unreachable block.\",loc); break;") }
+      }
+    }
+    self:add("default: pino_panic_cstr_at(\"Invalid block.\",loc); }}}")
+  }
+
+  mut fn entry(tests bool) {
+    self:add("int main(int argc,char **argv){ int status=0;")
+    if tests { self:add("int selected=argc>1 ? atoi(argv[1]) : -1; (void)selected; pino_set_args(1,argv);") }
+    else { self:add("pino_set_args(argc,argv);") }
+    for id in m:initializers { self:add("sh_drop(sh_f$id(NULL));") }
+    if tests {
+      for i, id in m:tests {
+        self:add("if(selected==$i) sh_drop(sh_f$id(NULL));")
+      }
+    } else if m:entry >= 0 {
+      self:add("SV result=sh_f$(m:entry)(NULL);")
+      val info = m:types:types[m:funcs[m:entry]:result]
+      if info:name == "Result" or info:name == "Option" {
+        self:add("if(sh_tag(result)==1){")
+        self:add("SV message=sh_show(result.u.o->len ? result.u.o->a[0] : result,false);")
+        self:add("PinoString parts[2]; parts[0]=SH_S(\"Error:\"); parts[1]=message.u.s; pino_eprintln(parts,2); sh_drop(message); status=1; }")
+      }
+      self:add("sh_drop(result);")
+    }
+    for id in m:shutdown { self:add("sh_drop(sh_globals[$id]);") }
+    self:add("#ifdef PINO_DEBUG_RC")
+    self:add("if(pino_debug_live_count()!=0) status=102;")
+    self:add("#endif")
+    self:add("return status; }")
+  }
+}
+
+pub fn emit_c(m IrModule, unity bool, tests bool) string {
+  assert m:rc
+  val options = features(m)
+  var w = Writer { m: m, lines: []string }
+  w:add("/* Generated by Pino. */")
+  w:add("#ifndef _WIN32\n#define _POSIX_C_SOURCE 200809L\n#endif")
+  if options:net { w:add("#define SH_NET 1") }
+  if unity {
+    for name in runtime_files(options) { w:add("#include \"$name\"") }
+  }
+  w:add(prelude())
+  w:add(metadata(m, options))
+  if options:json { w:add(json_helpers()) }
+  w:add("SV sh_error(int t,int tag,PinoString msg);")
+  if options:net { w:add(network_helpers()) }
+  w:add(operations())
+  w:add(natives())
+  w:add("SV sh_globals[$(m:globals:len + 1)];")
+  for i in m:funcs:len { w:add("SV sh_f$i(SV **params);") }
+  w:add("SV sh_call(int id,SV **args){ switch(id){")
+  for i in m:funcs:len { w:add("case $i: return sh_f$i(args);") }
+  w:add("default: pino_panic_cstr_at(\"Missing function.\",PINO_HERE); return SH_ZERO; }}")
+  for i, f in m:funcs { w:body(i, f) }
+  w:entry(tests)
+  return w:lines:join("\n") + "\n"
+}

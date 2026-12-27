@@ -1974,6 +1974,10 @@ struct State {
     var value = integer
     if base == text_type { value = character }
     if info:kind == TypeTag::Vector or info:kind == TypeTag::Set { value = types:arg(base, 0) }
+    if info:kind == TypeTag::Pool {
+      value = types:arg(base, 0)
+      key = types:intern(TypeTag::Handle, "Handle", -1, [value], []string)
+    }
     if info:kind == TypeTag::Map {
       key = types:arg(base, 0)
       value = types:arg(base, 1)
