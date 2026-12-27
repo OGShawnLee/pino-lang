@@ -1496,7 +1496,43 @@ public static class IrVerifier {
         VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.String, errors);
         break;
 
-      case var op when op.IsHttp(): {
+      case IrRuntimeOp.HttpAccept:
+      case IrRuntimeOp.HttpReadRequest:
+      case IrRuntimeOp.HttpWriteResponse: {
+          var prelude = PreludeSymbols.Instance;
+          bool accept = call.Op == IrRuntimeOp.HttpAccept;
+          bool write = call.Op == IrRuntimeOp.HttpWriteResponse;
+          bool valid = call.Arguments.Length == (write ? 2 : 1)
+              && TryGetOperandIrType(fn, types, call.Arguments[0], out var socket)
+              && socket is IrResourceType resource
+              && resource.Resource == (accept ? ResourceType.TCPListener : ResourceType.TCPStream);
+          if (write) {
+            valid = valid && TryGetOperandIrType(fn, types, call.Arguments[1], out var arg)
+                && arg is IrStructType response && response.Definition == prelude.HTTPResponseStruct;
+            VerifyCallReturn(fn, types, bb, idx, label, call.Dest, types.Void, errors);
+          } else {
+            IrType? option = null;
+            valid = valid && call.Dest is { } dest && TryGetTempIrType(fn, types, dest, out option);
+            if (accept) {
+              valid = valid && option is IrUnionType { TypeArguments: [var ok, var err] } accepted
+                  && accepted.Definition == prelude.ResultUnion
+                  && types.TryGetType(err, out var ioType) && ioType is IrUnionType ioe && ioe.Definition == prelude.IOErrorUnion
+                  && types.TryGetType(ok, out option);
+            }
+            valid = valid && option is IrUnionType { TypeArguments: [var some] } opt && opt.Definition == prelude.OptionUnion
+                && types.TryGetType(some, out var item)
+                && (accept ? item is IrResourceType peer && peer.Resource == ResourceType.TCPStream
+                    : item is IrStructType request && request.Definition == prelude.HTTPRequestStruct);
+          }
+          if (!valid) {
+            errors.Add(new IrVerificationError("IR-TYPE-03", fn.Name, bb, idx, $"{label} has invalid arguments or result type."));
+          }
+          break;
+        }
+
+      case IrRuntimeOp.HttpGet:
+      case IrRuntimeOp.HttpRequest: {
+          var op = call.Op;
           bool StringAt(int i) => TryGetOperandIrType(fn, types, call.Arguments[i], out var arg) && arg.Id == types.String;
           var prelude = PreludeSymbols.Instance;
           bool valid = op == IrRuntimeOp.HttpGet

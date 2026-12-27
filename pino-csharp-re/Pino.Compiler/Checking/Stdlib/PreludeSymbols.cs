@@ -345,6 +345,9 @@ public sealed class PreludeSymbols {
         StdlibTypeSpec.IOError => types.GetUnion(unionsByName["IOError"], []),
         StdlibTypeSpec.JSON => types.GetUnion(unionsByName["JSON"], []),
         StdlibTypeSpec.PreludeStruct st => st.GetTypeSymbol(types),
+        StdlibTypeSpec.Function fn => types.GetFunction(
+            [.. fn.ParameterTypes.Select(p => new FunctionParameter(ResolveStubReturnType(p, unionsByName, types), IsMutable: false))],
+            ResolveStubReturnType(fn.ReturnType, unionsByName, types)),
         StdlibTypeSpec.Option opt => types.GetUnion(
             unionsByName["Option"],
             [ResolveStubReturnType(opt.Element, unionsByName, types)]),

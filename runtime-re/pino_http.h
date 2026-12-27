@@ -30,6 +30,13 @@ typedef PinoNetResult (*PinoHttpRead)(void* context, uint8_t* data, size_t cap, 
 PinoNetResult pino_http_decode(PinoHttpRead read, void* context, bool request, PinoHttpMessage* msg, int* rejection);
 PinoNetResult pino_http_read_request(PinoTcpStream* stream, PinoHttpMessage* msg, int* rejection);
 
+/* Server operations borrow the stream. A rejected request is answered here
+ * and returns false. Invalid responses become 500. A failed peer write never
+ * terminates the listener or retries a partially sent response. */
+bool pino_http_receive_request(PinoTcpStream* stream, PinoHttpMessage* msg);
+void pino_http_write_response(PinoTcpStream* stream, int64_t status, const PinoHttpHeader* headers,
+                              int64_t count, PinoString body);
+
 PinoNetResult pino_http_request(PinoString method, PinoString url, const PinoHttpHeader* headers,
                                 int64_t count, PinoString body, PinoHttpMessage* response);
 PinoNetResult pino_http_get(PinoString url, PinoHttpMessage* response);

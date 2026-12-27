@@ -159,12 +159,27 @@ PinoNetResult pino_http_encode_request(PinoString method, PinoString url, const 
   return OK;
 }
 
+static const char* reason_phrase(int status) {
+  switch (status) {
+    case 200: return "OK";
+    case 204: return "No Content";
+    case 304: return "Not Modified";
+    case 400: return "Bad Request";
+    case 408: return "Request Timeout";
+    case 413: return "Payload Too Large";
+    case 431: return "Request Header Fields Too Large";
+    case 500: return "Internal Server Error";
+    case 501: return "Not Implemented";
+    default: return "";
+  }
+}
+
 PinoNetResult pino_http_encode_response(int64_t status, const PinoHttpHeader* headers, int64_t count,
                                         PinoString body, PinoString* wire) {
   if (status < 200 || status > 599) return FAIL(INVALID_RESPONSE);
-  char line[32];
-  int n = snprintf(line, sizeof line, "HTTP/1.1 %d \r\n", (int)status);
-  if (n < 0 || !encode(line, (size_t)n, NULL, 0, no_body(status), headers, count, body, wire))
+  char line[64];
+  int n = snprintf(line, sizeof line, "HTTP/1.1 %d %s\r\n", (int)status, reason_phrase((int)status));
+  if (n < 0 || (size_t)n >= sizeof line || !encode(line, (size_t)n, NULL, 0, no_body(status), headers, count, body, wire))
     return FAIL(INVALID_RESPONSE);
   return OK;
 }
@@ -347,6 +362,32 @@ static PinoNetResult receive(void* stream, uint8_t* data, size_t cap, int64_t de
 
 PinoNetResult pino_http_read_request(PinoTcpStream* stream, PinoHttpMessage* msg, int* rejection) {
   return pino_http_decode(receive, stream, true, msg, rejection);
+}
+
+void pino_http_write_response(PinoTcpStream* stream, int64_t status, const PinoHttpHeader* headers,
+                              int64_t count, PinoString body) {
+  PinoString wire;
+  PinoNetResult r = pino_http_encode_response(status, headers, count, body, &wire);
+  if (r.err_kind) {
+    pino_str_release(r.err_msg);
+    r = pino_http_encode_response(500, NULL, 0, PINO_STR_EMPTY, &wire);
+    if (r.err_kind) {
+      pino_str_release(r.err_msg);
+      return;
+    }
+  }
+  r = pino_tcp_stream_write(stream, (const uint8_t*)pino_str_data(&wire), pino_str_len(&wire));
+  pino_str_release(wire);
+  pino_str_release(r.err_msg);
+}
+
+bool pino_http_receive_request(PinoTcpStream* stream, PinoHttpMessage* msg) {
+  int rejection;
+  PinoNetResult r = pino_http_read_request(stream, msg, &rejection);
+  if (!r.err_kind) return true;
+  pino_str_release(r.err_msg);
+  pino_http_write_response(stream, rejection, NULL, 0, PINO_STR_EMPTY);
+  return false;
 }
 
 PinoNetResult pino_http_request(PinoString method, PinoString url, const PinoHttpHeader* headers,

@@ -265,6 +265,14 @@ public sealed partial class IrLowerer {
       case IntrinsicId.TempDir:
         return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.TempDir, [], AllocRegion.Heap, span);
 
+      case IntrinsicId.HttpServe: {
+          IrTypeId result = InternType(fb, callReturnType);
+          IrTempId dest = fb.AddTemp(result);
+          var server = GetOrSynthesizeHttpServer(fb.GetOperandType(evaluatedArgs[1]), result);
+          fb.Emit(new CallDirect(dest, server, [evaluatedArgs[0], evaluatedArgs[1]], span));
+          return dest;
+        }
+
       case IntrinsicId.HttpGet:
         return EmitRuntimeCallWithResult(fb, callReturnType, IrRuntimeOp.HttpGet,
             [evaluatedArgs[0]], AllocRegion.Heap, span);

@@ -1,0 +1,16 @@
+# covers: HTTP-4
+fn serve(prefix string) Result[void, IOError] {
+  return http_serve("127.0.0.1:99999", fn(req HTTPRequest) -> HTTPResponse {
+    status: 200, headers: []HTTPHeader, body: prefix + req:target
+  })
+}
+match serve("path: ") {
+  when Result::Success { panic("unexpected success") }
+  when Result::Failure(e) {
+    match e {
+      when IOError::PermissionDenied(msg) { println(msg == "Network access is disabled.") }
+      when IOError::Gremlin(msg) { println(msg == "Invalid network address.") }
+      else { panic("unexpected error") }
+    }
+  }
+}

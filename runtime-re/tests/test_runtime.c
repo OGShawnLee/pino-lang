@@ -2553,6 +2553,19 @@ static void test_http(void) {
   http_response(200, pino_str_data(&wire), (size_t)pino_str_len(&wire), "h\xc3\xa9",
                 "connection=close|content-length=3|x-test=one|x-test=two|");
   pino_str_release(wire);
+  {
+    const int codes[] = {400, 408, 413, 431, 500, 501};
+    const char* reasons[] = {"Bad Request", "Request Timeout", "Payload Too Large",
+                             "Request Header Fields Too Large", "Internal Server Error", "Not Implemented"};
+    for (size_t i = 0; i < sizeof codes / sizeof codes[0]; i++) {
+      char expected[128];
+      snprintf(expected, sizeof expected, "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+               codes[i], reasons[i]);
+      r = pino_http_encode_response(codes[i], NULL, 0, PINO_STR_EMPTY, &wire);
+      CHECK(!r.err_kind && str_is(wire, expected));
+      pino_str_release(wire);
+    }
+  }
   r = pino_http_encode_response(204, NULL, 0, LIT("forbidden"), &wire);
   CHECK(r.err_kind == PINO_IOERR_GREMLIN);
   pino_str_release(r.err_msg);

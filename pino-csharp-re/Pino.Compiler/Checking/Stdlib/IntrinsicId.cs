@@ -156,4 +156,5 @@ public enum IntrinsicId : byte {
   TcpStreamClose,
   HttpGet,
   HttpRequest,
+  HttpServe,
 }

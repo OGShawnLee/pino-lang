@@ -22,6 +22,9 @@ public sealed partial class PinoVm {
   }
 
   private PinoValue ExecHttp(CompiledFunc func, PinoValue[] regs, CallRuntime call, IrTypeId result) {
+    if (call.Op is IrRuntimeOp.HttpAccept or IrRuntimeOp.HttpReadRequest or IrRuntimeOp.HttpWriteResponse) {
+      return ExecHttpServer(func, regs, call, result);
+    }
     PinoValue Error(VmFileError error) => MakeIoError(result, error, "");
     PinoValue Invalid() => Error(new(VmFileErrorKind.Other, "Invalid HTTP request."));
     var net = _host.Net;
@@ -37,15 +40,68 @@ public sealed partial class PinoVm {
       if (WriteHttp(net, stream!, wire.WrittenSpan) is { } writeError) return Error(writeError);
       var msg = new HttpMessage();
       if (ReadHttp(net, stream!, false, msg, out _) is { } readError) return Error(readError);
-      var response = (IrStructType) _types.GetType(VariantFieldType(result, "Success", 0));
-      var headers = Alloc(new PinoVmVec(msg.Headers.Count), response.Fields[1].Type);
-      foreach (var (name, value) in msg.Headers) {
-        headers.Add(PinoValue.FromObject(new PinoValue[] { NewStringValue(name), NewStringValue(value) }));
-      }
-      var body = Alloc(new PinoVmString(msg.Body, 0, msg.Body.Length), _types.String);
-      PinoValue[] fields = [PinoValue.FromInt(msg.Status), PinoValue.FromObject(headers), PinoValue.FromObject(body)];
-      return MakeUnion(result, "Success", PinoValue.FromObject(fields));
+      return MakeUnion(result, "Success", HttpValue(msg, VariantFieldType(result, "Success", 0)));
     }
+  }
+
+  private PinoValue HttpValue(HttpMessage msg, IrTypeId type) {
+    var record = (IrStructType) _types.GetType(type);
+    bool request = msg.Status == 0;
+    var headers = Alloc(new PinoVmVec(msg.Headers.Count), record.Fields[request ? 2 : 1].Type);
+    foreach (var (name, value) in msg.Headers) {
+      headers.Add(PinoValue.FromObject(new PinoValue[] { NewStringValue(name), NewStringValue(value) }));
+    }
+    var body = Alloc(new PinoVmString(msg.Body, 0, msg.Body.Length), _types.String);
+    PinoValue[] fields = request
+        ? [NewStringValue(msg.Method), NewStringValue(msg.Target), PinoValue.FromObject(headers), PinoValue.FromObject(body)]
+        : [PinoValue.FromInt(msg.Status), PinoValue.FromObject(headers), PinoValue.FromObject(body)];
+    return PinoValue.FromObject(fields);
+  }
+
+  private PinoValue ExecHttpServer(CompiledFunc func, PinoValue[] regs, CallRuntime call, IrTypeId result) {
+    var socket = UseObject((PinoVmSocket) Val(func, regs, call.Arguments[0]).Obj!, "HTTP socket");
+    if (call.Op == IrRuntimeOp.HttpAccept) {
+      // Accept can block indefinitely. Check cancellation before entering the host
+      // even between the VM's periodic backward-branch cancellation polls.
+      _options.CancellationToken.ThrowIfCancellationRequested();
+      var listener = (IVmTcpListener) socket.Handle!;
+      if (listener.Accept(out var peer) is { } error) return MakeIoError(result, error, "");
+      var option = VariantFieldType(result, "Success", 0);
+      // A host can end service cleanly by returning neither a peer nor an error.
+      if (peer is null) return MakeUnion(result, "Success", MakeNone(option));
+      var resource = Alloc(new PinoVmSocket(peer), VariantFieldType(option, "Some", 0));
+      (_openSockets ??= []).Add(resource);
+      return MakeUnion(result, "Success", MakeSome(option, PinoValue.FromObject(resource)));
+    }
+
+    var stream = (IVmTcpStream) socket.Handle!;
+    var net = _host.Net;
+    if (call.Op == IrRuntimeOp.HttpReadRequest) {
+      var msg = new HttpMessage();
+      if (ReadHttp(net, stream, true, msg, out int rejection) is null) {
+        return MakeSome(result, HttpValue(msg, VariantFieldType(result, "Some", 0)));
+      }
+      SendHttpError(net, stream, rejection);
+      return MakeNone(result);
+    }
+
+    var fields = Fields(Val(func, regs, call.Arguments[1]));
+    var headers = UseObject((PinoVmVec) fields[1].Obj!, "HTTP response headers");
+    var body = UseObject((PinoVmString) fields[2].Obj!, "HTTP response body");
+    var wire = new ArrayBufferWriter<byte>();
+    if (EncodeHttpResponse(fields[0].Raw, headers, body.Span, wire)) {
+      // A failed write can already have transmitted a prefix. Never retry it.
+      WriteHttp(net, stream, wire.WrittenSpan);
+    } else {
+      SendHttpError(net, stream, 500);
+    }
+    return default;
+  }
+
+  private void SendHttpError(IVmNet net, IVmTcpStream stream, int status) {
+    var wire = new ArrayBufferWriter<byte>();
+    EncodeHttpResponse(status, null, [], wire);
+    WriteHttp(net, stream, wire.WrittenSpan);
   }
 
   private static bool HttpAuthority(ReadOnlySpan<byte> host) {
@@ -116,11 +172,23 @@ public sealed partial class PinoVm {
     return true;
   }
 
-  private bool EncodeHttpResponse(long status, PinoVmVec headers, ReadOnlySpan<byte> body, ArrayBufferWriter<byte> wire) {
+  private bool EncodeHttpResponse(long status, PinoVmVec? headers, ReadOnlySpan<byte> body, ArrayBufferWriter<byte> wire) {
     if (status is < 200 or > 599) return false;
     wire.Write("HTTP/1.1 "u8);
     WriteHttpNumber(wire, (int) status);
-    wire.Write(" \r\n"u8);
+    ReadOnlySpan<byte> reason = status switch {
+      200 => " OK\r\n"u8,
+      204 => " No Content\r\n"u8,
+      304 => " Not Modified\r\n"u8,
+      400 => " Bad Request\r\n"u8,
+      408 => " Request Timeout\r\n"u8,
+      413 => " Payload Too Large\r\n"u8,
+      431 => " Request Header Fields Too Large\r\n"u8,
+      500 => " Internal Server Error\r\n"u8,
+      501 => " Not Implemented\r\n"u8,
+      _ => " \r\n"u8,
+    };
+    wire.Write(reason);
     return EncodeHttpFields(wire, [], headers, body, status is 204 or 304);
   }
 

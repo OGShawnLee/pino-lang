@@ -341,7 +341,9 @@ public static class StdlibCatalog {
     var listenerResult = new StdlibTypeSpec.Result(new StdlibTypeSpec.Resource(ResourceType.TCPListener), s_ioError);
     var streamResult = new StdlibTypeSpec.Result(new StdlibTypeSpec.Resource(ResourceType.TCPStream), s_ioError);
     var header = new StdlibTypeSpec.PreludeStruct("HTTPHeader", static t => t.HTTPHeader);
-    var httpResult = new StdlibTypeSpec.Result(new StdlibTypeSpec.PreludeStruct("HTTPResponse", static t => t.HTTPResponse), s_ioError);
+    var request = new StdlibTypeSpec.PreludeStruct("HTTPRequest", static t => t.HTTPRequest);
+    var response = new StdlibTypeSpec.PreludeStruct("HTTPResponse", static t => t.HTTPResponse);
+    var httpResult = new StdlibTypeSpec.Result(response, s_ioError);
     var bytes = new StdlibTypeSpec.Vector(s_byte);
 
     Globals = BuildTable(
@@ -398,6 +400,11 @@ public static class StdlibCatalog {
           Global(
               "tcp_connect", [Sig(IntrinsicId.TcpConnect, [Fixed("addr", s_string)], streamResult)],
               "Connects to an IPv4 host and port.", ["NET-1"]),
+          Global(
+              "http_serve", [Sig(IntrinsicId.HttpServe, [
+                  Fixed("addr", s_string), Fixed("handler", new StdlibTypeSpec.Function([request], response))],
+                  new StdlibTypeSpec.Result(s_void, s_ioError))],
+              "Serves plain HTTP requests one at a time.", ["HTTP-4"]),
           Global(
               "http_get", [Sig(IntrinsicId.HttpGet, [Fixed("url", s_string)], httpResult)],
               "Sends a plain HTTP GET request.", ["HTTP-1"]),

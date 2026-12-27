@@ -52,6 +52,9 @@ public sealed class PreludeAndStdlibTests {
     Assert.Same(headers, prelude.HTTPRequestStruct.Fields[2].Type);
     Assert.Same(headers, prelude.HTTPResponseStruct.Fields[1].Type);
     Assert.Same(headers, prelude.GlobalFunctions["http_request"].Parameters[2].Type);
+    var handler = Assert.IsType<FunctionType>(prelude.GlobalFunctions["http_serve"].Parameters[1].Type);
+    Assert.Same(types.HTTPRequest, Assert.Single(handler.Parameters).Type);
+    Assert.Same(types.HTTPResponse, handler.ReturnType);
     Assert.Same(prelude.ProcessResultStruct, types.ProcessResult.Definition);
     Assert.Equal(["exit_code", "stdout", "stderr"], prelude.ProcessResultStruct.Fields.Select(f => f.Name));
     Assert.All(prelude.ProcessResultStruct.Fields, f => Assert.Equal(SymbolVisibility.Public, f.Visibility));
@@ -75,7 +78,7 @@ public sealed class PreludeAndStdlibTests {
 
     string[] expectedGlobals = [
       "sqrt", "floor", "ceil", "round", "pow", "sin", "cos", "log", "abs", "min", "max",
-      "eprintln", "exec_process", "temp_dir", "tcp_listen", "tcp_connect", "http_get", "http_request",
+      "eprintln", "exec_process", "temp_dir", "tcp_listen", "tcp_connect", "http_get", "http_request", "http_serve",
       "println", "readline", "int", "float", "rune", "byte", "str", "type",
       "rand", "rand_seed", "time", "sleep", "clear", "panic", "regex",
       "json_parse", "json_stringify", "read_file", "write_file", "file_exists",

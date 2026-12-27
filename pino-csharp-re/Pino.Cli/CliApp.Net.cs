@@ -13,7 +13,7 @@ public static partial class CliApp {
       || module.Functions.Any(fn => fn.Blocks.Any(block => block.Instructions.Any(i =>
           i is CallRuntime call && (call.Op.IsTcp() || call.Op.IsHttp() || (denyProcess && call.Op == IrRuntimeOp.ExecProcess)))));
 
-  private sealed class DesktopNet : IVmNet {
+  internal sealed class DesktopNet : IVmNet {
     public static DesktopNet Instance { get; } = new();
     public long MonotonicMs => Environment.TickCount64;
 
