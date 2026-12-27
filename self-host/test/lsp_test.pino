@@ -581,3 +581,79 @@ test "auto imports insert after headers or extend a from list before comments" {
   feed_framed(mut server, changed(uri, "import sq\n# sq\nval s = \"sq\"\nval a = s:sq\nval b = Other::sq"))
   for i, col in [9, 4, 11, 12, 17] { assert "square" not in labels(mut server, i, col) }
 }
+
+test "incremental reverse dependencies skip unrelated open views" {
+  var server = LSPServer::new()
+  val dep_c = "file:///project%20one/modules/DepC.pino"
+  val dep_b = "file:///project%20one/modules/DepB.pino"
+  val entry_a = "file:///project%20one/entry_a.pino"
+  val other = "file:///project%20one/other.pino"
+
+  val src_c = "module DepC\npub fn base() int { return 10 }"
+  val src_b = "module DepB\nfrom DepC import base\npub fn twice() int { return base() * 2 }"
+  val src_a = "from DepB import twice\nval answer = twice()"
+  val src_other = "val independent = 1"
+
+  assert diagnostics(send(mut server, opened(other, src_other)), other):len == 0
+  val open_a = feed_framed(mut server, opened(entry_a, src_a))
+  assert open_a:len == 1 and text(get(diagnostics(unpack(open_a[0]), entry_a)[0], "code")) == "PN3004"
+
+  # Opening DepB resolves entry_a's missing import without touching other.
+  val open_b = feed_framed(mut server, opened(dep_b, src_b))
+  assert open_b:len == 2
+  assert text(get(get(unpack(open_b[0]), "params"), "uri")) == dep_b
+  assert text(get(get(unpack(open_b[1]), "params"), "uri")) == entry_a
+
+  # Opening DepC refreshes both DepB and transitive dependent entry_a, not other.
+  val open_c = feed_framed(mut server, opened(dep_c, src_c))
+  assert open_c:len == 3
+  assert text(get(get(unpack(open_c[0]), "params"), "uri")) == dep_c
+  var open_c_uris = set[string]
+  for frame in open_c {
+    val msg = unpack(frame)
+    val u = text(get(get(msg, "params"), "uri"))
+    assert diagnostics(msg, u):len == 0
+    open_c_uris:add(u)
+  }
+  assert dep_b in open_c_uris and entry_a in open_c_uris and other not in open_c_uris
+
+  # Editing an unrelated file re-analyzes and publishes only that file.
+  val edit_other = feed_framed(mut server, changed(other, "val independent = 2"))
+  assert edit_other:len == 1
+  assert diagnostics(unpack(edit_other[0]), other):len == 0
+
+  # Editing DepC refreshes DepC, DepB, and entry_a while leaving other cached.
+  val break_c = feed_framed(mut server, changed(dep_c, "module DepC\npub fn base() string { return \"bad\" }"))
+  assert break_c:len == 3
+  assert text(get(get(unpack(break_c[0]), "params"), "uri")) == dep_c
+  var break_c_uris = set[string]
+  for frame in break_c {
+    val msg = unpack(frame)
+    val u = text(get(get(msg, "params"), "uri"))
+    if u == dep_b { assert diagnostics(msg, u):len > 0 }
+    break_c_uris:add(u)
+  }
+  assert dep_b in break_c_uris and entry_a in break_c_uris and other not in break_c_uris
+  val other_hover = send(mut server, request("textDocument/hover", "{\"textDocument\":{\"uri\":\"$other\"},\"position\":$(at(0, 5))}"))
+  assert text(get(get(get(other_hover, "result"), "contents"), "value")):contains("val independent int")
+
+  # Restoring and closing DepC both update only the dependent chain.
+  val fix_c = feed_framed(mut server, changed(dep_c, src_c))
+  assert fix_c:len == 3
+  for frame in fix_c {
+    val msg = unpack(frame)
+    val u = text(get(get(msg, "params"), "uri"))
+    assert u != other and diagnostics(msg, u):len == 0
+  }
+  val close_c = feed_framed(mut server, closed(dep_c))
+  assert close_c:len == 3
+  assert text(get(get(unpack(close_c[0]), "params"), "uri")) == dep_c
+  var close_c_uris = set[string]
+  for frame in close_c {
+    val msg = unpack(frame)
+    val u = text(get(get(msg, "params"), "uri"))
+    if u == dep_b { assert diagnostics(msg, u):len > 0 }
+    close_c_uris:add(u)
+  }
+  assert dep_b in close_c_uris and entry_a in close_c_uris and other not in close_c_uris
+}

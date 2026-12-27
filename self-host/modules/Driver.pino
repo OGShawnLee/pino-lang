@@ -9,6 +9,7 @@ from RCPasses import run_passes
 from CEmitter import emit_c, features, runtime_files, Features
 import Formatter
 import MCP
+import LSP
 
 pub struct Options {
   pub mut cc string
@@ -99,9 +100,21 @@ fn locate_compiler(name string) string {
 }
 
 fn temporary() string {
-  # FTLC exposes POSIX /tmp, but native Windows children need a Windows path.
-  var dir = temp_dir()
-  if windows() { dir = env("TEMP") or { yield dir } }
+  # Prefer ~/.pino/tmp when the Pino home directory exists; fall back to TEMP on Windows
+  # because FTLC exposes POSIX /tmp while native Windows children need a Windows path.
+  var dir = ""
+  val pino_home = home()
+  if pino_home != "/.pino" and is_dir(pino_home) {
+    val local_tmp = "$pino_home/tmp"
+    if not is_dir(local_tmp) {
+      match make_dir(local_tmp) { else {} }
+    }
+    if is_dir(local_tmp) { dir = local_tmp }
+  }
+  if dir == "" {
+    dir = temp_dir()
+    if windows() { dir = env("TEMP") or { yield dir } }
+  }
   for {
     val path = "$dir/pino-$(int(time()))-$(rand(1000000000))"
     if not file_exists("$path.c") and not file_exists(path + suffix()) { return path }
@@ -401,6 +414,7 @@ fn help_text() string {
   ir <file> [--pass pre-rc|all]  Print PIR (default all)
   explain <code>                 Explain a diagnostic code
   mcp                            Serve MCP over standard input and output
+  lsp                            Serve LSP over standard input and output
   emit-c <file> [-o path]        Emit C (alias compile)
   build <file> [-o path] [--emit-c path]
   run <file> [-- args...]
@@ -423,6 +437,7 @@ pub fn cli(argv []string) int {
   if (action == "help" or action == "--help") and argv:len == 1 { println(help_text()) return 0 }
   if action == "fmt" { return format_paths(argv) }
   if action == "mcp" and argv:len == 1 { MCP::serve_stdio() return 0 }
+  if action == "lsp" and argv:len == 1 { return LSP::serve_stdio() }
   if action == "explain" and argv:len == 2 { return report(tool("pino_explain", "code", argv[1])) }
   if action not in ["check", "ir", "emit-c", "compile", "run", "test", "build"] { return usage() }
   var options = defaults()

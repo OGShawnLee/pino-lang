@@ -3,6 +3,7 @@ param(
   [ValidateSet('tcc', 'gcc', 'ftlc')]
   [string]$Cc = 'tcc',
   [switch]$RunConformance,
+  [switch]$SmokeOnly,
   [switch]$KeepTemp
 )
 
@@ -88,7 +89,7 @@ function Read-LspFrames {
 }
 
 function Invoke-LspStdioSmoke {
-  param([string]$Binary)
+  param([string]$Binary, [string[]]$Arguments = @())
   Write-Host '==> Stage 2 LSP stdio smoke'
   $timer = [Diagnostics.Stopwatch]::StartNew()
   $uri = 'file:///project/main.pino'
@@ -116,6 +117,9 @@ function Invoke-LspStdioSmoke {
   try {
     $process.StartInfo.FileName = $Binary
     $process.StartInfo.WorkingDirectory = $root
+    if ($Arguments.Count -gt 0) {
+      $process.StartInfo.Arguments = ($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    }
     $process.StartInfo.UseShellExecute = $false
     $process.StartInfo.RedirectStandardInput = $true
     $process.StartInfo.RedirectStandardOutput = $true
@@ -232,7 +236,14 @@ fn main {
 }
 
 $stage0 = (Get-Command pino -CommandType Application).Source
-$tempRoot = [IO.Path]::GetTempPath()
+$pinoBase = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
+$pinoHome = if ($pinoBase) { Join-Path $pinoBase '.pino' } else { '' }
+if ($pinoHome -and (Test-Path -LiteralPath $pinoHome -PathType Container)) {
+  $tempRoot = Join-Path $pinoHome 'tmp'
+  $null = New-Item -ItemType Directory -Path $tempRoot -Force
+} else {
+  $tempRoot = [IO.Path]::GetTempPath()
+}
 $work = Join-Path $tempRoot ("pino-bootstrap-" + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $work
 try {
@@ -264,28 +275,29 @@ try {
   $httpServerExpected = [IO.File]::ReadAllText((Join-Path $root 'conformance/stdlib-http/server.out')).Replace("`r`n", "`n").TrimEnd("`n") + "`n"
   Invoke-BootstrapStep 'Stage 2 HTTP server' $two (@('run', 'conformance/stdlib-http/server.pino') + $native) -Expected $httpServerExpected
   $sample = 'conformance/tuples/order-literal.pino'
-  Invoke-BootstrapStep 'Stage 2 help' $two @('help') -Pattern '(?s)^Usage: pino .*check .*fmt .*ir .*explain .*mcp '
+  Invoke-BootstrapStep 'Stage 2 help' $two @('help') -Pattern '(?s)^Usage: pino .*check .*fmt .*ir .*explain .*mcp .*lsp '
   Invoke-BootstrapStep 'Stage 2 fmt --check' $two @('fmt', '--check', 'self-host')
   Invoke-BootstrapStep 'Stage 2 ir pre-rc' $two @('ir', $sample, '--pass', 'pre-rc') -Pattern '^pir rc=false '
   Invoke-BootstrapStep 'Stage 2 ir all' $two @('ir', $sample) -Pattern '^pir rc=true '
   Invoke-BootstrapStep 'Stage 2 explain' $two @('explain', 'PN3001') -Pattern 'undeclared'
   Invoke-BootstrapStep 'Stage 2 check --json' $two @('check', '--json', $sample) -Pattern '"ok":true'
   Invoke-BootstrapStep 'Stage 2 mcp ping' $two @('mcp') -InputLine '{"jsonrpc":"2.0","id":"probe","method":"ping"}' -Pattern '"result":\{\}'
-  foreach ($suite in 'lexer', 'parser', 'checker', 'ir', 'codegen', 'formatter', 'mcp', 'lsp', 'stdlib06') {
-    Invoke-BootstrapStep "Stage 2 $suite" $two (@('test', "self-host/test/$($suite)_test.pino", '--strict') + $native)
+  if (-not $SmokeOnly) {
+    foreach ($suite in 'lexer', 'parser', 'checker', 'ir', 'codegen', 'formatter', 'mcp', 'lsp', 'stdlib06') {
+      Invoke-BootstrapStep "Stage 2 $suite" $two (@('test', "self-host/test/$($suite)_test.pino", '--strict') + $native)
+    }
   }
-  $lspProbe = Join-Path $work 'lsp_stdio_probe.exe'
-  Invoke-BootstrapStep 'Stage 2 LSP probe build' $two (@('build', 'self-host/test/lsp_stdio_probe.pino', '-o', $lspProbe) + $native) $lspProbe
-  Invoke-LspStdioSmoke -Binary $lspProbe
+  Invoke-LspStdioSmoke -Binary $two -Arguments @('lsp')
   Invoke-HttpServeSmoke -Compiler $two -NativeFlags $native -WorkDir $work
-  if ($RunConformance) {
+  if ($RunConformance -and -not $SmokeOnly) {
     $runner = Join-Path $work 'conformance.exe'
     Invoke-BootstrapStep 'Stage 2 runner build' $two (@('build', 'self-host/test/conformance_runner.pino', '-o', $runner) + $native) $runner
     Invoke-BootstrapStep 'Native conformance' $runner @('--cc', $Cc)
   }
 } finally {
   $env:PINO_FAIL_ON_LEAK = $previousLeakSetting
-  if ((Split-Path -Parent (Resolve-Path -LiteralPath $work).Path) -eq $tempRoot.TrimEnd('\')) {
+  $expectedParent = [IO.Path]::GetFullPath($tempRoot).TrimEnd('\', '/')
+  if ((Split-Path -Parent (Resolve-Path -LiteralPath $work).Path).TrimEnd('\', '/') -eq $expectedParent) {
     if ($KeepTemp) {
       Write-Host "Kept bootstrap directory: $work"
     } else {

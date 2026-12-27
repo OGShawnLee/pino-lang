@@ -1,7 +1,7 @@
 module CEmitter
 
 from IR import IRModule, IRFunc, IRInst, Op, End, Role, MemberKind, address
-from Types import TypeTag, integer, decimal, octet, character, boolean, text_type, regex_type, unit_type
+from Types import TypeTag, integer, decimal, octet, character, boolean, text_type, regex_type, unit_type, file_type, string_builder_type
 
 # Direct calls and storage use the PIR type. SV is the interchange format
 # for dynamic operations, closures, interfaces and heterogeneous containers.
@@ -629,7 +629,14 @@ SV sh_file_void(int t,PinoFileResult r) {
 SV sh_bytes(int t,PinoBytesResult r) {
   if (!r.ok) return sh_error(t,r.err_tag,r.err_msg);
   SV v=sh_new(sh_types[t].first,0,r.len);
-  for (int64_t i=0;i<r.len;i++) sh_push(v.u.o,sh_int(6,r.data[i]));
+  if (r.len>0) {
+    if (v.u.o->elem==6) {
+      memcpy(v.u.o->a,r.data,(size_t)r.len);
+      v.u.o->len=r.len;
+    } else {
+      for (int64_t i=0;i<r.len;i++) sh_push(v.u.o,sh_int(6,r.data[i]));
+    }
+  }
   if (r.data) SH_FREE(r.data,(size_t)r.len);
   return sh_wrap(t,0,v);
 }
@@ -663,10 +670,11 @@ static PinoFileResult sh_exec_process(PinoString cmd,const PinoVec_string *args,
       err=process_pipe(pipes[i]);
       if (!err) err=posix_spawn_file_actions_adddup2(&actions,pipes[i][1],i+1);
     }
-    for (int attempt=0;!err && attempt<5;attempt++) {
+    static const int retry_ms[9]={25,50,75,100,150,200,250,300,350};
+    for (int attempt=0;!err && attempt<10;attempt++) {
       err=posix_spawnp(&pid,argv[0],&actions,NULL,argv,environ);
-      if ((err==EIO || err==EACCES || err==EBUSY) && attempt<4) {
-        pino_sleep_ms(20*(attempt+1));
+      if ((err==EIO || err==EACCES || err==EBUSY) && attempt<9) {
+        pino_sleep_ms(retry_ms[attempt]);
         err=0;
       } else break;
     }
@@ -1095,15 +1103,18 @@ SV sh_network(const char *name,int t,int n,SV **a) {
     PinoNetReadResult r=pino_tcp_stream_read(x.u.ptr,a[1]->u.i);
     if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
     v=sh_new(sh_types[t].first,0,r.len);
-    for (int64_t i=0;i<r.len;i++) sh_push(v.u.o,sh_int(6,r.data[i]));
+    if (r.len>0) {
+      if (v.u.o->elem==6) {
+        memcpy(v.u.o->a,r.data,(size_t)r.len);
+        v.u.o->len=r.len;
+      } else {
+        for (int64_t i=0;i<r.len;i++) sh_push(v.u.o,sh_int(6,r.data[i]));
+      }
+    }
     if (r.data) SH_FREE(r.data,(size_t)r.len);
   } else {
     ShObj *o=a[1]->u.o;
-    size_t size=(size_t)o->len+1;
-    uint8_t *bytes=SH_ALLOC(size);
-    for (int64_t i=0;i<o->len;i++) bytes[i]=((uint8_t *)o->a)[i];
-    PinoNetResult r=pino_tcp_stream_write(x.u.ptr,bytes,o->len);
-    SH_FREE(bytes,size);
+    PinoNetResult r=pino_tcp_stream_write(x.u.ptr,(const uint8_t *)o->a,o->len);
     if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
   }
   return sh_wrap(t,0,v);
@@ -1312,6 +1323,7 @@ struct ABI {
   mut managed []bool
   mut order []int
   mut sizes []int
+  used set[int]
 
   fn native(t int) bool { return names[t] != "SV" }
 
@@ -1399,8 +1411,45 @@ fn effects(m IRModule) []bool {
   return dirty
 }
 
+fn reachable_types(m IRModule) set[int] {
+  var used = set[int]
+  var queue = []int
+  for g in m:globals {
+    if g:typ not in used { used:add(g:typ) queue:push(g:typ) }
+  }
+  for f in m:funcs {
+    if f:result not in used { used:add(f:result) queue:push(f:result) }
+    for s in f:slots {
+      if s:typ not in used { used:add(s:typ) queue:push(s:typ) }
+    }
+    for x in f:insts {
+      if x:typ not in used { used:add(x:typ) queue:push(x:typ) }
+    }
+  }
+  var head = 0
+  for head < queue:len {
+    val t = queue[head]
+    head += 1
+    val info = m:types:types[t]
+    for i in info:count {
+      val arg = m:types:arg(t, i)
+      if arg not in used { used:add(arg) queue:push(arg) }
+    }
+    if info:kind == TypeTag::Struct {
+      for member in m:defs[t]:members {
+        if member:kind == MemberKind::Field and member:typ not in used {
+          used:add(member:typ)
+          queue:push(member:typ)
+        }
+      }
+    }
+  }
+  return used
+}
+
 fn abi(m IRModule) ABI {
-  var a = ABI { names: []string, vectors: []bool, effects: effects(m), records: []bool, managed: []bool, order: []int, sizes: []int }
+  val used = reachable_types(m)
+  var a = ABI { names: []string, vectors: []bool, effects: effects(m), records: []bool, managed: []bool, order: []int, sizes: []int, used: used }
   for t, info in m:types:types {
     var name = "SV"
     var size = 32
@@ -1418,7 +1467,7 @@ fn abi(m IRModule) ABI {
   }
   var seen = set[int]
   for t, info in m:types:types {
-    if info:kind == TypeTag::Struct { a:record(m, t, mut seen) }
+    if info:kind == TypeTag::Struct and t in used { a:record(m, t, mut seen) }
   }
   return a
 }
@@ -1428,7 +1477,7 @@ fn layouts(m IRModule, a ABI) string {
   var elems = set[int]
   var element = ["int sh_element(int t){switch(t){"]
   for t, info in m:types:types {
-    if info:kind != TypeTag::Vector { continue }
+    if info:kind != TypeTag::Vector or t not in a:used { continue }
     lines:push("typedef ShObj PinoVec$t;")
     val item = m:types:arg(t, 0)
     if a:native(item) {
@@ -1461,11 +1510,14 @@ fn layouts(m IRModule, a ABI) string {
     val count = fields:len
     if count == 0 { fields:push("char empty;") }
     lines:push("typedef struct {$(fields:join(" "))} ShRec$t;")
-    lines:push(inc:join("") + "}")
-    lines:push(dec:join("") + "}")
+    if a:managed[t] {
+      lines:push(inc:join("") + "}")
+      lines:push(dec:join("") + "}")
+    }
     lines:push("static inline SV sh_pack$t(ShRec$t r){SV v=sh_new($t,0,$count);(void)r;$(pack:join(""))return v;}")
     lines:push("static inline " + view:join("") + "return r;}")
-    lines:push("static inline ShRec$t sh_unpack$t(SV v){ShRec$t r=sh_view$t(v);sh_inc$t(&r);sh_drop(v);return r;}")
+    val retain = if a:managed[t] then "sh_inc$t(&r);" else ""
+    lines:push("static inline ShRec$t sh_unpack$t(SV v){ShRec$t r=sh_view$t(v);$(retain)sh_drop(v);return r;}")
   }
   var width = ["size_t sh_width(int elem){switch(elem){"]
   var get = ["SV sh_get(ShObj *o,int64_t i){switch(o->elem){"]
@@ -1784,6 +1836,181 @@ fn chain(m IRModule, f IRFunc, start int, preds []int) Chain {
   return result
 }
 
+struct StrCase {
+  len int
+  text string
+  target int
+}
+
+struct StrChain {
+  subject int
+  mut blocks []int
+  mut cases []StrCase
+  mut dup_targets []int
+  mut fallback int
+  mut skip int
+}
+
+fn str_chain(f IRFunc, start int, preds []int) StrChain {
+  val first = f:insts[f:blocks[start]:exit:value]
+  val obj = if first:args:len > 0 then first:args[0] else -1
+  var result = StrChain { subject: obj, blocks: []int, cases: []StrCase, dup_targets: []int, fallback: start, skip: 0 }
+  if obj < 0 or f:insts[obj]:typ != text_type { return result }
+  var seen = set[string]
+  var id = start
+  for {
+    val block = f:blocks[id]
+    val exit = block:exit
+    val n = block:code:len
+    if exit:kind != End::Branch or n < 2 { break }
+    var count = 2
+    var cmp_pos = n - 1
+    val tail = f:insts[block:code[n - 1]]
+    if tail:op == Op::Dec {
+      if n < 3 { break }
+      count = 3
+      cmp_pos = n - 2
+    }
+    val cmp_id = block:code[cmp_pos]
+    if cmp_id != exit:value { break }
+    val x = f:insts[cmp_id]
+    if x:op != Op::Binary or x:text != "==" or x:args:len != 2 or x:args[0] != obj { break }
+    val lit_id = x:args[1]
+    if block:code[cmp_pos - 1] != lit_id { break }
+    if count == 3 and tail:args[0] != lit_id { break }
+    val item = f:insts[lit_id]
+    if item:op != Op::Literal or item:typ != text_type or item:aux != 0 or item:text:byte_len >= 256 { break }
+    if id != start and n != count { break }
+    if id == start { result:skip = count }
+    val decoded = spelling(item)
+    result:blocks:push(id)
+    if decoded not in seen {
+      seen:add(decoded)
+      result:cases:push(StrCase { len: decoded:byte_len, text: decoded, target: exit:yes })
+    } else {
+      result:dup_targets:push(exit:yes)
+    }
+    result:fallback = exit:no
+    if exit:no <= start or preds[exit:no] != 1 { break }
+    id = exit:no
+  }
+  return result
+}
+
+fn emit_str_chain(f IRFunc, sc StrChain, plan Layout) string {
+  var groups = map[int, []StrCase]
+  var lengths = []int
+  for c in sc:cases {
+    if c:len not in groups {
+      groups[c:len] = []StrCase
+      lengths:push(c:len)
+    }
+    groups[c:len]:push(c)
+  }
+  val subj = plan:values[sc:subject]
+  var parts = []string
+  if f:insts[sc:subject]:op == Op::Literal {
+    parts:push("{PinoString sh_sv=$subj;int64_t sh_sl=pino_str_len(&sh_sv);const char *sh_sd=pino_str_data(&sh_sv);(void)sh_sd;switch(sh_sl){")
+  } else {
+    parts:push("{const PinoString *sh_sw=&($subj);int64_t sh_sl=pino_str_len(sh_sw);const char *sh_sd=pino_str_data(sh_sw);(void)sh_sd;switch(sh_sl){")
+  }
+  for blen in lengths {
+    parts:push("case $blen:")
+    for c in groups[blen] {
+      if blen == 0 { parts:push("goto b$(c:target);") }
+      else if blen == 1 { parts:push("if((unsigned char)sh_sd[0]==$(int(c:text:byte_at(0))))goto b$(c:target);") }
+      else { parts:push("if(memcmp(sh_sd,$(quote(c:text)),$blen)==0)goto b$(c:target);") }
+    }
+    if blen != 0 { parts:push("break;") }
+  }
+  parts:push("}goto b$(sc:fallback);}")
+  return parts:join("\n")
+}
+
+fn pure_scalar_intrinsic(f IRFunc, x IRInst) bool {
+  if x:op != Op::Intrinsic or x:args:len == 0 { return false }
+  val left = f:insts[x:args[0]]:typ
+  if left < integer or left > character { return false }
+  return match x:text {
+    when "int", "float", "byte", "rune", "sqrt", "abs", "floor", "ceil", "round", "sin", "cos", "log", "pow", "min", "max" -> true
+    else -> false
+  }
+}
+
+struct PlaceRoot {
+  ok bool
+  root_op Op
+  root_aux int
+}
+
+fn place_root(m IRModule, f IRFunc, id int, types ABI, allow_map bool) PlaceRoot {
+  val x = f:insts[id]
+  if x:op == Op::Addr {
+    if f:slots[x:aux]:cell { return PlaceRoot { ok: false, root_op: Op::Addr, root_aux: -1 } }
+    return PlaceRoot { ok: true, root_op: Op::Addr, root_aux: x:aux }
+  }
+  if x:op == Op::GlobalAddr {
+    return PlaceRoot { ok: true, root_op: Op::GlobalAddr, root_aux: x:aux }
+  }
+  if x:op == Op::FieldAddr {
+    if not types:records[f:insts[x:args[0]]:typ] { return PlaceRoot { ok: false, root_op: Op::Addr, root_aux: -1 } }
+    return place_root(m, f, x:args[0], types, allow_map)
+  }
+  if x:op == Op::IndexAddr {
+    val base = f:insts[x:args[0]]:typ
+    if types:vector(base) { return place_root(m, f, x:args[0], types, allow_map) }
+    if allow_map and m:types:types[base]:kind == TypeTag::Map {
+      return place_root(m, f, x:args[0], types, false)
+    }
+  }
+  return PlaceRoot { ok: false, root_op: Op::Addr, root_aux: -1 }
+}
+
+fn place_is_boxed(f IRFunc, id int, types ABI) bool {
+  val x = f:insts[id]
+  if x:op == Op::Addr { return f:slots[x:aux]:cell }
+  if x:op == Op::GlobalAddr { return false }
+  if x:op == Op::FieldAddr {
+    if types:records[f:insts[x:args[0]]:typ] { return place_is_boxed(f, x:args[0], types) }
+    return true
+  }
+  if x:op == Op::IndexAddr { return not types:vector(f:insts[x:args[0]]:typ) }
+  return false
+}
+
+fn safe_compound_op(f IRFunc, x IRInst, root_op Op, root_aux int) bool {
+  match x:op {
+    when Op::Call, Op::Invoke, Op::Dispatch, Op::Method, Op::Write, Op::Closure, Op::VectorInit, Op::Read, Op::Assert, Op::SetGlobal { return false }
+    when Op::Intrinsic { if not pure_scalar_intrinsic(f, x) { return false } }
+    else {}
+  }
+  if root_op == Op::Addr {
+    if (x:op == Op::Load or x:op == Op::Move or x:op == Op::DropSlot or x:op == Op::Store or x:op == Op::Addr) and x:aux == root_aux {
+      return false
+    }
+  } else if (x:op == Op::Global or x:op == Op::GlobalAddr) and x:aux == root_aux {
+    return false
+  }
+  return true
+}
+
+fn safe_map_scan_op(x IRInst, map_slot int) bool {
+  match x:op {
+    when Op::Call, Op::Invoke, Op::Dispatch, Op::Method, Op::Write, Op::Closure, Op::VectorInit, Op::Read, Op::Assert, Op::SetGlobal, Op::Intrinsic { return false }
+    when Op::Load, Op::Move, Op::DropSlot, Op::Store { if x:aux == map_slot { return false } }
+    else {}
+  }
+  return true
+}
+
+fn key_slot_of(f IRFunc, id int) int {
+  val x = f:insts[id]
+  if (x:op == Op::Borrow or x:op == Op::Load or x:op == Op::Move) and not f:slots[x:aux]:cell {
+    return x:aux
+  }
+  return -1
+}
+
 struct Writer {
   m IRModule
   types ABI
@@ -1791,6 +2018,11 @@ struct Writer {
   mut lines []string
   mut after []string
   mut serial int
+  mut map_pos map[int, string]
+  mut map_hits map[int, string]
+  mut map_misses map[int, string]
+  mut compound_reads map[int, int]
+  mut cached_places map[int, Place]
 
   mut fn add(line string) { if line != "" { lines:push(line) } }
 
@@ -2046,6 +2278,52 @@ struct Writer {
       self:add("$dst=pino_str_byte_slice($a,$b,$(plan:values[x:args[2]]));")
       return
     }
+    if op == Op::Method and left == string_builder_type {
+      match x:text {
+        when "write_str" { self:add("pino_sb_write_str($a.u.ptr,$b);") return }
+        when "write_line" { self:add("pino_sb_write_line($a.u.ptr,$b);") return }
+        when "write_byte" { self:add("pino_sb_write_byte($a.u.ptr,(uint8_t)$b);") return }
+        when "write_int" { self:add("pino_sb_write_int($a.u.ptr,$b);") return }
+        when "reserve" { self:add("pino_sb_reserve($a.u.ptr,$b);") return }
+        when "clear" { self:add("pino_sb_clear($a.u.ptr);") return }
+        when "len" { self:add("$dst=pino_sb_len($a.u.ptr);") return }
+        when "to_string" { self:add("$dst=pino_sb_to_string($a.u.ptr);") return }
+        else {}
+      }
+    }
+    if op == Op::Method and left == file_type {
+      match x:text {
+        when "close" { self:add("pino_file_close($a.u.ptr);") return }
+        when "read" { self:add("$dst=sh_bytes($t,pino_file_read($a.u.ptr,$b));") return }
+        when "read_line" {
+          self:add("{PinoFileLineResult sh_lr=pino_file_read_line($a.u.ptr);if(!sh_lr.ok)$dst=sh_error($t,sh_lr.err_tag,sh_lr.value);else{SV sh_opt=sh_lr.has_line?sh_wrap(sh_types[$t].first,0,sh_str(sh_lr.value)):sh_new(sh_types[$t].first,1,0);$dst=sh_wrap($t,0,sh_opt);}}")
+          return
+        }
+        when "write" { self:add("$dst=sh_file_void($t,pino_file_write($a.u.ptr,(const uint8_t *)$b->a,$b->len));") return }
+        when "write_str" { self:add("$dst=sh_file_void($t,pino_file_write_str($a.u.ptr,$b));") return }
+        when "flush" { self:add("$dst=sh_file_void($t,pino_file_flush($a.u.ptr));") return }
+        else {}
+      }
+    }
+    if op == Op::Intrinsic {
+      match x:text {
+        when "string_builder" { if n == 1 { self:add("$dst=SH_ZERO;$dst.t=13;$dst.u.ptr=pino_sb_new($a);") return } }
+        when "file_open" {
+          if n == 2 {
+            self:add("{PinoFileHandleResult sh_fr=pino_file_open($a,$b);if(!sh_fr.ok)$dst=sh_error($t,sh_fr.err_tag,sh_fr.err_msg);else{SV sh_fv=SH_ZERO;sh_fv.t=12;sh_fv.u.ptr=sh_fr.value;$dst=sh_wrap($t,0,sh_fv);}}")
+            return
+          }
+        }
+        when "path_join" { if n == 2 { self:add("$dst=pino_path_join($a,$b);") return } }
+        when "path_dir" { if n == 1 { self:add("$dst=pino_path_dir($a);") return } }
+        when "path_base" { if n == 1 { self:add("$dst=pino_path_base($a);") return } }
+        when "path_ext" { if n == 1 { self:add("$dst=pino_path_ext($a);") return } }
+        when "now_unix_ms" { if n == 0 { self:add("$dst=pino_now_unix_ms();") return } }
+        when "monotonic_ms" { if n == 0 { self:add("$dst=pino_monotonic_ms();") return } }
+        when "sleep_ms" { if n == 1 { self:add("pino_sleep_ms($a);") return } }
+        else {}
+      }
+    }
     if op == Op::Method and x:text == "swap" and n == 3 and types:vector(left) {
       val place = self:place(f, x:args[0], false, false)
       val seq = if place:boxed then "$(place:value).u.o" else place:value
@@ -2133,13 +2411,53 @@ struct Writer {
       }
       when Op::Dec { if not plan:borrowed[x:args[0]] { self:add(types:ref(left, a, false)) } }
       when Op::Read {
-        val p = self:place(f, x:args[0], false, false)
-        val src = if p:boxed then types:unbox(t, p:value, false) else p:value
-        self:assign(t, dst, src, true)
+        val ptr_id = x:args[0]
+        if id in compound_reads {
+          var p = Place { value: "", boxed: false }
+          if ptr_id in map_hits {
+            val base = local(f, f:insts[f:insts[ptr_id]:args[0]]:aux, types, plan:heap)
+            self:add("rp$ptr_id=&sh_unique(&$base)->a[$(map_hits[ptr_id])+1];")
+            p = Place { value: "(*rp$ptr_id)", boxed: true }
+          } else {
+            val p0 = self:place(f, ptr_id, false, false)
+            self:add("rp$ptr_id=&($(p0:value));")
+            p = Place { value: "(*rp$ptr_id)", boxed: p0:boxed }
+          }
+          cached_places[ptr_id] = p
+          val src = if p:boxed then types:unbox(t, p:value, false) else p:value
+          self:assign(t, dst, src, true)
+        } else if ptr_id in map_hits {
+          val base = local(f, f:insts[f:insts[ptr_id]:args[0]]:aux, types, plan:heap)
+          val src = types:unbox(t, "$base.u.o->a[$(map_hits[ptr_id])+1]", false)
+          self:assign(t, dst, src, true)
+        } else {
+          val p = self:place(f, ptr_id, false, false)
+          val src = if p:boxed then types:unbox(t, p:value, false) else p:value
+          self:assign(t, dst, src, true)
+        }
       }
       when Op::Write {
-        val p = self:place(f, x:args[0], false, true)
-        self:store(right, p, b)
+        val ptr_id = x:args[0]
+        if ptr_id in cached_places {
+          val p = cached_places[ptr_id]
+          cached_places:remove(ptr_id)
+          self:store(right, p, b)
+        } else if ptr_id in map_hits {
+          val base = local(f, f:insts[f:insts[ptr_id]:args[0]]:aux, types, plan:heap)
+          val p = Place { value: "sh_unique(&$base)->a[$(map_hits[ptr_id])+1]", boxed: true }
+          self:store(right, p, b)
+        } else if ptr_id in map_misses {
+          val idx = f:insts[ptr_id]
+          val base = local(f, f:insts[idx:args[0]]:aux, types, plan:heap)
+          val key_id = idx:args[1]
+          val key_box = self:boxed(f:insts[key_id]:typ, plan:values[key_id])
+          self:add("{ShObj *mo=sh_unique(&$base);int64_t mp=mo->len;SV mk=$key_box;sh_push(mo,sh_copy(mk));sh_push(mo,SH_ZERO);sh_store(&mo->a[mp+1],$(types:box(right, b)));")
+          if types:records[right] { self:add(types:ref(right, b, false)) }
+          self:add("}")
+        } else {
+          val p = self:place(f, ptr_id, false, true)
+          self:store(right, p, b)
+        }
       }
       when Op::Field {
         if types:records[left] {
@@ -2173,8 +2491,14 @@ struct Writer {
           val first = self:boxed(left, a)
           val second = self:boxed(right, b)
           if x:text == "in" or x:text == "not in" {
-            val found = if right == text_type then "pino_str_contains($b,$a)" else "(sh_find($second,$first)>=0)"
-            rhs = if x:text == "in" then found else "!$found"
+            if id in map_pos {
+              val pos_var = map_pos[id]
+              self:add("$pos_var=sh_find($second,$first);")
+              rhs = if x:text == "in" then "($pos_var>=0)" else "($pos_var<0)"
+            } else {
+              val found = if right == text_type then "pino_str_contains($b,$a)" else "(sh_find($second,$first)>=0)"
+              rhs = if x:text == "in" then found else "!$found"
+            }
           } else { dynamic = "sh_binary($(quote(x:text)),$t,$first,$second,loc)" }
         }
       }
@@ -2281,6 +2605,132 @@ struct Writer {
       if block:exit:yes >= 0 { preds[block:exit:yes] += 1 }
       if block:exit:no >= 0 { preds[block:exit:no] += 1 }
     }
+    map_pos = map[int, string]
+    map_hits = map[int, string]
+    map_misses = map[int, string]
+    compound_reads = map[int, int]
+    cached_places = map[int, Place]
+    var ptr_uses = []int { len: f:insts:len, init: 0 }
+    for block in f:blocks {
+      for n in block:code {
+        for arg in f:insts[n]:args { ptr_uses[arg] += 1 }
+      }
+    }
+    var declared_rp = set[int]
+    for b, block in f:blocks {
+      val exit = block:exit
+      if exit:kind == End::Branch {
+        val cid = exit:value
+        val cond = f:insts[cid]
+        if cond:op == Op::Binary and (cond:text == "in" or cond:text == "not in") {
+          val swapped = cond:text == "not in"
+          val hit = if swapped then exit:no else exit:yes
+          val miss = if swapped then exit:yes else exit:no
+          val key_slot = key_slot_of(f, cond:args[0])
+          val map_inst = f:insts[cond:args[1]]
+          if hit != b and miss != b and preds[hit] == 1 and preds[miss] == 1 and
+            m:types:types[map_inst:typ]:kind == TypeTag::Map and
+            (map_inst:op == Op::Borrow or map_inst:op == Op::Load) and
+            not f:slots[map_inst:aux]:cell and key_slot >= 0 and key_slot != map_inst:aux and
+            f:insts[cond:args[0]]:op != Op::Move {
+              val map_slot = map_inst:aux
+              var ok_tail = false
+              var seen_cond = false
+              for n in block:code {
+                if n == cid { seen_cond = true ok_tail = true continue }
+                if seen_cond and not safe_map_scan_op(f:insts[n], map_slot) { ok_tail = false break }
+              }
+              if ok_tail {
+                val pos_var = "mp$cid"
+                var hit_key_dead = false
+                var hit_moved = set[int]
+                var hit_cands = set[int]
+                var hit_used = false
+                for n in f:blocks[hit]:code {
+                  val x = f:insts[n]
+                  if x:op == Op::IndexAddr and f:insts[x:args[0]]:op == Op::Addr and f:insts[x:args[0]]:aux == map_slot and
+                    (x:args[1] in hit_moved or (not hit_key_dead and key_slot_of(f, x:args[1]) == key_slot)) {
+                      hit_cands:add(n)
+                    } else if (x:op == Op::Read or x:op == Op::Write) and x:args[0] in hit_cands {
+                      map_hits[x:args[0]] = pos_var
+                      hit_used = true
+                      if x:op == Op::Write { break }
+                    } else {
+                      if (x:op == Op::Store or x:op == Op::DropSlot) and x:aux == key_slot { hit_key_dead = true }
+                      if x:op == Op::Move and x:aux == key_slot and not hit_key_dead { hit_moved:add(n) hit_key_dead = true }
+                      if not safe_map_scan_op(x, map_slot) { break }
+                    }
+                }
+                var miss_key_dead = false
+                var miss_moved = set[int]
+                var miss_cands = set[int]
+                var miss_used = false
+                for n in f:blocks[miss]:code {
+                  val x = f:insts[n]
+                  if x:op == Op::IndexAddr and ptr_uses[n] == 1 and f:insts[x:args[0]]:op == Op::Addr and
+                    f:insts[x:args[0]]:aux == map_slot and
+                    (x:args[1] in miss_moved or (not miss_key_dead and key_slot_of(f, x:args[1]) == key_slot)) {
+                      miss_cands:add(n)
+                    } else if x:op == Op::Write and x:args[0] in miss_cands {
+                      map_misses[x:args[0]] = pos_var
+                      miss_used = true
+                      break
+                    } else {
+                      if (x:op == Op::Store or x:op == Op::DropSlot) and x:aux == key_slot { miss_key_dead = true }
+                      if x:op == Op::Move and x:aux == key_slot and not miss_key_dead { miss_moved:add(n) miss_key_dead = true }
+                      if not safe_map_scan_op(x, map_slot) { break }
+                    }
+                }
+                if hit_used or miss_used {
+                  map_pos[cid] = pos_var
+                  self:add("int64_t $pos_var=0;(void)$pos_var;")
+                }
+              }
+            }
+        }
+      }
+    }
+    for block in f:blocks {
+      val code = block:code
+      for ri, n in code {
+        val x = f:insts[n]
+        if x:op != Op::Read { continue }
+        val ptr_id = x:args[0]
+        if ptr_uses[ptr_id] != 2 or ptr_id in declared_rp { continue }
+        val root = place_root(m, f, ptr_id, types, true)
+        if not root:ok { continue }
+        var wi = ri + 1
+        var valid = false
+        for wi < code:len {
+          val next = f:insts[code[wi]]
+          if next:op == Op::Write and next:args[0] == ptr_id { valid = true break }
+          if not safe_compound_op(f, next, root:root_op, root:root_aux) { break }
+          wi += 1
+        }
+        if valid {
+          compound_reads[n] = ptr_id
+          declared_rp:add(ptr_id)
+          val ptr_typ = if ptr_id in map_hits or place_is_boxed(f, ptr_id, types) then "SV" else types:names[f:insts[ptr_id]:typ]
+          self:add("$ptr_typ *rp$ptr_id=NULL;(void)rp$ptr_id;")
+        }
+      }
+    }
+    var str_chains = map[int, StrChain]
+    var pre_skip = set[int]
+    for i, block in f:blocks {
+      if i in pre_skip or block:exit:kind != End::Branch { continue }
+      val cases = chain(m, f, i, preds)
+      if cases:blocks:len >= 3 {
+        for b in cases:blocks { pre_skip:add(b) }
+        continue
+      }
+      val sc = str_chain(f, i, preds)
+      if sc:blocks:len >= 3 {
+        str_chains[i] = sc
+        for b in sc:blocks { pre_skip:add(b) }
+        for target in sc:dup_targets { preds[target] -= 1 }
+      }
+    }
     var skip = set[int]
     for i, block in f:blocks {
       if i in skip { continue }
@@ -2288,7 +2738,12 @@ struct Writer {
       val exit = block:exit
       var limit = block:code:len
       var dispatch = ""
-      if exit:kind == End::Branch {
+      if i in str_chains {
+        val sc = str_chains[i]
+        limit -= sc:skip
+        for b in sc:blocks { skip:add(b) }
+        dispatch = emit_str_chain(f, sc, plan)
+      } else if exit:kind == End::Branch {
         val cases = chain(m, f, i, preds)
         if cases:blocks:len >= 3 {
           limit -= cases:skip
@@ -2355,7 +2810,11 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
   assert m:rc
   val options = features(m)
   val types = abi(m)
-  var w = Writer { m: m, types: types, lines: []string, plan: empty_layout(), after: []string, serial: 0 }
+  var w = Writer {
+    m: m, types: types, lines: []string, plan: empty_layout(), after: []string, serial: 0,
+    map_pos: map[int, string], map_hits: map[int, string], map_misses: map[int, string],
+    compound_reads: map[int, int], cached_places: map[int, Place]
+  }
   w:add("/* Generated by Pino. */")
   w:add("#ifndef _WIN32\n#define _POSIX_C_SOURCE 200809L\n#endif")
   if options:encoding { w:add("#define SH_ENCODING 1") }

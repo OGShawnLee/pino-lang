@@ -43,18 +43,9 @@ pub struct SourceFile {
     return Span { start: offset, len: size, line: lo + 1, col: offset - line_starts[lo] + 1 }
   }
 
-  # substring takes rune indices. Convert byte boundaries only for display.
+  # Slice UTF-8 text at byte boundaries in O(1).
   pub fn slice(start int, size int) string {
-    if text:len == text:byte_len { return text:substring(start, size) }
-    var first = 0
-    var count = 0
-    for i in start + size {
-      val b = int(text:byte_at(i))
-      if b < 128 or b >= 192 {
-        if i < start { first += 1 } else { count += 1 }
-      }
-    }
-    return text:substring(first, count)
+    return text:byte_slice(start, start + size)
   }
 
   pub fn format_diagnostic(d Diagnostic) string {

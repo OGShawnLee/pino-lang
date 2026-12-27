@@ -265,6 +265,24 @@ fn publish(uri string, items []JSON) string {
   })))
 }
 
+fn normalize_dep(dep string, sources map[string, SourceFile]) string {
+  val clean = dep:replace("\\", "/")
+  if clean not in sources and clean:starts_with("modules/") and ("/" + clean) in sources {
+    return "/" + clean
+  }
+  return clean
+}
+
+fn module_name_of(path string) string {
+  val slash = path:last_index_of("/")
+  if slash < 0 { return "" }
+  val dir = path:substring(0, slash)
+  if not (dir == "modules" or dir:ends_with("/modules")) { return "" }
+  val file = path:substring(slash + 1, path:len - slash - 1)
+  if not file:ends_with(".pino") or file:len <= 5 { return "" }
+  return file:substring(0, file:len - 5):lower()
+}
+
 pub struct LSPServer {
   pub mut initialized bool
   pub mut shutdown_requested bool
@@ -276,13 +294,72 @@ pub struct LSPServer {
   mut snippets bool
   mut workspace map[string, ExportIndex]
   mut views map[string, Snapshot]
+  mut view_deps map[string, []string]
+  mut view_imports map[string, []string]
+  mut rev_deps map[string, set[string]]
+  mut rev_imports map[string, set[string]]
 
   pub static fn new() LSPServer {
     return LSPServer {
       initialized: false, shutdown_requested: false, should_exit: false, exit_code: 0,
       snippets: true, workspace: map[string, ExportIndex],
-      pending: "", sources: map[string, SourceFile], uris: map[string, string], views: map[string, Snapshot]
+      pending: "", sources: map[string, SourceFile], uris: map[string, string], views: map[string, Snapshot],
+      view_deps: map[string, []string], view_imports: map[string, []string],
+      rev_deps: map[string, set[string]], rev_imports: map[string, set[string]]
     }
+  }
+
+  mut fn unlink_view(owner string) {
+    if owner in view_deps {
+      for dep in view_deps[owner] {
+        if dep in rev_deps {
+          rev_deps[dep]:remove(owner)
+          if rev_deps[dep]:len == 0 { rev_deps:remove(dep) }
+        }
+      }
+      view_deps:remove(owner)
+    }
+    if owner in view_imports {
+      for name in view_imports[owner] {
+        if name in rev_imports {
+          rev_imports[name]:remove(owner)
+          if rev_imports[name]:len == 0 { rev_imports:remove(name) }
+        }
+      }
+      view_imports:remove(owner)
+    }
+  }
+
+  mut fn record_view(owner string, view Snapshot) {
+    self:unlink_view(owner)
+    var deps = []string
+    var seen_deps = set[string]
+    var imports = []string
+    var seen_imports = set[string]
+    for i, mf in view:unit:files {
+      if i > 0 {
+        val dep = normalize_dep(mf:tree:arena:source:path, sources)
+        if dep not in seen_deps {
+          seen_deps:add(dep)
+          deps:push(dep)
+          if dep not in rev_deps { rev_deps[dep] = set[string] }
+          rev_deps[dep]:add(owner)
+        }
+      }
+      val a = mf:tree:arena
+      for d in a:decls {
+        if d:name < 0 or (d:kind != DeclKind::Import and d:kind != DeclKind::From) { continue }
+        val name = a:spelling(d:name):lower()
+        if name not in seen_imports {
+          seen_imports:add(name)
+          imports:push(name)
+          if name not in rev_imports { rev_imports[name] = set[string] }
+          rev_imports[name]:add(owner)
+        }
+      }
+    }
+    view_deps[owner] = deps
+    view_imports[owner] = imports
   }
 
   mut fn notify(method string, params JSON, mut out []string) {
@@ -323,17 +400,63 @@ pub struct LSPServer {
       }
       else { return }
     }
-    # Any changed buffer can be a transitive dependency. Publish it first.
-    views:clear()
+    # Re-analyze only the changed buffer and open views that transitively depend on it.
+    var dirty = set[string]
+    var queue = []string
+    if path in sources {
+      dirty:add(path)
+      queue:push(path)
+    }
+    if path in rev_deps {
+      for viewer in rev_deps[path] {
+        if viewer in sources and viewer not in dirty {
+          dirty:add(viewer)
+          queue:push(viewer)
+        }
+      }
+    }
+    if method == "textDocument/didOpen" {
+      val mod_name = module_name_of(path)
+      if mod_name != "" and mod_name in rev_imports {
+        for viewer in rev_imports[mod_name] {
+          if viewer in sources and viewer not in dirty {
+            dirty:add(viewer)
+            queue:push(viewer)
+          }
+        }
+      }
+    }
+    var head = 0
+    for head < queue:len {
+      val dep = queue[head]
+      head += 1
+      if dep in rev_deps {
+        for viewer in rev_deps[dep] {
+          if viewer in sources and viewer not in dirty {
+            dirty:add(viewer)
+            queue:push(viewer)
+          }
+        }
+      }
+    }
+    if path not in sources {
+      self:unlink_view(path)
+      views:remove(path)
+    }
     val overlays = sources:values()
     if path in sources {
-      views[path] = analyze(sources[path], overlays)
-      out:push(publish(uris[path], diagnostics(views[path])))
+      val snap = analyze(sources[path], overlays)
+      views[path] = snap
+      self:record_view(path, snap)
+      out:push(publish(uris[path], diagnostics(snap)))
     }
     for source in overlays {
-      if source:path == path { continue }
-      views[source:path] = analyze(source, overlays)
-      out:push(publish(uris[source:path], diagnostics(views[source:path])))
+      val other = source:path
+      if other == path or other not in dirty { continue }
+      val snap = analyze(source, overlays)
+      views[other] = snap
+      self:record_view(other, snap)
+      out:push(publish(uris[other], diagnostics(snap)))
     }
   }
 
@@ -435,22 +558,19 @@ fn content_length(header string) int {
   return -1
 }
 
-# Preserve partial frames between reads. Track byte and rune offsets separately
-# so a non-ASCII body never changes where the next header begins.
+# Preserve partial frames between reads using O(1) byte slices so non-ASCII
+# bodies never incur rune counting overhead.
 pub fn feed_framed(mut server LSPServer, raw string) []string {
   var out = []string
   val data = server:pending + raw
   server:pending = ""
   var start = 0
-  var first = 0
   for not server:should_exit and start < data:byte_len {
     var i = start
-    var runes = first
     var line = start
     var complete = false
     for i < data:byte_len {
       val b = int(data:byte_at(i))
-      if b < 128 or b >= 192 { runes += 1 }
       i += 1
       if b == 10 {
         if i == line + 1 or (i == line + 2 and int(data:byte_at(line)) == 13) { complete = true break }
@@ -458,7 +578,7 @@ pub fn feed_framed(mut server LSPServer, raw string) []string {
       }
     }
     if not complete { break }
-    val size = content_length(data:substring(first, runes - first))
+    val size = content_length(data:byte_slice(start, i))
     if size < 0 { out:push(parse_error()) return out }
     if size > data:byte_len - i { break }
     val end = i + size
@@ -466,18 +586,56 @@ pub fn feed_framed(mut server LSPServer, raw string) []string {
       out:push(parse_error())
       return out
     }
-    val body = runes
-    for i < end {
-      val b = int(data:byte_at(i))
-      if b < 128 or b >= 192 { runes += 1 }
-      i += 1
-    }
-    server:handle(data:substring(body, runes - body), mut out)
-    first = runes
+    server:handle(data:byte_slice(i, end), mut out)
     start = end
   }
-  if not server:should_exit and start < data:byte_len { server:pending = data:substring(first, data:len - first) }
+  if not server:should_exit and start < data:byte_len {
+    server:pending = data:byte_slice(start, data:byte_len)
+  }
   return out
+}
+
+fn read_line_raw() string {
+  val sb = string_builder(64)
+  for {
+    val ch = read_stdin_bytes(1)
+    if ch == "" { return sb:to_string() }
+    sb:write_str(ch)
+    if ch == "\n" { return sb:to_string() }
+  }
+  return sb:to_string()
+}
+
+pub fn serve_stdio() int {
+  var server = LSPServer::new()
+  for not server:should_exit {
+    val headers_sb = string_builder(128)
+    var eof = false
+    for {
+      val line = read_line_raw()
+      if line == "" { eof = true break }
+      headers_sb:write_str(line)
+      if line == "\r\n" or line == "\n" { break }
+    }
+    if eof { break }
+    val headers = headers_sb:to_string()
+    val size = content_length(headers)
+    if size < 0 {
+      for reply in feed_framed(mut server, headers) { write_stdout_raw(reply) }
+      continue
+    }
+    val body_sb = string_builder(size)
+    var remaining = size
+    for remaining > 0 {
+      val chunk = read_stdin_bytes(remaining)
+      if chunk == "" { eof = true break }
+      body_sb:write_str(chunk)
+      remaining -= chunk:byte_len
+    }
+    if eof { break }
+    for reply in feed_framed(mut server, headers + body_sb:to_string()) { write_stdout_raw(reply) }
+  }
+  return server:exit_code
 }
 
 fn symbol_node(a ASTArena, name string, kind int, first int, end int, token int, children []JSON) JSON {

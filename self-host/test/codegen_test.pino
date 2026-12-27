@@ -378,3 +378,70 @@ fn main() Result[void, string] {
   assert result:stdout:trim() == "10 20 [0, 1, 2] true"
   assert result:stderr:contains("[WARNING]") and not result:stderr:contains("LEAK")
 }
+
+test "string match lowering, compound vector updates, and single-probe map updates" {
+  val m = lower_source("""
+struct Vec2 { mut x int mut y int }
+fn classify(s string, flag bool) int {
+  return match s {
+    when "" -> 0
+    when "x" -> 1
+    when "ab" -> 2
+    when "ab" -> 99
+    when "ac" -> 3
+    when "ba" -> 4
+    when "é" -> 5
+    when "🌲" -> 6
+    when "g" if flag -> 7
+    when "g" -> 8
+    else -> -1
+  }
+}
+fn mutate_and_read(mut xs []int) int {
+  val old = xs[0]
+  xs:push(99)
+  xs[0] = 500
+  return old
+}
+fn mutate_map_and_read(mut m map[string, int], k string) int {
+  m[k] = 40
+  m["extra"] = 1
+  return 2
+}
+fn main {
+  println(classify("", false), classify("x", false), classify("ab", false), classify("ac", false), classify("ba", false), classify("é", false), classify("🌲", false), classify("g", true), classify("g", false), classify("zzz", false))
+  var nums = [10, 20, 30]
+  val saved_nums = nums
+  nums[0] += nums[1]
+  nums[0] += mutate_and_read(mut nums)
+  println(saved_nums, nums)
+  var pts = [Vec2 { x: 1, y: 2 }, Vec2 { x: 3, y: 4 }]
+  val saved_pts = pts
+  pts[0]:x += pts[1]:y
+  pts[1]:y -= pts[0]:x
+  println(saved_pts[0]:x, pts[0]:x, saved_pts[1]:y, pts[1]:y)
+  var grid = [[1, 2], [3, 4]]
+  val saved_grid = grid
+  grid[1][0] += 5
+  println(saved_grid[1][0], grid[1][0])
+  var counts = map[string, int]
+  val words = ["alpha", "beta", "alpha", "gamma", "alpha"]
+  for w in words {
+    if w in counts { counts[w] += 1 } else { counts[w] = 1 }
+  }
+  val snapshot = counts
+  if "beta" in counts { counts["beta"] += 9 } else { counts["beta"] = 100 }
+  if "delta" not in counts { counts["delta"] = 7 } else { counts["delta"] += 1 }
+  counts["alpha"] += 10
+  println(snapshot["alpha"], counts["alpha"], snapshot["beta"], counts["beta"], counts["delta"])
+  var tricky = map[string, int] { "k" -> 10 }
+  tricky["k"] += mutate_map_and_read(mut tricky, "k")
+  println(tricky["k"], tricky["extra"])
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("switch(sh_sl)") and code:contains("memcmp(sh_sd,")
+  assert code:contains("*rp") and code:contains("mp") and code:contains("=sh_find(")
+  val expected = "0 1 2 3 4 5 6 7 8 -1\n[10, 20, 30] [60, 20, 30, 99]\n1 5 4 -1\n3 8\n3 13 1 10 7\n12 1\n"
+  for cc in ["tcc", "gcc"] { expect(run(m, "run", cc, true, []string), expected) }
+}
