@@ -475,3 +475,109 @@ test "root-level overlay imports and members declared below an unfinished expres
   send(mut other, opened(uri, "fn inspect(p Point) {\n  p:\n}\nstruct Point { pub x int }"))
   assert "x" in labels(mut other, 1, 4)
 }
+
+fn completion(mut server LSPServer, line int, col int, label string) JSON {
+  val result = query(mut server, "completion", line, col)
+  for item in items(result) {
+    if text(get(item, "label")) == label { return item }
+  }
+  panic("Missing $label in $(json_stringify(result))")
+}
+
+test "module completion discovers disk and unsaved modules" {
+  var server = LSPServer::new()
+  val entry = path_to_uri("self-host/test/client.pino")
+  send(mut server, opened(entry, "import Tok"))
+  val params = "{\"textDocument\":{\"uri\":\"$entry\"},\"position\":$(at(0, 10))}"
+  val disk = items(get(send(mut server, request("textDocument/completion", params)), "result"))
+  assert text(get(disk[0], "label")) == "Tokens" and num(get(disk[0], "kind")) == 9
+  feed_framed(mut server, closed(entry))
+  send(mut server, opened(library, "module Math\npub val pi = 3"))
+  feed_framed(mut server, opened(uri, "from Ma"))
+  assert num(get(completion(mut server, 0, 7, "Math"), "kind")) == 9
+  feed_framed(mut server, changed(uri, "import "))
+  assert "Math" in labels(mut server, 0, 7)
+}
+
+test "from lists filter private and listed names and refresh cached exports" {
+  var server = LSPServer::new()
+  send(mut server, opened(library, """module Math
+pub fn square(x int) int { return x * x }
+pub struct Point { pub x int }
+pub enum Axis { X Y }
+pub union Shape { Circle }
+pub interface Named { fn name() string }
+pub val pi = 3
+pub var count = 1
+val hidden = 2
+"""))
+  feed_framed(mut server, opened(uri, "from Math import square, "))
+  for i in 2 {
+    val names = labels(mut server, 0, 25)
+    for name in ["Point", "Axis", "Shape", "Named", "pi", "count"] { assert name in names }
+    assert "hidden" not in names and "square" not in names and "println" not in names
+  }
+  feed_framed(mut server, changed(uri, "from Math import pi s"))
+  assert "square" in labels(mut server, 0, 21)
+  feed_framed(mut server, changed(library, "module Math\npub val scale = 1"))
+  val refreshed = labels(mut server, 0, 21)
+  assert "scale" in refreshed and "square" not in refreshed
+  feed_framed(mut server, closed(library))
+  assert labels(mut server, 0, 21):len == 0
+}
+
+test "struct literals use ordered tab stops only in expressions" {
+  var server = LSPServer::new()
+  val source = """struct Person { name string age int }
+struct Empty {}
+val p Person = Person { name: "A", age: 3 }
+fn take(p Person) {}
+val e = Empty {}
+"""
+  send(mut server, opened(uri, source))
+  val person = completion(mut server, 2, 18, "Person")
+  assert num(get(person, "kind")) == 22 and num(get(person, "insertTextFormat")) == 2
+  assert text(get(person, "insertText")) == "Person { name: ${1:name}, age: ${2:age} }$0"
+  assert text(get(completion(mut server, 4, 10, "Empty"), "insertText")) == "Empty {}$0"
+  assert not json_stringify(completion(mut server, 2, 9, "Person")):contains("insertText")
+  assert not json_stringify(completion(mut server, 3, 13, "Person")):contains("insertText")
+  send(mut server, request("initialize", """{"capabilities":{"textDocument":{"completion":{"completionItem":{"snippetSupport":false}}}}}"""))
+  val plain = completion(mut server, 2, 18, "Person")
+  assert num(get(plain, "insertTextFormat")) == 1
+  assert text(get(plain, "insertText")) == "Person { name: name, age: age }"
+  for line in ["val p Per", "fn f(p Per"] {
+    send(mut server, changed(uri, "struct Person {}\n" + line))
+    assert not json_stringify(completion(mut server, 1, line:len, "Person")):contains("insertText")
+  }
+}
+
+test "imported structs require public fields and opaque types stay plain" {
+  var server = LSPServer::new()
+  send(mut server, opened(library, "module Math\npub struct Point { pub x int }\npub struct Secret { x int }"))
+  feed_framed(mut server, opened(uri, "from Math import Point, Secret\nval x = Po\nval y = Se\nval z = TCP"))
+  assert text(get(completion(mut server, 1, 10, "Point"), "insertText")) == "Point { x: ${1:x} }$0"
+  assert not json_stringify(completion(mut server, 2, 10, "Secret")):contains("insertText")
+  assert not json_stringify(completion(mut server, 3, 11, "TCPStream")):contains("insertText")
+}
+
+test "auto imports insert after headers or extend a from list before comments" {
+  var server = LSPServer::new()
+  send(mut server, opened(library, "module Math\npub fn square(x int) int { return x * x }\npub struct Point {}\npub val sequence = 1"))
+  feed_framed(mut server, opened(uri, "module App\nimport Other\nval x = sq"))
+  val item = completion(mut server, 2, 10, "square")
+  assert text(get(item, "detail")):contains("from Math")
+  val edit = items(get(item, "additionalTextEdits"))[0]
+  assert text(get(edit, "newText")) == "from Math import square\n"
+  check_position(get(get(edit, "range"), "start"), 2, 0)
+  check_position(get(get(edit, "range"), "end"), 2, 0)
+  feed_framed(mut server, changed(uri, "from Math import square # keep\nval x = Po\nval y = sq\nval z = se"))
+  val point = completion(mut server, 1, 10, "Point")
+  val append = items(get(point, "additionalTextEdits"))[0]
+  assert text(get(append, "newText")) == ", Point"
+  check_position(get(get(append, "range"), "start"), 0, 23)
+  check_position(get(get(append, "range"), "end"), 0, 23)
+  assert not json_stringify(query(mut server, "completion", 2, 10)):contains("additionalTextEdits")
+  assert "sequence" not in labels(mut server, 3, 10)
+  feed_framed(mut server, changed(uri, "import sq\n# sq\nval s = \"sq\"\nval a = s:sq\nval b = Other::sq"))
+  for i, col in [9, 4, 11, 12, 17] { assert "square" not in labels(mut server, i, col) }
+}

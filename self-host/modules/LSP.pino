@@ -6,6 +6,7 @@ from AST import ASTArena, DeclKind, StmtKind, ExprKind
 from Modules import CompiledUnit, load_with
 from Checker import CheckResult, Binding, Symbol, check_unit
 from Types import TypeTag, type_name, unknown, text_type, never, unit_type
+from Parser import parse
 import Formatter
 
 fn field(value JSON, key string) JSON {
@@ -272,11 +273,14 @@ pub struct LSPServer {
   mut pending string
   mut sources map[string, SourceFile]
   mut uris map[string, string]
+  mut snippets bool
+  mut workspace map[string, ExportIndex]
   mut views map[string, Snapshot]
 
   pub static fn new() LSPServer {
     return LSPServer {
       initialized: false, shutdown_requested: false, should_exit: false, exit_code: 0,
+      snippets: true, workspace: map[string, ExportIndex],
       pending: "", sources: map[string, SourceFile], uris: map[string, string], views: map[string, Snapshot]
     }
   }
@@ -313,6 +317,7 @@ pub struct LSPServer {
       }
       when "textDocument/didClose" {
         out:push(publish(uri, []JSON))
+        workspace:remove(path)
         sources:remove(path)
         uris:remove(path)
       }
@@ -332,7 +337,7 @@ pub struct LSPServer {
     }
   }
 
-  fn request(id JSON, method string, params JSON) string {
+  mut fn request(id JSON, method string, params JSON) string {
     val uri = string_field(field(params, "textDocument"), "uri")
     val path = uri_to_path(uri)
     val pos = field(params, "position")
@@ -372,9 +377,8 @@ pub struct LSPServer {
       when "textDocument/hover", "textDocument/definition" { result = inspect(view, offset, method == "textDocument/definition", uris) }
       else {
         if not suppressed(view:a, offset) {
-          val working = recover_input(view, offset, sources:values())
-          if method == "textDocument/completion" { result = completions(working, offset) }
-          else { result = signature(working, offset) }
+          if method == "textDocument/completion" { result = completions(view, offset, snippets, sources, mut workspace) }
+          else { result = signature(recover_input(view, offset, sources:values()), offset) }
         }
       }
     }
@@ -396,6 +400,10 @@ pub struct LSPServer {
     } else if not request_id { self:notify(method, params, mut out) }
     else if shutdown_requested { out:push(failure(id, -32600, "Invalid Request: server is shutting down")) }
     else if method == "initialize" {
+      val doc = field(field(params, "capabilities"), "textDocument")
+      val item = field(field(doc, "completion"), "completionItem")
+      snippets = true
+      if field(item, "snippetSupport") is JSON::Bool(enabled) { snippets = enabled }
       initialized = true
       out:push(envelope(id, "result", initialize()))
     } else if method == "shutdown" {
@@ -828,7 +836,22 @@ fn recover_input(view Snapshot, offset int, overlays []SourceFile) Snapshot {
     prefix += stack[stack:len - 1]
     stack:pop()
   }
-  return analyze(SourceFile::new(source:path, prefix), overlays)
+  val recovered = analyze(SourceFile::new(source:path, prefix), overlays)
+  if prev == TokenKind::Ident and syntax_errors(recovered) {
+    # A partial annotation still needs an initializer or function body
+    # before the checker will register the surrounding declarations.
+    for d in recovered:a:decls {
+      if d:kind == DeclKind::Val or d:kind == DeclKind::Var {
+        if d:typ >= 0 and d:value >= 0 and recovered:a:exprs[d:value]:kind == ExprKind::Missing {
+          return analyze(SourceFile::new(source:path, prefix + " = 0"), overlays)
+        }
+      }
+      if d:kind == DeclKind::Fn and d:end >= recovered:a:tokens:len - 1 {
+        return analyze(SourceFile::new(source:path, prefix + " {}"), overlays)
+      }
+    }
+  }
+  return recovered
 }
 
 fn intrinsic_names(c CheckResult, typ int) []string {
@@ -884,7 +907,138 @@ fn intrinsic(c CheckResult, receiver int, name string, sig int) string {
   return prefix + name + "(" + intrinsic_params(c, name, sig):join(", ") + ") " + type_name(c:types, c:types:result(sig))
 }
 
+struct Export {
+  name string
+  kind int
+  detail string
+}
+
+struct ExportIndex {
+  text string
+  entries []Export
+}
+
+# Search nearest directories first, like Modules.locate. Overlay-only files
+# are candidates even when their containing directory does not exist yet.
+fn nearby(path string, sources map[string, SourceFile]) map[string, string] {
+  var paths = map[string, string]
+  var parent = path
+  for {
+    val slash = parent:last_index_of("/")
+    val dir = parent:substring(0, slash + 1) + "modules"
+    var names = []string
+    if is_dir(dir) { names = list_dir(dir) or { yield []string } }
+    for key in sources:keys() {
+      if key:starts_with(dir + "/") and key:last_index_of("/") == dir:len {
+        names:push(key:substring(dir:len + 1, key:len - dir:len - 1))
+      }
+    }
+    for file in names {
+      if not file:ends_with(".pino") or file:len <= 5 { continue }
+      val name = file:substring(0, file:len - 5)
+      val full = "$dir/$file"
+      if full != path and name not in paths and not is_dir(full) { paths[name] = full }
+    }
+    if slash <= 0 { break }
+    parent = parent:substring(0, slash)
+  }
+  return paths
+}
+
+fn exports(path string, sources map[string, SourceFile], mut workspace map[string, ExportIndex]) []Export {
+  var text = ""
+  if path in sources { text = sources[path]:text }
+  else { text = read_file(path) or { return []Export } }
+  if path in workspace and workspace[path]:text == text { return workspace[path]:entries }
+  val tree = parse(SourceFile::new(path, text))
+  val a = tree:arena
+  var entries = []Export
+  for i in tree:program:items:count {
+    val stmt = a:stmts[a:int_lists[tree:program:items:start + i]]
+    if stmt:kind != StmtKind::Decl or stmt:decl < 0 { continue }
+    val d = a:decls[stmt:decl]
+    if not d:mods:exported or d:name < 0 { continue }
+    val name = a:spelling(d:name)
+    val kind = match d:kind {
+      when DeclKind::Fn -> 3
+      when DeclKind::Struct -> 22
+      when DeclKind::Enum, DeclKind::Union -> 13
+      when DeclKind::Interface -> 8
+      when DeclKind::Val, DeclKind::Var -> 6
+      else -> 0
+    }
+    if kind == 0 { continue }
+    val first = a:tokens[d:first]:start
+    val last = a:tokens[d:name]
+    val detail = a:source:slice(first, last:start + last:len - first)
+    entries:push(Export { name: name, kind: kind, detail: detail })
+  }
+  workspace[path] = ExportIndex { text: text, entries: entries }
+  return entries
+}
+
+# Use the actual line's tokens, including names to the right of the cursor.
+# A trailing comma or missing name can leave the import AST incomplete.
+fn import_items(a ASTArena, first int, before int, paths map[string, string], sources map[string, SourceFile], mut workspace map[string, ExportIndex], mut list Suggestions) {
+  if first == before {
+    for name in paths:keys() { list:add(name, 9, "module " + name) }
+    return
+  }
+  if a:tokens[first]:kind != TokenKind::FromKeyword or before < first + 2 or a:tokens[first + 2]:kind != TokenKind::ImportKeyword or a:tokens[before]:kind == TokenKind::AsKeyword { return }
+  val name = a:spelling(first + 1)
+  val key = if name in paths then name else name:lower()
+  if key not in paths { return }
+  var i = first + 3
+  for i < a:tokens:len and a:tokens[i]:line == a:tokens[first]:line {
+    if a:tokens[i]:kind == TokenKind::Ident and (i != before + 1 or list:prefix == "") {
+      list:seen:add(a:spelling(i))
+    }
+    i += 1
+  }
+  for item in exports(paths[key], sources, mut workspace) { list:add(item:name, item:kind, item:detail) }
+}
+
+fn import_edit(a ASTArena, name string, symbol string) JSON {
+  var offset = 0
+  var text = "from $name import $symbol\n"
+  for d in a:decls {
+    if d:kind != DeclKind::Module and d:kind != DeclKind::Import and d:kind != DeclKind::From { continue }
+    val last = a:tokens[d:end - 1]
+    if d:kind == DeclKind::From and a:spelling(d:name) == name {
+      offset = last:start + last:len
+      text = ", " + symbol
+      break
+    }
+    if last:line < a:source:line_starts:len { offset = a:source:line_starts[last:line] }
+    else {
+      offset = a:source:text:byte_len
+      text = "\n" + text
+    }
+  }
+  return JSON::Object(map[string, JSON] { "range" -> extent(a:source, offset, offset), "newText" -> JSON::String(text) })
+}
+
+fn literal(view Snapshot, label string, s Symbol, snippets bool) string {
+  if s:file < 0 or s:decl < 0 or view:c:types:types[s:typ]:kind != TypeTag::Struct { return "" }
+  val a = view:unit:files[s:file]:tree:arena
+  val d = a:decls[s:decl]
+  var fields = []string
+  for i in d:fields:count {
+    val f = a:fields[d:fields:start + i]
+    if s:file > 0 and not f:mods:exported { return "" }
+    if f:default_value >= 0 { continue }
+    val name = a:spelling(f:name)
+    var value = name
+    if snippets { value = "$" + "{$(fields:len + 1):$name}" }
+    fields:push("$name: $value")
+  }
+  val body = if fields:len == 0 then "" else " " + fields:join(", ") + " "
+  return label + " {" + body + "}" + (if snippets then "$0" else "")
+}
+
 struct Suggestions {
+  mut expression bool
+  snippets bool
   prefix string
   mut seen set[string]
   mut items []JSON
@@ -914,6 +1068,17 @@ struct Suggestions {
     }
     if label:lower():starts_with(prefix) {
       val detail = if s:kind == Binding::Type then type_name(view:c:types, s:typ) else describe(view, s)
+      if expression and kind == 22 and label not in seen {
+        val insert = literal(view, label, s, snippets)
+        if insert != "" {
+          seen:add(label)
+          items:push(JSON::Object(map[string, JSON] {
+            "label" -> JSON::String(label), "kind" -> number(kind), "detail" -> JSON::String(detail),
+            "insertText" -> JSON::String(insert), "insertTextFormat" -> number(if snippets then 2 else 1)
+          }))
+          return
+        }
+      }
       self:add(label, kind, detail)
     }
   }
@@ -1026,9 +1191,28 @@ fn lexical_locals(view Snapshot, offset int, mut list Suggestions) {
   }
 }
 
-fn completions(view Snapshot, offset int) JSON {
-  val a = view:a
-  val c = view:c
+fn expression_position(a ASTArena, before int, prefix string) bool {
+  if prefix != "" {
+    for e in a:exprs {
+      if (e:kind == ExprKind::Name or e:kind == ExprKind::StaticMember) and e:token == before + 1 { return true }
+    }
+    return false
+  }
+  if before < 0 { return true }
+  match a:tokens[before]:kind {
+    when TokenKind::Assign, TokenKind::ReturnKeyword, TokenKind::YieldKeyword, TokenKind::ThenKeyword, TokenKind::ElseKeyword, TokenKind::Arrow, TokenKind::Colon { return true }
+    when TokenKind::OpenParen, TokenKind::Comma {
+      for d in a:decls {
+        if d:kind == DeclKind::Fn and d:first <= before and d:body >= 0 and before < a:stmts[d:body]:first { return false }
+      }
+      return true
+    }
+    else { return false }
+  }
+}
+
+fn completions(original Snapshot, offset int, snippets bool, sources map[string, SourceFile], mut workspace map[string, ExportIndex]) JSON {
+  val a = original:a
   var before = -1
   var prefix = ""
   for i, t in a:tokens {
@@ -1040,7 +1224,18 @@ fn completions(view Snapshot, offset int) JSON {
     }
     before = i
   }
-  var list = Suggestions { prefix: prefix, seen: set[string], items: []JSON }
+  var list = Suggestions { prefix: prefix, expression: false, snippets: snippets, seen: set[string], items: []JSON }
+  if before >= 0 and a:tokens[before]:line == a:source:span(offset, 0):line {
+    var first = before
+    for first > 0 and a:tokens[first - 1]:line == a:tokens[before]:line { first -= 1 }
+    if a:tokens[first]:kind == TokenKind::ImportKeyword or a:tokens[first]:kind == TokenKind::FromKeyword {
+      import_items(a, first, before, nearby(a:source:path, sources), sources, mut workspace, mut list)
+      return JSON::Array(list:items)
+    }
+  }
+  val view = recover_input(original, offset, sources:values())
+  val c = view:c
+  list:expression = expression_position(view:a, before, prefix)
   if before >= 0 and a:tokens[before]:line == a:source:span(offset, 0):line {
     val k = a:tokens[before]:kind
     var label = false
@@ -1062,6 +1257,18 @@ fn completions(view Snapshot, offset int) JSON {
     "is", "assert", "map", "set", "Pool", "Handle", "regex"] {
       list:add(word, 14, "keyword")
     }
+  if prefix != "" {
+    for name, path in nearby(a:source:path, sources) {
+      for item in exports(path, sources, mut workspace) {
+        if item:kind == 6 or item:name in list:seen or not item:name:lower():starts_with(prefix) { continue }
+        list:items:push(JSON::Object(map[string, JSON] {
+          "label" -> JSON::String(item:name), "kind" -> number(item:kind),
+          "detail" -> JSON::String("from $name - $(item:detail)"),
+          "additionalTextEdits" -> JSON::Array([import_edit(a, name, item:name)])
+        }))
+      }
+    }
+  }
   return JSON::Array(list:items)
 }
 
