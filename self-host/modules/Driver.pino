@@ -14,11 +14,14 @@ pub struct Options {
   pub mut unity bool
   pub mut memory bool
   pub mut output string
+  pub mut emit_path string
+  pub mut strict bool
+  pub mut filter string
   pub mut arguments []string
 }
 
 pub fn defaults() Options {
-  return Options { cc: "", opt: "low", unity: false, memory: false, output: "", arguments: []string }
+  return Options { cc: "", opt: "low", unity: false, memory: false, output: "", emit_path: "", strict: false, filter: "", arguments: []string }
 }
 
 pub struct Output {
@@ -60,18 +63,34 @@ fn runtime() string {
 }
 
 fn compiler(name string) string {
-  if name == "tcc" {
+  if name == "tcc" or name == "ftlc" {
     val root = cwd() or { yield "." }
     for dir in [root, home()] {
-      val path = "$dir/tooling/tcc/tcc$(suffix())"
-      if file_exists(path) { return path }
+      val nested = "$dir/tooling/$name/$name$(suffix())"
+      if file_exists(nested) { return nested }
+      val flat = "$dir/tooling/$name$(suffix())"
+      if name == "ftlc" and file_exists(flat) { return flat }
+    }
+  }
+  if name == "ftlc" {
+    val path = env("PATH") or { yield "" }
+    val dirs = path:split(if windows() then ";" else ":")
+    for exe in ["ftlc-x64-windows.exe", "ftlc.exe", "ftlc"] {
+      for dir in dirs {
+        if dir == "" { continue }
+        val base = dir:replace("\"", "")
+        val candidate = "$base/$exe"
+        if file_exists(candidate) { return candidate }
+      }
     }
   }
   return name
 }
 
 fn temporary() string {
-  val dir = temp_dir()
+  # FTLC exposes POSIX /tmp, but native Windows children need a Windows path.
+  var dir = temp_dir()
+  if windows() { dir = env("TEMP") or { yield dir } }
   for {
     val path = "$dir/pino-$(int(time()))-$(rand(1000000000))"
     if not file_exists("$path.c") and not file_exists(path + suffix()) { return path }
@@ -99,12 +118,16 @@ fn compile_c(source string, exe string, options Options, used Features) Output {
       if cc == "gcc" { flags:push("-flto-partition=one") }
     } else { flags:push(if options:opt == "medium" then "-O2" else "-O0") }
   }
+  if cc == "ftlc" {
+    if windows() { flags:push("-DSH_FTLC_WINDOWS") }
+    flags:push(if options:opt == "low" then "-O0" else "-O3")
+  }
   if options:memory { flags:push("-DPINO_DEBUG_RC") }
   flags:push(source)
   if not options:unity and cc != "ftlc" {
     for name in runtime_files(used) { flags:push("$rt/$name") }
   }
-  if used:net and windows() {
+  if used:net and windows() and cc != "ftlc" {
     flags:push(if cc == "tcc" then "$rt/ws2_32.def" else "-lws2_32")
   }
   if cc == "gcc" or cc == "clang" { flags:push("-lm") }
@@ -137,25 +160,73 @@ pub fn generate(unit CompiledUnit) Result[IrModule, string] {
   return Result::Success(m)
 }
 
+fn basename(path string) string {
+  val parts = path:replace("\\", "/"):split("/")
+  return parts[parts:len - 1]
+}
+
 # Compile once and start each test in a fresh process. A panic does not
 # stop later cases and no test observes another test's module variables.
-fn run_tests(m IrModule, exe string) Output {
-  var lines = []string
-  var errors = []string
+fn run_tests(m IrModule, exe string, options Options) Output {
+  val start = time()
+  var lines = [basename(m:paths[0])]
   var passed = 0
+  var failed = 0
+  var leaking = 0
+  val marker = str(rune(31)) + "PINO_TEST_"
   for index, id in m:tests {
-    val name = m:funcs[id]:name
+    val raw = m:funcs[id]:name
+    val name = raw:substring(1, raw:len - 2)
+    if not name:lower():contains(options:filter:lower()) { continue }
     val result = invoke(exe, [str(index)])
-    if result:code == 0 {
-      lines:push("[PASS] $name")
+    var details = []string
+    var leaks = []string
+    var location = ""
+    var failure = false
+    var captured = result:stdout:replace("\r\n", "\n")
+    for line in result:stderr:replace("\r\n", "\n"):split("\n") {
+      if line == "$(marker)FAIL_END" { failure = false }
+      else if failure { details:push(line) }
+      else if line:starts_with("$(marker)FAIL\t") {
+        val fields = line:split("\t")
+        if fields:len != 4 { return error("Invalid test failure record.") }
+        location = "  ($(basename(fields[2])):$(fields[3]))"
+        failure = true
+      } else if line:starts_with("$(marker)LEAK\t") {
+        leaks:push(line:split("\t")[1])
+      } else if line != "" { captured += "$line\n" }
+    }
+    if result:code == 101 and details:len > 0 { details[0] = "panicked: " + details[0] }
+    val leak = result:code == 102 and leaks:len > 0
+    val ok = result:code == 0 or (leak and not options:strict)
+    if ok {
+      lines:push("  [PASS] $name")
       passed += 1
     } else {
-      lines:push("[FAIL] $name")
-      errors:push("$name\n$(result:stdout)$(result:stderr)")
+      lines:push("  [FAIL] $name$location")
+      failed += 1
+      if not leak and details:len == 0 { details:push("Test exited with code $(result:code).") }
     }
+    if leak {
+      leaking += 1
+      val level = if options:strict then "error" else "warning"
+      val objects = if leaks:len == 1 then "object was" else "objects were"
+      details:push("$level: $(leaks:len) $objects still alive when this test ended:")
+      for item in leaks { details:push("  - $item") }
+    }
+    if not ok and captured != "" {
+      for line in captured:trim_end():split("\n") { details:push(line) }
+    }
+    for detail in details { lines:push("         $detail") }
   }
-  lines:push("$passed passed")
-  return Output { code: if errors:len == 0 then 0 else 1, stdout: lines:join("\n") + "\n", stderr: errors:join("\n") }
+  var summary = []string
+  if passed > 0 or failed == 0 { summary:push("$passed passed") }
+  if failed > 0 { summary:push("$failed failed") }
+  if leaking > 0 { summary:push("$leaking with leaks") }
+  lines:push("")
+  val totals = summary:join(", ")
+  lines:push("$totals ($(int(time() - start)) ms)")
+  return Output { code: if failed == 0 then 0 else 1, stdout: lines:join("\n") + "\n", stderr: "" }
 }
 
 pub fn execute(m IrModule, action string, options Options) Output {
@@ -167,16 +238,18 @@ pub fn execute(m IrModule, action string, options Options) Output {
     return ok("")
   }
   val path = temporary()
-  val source = "$path.c"
+  val source = if options:emit_path == "" then "$path.c" else options:emit_path
   val exe = if action == "build" then options:output else path + suffix()
   write_file(source, code) or { return error("Cannot write temporary C source. $(str(err))") }
-  val build = compile_c(source, exe, options, features(m))
-  remove(source)
+  var build_options = options
+  if action == "test" { build_options:memory = true }
+  val build = compile_c(source, exe, build_options, features(m))
+  if options:emit_path == "" { remove(source) }
   if build:code != 0 or action == "build" {
     if action != "build" { remove(exe) }
     return build
   }
-  val run = if action == "test" then run_tests(m, exe) else invoke(exe, options:arguments)
+  val run = if action == "test" then run_tests(m, exe, options) else invoke(exe, options:arguments)
   remove(exe)
   return Output { code: run:code, stdout: build:stdout + run:stdout, stderr: build:stderr + run:stderr }
 }
@@ -196,6 +269,9 @@ pub fn file(action string, path string, options Options) Output {
     opts:output = base + suffix()
   }
   if opts:output != "" and opts:output == path { return error("Use a different file for output.") }
+  if opts:emit_path != "" and (opts:emit_path == path or opts:emit_path == opts:output) {
+    return error("Use a different file for C output.")
+  }
   val m = generate(unit) or { return error(err) }
   return execute(m, action, opts)
 }
@@ -222,7 +298,6 @@ fn directory(path string, options Options) int {
     if is_dir(full) {
       if directory(full, options) != 0 { status = 1 }
     } else if name:ends_with("_test.pino") {
-      println(full)
       if report(file("test", full, options)) != 0 { status = 1 }
     }
   }
@@ -230,7 +305,7 @@ fn directory(path string, options Options) int {
 }
 
 fn usage() int {
-  eprintln("Usage: pino check|emit-c|compile|build|run|test <path> [-o output] [--cc tcc|gcc|clang|ftlc] [--opt low|medium|high] [--unity] [--check-memory] [-- args...]")
+  eprintln("Usage: pino check|emit-c|compile|build|run|test <path> [-o output] [--emit-c path] [--strict] [--filter text] [--cc tcc|gcc|clang|ftlc] [--opt low|medium|high] [--unity] [--check-memory] [-- args...]")
   eprintln("       pino version")
   return 2
 }
@@ -256,18 +331,23 @@ pub fn cli(argv []string) int {
     }
     if arg == "--unity" { options:unity = true }
     else if arg == "--check-memory" { options:memory = true }
-    else if arg == "-o" or arg == "--cc" or arg == "--opt" {
+    else if arg == "--strict" and action == "test" { options:strict = true }
+    else if arg in ["-o", "--cc", "--opt", "--emit-c", "--filter"] {
       if i >= argv:len or argv[i] == "" or argv[i]:starts_with("-") { return usage() }
       val value = argv[i]
       i += 1
       if arg == "-o" {
         if action != "emit-c" and action != "compile" and action != "build" { return usage() }
         options:output = value
+      } else if arg == "--emit-c" and action == "build" {
+        options:emit_path = value
+      } else if arg == "--filter" and action == "test" {
+        options:filter = value
       } else if arg == "--cc" {
         if value not in ["tcc", "gcc", "clang", "ftlc"] { return usage() }
         options:cc = value
       } else {
-        if value not in ["low", "medium", "high"] { return usage() }
+        if arg != "--opt" or value not in ["low", "medium", "high"] { return usage() }
         options:opt = value
       }
     } else if arg:starts_with("-") or path != "" { return usage() }

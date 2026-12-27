@@ -3,6 +3,7 @@ from Modules import load_with, load
 from Ir import IrModule
 from Driver import generate, execute, defaults, Output
 from CEmitter import emit_c
+from Conformance import normalize_test
 
 fn lower_source(source string) IrModule {
   val lib = SourceFile::new("project/modules/Maths.pino", """
@@ -132,9 +133,12 @@ fn main { panic("not a test") }
 test "arithmetic" { assert 2 + 2 == 4 }
 test "strings" { val xs = ["hello", "world"] assert xs:join(" ") == "hello world" }
 """)
-  val expected = "[PASS] \"arithmetic\"\n[PASS] \"strings\"\n2 passed\n"
-  expect(run(m, "test", "tcc", true, []string), expected)
-  expect(run(m, "test", "gcc", false, []string), expected)
+  val expected = "main_test.pino\n  [PASS] arithmetic\n  [PASS] strings\n\n2 passed (<time>)"
+  for cc in ["tcc", "gcc"] {
+    val result = run(m, "test", cc, cc == "tcc", []string)
+    assert result:code == 0 and result:stderr == ""
+    assert normalize_test(result:stdout) == expected
+  }
 }
 
 test "deterministic C and optional runtime files" {
@@ -155,7 +159,7 @@ test "failures preserve diagnostics, stderr and process status" {
   assert output:code == 1 and output:stdout == ""
   assert output:stderr:replace("\r\n", "\n") == "note\nError: bad\n"
   val failed = run(lower_source("test \"bad\" { assert false }"), "test", "tcc", true, []string)
-  assert failed:code != 0 and failed:stderr:contains("Assertion failed")
+  assert failed:code != 0 and failed:stdout:contains("`false` was false.") and failed:stderr == ""
 }
 
 test "each test starts with fresh globals and continues after panic" {
@@ -165,8 +169,8 @@ test "first" { n = 4 panic("caught") }
 test "second" { assert n == 0 }
 """)
   val result = run(m, "test", "tcc", true, []string)
-  assert result:code == 1 and result:stderr:contains("caught")
-  assert result:stdout == "[FAIL] \"first\"\n[PASS] \"second\"\n1 passed\n"
+  assert result:code == 1 and result:stderr == ""
+  assert normalize_test(result:stdout) == "main_test.pino\n  [FAIL] first  (main_test.pino:3)\n         panicked: caught\n  [PASS] second\n\n1 passed, 1 failed (<time>)"
 }
 
 test "pool generation order, typed iteration and long UTF-8 literals" {

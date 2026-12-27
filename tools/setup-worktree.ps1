@@ -41,6 +41,20 @@ try {
     Write-Host "tooling\tcc\tcc.exe already present at '$destTccExe'."
   }
 
+  $srcFtlcExe = Join-Path $MainRepo 'tooling\ftlc.exe'
+  $destFtlcExe = Join-Path $WorktreeRoot 'tooling\ftlc.exe'
+  if ((Test-Path -LiteralPath $srcFtlcExe -PathType Leaf) -and (-not (Test-Path -LiteralPath $destFtlcExe))) {
+    Copy-Item -LiteralPath $srcFtlcExe -Destination $destFtlcExe
+    Write-Host "Copied tooling\ftlc.exe from '$srcFtlcExe' to '$destFtlcExe'."
+  }
+
+  $srcFtlcDir = Join-Path $MainRepo 'tooling\ftlc'
+  $destFtlcDir = Join-Path $WorktreeRoot 'tooling\ftlc'
+  if ((Test-Path -LiteralPath $srcFtlcDir -PathType Container) -and (-not (Test-Path -LiteralPath $destFtlcDir))) {
+    Copy-Item -LiteralPath $srcFtlcDir -Destination $destFtlcDir -Recurse
+    Write-Host "Copied tooling\ftlc from '$srcFtlcDir' to '$destFtlcDir'."
+  }
+
   $srcBenchDataDir = Join-Path $MainRepo 'benchmarks\data'
   $destBenchDataDir = Join-Path $WorktreeRoot 'benchmarks\data'
   if ((Test-Path $srcBenchDataDir) -and (-not (Test-Path $destBenchDataDir))) {

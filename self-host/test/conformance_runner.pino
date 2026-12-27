@@ -1,0 +1,140 @@
+from Conformance import expected_code, normalize_test
+from Driver import defaults, file, Options, Output
+
+fn read(path string) string {
+  val contents = read_file(path) or { panic("Cannot read '$path'. $(str(err))") }
+  return contents:replace("\r\n", "\n")
+}
+
+fn collect(dir string, mut paths []string) {
+  val names = list_dir(dir) or { panic("Cannot list '$dir'. $(str(err))") }
+  for name in names {
+    val path = "$dir/$name"
+    if is_dir(path) { collect(path, mut paths) }
+    else if name:ends_with(".pino") { paths:push(path) }
+  }
+}
+
+fn mismatch(result Output, expected string) string {
+  return "Expected $expected\nGot exit $(result:code)\n$(result:stdout)$(result:stderr)"
+}
+
+# Preserve spaces and empty lines in output. Some fixtures omit the final LF.
+fn stdout(text string) string {
+  val value = text:replace("\r\n", "\n")
+  return if value:ends_with("\n") then value:substring(0, value:len - 1) else value
+}
+
+fn positive(path string, expected string, options Options) string {
+  var opts = options
+  var action = "run"
+  var status = 0
+  if path:starts_with("conformance/testing/") {
+    action = "test"
+    for line in read(path):split("\n") {
+      if line == "# test-mode: run" { action = "run" }
+      if line:starts_with("# test-exit: ") {
+        status = int(line:substring(13, line:len - 13)) or { return "Invalid test exit code." }
+      }
+      if line:starts_with("# test-args: ") {
+        val flags = line:substring(13, line:len - 13)
+        if flags == "--strict" { opts:strict = true }
+        else if flags:starts_with("--filter ") { opts:filter = flags:substring(9, flags:len - 9) }
+        else { return "Unknown test arguments '$flags'." }
+      }
+    }
+  }
+  val result = file(action, path, opts)
+  val actual = if action == "test" then normalize_test(result:stdout) else stdout(result:stdout)
+  if result:code != status or actual != stdout(expected) or result:stderr:contains("LEAK") {
+    return mismatch(result, "exit $status and stdout\n$expected")
+  }
+  return ""
+}
+
+fn negative(path string, expected string, code string, options Options) string {
+  if expected == "" { return "Empty error expectation." }
+  if code != "" {
+    val checked = file("check", path, options)
+    if checked:code != 1 or not checked:stderr:contains("error[$code]:") { return mismatch(checked, code) }
+    return ""
+  }
+  # Only a real panic or a failed main can satisfy a runtime expectation.
+  val result = file("run", path, options)
+  val main_failure = path:starts_with("conformance/errors/main-")
+  val status = if main_failure then 1 else 101
+  val prefix = if main_failure then "Error: " else "thread 'main' panicked at '"
+  val message = result:stderr:replace("\r\n", "\n")
+  if result:code != status or not message:contains(prefix) or message:contains("LEAK") {
+    return mismatch(result, "exit $status with $expected")
+  }
+  if expected != "exit code $status" and not message:contains(expected) {
+    return mismatch(result, expected)
+  }
+  return ""
+}
+
+fn sweep(cc string) int {
+  var options = defaults()
+  options:cc = cc
+  options:unity = true
+  options:memory = true
+  val start = time()
+  var paths = []string
+  collect("conformance", mut paths)
+  val categories = ["Program .out", "Testing .out", "Compile .err", "Runtime .err", "Import helpers"]
+  var totals = []int { len: categories:len, init: 0 }
+  var passed = totals
+  var elapsed = []float { len: categories:len, init: 0.0 }
+  var failed = 0
+  for path in paths {
+    val begin = time()
+    val base = path:substring(0, path:len - 5)
+    val out = file_exists("$base.out")
+    val negative_case = file_exists("$base.err")
+    val code = expected_code(path)
+    var problem = ""
+    var group = 4
+    if out and negative_case { problem = "Both .out and .err exist." }
+    else if out {
+      group = if path:starts_with("conformance/testing/") then 1 else 0
+      problem = positive(path, read("$base.out"), options)
+    } else if negative_case {
+      group = if code != "" then 2 else 3
+      problem = negative(path, read("$base.err"):trim(), code, options)
+    } else if path:replace("conformance/", ""):contains("/modules/") {
+      # Helper modules have no standalone expectation. Also check each as an entry.
+      val checked = file("check", path, options)
+      if checked:code != 0 { problem = mismatch(checked, "a valid helper module") }
+    } else { problem = "Missing .out or .err." }
+    totals[group] += 1
+    elapsed[group] += time() - begin
+    if problem == "" { passed[group] += 1 }
+    else {
+      eprintln("FAIL $path\n$problem")
+      failed += 1
+    }
+  }
+  println("Native conformance ($cc)")
+  println("Category\tPassed/total\tTime")
+  for i, category in categories {
+    println("$category\t$(passed[i])/$(totals[i])\t$(int(elapsed[i])) ms")
+  }
+  println("All files\t$(paths:len - failed)/$(paths:len)\t$(int(time() - start)) ms")
+  println("$failed mismatches")
+  if paths:len < 748 { eprintln("Incomplete conformance corpus.") return 1 }
+  return if failed == 0 then 0 else 1
+}
+
+fn main {
+  val argv = args()
+  var cc = "tcc"
+  if argv:len != 0 {
+    if argv:len != 2 or argv[0] != "--cc" or argv[1] not in ["tcc", "gcc", "ftlc"] {
+      eprintln("Usage: conformance_runner [--cc tcc|gcc|ftlc]")
+      exit(2)
+    }
+    cc = argv[1]
+  }
+  if sweep(cc) != 0 { exit(1) }
+}

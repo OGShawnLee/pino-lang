@@ -1,6 +1,33 @@
-# Self-host stages 1–5
+# Self-host stages 1–6
 
 Run from the repository root with Pino 0.5.0 on PATH.
+
+## Stage 6 bootstrap gate
+
+Use Windows PowerShell 5.1 with TCC and GCC available. The native code generation tests exercise both compilers even when the gate uses a different compiler for the bootstrap.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap-selfhost.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap-selfhost.ps1 -RunConformance
+```
+
+The installed compiler (Stage 0) builds Stage 1 with low optimization. Stage 1 builds Stage 2 and Stage 2 builds Stage 3 from the same entry point. The gate hashes the actual unity C inputs saved by `build --emit-c <path>` and fails on a SHA-256 mismatch. It checks the Stage 3 version, checks Stage 2 smoke output, and runs the five strict suites with Stage 2. All stages use debug RC and inherit `PINO_FAIL_ON_LEAK=1`. The script restores the previous setting, removes its private temporary directory on success or failure, and reports elapsed milliseconds and binary sizes.
+
+The default is `-Cc tcc`. Select `-Cc gcc` or `-Cc ftlc` for optimized Stages 2 and 3. This choice also selects the compiler for the smoke test, suites and optional conformance run.
+
+### Native conformance
+
+With `-RunConformance`, Stage 2 builds [the runner](test/conformance_runner.pino). To run it independently with the installed compiler, use the following command.
+
+```powershell
+pino run --c --check-memory self-host/test/conformance_runner.pino -- --cc tcc
+```
+
+The runner calls the self-host driver's `file` entry point and visits all 748 sources. The 468 ordinary programs must exit successfully and match stdout. The 10 testing fixtures control run mode, filtering, strictness and expected exit status through their headers. The comparison preserves spaces and blank lines, allowing CRLF, a final newline and a measured test duration in place of `<time>`. Two fixtures deliberately create closure cycles. Their exact warning or strict failure and list of live objects must match before the runner counts them as passes.
+
+For the 221 compile errors, the runner shares [the reference diagnostic codes](test/modules/Conformance.pino) with the checker suite. The 37 runtime errors require a failed main (1) or a panic (101) and the corresponding error text or explicit exit expectation. The other 12 files are helper modules without standalone expectations. The runner checks them individually in addition to their use in import cases. Missing or conflicting case expectations fail the run.
+
+## Individual suites
 
 ```powershell
 pino fmt --check self-host
@@ -114,11 +141,11 @@ pino build --opt medium self-host/main.pino -o $stage
 
 `compile` is an alias for `emit-c`. Both write C to stdout unless given `-o`. A build without `-o` writes the executable alongside the source. Only `run` forwards arguments after `--`. It captures the program's stdout and stderr through `exec_process`, which supplies closed stdin. Use `build` and launch the executable directly for interactive input.
 
-`test` accepts a single source file or recursively discovers `*_test.pino` files under a directory. Each file compiles once. Each test runs in a separate process with fresh module state, and a failure leaves later tests runnable. The CLI exits 0 on success, 1 for source, compiler or program failure, and 2 for invalid arguments.
+`test` accepts a single source file or recursively discovers `*_test.pino` files under a directory. Each file compiles once. Each test runs in a separate process with fresh module state, and a failure leaves later tests runnable. Use `--filter text` for a case-insensitive name filter and `--strict` to treat leak warnings as failures. The CLI exits 0 on success, 1 for source, compiler or program failure, and 2 for invalid arguments.
 
 ### Toolchain and generated C
 
-The driver looks for `runtime-re/` and `tooling/tcc/tcc.exe` in the working directory, then under `~/.pino/`. Other compilers and the TCC fallback use `PATH`. Set `--cc tcc|gcc|clang|ftlc` to choose a compiler. Low optimization defaults to TCC. Medium and high default to GCC. GCC and Clang use strict C99 with warnings as errors, and use `-O0`, `-O2` or `-O3 -flto` according to `--opt low|medium|high`. The FTLC option selects unity mode and requires an `ftlc` executable accepting `-I`, `-D` and `-o`.
+The driver looks for `runtime-re/` and `tooling/tcc/tcc.exe` in the working directory, then under `~/.pino/`. FTLC discovery searches `tooling/ftlc/ftlc.exe` and `tooling/ftlc.exe` under the same two roots, then `ftlc-x64-windows.exe`, `ftlc.exe` and `ftlc` on `PATH`. Worktree setup copies either local layout when available. Other compilers and the TCC fallback use `PATH`. Set `--cc tcc|gcc|clang|ftlc` to choose a compiler. Low optimization defaults to TCC. Medium and high default to GCC. GCC and Clang use strict C99 with warnings as errors, and use `-O0`, `-O2` or `-O3 -flto` according to `--opt low|medium|high`. FTLC uses unity mode and selects `-O0` for low optimization or `-O3` otherwise. Experimental FTLC 0.4.26 on Windows may warn about the runtime’s unused `fork` call. Generated programs use `posix_spawnp` on that target.
 
 With `--unity` the emitted C includes the runtime sources and needs the runtime include directory. Otherwise the driver compiles them as separate translation units. JSON and TCP support are included on demand. `--check-memory` enables `PINO_DEBUG_RC` and fails the generated program on live allocations at normal exit. Set `$env:PINO_FAIL_ON_LEAK = "1"` to enable the runtime's own failure check as well.
 

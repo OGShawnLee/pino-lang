@@ -485,6 +485,18 @@ struct Builder {
     return self:load(idx)
   }
 
+  fn expression_text(id int) string {
+    val e = a:exprs[id]
+    val span = a:span(e:first, e:end)
+    return a:source:slice(span:start, span:len)
+  }
+
+  fn collection_name(id int) string {
+    val e = a:exprs[id]
+    if e:kind == ExprKind::Name or e:kind == ExprKind::Member { return names[e:token] }
+    return "collection"
+  }
+
   mut fn place(id int) int {
     val e = a:exprs[id]
     if e:kind == ExprKind::Group { return self:place(e:left) }
@@ -493,7 +505,7 @@ struct Builder {
     val typ = self:typ(id)
     if e:kind == ExprKind::Member { return self:emit(Op::FieldAddr, typ, names[e:token], -1, [parent]) }
     val key = self:value(e:right)
-    return self:emit(Op::IndexAddr, typ, "", -1, [parent, key])
+    return self:emit(Op::IndexAddr, typ, self:collection_name(e:left), -1, [parent, key])
   }
 
   mut fn environment(ids []int) []int {
@@ -956,7 +968,7 @@ struct Builder {
       when ExprKind::Index {
         val base = self:value(e:left)
         val key = self:value(e:right)
-        return self:emit(Op::Index, typ, "", -1, [base, key])
+        return self:emit(Op::Index, typ, self:collection_name(e:left), -1, [base, key])
       }
       when ExprKind::Assign {
         val ptr = self:place(e:left)
@@ -1097,14 +1109,32 @@ struct Builder {
       when StmtKind::Assert {
         val ok = f:block()
         val fail = f:block()
-        self:condition(s:value, ok, fail)
-        current = fail
+        # Preserve the comparison's SSA operands for failure reporting.
+        # Calling value() again here would repeat side effects.
         var args = []int
+        var labels = []string
+        var condition_id = s:value
+        for a:exprs[condition_id]:kind == ExprKind::Group { condition_id = a:exprs[condition_id]:left }
+        val expr = a:exprs[condition_id]
+        if expr:kind == ExprKind::Binary and names[expr:token] in ["==", "!=", "<", ">", "<=", ">="] {
+          val test_id = self:value(s:value)
+          if test_id < 0 { return }
+          val comparison = f:insts[test_id]
+          for i, id in [expr:left, expr:right] {
+            if a:exprs[id]:kind == ExprKind::Literal { continue }
+            labels:push(self:expression_text(id))
+            args:push(comparison:args[i])
+          }
+          self:branch(test_id, ok, fail)
+        } else { self:condition(s:value, ok, fail) }
+        current = fail
         if s:message >= 0 {
           val message = self:value(s:message)
           args:push(message)
         }
-        self:emit(Op::Assert, unit_type, "", -1, args)
+        line = a:tokens[s:first]:line
+        val failure = self:emit(Op::Assert, unit_type, self:expression_text(condition_id), -1, args)
+        if failure >= 0 { f:insts[failure]:labels = labels }
         self:trap()
         current = ok
       }

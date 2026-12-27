@@ -1,0 +1,243 @@
+module Conformance
+
+# Timings vary by run. Replace only the final numeric duration.
+pub fn normalize_test(text string) string {
+  val output = text:replace("\r\n", "\n"):trim_end()
+  val pos = output:last_index_of(" (")
+  if pos < 0 or not output:ends_with(" ms)") { return output }
+  val duration = output:substring(pos + 2, output:len - pos - 6)
+  val ms = int(duration) or { return output }
+  if ms < 0 { return output }
+  return output:substring(0, pos) + " (<time>)"
+}
+
+# One required error per failing source from the native 0.5 checker.
+# The TCP cases use D-195 and the merged checker, ahead of the installed CLI.
+# Multiple diagnostics are possible on recovery. A .err companion without
+# a checking error is a runtime failure and must type-check successfully.
+pub fn expected_code(path string) string {
+  return match path {
+    when "conformance/lexical/err-numeric-underscore.pino" -> "PN1002"
+    when "conformance/strings/escape-unknown.pino" -> "PN1011"
+    when "conformance/runes/err-control-char.pino",
+    "conformance/strings/err-control-char.pino" -> "PN1016"
+    when "conformance/strings/err-keyword-interpolation.pino" -> "PN1017"
+    when "conformance/conditionals/err-expression-missing-else.pino",
+    "conformance/functions/err-lambda-return-type.pino",
+    "conformance/maps/err-entry-without-value.pino",
+    "conformance/maps/err-missing-value-type.pino",
+    "conformance/match/err-arrow-arm-in-statement.pino" -> "PN2001"
+    when "conformance/match/err-arrow-return.pino",
+    "conformance/testing/err-non-string-test-name.pino" -> "PN2002"
+    when "conformance/modules/err-pub-and-testable.pino" -> "PN2003"
+    when "conformance/sets/err-index-set-var.pino" -> "PN2004"
+    when "conformance/unions/err-is-pattern-label.pino" -> "PN2005"
+    when "conformance/functions/err-keyword-parameter-name.pino",
+    "conformance/lexical/err-mut-as-identifier.pino",
+    "conformance/lexical/keyword-as-identifier-rejected.pino" -> "PN2006"
+    when "conformance/lexical/err-trailing-comma.pino" -> "PN2007"
+    when "conformance/lexical/minus-ambiguous-call.pino",
+    "conformance/lexical/minus-ambiguous-trailing.pino",
+    "conformance/lexical/minus-ambiguous-vector.pino" -> "PN2009"
+    when "conformance/lexical/err-fat-arrow.pino" -> "PN2010"
+    when "conformance/conditionals/err-missing-braces.pino" -> "PN2011"
+    when "conformance/conditionals/err-else-arrow.pino" -> "PN2012"
+    when "conformance/match/err-arrow-block.pino" -> "PN2013"
+    when "conformance/generics/err-inline-struct-generic.pino" -> "PN2014"
+    when "conformance/unions/err-mixed-payloads.pino" -> "PN2015"
+    when "conformance/sets/err-bare-brace-set.pino" -> "PN2017"
+    when "conformance/functions/err-arrow-named-fn.pino" -> "PN2019"
+    when "conformance/structs/err-mut-modifier-placement.pino",
+    "conformance/variables/err-var-mut.pino" -> "PN2022"
+    when "conformance/equality/err-identity-operators.pino" -> "PN2023"
+    when "conformance/entry-point/err-main-reads-later-val.pino",
+    "conformance/modules/err-from-import-unlisted-name.pino",
+    "conformance/types/err-null-removed.pino",
+    "conformance/variables/err-function-reads-later-val.pino",
+    "conformance/variables/err-function-reads-later-var.pino" -> "PN3001"
+    when "conformance/functions/err-function-overload.pino",
+    "conformance/pools/err-redefine-pool.pino",
+    "conformance/structs/err-embedded-field-collision.pino",
+    "conformance/types/err-redeclare-option.pino",
+    "conformance/variables/err-redeclare-same-scope.pino" -> "PN3002"
+    when "conformance/modules/err-missing-struct.pino" -> "PN3006"
+    when "conformance/modules/err-from-import-private-function.pino",
+    "conformance/modules/err-private-function-call.pino",
+    "conformance/modules/err-private-interface.pino",
+    "conformance/modules/err-private-struct.pino",
+    "conformance/modules/err-pub-val-mut.pino",
+    "conformance/modules/err-pub-var.pino",
+    "conformance/modules/err-testable-import-from-non-test.pino",
+    "conformance/modules/err-testable-var.pino" -> "PN3007"
+    when "conformance/modules/err-module-main.pino" -> "PN3008"
+    when "conformance/modules/err-private-field-literal.pino",
+    "conformance/modules/err-private-field.pino" -> "PN3009"
+    when "conformance/lexical/err-lowercase-enum-member.pino",
+    "conformance/lexical/err-lowercase-enum-name.pino",
+    "conformance/lexical/err-lowercase-interface-name.pino",
+    "conformance/lexical/err-lowercase-struct-name.pino",
+    "conformance/lexical/err-lowercase-union-name.pino",
+    "conformance/lexical/err-lowercase-union-variant.pino" -> "PN3010"
+    when "conformance/generics/err-param-name-conflict.pino" -> "PN3011"
+    when "conformance/types/err-void-collection-element.pino",
+    "conformance/types/err-void-field.pino",
+    "conformance/types/err-void-parameter.pino",
+    "conformance/types/err-void-variable.pino" -> "PN3101"
+    when "conformance/functions/err-argument-type.pino",
+    "conformance/functions/err-mut-arg-exact-type.pino",
+    "conformance/generics/err-incompatible-init.pino",
+    "conformance/generics/err-substituted-type-misuse.pino",
+    "conformance/maps/err-key-type.pino",
+    "conformance/maps/err-value-type.pino",
+    "conformance/stdlib-net/err-construction.pino",
+    "conformance/stdlib-net/err-key.pino",
+    "conformance/stdlib-net/err-set.pino",
+    "conformance/structs/err-field-type-mismatch.pino",
+    "conformance/structs/err-fn-field-arg-type.pino",
+    "conformance/testing/compile-error.pino",
+    "conformance/types/err-float-to-int-annotation.pino",
+    "conformance/types/err-float-to-int-argument.pino",
+    "conformance/unions/err-generic-arg-mismatch.pino",
+    "conformance/unions/err-generic-mismatch.pino",
+    "conformance/variables/err-annotation-mismatch.pino",
+    "conformance/variables/err-compound-divide-int.pino",
+    "conformance/variables/err-float-to-int.pino",
+    "conformance/variables/inference-string-rejected.pino",
+    "conformance/variables/var-type-mismatch-rejected.pino" -> "PN3102"
+    when "conformance/conditionals/err-branch-type-mismatch.pino",
+    "conformance/match/err-expression-type-mismatch.pino" -> "PN3103"
+    when "conformance/functions/err-recursion-no-return-type.pino" -> "PN3104"
+    when "conformance/functions/err-conflicting-struct-returns.pino",
+    "conformance/functions/err-mixed-return-int-string.pino",
+    "conformance/functions/err-mixed-return-struct-interface.pino" -> "PN3105"
+    when "conformance/generics/err-inconsistent-inference.pino" -> "PN3106"
+    when "conformance/generics/err-bound-function.pino",
+    "conformance/generics/err-bound-generic-interface.pino",
+    "conformance/generics/err-bound-method.pino",
+    "conformance/generics/err-bound-primitive.pino",
+    "conformance/generics/err-bound-struct.pino" -> "PN3107"
+    when "conformance/generics/err-generic-interface-signature.pino",
+    "conformance/interfaces/err-interface-mut-mismatch.pino",
+    "conformance/interfaces/err-interface-prop-mut-mismatch.pino",
+    "conformance/interfaces/err-missing-method.pino",
+    "conformance/interfaces/err-missing-property.pino",
+    "conformance/interfaces/err-property-type-mismatch.pino",
+    "conformance/interfaces/err-return-type-mismatch.pino",
+    "conformance/interfaces/err-signature-mismatch.pino" -> "PN3108"
+    when "conformance/functions/err-untyped-lambda-no-context.pino" -> "PN3109"
+    when "conformance/generics/err-static-instance-generic.pino" -> "PN3111"
+    when "conformance/conditionals/err-non-bool-condition.pino" -> "PN3112"
+    when "conformance/functions/err-default-parameter-typed.pino",
+    "conformance/functions/err-default-parameter-typeless.pino" -> "PN3113"
+    when "conformance/structs/err-direct-recursive-struct.pino" -> "PN3114"
+    when "conformance/entry-point/err-top-level-assignment.pino",
+    "conformance/functions/err-reassign-param.pino",
+    "conformance/loops/err-mutate-loop-variable.pino",
+    "conformance/structs/err-reassign-self-in-mut-fn.pino",
+    "conformance/variables/val-compound-assign-rejected.pino",
+    "conformance/variables/val-reassign-rejected.pino" -> "PN3201"
+    when "conformance/strings/immutable-index-assign-rejected.pino" -> "PN3202"
+    when "conformance/runes/err-rune-plus-rune.pino",
+    "conformance/stdlib-net/err-equality.pino",
+    "conformance/strings/err-concat-non-string.pino",
+    "conformance/structs/err-fn-field-bad-lambda.pino" -> "PN3203"
+    when "conformance/functions/err-call-arity.pino",
+    "conformance/structs/err-fn-field-arg-count.pino" -> "PN3205"
+    when "conformance/variables/err-val-option-none.pino" -> "PN3206"
+    when "conformance/structs/err-literal-omits-embedded-field.pino",
+    "conformance/structs/err-literal-omits-field.pino" -> "PN3207"
+    when "conformance/generics/err-unconstrained-member-access.pino",
+    "conformance/interfaces/err-unknown-field-on-interface.pino",
+    "conformance/interfaces/err-unknown-method-on-interface.pino",
+    "conformance/stdlib-net/err-field.pino",
+    "conformance/stdlib-vector/err-push-chain.pino",
+    "conformance/structs/err-call-non-function-field.pino",
+    "conformance/structs/err-missing-field.pino",
+    "conformance/structs/err-missing-method.pino" -> "PN3208"
+    when "conformance/structs/err-field-in-static.pino",
+    "conformance/structs/err-instance-via-static.pino",
+    "conformance/structs/err-static-via-instance.pino",
+    "conformance/structs/err-this-in-static.pino" -> "PN3209"
+    when "conformance/pools/err-wrong-handle-type.pino" -> "PN3211"
+    when "conformance/functions/err-mut-arg-on-val.pino",
+    "conformance/functions/err-mutate-param-interior.pino",
+    "conformance/modules/err-mutate-pub-val.pino",
+    "conformance/pools/err-write-val-pool.pino",
+    "conformance/unions/err-mutate-payload-binding.pino",
+    "conformance/variables/err-val-deep-nested-field.pino",
+    "conformance/variables/err-val-deep-vec-push.pino" -> "PN3220"
+    when "conformance/interfaces/err-interface-readonly-prop-assign.pino",
+    "conformance/structs/err-readonly-field-assign.pino",
+    "conformance/structs/err-readonly-field-deep-mutation.pino" -> "PN3221"
+    when "conformance/structs/err-mutate-self-in-plain-fn.pino" -> "PN3222"
+    when "conformance/functions/err-missing-call-site-mut.pino" -> "PN3223"
+    when "conformance/functions/err-unexpected-call-site-mut.pino" -> "PN3224"
+    when "conformance/variables/err-mutate-rvalue.pino" -> "PN3225"
+    when "conformance/functions/err-mut-same-constant-slot.pino",
+    "conformance/functions/err-overlapping-mut-args.pino" -> "PN3226"
+    when "conformance/structs/err-bind-mut-method.pino" -> "PN3227"
+    when "conformance/functions/err-capture-mut-param.pino" -> "PN3228"
+    when "conformance/variables/err-val-mut-reassign.pino" -> "PN3229"
+    when "conformance/variables/err-val-mut-scalar.pino" -> "PN3230"
+    when "conformance/pools/err-handle-literal.pino" -> "PN3231"
+    when "conformance/unions/err-pattern-mixed-bindings.pino" -> "PN3301"
+    when "conformance/unions/err-is-pattern-too-many-bindings.pino",
+    "conformance/unions/err-pattern-too-many-bindings.pino" -> "PN3302"
+    when "conformance/unions/err-pattern-label-on-positional.pino" -> "PN3303"
+    when "conformance/unions/err-pattern-unknown-label.pino" -> "PN3304"
+    when "conformance/unions/err-pattern-duplicate-label.pino" -> "PN3305"
+    when "conformance/enums/err-match-not-exhaustive.pino",
+    "conformance/match/err-enum-expression.pino",
+    "conformance/match/err-enum-statement.pino",
+    "conformance/match/err-expression-no-else.pino",
+    "conformance/match/err-statement-without-else.pino",
+    "conformance/match/err-union.pino",
+    "conformance/unions/err-match-not-exhaustive.pino" -> "PN3306"
+    when "conformance/unions/err-is-generic-mismatch.pino",
+    "conformance/unions/err-is-not-union.pino",
+    "conformance/unions/err-is-unknown-variant.pino" -> "PN3307"
+    when "conformance/enums/err-unknown-member.pino" -> "PN3308"
+    when "conformance/tuples/err-literal-as-argument.pino",
+    "conformance/tuples/err-literal-outside-return.pino" -> "PN3309"
+    when "conformance/tuples/err-duplicate-label.pino" -> "PN3310"
+    when "conformance/tuples/err-destructure-unknown-field.pino" -> "PN3311"
+    when "conformance/tuples/err-destructure-duplicate-variable.pino" -> "PN3312"
+    when "conformance/errors/err-result-void-success-parens.pino",
+    "conformance/unions/err-constructor-arg-type.pino" -> "PN3313"
+    when "conformance/match/err-bare-identifier-pattern.pino" -> "PN3314"
+    when "conformance/loops/err-break-in-lambda-inside-loop.pino",
+    "conformance/loops/err-break-outside-loop.pino",
+    "conformance/loops/err-continue-outside-loop.pino" -> "PN3401"
+    when "conformance/functions/err-bare-return-non-void.pino",
+    "conformance/functions/err-bare-return-with-value.pino" -> "PN3403"
+    when "conformance/functions/err-missing-return-path.pino" -> "PN3404"
+    when "conformance/errors/err-yield-outside-or.pino" -> "PN3405"
+    when "conformance/errors/err-yield-type-mismatch.pino" -> "PN3406"
+    when "conformance/errors/err-bubble-incompatible-return.pino",
+    "conformance/errors/err-bubble-option-in-result.pino",
+    "conformance/errors/err-bubble-outside-function.pino" -> "PN3407"
+    when "conformance/errors/err-bubble-error-type-mismatch.pino",
+    "conformance/errors/err-bubble-second-call-mismatch.pino" -> "PN3408"
+    when "conformance/errors/err-bubble-non-result.pino" -> "PN3409"
+    when "conformance/entry-point/err-explicit-main-call.pino",
+    "conformance/entry-point/err-top-level-call.pino",
+    "conformance/entry-point/err-top-level-if.pino",
+    "conformance/entry-point/err-top-level-loop.pino",
+    "conformance/entry-point/err-top-level-var.pino",
+    "conformance/entry-point/err-val-mut-program-root.pino" -> "PN3410"
+    when "conformance/functions/err-return-type-mismatch.pino",
+    "conformance/tuples/err-function-type-labels.pino",
+    "conformance/tuples/err-return-type-mismatch.pino",
+    "conformance/types/err-float-to-int-return.pino" -> "PN3411"
+    when "conformance/entry-point/err-main-with-parameters.pino" -> "PN3412"
+    when "conformance/types/err-const-division-by-zero-expression.pino",
+    "conformance/types/err-const-division-by-zero-val.pino",
+    "conformance/types/err-division-by-zero-const.pino",
+    "conformance/types/err-floor-division-by-zero-const.pino",
+    "conformance/types/err-modulo-by-zero-const.pino" -> "PN3501"
+    when "conformance/vectors/err-negative-len.pino" -> "PN3502"
+    when "conformance/vectors/err-negative-cap.pino" -> "PN3503"
+    when "conformance/vectors/err-cap-below-len.pino" -> "PN3504"
+    else -> ""
+  }
+}
