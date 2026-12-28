@@ -70,7 +70,12 @@ pub enum DeclKind { Module Import From Fn Struct Interface Union Enum Test Val V
 
 pub struct ImportSpec {
   pub module_name int
+  pub is_std bool
   pub items Slice
+
+  pub fn key(name string) string {
+    return if is_std then "STD::" + name else name
+  }
 }
 
 pub struct ImportItem {
@@ -116,7 +121,7 @@ pub struct Decl {
 }
 
 pub fn decl(kind DeclKind, first int, mods Modifiers) Decl {
-  return Decl { kind: kind, first: first, end: first, name: -1, mods: mods, parameters: empty(), typ: -1, body: -1, value: -1, bindings: empty(), fields: empty(), methods: empty(), variants: empty(), spec: ImportSpec { module_name: -1, items: empty() } }
+  return Decl { kind: kind, first: first, end: first, name: -1, mods: mods, parameters: empty(), typ: -1, body: -1, value: -1, bindings: empty(), fields: empty(), methods: empty(), variants: empty(), spec: ImportSpec { module_name: -1, is_std: false, items: empty() } }
 }
 
 pub enum TypeKind { Missing Named Vector Function Tuple }
@@ -383,7 +388,7 @@ struct Printer {
     }
     var out = "(" + self:prefix(d:mods, d:kind == DeclKind::Val) + tag
     if d:kind == DeclKind::Val and d:mods:mutable { out += " mut" }
-    if d:name >= 0 { out += " " + a:spelling(d:name) }
+    if d:name >= 0 { out += " " + d:spec:key(a:spelling(d:name)) }
     for i in d:spec:items:count {
       val item = a:imports[d:spec:items:start + i]
       out += " " + a:spelling(item:name)

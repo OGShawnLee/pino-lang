@@ -6,6 +6,7 @@ from AST import ASTArena, DeclKind, StmtKind
 from Checker import Symbol
 from Types import TypeTag
 from Parser import parse
+from Modules import collect_dir_files, search_dirs, installed_stdlib
 
 struct Export {
   name string
@@ -18,16 +19,6 @@ struct ExportIndex {
   entries []Export
   members []string
   texts []string
-}
-
-fn less_utf8(a string, b string) bool {
-  val n = if a:byte_len < b:byte_len then a:byte_len else b:byte_len
-  for i in n {
-    val x = int(a:byte_at(i))
-    val y = int(b:byte_at(i))
-    if x != y { return x < y }
-  }
-  return a:byte_len < b:byte_len
 }
 
 fn qualifies(name string) bool {
@@ -47,56 +38,17 @@ fn has_qualifying_member(dir_path string, sources map[string, SourceFile]) bool 
   return false
 }
 
-fn dir_module_files(dir_path string, sources map[string, SourceFile]) []string {
-  val prefix = "$dir_path/"
-  var seen = set[string]
-  var names = []string
-  if is_dir(dir_path) {
-    val entries = list_dir(dir_path) or { yield []string }
-    for entry in entries {
-      if not qualifies(entry) { continue }
-      val full = "$prefix$entry"
-      if full not in sources and is_dir(full) { continue }
-      if entry not in seen {
-        seen:add(entry)
-        names:push(entry)
-      }
-    }
-  }
-  for key in sources:keys() {
-    if not key:starts_with(prefix) { continue }
-    val tail = key:substring(prefix:len, key:len - prefix:len)
-    if not qualifies(tail) { continue }
-    if tail not in seen {
-      seen:add(tail)
-      names:push(tail)
-    }
-  }
-  var i = 1
-  for i < names:len {
-    val current = names[i]
-    var j = i
-    for j > 0 and less_utf8(current, names[j - 1]) {
-      names[j] = names[j - 1]
-      j -= 1
-    }
-    names[j] = current
-    i += 1
-  }
-  var paths = []string
-  for entry in names { paths:push("$prefix$entry") }
-  return paths
-}
-
 # Search nearest directories first, like Modules.locate. Overlay-only files
 # and directory modules are candidates even when their containing directory
 # does not exist on disk yet.
-fn nearby(path string, sources map[string, SourceFile]) map[string, string] {
+fn nearby(path string, is_std bool, sources map[string, SourceFile]) map[string, string] {
   var paths = map[string, string]
-  var parent = path
-  for {
-    val slash = parent:last_index_of("/")
-    val dir = parent:substring(0, slash + 1) + "modules"
+  var roots = search_dirs(path, is_std)
+  if is_std {
+    val installed = installed_stdlib()
+    if installed != "" and installed not in roots { roots:push(installed) }
+  }
+  for dir in roots {
     if is_dir(dir) {
       val entries = list_dir(dir) or { yield []string }
       for entry in entries {
@@ -104,7 +56,7 @@ fn nearby(path string, sources map[string, SourceFile]) map[string, string] {
         if entry:ends_with(".pino") and entry:len > 5 and not is_dir(full) {
           val name = entry:substring(0, entry:len - 5)
           if full != path and name not in paths { paths[name] = full }
-        } else if is_dir(full) and not path:starts_with("$full/") {
+        } else if is_dir(full) and (path:ends_with("_test.pino") or not path:starts_with("$full/")) {
           if entry not in paths and has_qualifying_member(full, sources) { paths[entry] = full }
         }
       }
@@ -123,11 +75,9 @@ fn nearby(path string, sources map[string, SourceFile]) map[string, string] {
         val file = tail:substring(sub + 1, tail:len - sub - 1)
         if not qualifies(file) { continue }
         val full = "$dir/$mod_name"
-        if mod_name != "" and not path:starts_with("$full/") and mod_name not in paths { paths[mod_name] = full }
+        if mod_name != "" and (path:ends_with("_test.pino") or not path:starts_with("$full/")) and mod_name not in paths { paths[mod_name] = full }
       }
     }
-    if slash <= 0 { break }
-    parent = parent:substring(0, slash)
   }
   return paths
 }
@@ -141,7 +91,7 @@ fn exports_of(path string, sources map[string, SourceFile], mut workspace map[st
   # change on disk, or switch between an overlay and its disk contents.
   var members = []string
   var texts = []string
-  for child in dir_module_files(path, sources) {
+  for child in collect_dir_files(path, sources, "") {
     val text = if child in sources then sources[child]:text else read_file(child) or { continue }
     members:push(child)
     texts:push(text)
@@ -193,16 +143,20 @@ fn exports(path string, text string, mut workspace map[string, ExportIndex]) []E
 
 # Use the actual line's tokens, including names to the right of the cursor.
 # A trailing comma or missing name can leave the import AST incomplete.
-fn import_items(a ASTArena, first int, before int, paths map[string, string], sources map[string, SourceFile], mut workspace map[string, ExportIndex], mut list Suggestions) {
-  if first == before {
+fn import_items(a ASTArena, first int, before int, sources map[string, SourceFile], mut workspace map[string, ExportIndex], mut list Suggestions) {
+  val qualified = before >= first + 2 and a:tokens[first + 2]:kind == TokenKind::ColonColon
+  if qualified and a:spelling(first + 1) != "STD" { return }
+  val base = if qualified then first + 2 else first
+  val paths = nearby(a:source:path, qualified, sources)
+  if base == before {
     for name in paths:keys() { list:add(name, 9, "module " + name) }
     return
   }
-  if a:tokens[first]:kind != TokenKind::FromKeyword or before < first + 2 or a:tokens[first + 2]:kind != TokenKind::ImportKeyword or a:tokens[before]:kind == TokenKind::AsKeyword { return }
-  val name = a:spelling(first + 1)
+  if a:tokens[first]:kind != TokenKind::FromKeyword or before < base + 2 or a:tokens[base + 2]:kind != TokenKind::ImportKeyword or a:tokens[before]:kind == TokenKind::AsKeyword { return }
+  val name = a:spelling(base + 1)
   val key = if name in paths then name else name:lower()
   if key not in paths { return }
-  var i = first + 3
+  var i = base + 3
   for i < a:tokens:len and a:tokens[i]:line == a:tokens[first]:line {
     if a:tokens[i]:kind == TokenKind::Ident and (i != before + 1 or list:prefix == "") {
       list:seen:add(a:spelling(i))
@@ -218,7 +172,7 @@ fn import_edit(a ASTArena, name string, symbol string) JSON {
   for d in a:decls {
     if d:kind != DeclKind::Module and d:kind != DeclKind::Import and d:kind != DeclKind::From { continue }
     val last = a:tokens[d:end - 1]
-    if d:kind == DeclKind::From and a:spelling(d:name) == name {
+    if d:kind == DeclKind::From and d:spec:key(a:spelling(d:name)) == name {
       offset = last:start + last:len
       text = ", " + symbol
       break

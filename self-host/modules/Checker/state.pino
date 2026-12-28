@@ -326,8 +326,9 @@ struct State {
 
   mut fn import_names(d Decl, links map[string, int]) {
     val name = words[d:name]
-    if name not in links { return }
-    val target = files[links[name]]:module_scope
+    val key = d:spec:key(name)
+    if key not in links { return }
+    val target = files[links[key]]:module_scope
     if d:kind == DeclKind::Import {
       if mod_scope != global and name in scopes[mod_scope]:names and symbols[scopes[mod_scope]:names[name]]:file == file {
         self:error(d:name, "PN3002", "'$name' is already declared in this scope.")

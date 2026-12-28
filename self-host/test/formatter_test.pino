@@ -99,3 +99,8 @@ test "corpus idempotency, clean reparse and canonical module parity" {
   sweep("benchmarks", 10, 0, false)
   sweep("self-host/modules", 14, 0, true)
 }
+
+test "standard imports keep the namespace attached across formatting passes" {
+  golden("import  STD :: REST\nfrom STD :: REST import Context,Router as R",
+    "import STD::REST\nfrom STD::REST import Context, Router as R\n")
+}

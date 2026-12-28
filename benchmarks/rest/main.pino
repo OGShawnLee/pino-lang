@@ -1,4 +1,4 @@
-from REST import Context, Matcher, RouteSpec, Router, Server, compile_matcher, raw_path_len
+from STD::REST import Context, Matcher, RouteSpec, Router, Server, compile_matcher, raw_path_len
 
 fn build_specs(count int) []RouteSpec {
   var specs = []RouteSpec

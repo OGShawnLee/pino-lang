@@ -4,21 +4,22 @@ Pure-Pino HTTP/1.1 REST routing, middleware, query/path extraction, and pooled s
 
 ## Layout
 
-- `modules/REST/context.pino` — immutable-chaining `Context` (`status`, `header`, `send_text`, `empty`, `json[T]`, `send_json[T]`)
-- `modules/REST/matcher.pino` — segment trie compiled at `freeze()` into a deterministic byte-transition DFA (65,536 states / 1,048,576 edges cap) with precomputed method slots and sorted `Allow` headers
-- `modules/REST/query.pino` — zero-map on-demand `Params` and `Query`, plus streaming O(target bytes) percent-encoding / RFC 3629 UTF-8 / NUL target validation
-- `modules/REST/router.pino` — `Router` (`new`, `use`, `group`, `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `freeze`) and `CompiledRouter`
-- `modules/REST/server.pino` — `Server` (`new`, `with_options`, `listen`), `listen_with`, and opt-in structured JSON `access_log` middleware via `eprint_line_sync`
-- `receipt_service.pino` — stateless 30-line receipt microservice (`POST /api/v1/receipts/:store`)
-- `rest_test.pino` — socket-free and live 4-worker Keep-Alive loopback test suite
-- `bench_rest.pino` — static matcher `-DPINO_STATS` allocation gate and sequential vs 1-worker vs 4-worker HTTP loopback benchmark
+- `stdlib/REST/compiler.pino` builds the route matcher from registered patterns.
+- `stdlib/REST/context.pino` — immutable-chaining `Context` (`status`, `header`, `send_text`, `empty`, `json[T]`, `send_json[T]`)
+- `stdlib/REST/matcher.pino` — segment trie compiled at `freeze()` into a deterministic byte-transition DFA (65,536 states / 1,048,576 edges cap) with precomputed method slots and sorted `Allow` headers
+- `stdlib/REST/query.pino` — zero-map on-demand `Params` and `Query`, plus streaming O(target bytes) percent-encoding / RFC 3629 UTF-8 / NUL target validation
+- `stdlib/REST/router.pino` — `Router` (`new`, `use`, `group`, `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `freeze`) and `CompiledRouter`
+- `stdlib/REST/server.pino` — `Server` (`new`, `with_options`, `listen`), `listen_with`, and opt-in structured JSON `access_log` middleware via `eprint_line_sync`
+- `examples/rest/receipt_service.pino` — stateless receipt microservice (`POST /api/v1/receipts/:store`)
+- `stdlib/REST/rest_test.pino` — socket-free and live 4-worker Keep-Alive loopback test suite
+- `benchmarks/rest/main.pino` — static matcher `-DPINO_STATS` allocation gate and sequential vs 1-worker vs 4-worker HTTP loopback benchmark
 
 ## Usage
 
-Import `REST` from a program whose `modules/REST` directory is adjacent to the entry file:
+Use `import STD::REST` for qualified names such as `REST::Router`, or import selected public types as shown below. The compiler looks in `PINO_STDLIB` first, then in each `stdlib/` directory from the source file up through its ancestors, then in `stdlib/` beside the compiler. A local `modules/REST` belongs to a separate namespace.
 
 ```pino
-from REST import Context, Router, Server
+from STD::REST import Context, Router, Server
 
 struct Payment { amount_cents int }
 
@@ -68,13 +69,14 @@ fn main() Result[void, IOError] {
 
 ## Logging
 
-Add `r:use(access_log)` (from `REST`) to emit one JSON line per request (`method`, `route` template, `status`, `elapsedMs`) to stderr via `eprint_line_sync`. Raw URLs, headers, and bodies are excluded.
+Add `r:use(access_log)` (from `STD::REST`) to emit one JSON line per request (`method`, `route` template, `status`, `elapsedMs`) to stderr via `eprint_line_sync`. Raw URLs, headers, and bodies are excluded.
 
 ## Testing and Benchmarks
 
 ```powershell
-pino check packages/rest/receipt_service.pino
-pino build packages/rest/receipt_service.pino --cc gcc --opt high --unity -o receipt_service.exe
-pino test packages/rest/rest_test.pino --strict --cc ftlc --unity --check-memory
-pino fmt --check packages/rest
+pino check examples/rest/receipt_service.pino
+pino build examples/rest/receipt_service.pino --cc gcc --opt high --unity -o receipt_service.exe
+pino test stdlib/REST/rest_test.pino --strict --cc ftlc --unity --check-memory
+pino fmt --check stdlib/REST examples/rest benchmarks/rest
+pino run benchmarks/rest/main.pino --cc ftlc --unity -- matcher 100 10000 hit
 ```

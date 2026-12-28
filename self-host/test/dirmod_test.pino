@@ -363,3 +363,75 @@ test "disk directory module resolves, rejects empty/ambiguous, and passes pino f
   cleanup_dir(root)
   assert empty_ok and amb_ok and fmt_ok == 0
 }
+
+test "standard and local modules have independent links, exports and type identities" {
+  val local = SourceFile::new("proj/modules/Foo.pino", "module Foo\npub struct Value { pub n int }\npub fn make() Value { return Value { n: 7 } }")
+  val first = SourceFile::new("proj/stdlib/Foo/a.pino", "module Foo\nfrom STD::Amount import amount\npub struct Value { pub n int }\nfn inner() int { return amount }")
+  val second = SourceFile::new("proj/stdlib/Foo/b.pino", "module Foo\npub fn make() Value { return Value { n: inner() } }\n@@Testable fn extra() int { return 3 }")
+  val single = SourceFile::new("proj/stdlib/Amount.pino", "module Amount\npub val amount = 42")
+  val ignored = SourceFile::new("proj/stdlib/Foo/bad_test.pino", "invalid !!!")
+  val nested = SourceFile::new("proj/stdlib/Foo/sub/bad.pino", "invalid !!!")
+  val sources = [local, second, first, ignored, nested, single]
+  val entry = SourceFile::new("proj/src/main.pino", """import STD::Foo
+from Foo import make as local_make, Value as LocalValue
+fn main {
+  val a Foo::Value = Foo::make()
+  val b LocalValue = local_make()
+  println(a:n, b:n)
+}
+""")
+  val unit = load_with(entry, sources)
+  assert unit:files[0]:links["Foo"] != unit:files[0]:links["STD::Foo"]
+  assert unit:modules:len == 4 and unit:modules[1]:files:len == 2
+  assert unit:files[unit:files[0]:links["STD::Foo"]]:tree:arena:source:path == first:path
+  val m = generate(unit) or { panic(err) }
+  expect_ok(run_ir(m, "tcc"), "42 7\n", "tcc")
+  val member = load_with(second, sources)
+  assert member:modules[0]:files:len == 2 and check_unit(member):diagnostics:len == 0
+  val sibling_test = SourceFile::new("proj/stdlib/Foo/foo_test.pino", "from STD::Foo import extra\nval result = extra()")
+  assert check_unit(load_with(sibling_test, sources)):diagnostics:len == 0
+  val private = SourceFile::new("proj/main.pino", "from STD::Foo import inner, extra")
+  assert has_error(check_unit(load_with(private, sources)), "PN3007", "private")
+  val duplicate = SourceFile::new("proj/main.pino", "import Foo\nimport STD::Foo")
+  assert has_error(check_unit(load_with(duplicate, sources)), "PN3002", "Foo")
+}
+
+test "standard imports require uppercase STD and never fall through to the local namespace" {
+  val local = SourceFile::new("proj/modules/Missing.pino", "module Missing")
+  val standard = SourceFile::new("proj/stdlib/StandardOnly.pino", "module StandardOnly")
+  for code in ["import std::REST", "from std::REST import Router", "import Std::REST"] {
+    val unit = load_with(SourceFile::new("proj/main.pino", code), [local, standard])
+    assert unit:files:len == 1 and unit:diagnostics:len == 1
+    assert has_error(check_unit(unit), "PN2006", "STD::")
+  }
+  for name in ["STD::Missing", "StandardOnly"] {
+    val unit = load_with(SourceFile::new("proj/main.pino", "import $name"), [local, standard])
+    assert has_error(check_unit(unit), "PN3004", "Cannot find module '$name'")
+  }
+}
+
+test "standard import precedence, ambiguity, ignored members and headers use the directory module rules" {
+  val entry = SourceFile::new("proj/src/main.pino", "from STD::Level import n")
+  val outer = SourceFile::new("proj/stdlib/Level.pino", "module Level\npub val old = 1")
+  val inner = SourceFile::new("proj/src/stdlib/Level.pino", "module Level\npub val n = 2")
+  val member = SourceFile::new("proj/src/stdlib/Level/a.pino", "module Other")
+  val ignored = SourceFile::new("proj/src/stdlib/Level/only_test.pino", "module Level")
+  assert check_unit(load_with(entry, [outer, inner])):diagnostics:len == 0
+  assert has_error(check_unit(load_with(entry, [inner, member])), "PN3004", "ambiguous")
+  assert has_error(check_unit(load_with(entry, [outer, ignored])), "PN3004", "empty")
+  assert has_error(check_unit(load_with(entry, [member])), "PN3004", "expects 'module Level'")
+  val wrong = SourceFile::new(inner:path, "module Other")
+  assert has_error(check_unit(load_with(entry, [wrong])), "PN3004", "expects 'module Level'")
+  val cycle = SourceFile::new(inner:path, "module Level\nimport STD::Level")
+  assert has_error(check_unit(load_with(entry, [cycle])), "PN3005", "cycle")
+}
+
+test "nested search roots still contain independent single-file modules" {
+  for root in ["modules", "stdlib"] {
+    val dir = "proj/$root/$root"
+    val entry = SourceFile::new("$dir/First.pino", "module First\npub val n = 1")
+    val other = SourceFile::new("$dir/Second.pino", "module Second\npub val n = 2")
+    val unit = load_with(entry, [other])
+    assert unit:files:len == 1 and check_unit(unit):diagnostics:len == 0
+  }
+}

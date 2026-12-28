@@ -2,7 +2,7 @@ module LSP
 
 from Source import SourceFile, Severity
 from AST import ASTArena, DeclKind
-from Modules import CompiledUnit, load_with
+from Modules import CompiledUnit, load_with, module_root
 from Checker import CheckResult, check_unit
 import Formatter
 
@@ -13,17 +13,7 @@ struct Snapshot {
 }
 
 fn analyze(source SourceFile, overlays []SourceFile) Snapshot {
-  # Modules searches "modules/" when the importer's parent is the POSIX
-  # root. Also index root-level overlays under that lookup spelling.
-  var inputs = overlays
-  if source:path:starts_with("/") {
-    for file in overlays {
-      if file:path:starts_with("/modules/") {
-        inputs:push(SourceFile::new(file:path:substring(1, file:path:len - 1), file:text))
-      }
-    }
-  }
-  val unit = load_with(source, inputs)
+  val unit = load_with(source, overlays)
   return Snapshot { unit: unit, a: unit:files[0]:tree:arena, c: check_unit(unit) }
 }
 
@@ -51,31 +41,25 @@ fn publish(uri string, items []JSON) string {
   })))
 }
 
-fn normalize_dep(dep string, sources map[string, SourceFile]) string {
-  val clean = dep:replace("\\", "/")
-  if clean not in sources and clean:starts_with("modules/") and ("/" + clean) in sources {
-    return "/" + clean
-  }
-  return clean
-}
-
 fn module_name_of(path string) string {
   val slash = path:last_index_of("/")
   if slash < 0 { return "" }
   val dir = path:substring(0, slash)
   val file = path:substring(slash + 1, path:len - slash - 1)
   if not file:ends_with(".pino") or file:len <= 5 { return "" }
-  if dir == "modules" or dir:ends_with("/modules") {
-    return file:substring(0, file:len - 5):lower()
+  val root = module_root(dir)
+  if root != "" {
+    val prefix = if root == "stdlib" then "std::" else ""
+    return prefix + file:substring(0, file:len - 5):lower()
   }
   if file:ends_with("_test.pino") { return "" }
   val parent_slash = dir:last_index_of("/")
   if parent_slash < 0 { return "" }
   val parent = dir:substring(0, parent_slash)
-  if parent == "modules" or parent:ends_with("/modules") {
+  val outer = module_root(parent)
+  if outer != "" {
     val mod_name = dir:substring(parent_slash + 1, dir:len - parent_slash - 1)
-    if mod_name == "modules" { return "" }
-    return mod_name:lower()
+    return (if outer == "stdlib" then "std::" else "") + mod_name:lower()
   }
   return ""
 }
@@ -135,7 +119,7 @@ pub struct LSPServer {
     var seen_imports = set[string]
     for i, mf in view:unit:files {
       if i > 0 {
-        val dep = normalize_dep(mf:tree:arena:source:path, sources)
+        val dep = mf:tree:arena:source:path:replace("\\", "/")
         if dep not in seen_deps {
           seen_deps:add(dep)
           deps:push(dep)
@@ -146,7 +130,7 @@ pub struct LSPServer {
       val a = mf:tree:arena
       for d in a:decls {
         if d:name < 0 or (d:kind != DeclKind::Import and d:kind != DeclKind::From) { continue }
-        val name = a:spelling(d:name):lower()
+        val name = d:spec:key(a:spelling(d:name)):lower()
         if name not in seen_imports {
           seen_imports:add(name)
           imports:push(name)

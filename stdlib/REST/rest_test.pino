@@ -1,4 +1,4 @@
-from REST import AccessLog, Context, Router, Server, access_log, listen_with, validate_target_bytes
+from STD::REST import AccessLog, Context, Router, Server, access_log, listen_with, validate_target_bytes
 
 struct Payment {
   amount_cents int

@@ -142,7 +142,7 @@ fn parse_variants(mut p Reader, is_union bool) Slice {
   return finish(mut p:pending_variants, mut p:arena:variants, mark)
 }
 
-fn parse_imports(mut p Reader, module_name int) ImportSpec {
+fn parse_imports(mut p Reader) Slice {
   p:expect(TokenKind::ImportKeyword, "import")
   val start = p:arena:imports:len
   for {
@@ -156,7 +156,7 @@ fn parse_imports(mut p Reader, module_name int) ImportSpec {
       p:advance()
     } else if not p:same_line(p:pos) or not p:at(TokenKind::Ident) { break }
   }
-  return ImportSpec { module_name: module_name, items: Slice { start: start, count: p:arena:imports:len - start } }
+  return Slice { start: start, count: p:arena:imports:len - start }
 }
 
 fn parse_binding(mut p Reader, mut d Decl) {
@@ -225,10 +225,21 @@ fn parse_declaration(mut p Reader) int {
   p:advance()
   var d = decl(kind, first, mods)
   match kind {
-    when DeclKind::Module, DeclKind::Import, DeclKind::From {
+    when DeclKind::Module { d:name = p:name() }
+    when DeclKind::Import, DeclKind::From {
+      val qualified = p:peek(1) == TokenKind::ColonColon and p:at(TokenKind::Ident)
+      val invalid = qualified and not p:word(p:pos, "STD")
+      if qualified {
+        if invalid {
+          p:report("PN2006", "Use 'STD::' for standard library imports.")
+        }
+        p:advance()
+        p:advance()
+      }
       d:name = p:name()
-      if kind == DeclKind::From { d:spec = parse_imports(mut p, d:name) }
-      else if kind == DeclKind::Import { d:spec = ImportSpec { module_name: d:name, items: empty() } }
+      if invalid { d:name = -1 }
+      val items = if kind == DeclKind::From then parse_imports(mut p) else empty()
+      d:spec = ImportSpec { module_name: d:name, is_std: qualified, items: items }
     }
     when DeclKind::Test {
       if not p:at(TokenKind::StringLit) and not p:at(TokenKind::InterpStart) { p:report("PN2002", "Expected string literal for test name.") }

@@ -268,21 +268,3 @@ pub struct Router {
     return Result::Success(compiled:handle)
   }
 }
-
-fn empty_handler(c Context) HTTPResponse {
-  return c:status(500):send_text("Internal Server Error")
-}
-
-# Ensures every verb method and use() has a static call site so the self-host
-# HTTP pool checker resolves indirect fields when an app uses only a subset.
-fn ensure_pool_verb_sites() {
-  val mut r = Router::new()
-  r:use(empty_layer)
-  r:get("/", empty_handler)
-  r:post("/", empty_handler)
-  r:put("/", empty_handler)
-  r:patch("/", empty_handler)
-  r:delete("/", empty_handler)
-  r:head("/", empty_handler)
-  r:options("/", empty_handler)
-}

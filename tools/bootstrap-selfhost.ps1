@@ -69,7 +69,7 @@ function Invoke-Stage2Suites {
         $running[$suite] = $job
         $proc.StartInfo.FileName = $Compiler
         $proc.StartInfo.WorkingDirectory = $root
-        $testPath = if ($suite -eq 'rest') { 'packages/rest/rest_test.pino' } else { "self-host/test/$($suite)_test.pino" }
+        $testPath = if ($suite -eq 'rest') { 'stdlib/REST/rest_test.pino' } else { "self-host/test/$($suite)_test.pino" }
         $proc.StartInfo.Arguments = (@('test', $testPath, '--strict') + $NativeFlags) -join ' '
         $proc.StartInfo.UseShellExecute = $false
         $proc.StartInfo.RedirectStandardInput = $true
@@ -351,10 +351,42 @@ function Invoke-HttpPoolSmoke {
   }
 }
 
+function Invoke-StdlibSmoke {
+  param([string]$Compiler, [string]$WorkDir)
+
+  # Keep the compiler and project in separate trees so only the executable
+  # fallback can find the first module. Then shadow it in search order.
+  $bin = Join-Path $WorkDir 'installed'
+  $project = Join-Path $WorkDir 'project'
+  $custom = Join-Path $WorkDir 'override'
+  $installed = Join-Path $bin 'stdlib'
+  $ancestor = Join-Path $project 'stdlib'
+  $null = New-Item -ItemType Directory -Path $installed, $ancestor, $custom -Force
+  $copy = Join-Path $bin 'pino.exe'
+  Copy-Item -LiteralPath $Compiler -Destination $copy
+  $entry = Join-Path $project 'main.pino'
+  $previous = $env:PINO_STDLIB
+  try {
+    $env:PINO_STDLIB = $null
+    foreach ($candidate in @($installed, $ancestor, $custom)) {
+      $name = Split-Path -Leaf (Split-Path -Parent $candidate)
+      if ($candidate -eq $custom) {
+        $name = 'override'
+        $env:PINO_STDLIB = $custom
+      }
+      [IO.File]::WriteAllText((Join-Path $candidate 'Probe.pino'), "module Probe`npub val $name = 1`n")
+      [IO.File]::WriteAllText($entry, "from STD::Probe import $name`n")
+      Invoke-BootstrapStep "Stage 2 STD $name" $copy @('check', $entry)
+    }
+  } finally {
+    $env:PINO_STDLIB = $previous
+  }
+}
+
 function Invoke-RestPoolSmoke {
   param([string]$Compiler, [string[]]$NativeFlags, [string]$WorkDir)
   $probe = Join-Path $WorkDir 'rest_pool_probe.exe'
-  Invoke-BootstrapStep 'Stage 2 REST pool build' $Compiler (@('build', 'packages/rest/rest_test.pino', '-o', $probe) + $NativeFlags) $probe
+  Invoke-BootstrapStep 'Stage 2 REST pool build' $Compiler (@('build', 'stdlib/REST/rest_test.pino', '-o', $probe) + $NativeFlags) $probe
 
   foreach ($case in @(
     @{ Mode = 'server'; Client = 'client'; ClientOut = "REST client passed`n"; Expected = "REST server drained`n" },
@@ -565,7 +597,7 @@ try {
   Invoke-BootstrapStep 'Stage 2 HTTP server' $two (@('run', 'conformance/stdlib-http/server.pino') + $native) -Expected $httpServerExpected
   $sample = 'conformance/tuples/order-literal.pino'
   Invoke-BootstrapStep 'Stage 2 help' $two @('help') -Pattern '(?s)^Usage: pino .*check .*fmt .*ir .*explain .*mcp .*lsp '
-  Invoke-BootstrapStep 'Stage 2 fmt --check' $two @('fmt', '--check', 'self-host')
+  Invoke-BootstrapStep 'Stage 2 fmt --check' $two @('fmt', '--check', 'self-host', 'stdlib', 'examples', 'benchmarks/rest')
   Invoke-BootstrapStep 'Stage 2 ir pre-rc' $two @('ir', $sample, '--pass', 'pre-rc') -Pattern '^pir rc=false '
   Invoke-BootstrapStep 'Stage 2 ir all' $two @('ir', $sample) -Pattern '^pir rc=true '
   Invoke-BootstrapStep 'Stage 2 explain' $two @('explain', 'PN3001') -Pattern 'undeclared'
@@ -578,6 +610,11 @@ try {
   Invoke-HttpServeSmoke -Compiler $two -NativeFlags $native -WorkDir $work
   Invoke-JsonRestSmoke -Compiler $two -NativeFlags $native -WorkDir $work
   Invoke-HttpPoolSmoke -Compiler $two -NativeFlags $native -WorkDir $work
+  Invoke-StdlibSmoke -Compiler $two -WorkDir $work
+  $receipt = Join-Path $work 'receipt_service.exe'
+  Invoke-BootstrapStep 'Stage 2 receipt service build' $two (@('build', 'examples/rest/receipt_service.pino', '-o', $receipt) + $native) $receipt
+  $bench = Join-Path $work 'bench_rest.exe'
+  Invoke-BootstrapStep 'Stage 2 REST benchmark build' $two (@('build', 'benchmarks/rest/main.pino', '-o', $bench) + $native) $bench
   Invoke-RestPoolSmoke -Compiler $two -NativeFlags $native -WorkDir $work
   if ($RunConformance -and -not $SmokeOnly) {
     $runner = Join-Path $work 'conformance.exe'

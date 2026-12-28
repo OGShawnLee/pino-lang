@@ -1,4 +1,4 @@
-from REST import Context, Router, Server
+from STD::REST import Context, Router, Server
 
 struct Payment {
   amount_cents int

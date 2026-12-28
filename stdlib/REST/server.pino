@@ -68,6 +68,8 @@ pub fn listen_with(
   return http_serve_pool_with(expand_addr(addr), options, events, factory)
 }
 
+# The pool checker can skip uncalled methods, but a free function like
+# listen_with still needs a named factory even in apps using only Server.
 fn ensure_listen_with_site() Result[void, IOError] {
   val ch = channel[AccessLog](1)
   return listen_with(":0", HTTPServerOptions {}, ch, empty_event_factory)

@@ -334,7 +334,7 @@ fn completions(original Snapshot, offset int, snippets bool, sources map[string,
     var first = before
     for first > 0 and a:tokens[first - 1]:line == a:tokens[before]:line { first -= 1 }
     if a:tokens[first]:kind == TokenKind::ImportKeyword or a:tokens[first]:kind == TokenKind::FromKeyword {
-      import_items(a, first, before, nearby(a:source:path, sources), sources, mut workspace, mut list)
+      import_items(a, first, before, sources, mut workspace, mut list)
       return JSON::Array(list:items)
     }
   }
@@ -363,14 +363,17 @@ fn completions(original Snapshot, offset int, snippets bool, sources map[string,
       list:add(word, 14, "keyword")
     }
   if prefix != "" {
-    for name, path in nearby(a:source:path, sources) {
-      for item in exports_of(path, sources, mut workspace) {
-        if item:kind == 6 or item:name in list:seen or not item:name:lower():starts_with(prefix) { continue }
-        list:items:push(JSON::Object(map[string, JSON] {
-          "label" -> JSON::String(item:name), "kind" -> number(item:kind),
-          "detail" -> JSON::String("from $name - $(item:detail)"),
-          "additionalTextEdits" -> JSON::Array([import_edit(a, name, item:name)])
-        }))
+    for is_std in [false, true] {
+      for short, path in nearby(a:source:path, is_std, sources) {
+        val name = if is_std then "STD::" + short else short
+        for item in exports_of(path, sources, mut workspace) {
+          if item:kind == 6 or item:name in list:seen or not item:name:lower():starts_with(prefix) { continue }
+          list:items:push(JSON::Object(map[string, JSON] {
+            "label" -> JSON::String(item:name), "kind" -> number(item:kind),
+            "detail" -> JSON::String("from $name - $(item:detail)"),
+            "additionalTextEdits" -> JSON::Array([import_edit(a, name, item:name)])
+          }))
+        }
       }
     }
   }

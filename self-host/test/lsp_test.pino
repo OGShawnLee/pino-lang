@@ -752,3 +752,69 @@ test "directory modules support discovery, merged exports, cross-sibling navigat
     assert diagnostics(msg, u):len == 0
   }
 }
+
+test "STD import completions, navigation and edits distinguish local and standard modules" {
+  var server = LSPServer::new()
+  val root = "file:///project%20one/stdlib"
+  val context = "$root/REST/context.pino"
+  val router = "$root/REST/router.pino"
+  val local = "file:///project%20one/modules/REST.pino"
+  feed_framed(mut server, opened(local, "module REST\npub struct Local {}"))
+  feed_framed(mut server, opened(library, "module Math"))
+  feed_framed(mut server, opened("$root/Clock.pino", "module Clock\npub fn tick() {}"))
+  feed_framed(mut server, opened(context, "module REST\npub struct Context {}\nstruct Secret {}"))
+  feed_framed(mut server, opened(router, "module REST\npub struct Router {}\npub struct Server {}"))
+  feed_framed(mut server, opened("$root/REST/rest_test.pino", "pub struct Ignored {}"))
+  feed_framed(mut server, opened(uri, "import "))
+  assert "Clock" not in labels(mut server, 0, 7)
+  for line in ["import STD::", "from STD::"] {
+    feed_framed(mut server, changed(uri, line))
+    val names = labels(mut server, 0, line:len)
+    assert "REST" in names and "Clock" in names and "Math" not in names
+  }
+  val start = "from STD::REST import "
+  feed_framed(mut server, changed(uri, start))
+  val exports = labels(mut server, 0, start:len)
+  for name in ["Context", "Router", "Server"] { assert name in exports }
+  for name in ["Local", "Secret", "Ignored"] { assert name not in exports }
+  feed_framed(mut server, changed(uri, start + "Context, "))
+  assert "Context" not in labels(mut server, 0, start:len + 9)
+  feed_framed(mut server, changed(uri, "from REST import Local\nval x = Rou"))
+  val item = completion(mut server, 1, 11, "Router")
+  val edit = items(get(item, "additionalTextEdits"))[0]
+  assert text(get(edit, "newText")) == "from STD::REST import Router\n"
+  feed_framed(mut server, changed(uri, start + "Context\nval x = Ser"))
+  val append = items(get(completion(mut server, 1, 11, "Server"), "additionalTextEdits"))[0]
+  assert text(get(append, "newText")) == ", Server"
+  val code = "from REST import Local\nimport STD::REST\nfrom STD::REST import Context\nfn f(c Context, r REST::Router) {}"
+  val result = feed_framed(mut server, changed(uri, code))
+  assert diagnostics(unpack(result[0]), uri):len == 0
+  assert hover(mut server, 2, 23):contains("pub struct Context")
+  assert hover(mut server, 3, 25):contains("pub struct Router")
+  check_location(query(mut server, "definition", 0, 6), local, 0, 7, 11)
+  check_location(query(mut server, "definition", 1, 13), context, 0, 7, 11)
+  check_location(query(mut server, "definition", 2, 23), context, 1, 11, 18)
+  check_location(query(mut server, "definition", 3, 25), router, 1, 11, 17)
+  feed_framed(mut server, changed(uri, start + "Later"))
+  val refreshed = feed_framed(mut server, opened("$root/REST/later.pino", "module REST\npub struct Later {}"))
+  var clean_entry = false
+  for frame in refreshed {
+    val msg = unpack(frame)
+    if text(get(get(msg, "params"), "uri")) == uri { clean_entry = diagnostics(msg, uri):len == 0 }
+  }
+  assert clean_entry
+}
+
+test "receipt service imports navigate to the standard library on disk" {
+  var server = LSPServer::new()
+  val entry = path_to_uri("examples/rest/receipt_service.pino")
+  val code = read_file("examples/rest/receipt_service.pino") or { panic(str(err)) }
+  assert diagnostics(send(mut server, opened(entry, code)), entry):len == 0
+  for name in ["Context", "Router", "Server"] {
+    val params = "{\"textDocument\":{\"uri\":\"$entry\"},\"position\":$(at(0, code:index_of(name)))}"
+    val location = get(send(mut server, request("textDocument/definition", params)), "result")
+    assert text(get(location, "uri")) == path_to_uri("stdlib/REST/$(name:lower()).pino")
+    val info = get(send(mut server, request("textDocument/hover", params)), "result")
+    assert text(get(get(info, "contents"), "value")):contains("pub struct $name")
+  }
+}
