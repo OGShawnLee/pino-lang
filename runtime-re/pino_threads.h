@@ -46,6 +46,10 @@ PinoStringPacket* pino_pack_string(PinoString value);
 PinoString pino_unpack_string(PinoStringPacket* packet);
 void pino_drop_string_packet(void* slot);
 
+/* Atomically writes line + '\n' to stderr and flushes under an OS mutex.
+ * Borrows line. */
+void pino_eprint_line_sync(PinoString line);
+
 /* Runtime internals. Main initializes lazily before the first spawn. */
 /* Fallible variants leave ctx/slots with the caller on startup failure. */
 PinoTask* pino_task_try_spawn(PinoTaskEntry entry, void* ctx, size_t result_size, PinoPacketDrop drop_result);

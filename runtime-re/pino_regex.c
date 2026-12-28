@@ -2373,8 +2373,9 @@ static bool run_pike_vm(const PinoReProg* prog, const char* text, size_t text_le
   size_t best_start = 0;
   size_t best_end = 0;
 
+  bool has_asserts = prog->has_asserts;
   size_t byte_pos = from_pos;
-  int32_t prev_rune = re_decode_before(text, byte_pos);
+  int32_t prev_rune = has_asserts ? re_decode_before(text, byte_pos) : -1;
   int width = 0;
   int32_t cur_rune = re_decode_rune(text, text_len, byte_pos, &width);
 
@@ -2397,7 +2398,7 @@ static bool run_pike_vm(const PinoReProg* prog, const char* text, size_t text_le
 
     size_t next_byte_pos = byte_pos + (size_t)width;
     int next_width = 0;
-    int32_t next_rune = re_decode_rune(text, text_len, next_byte_pos, &next_width);
+    int32_t next_rune = has_asserts ? re_decode_rune(text, text_len, next_byte_pos, &next_width) : -1;
 
     gen++;
     if (gen == 0) {
@@ -2437,8 +2438,12 @@ static bool run_pike_vm(const PinoReProg* prog, const char* text, size_t text_le
     }
     prev_rune = cur_rune;
     byte_pos = next_byte_pos;
-    cur_rune = next_rune;
-    width = next_width;
+    if (has_asserts) {
+      cur_rune = next_rune;
+      width = next_width;
+    } else {
+      cur_rune = re_decode_rune(text, text_len, byte_pos, &width);
+    }
   }
 
   if (!small) {
@@ -2871,13 +2876,30 @@ PinoVec_string* pino_regex_find_all(const PinoRegex* r, PinoString text) {
 typedef struct ReOutBuf {
   PinoStrBuf* buf;
   int64_t len;
+  int64_t hint_cap;
+  char inl[PINO_STR_INLINE_CAP];
 } ReOutBuf;
 
 static void re_out_append(ReOutBuf* b, const char* p, int64_t n) {
   if (n <= 0) {
     return;
   }
-  if (b->len + n > b->buf->cap) {
+  if (b->buf == NULL) {
+    if ((uint64_t)b->len <= PINO_STR_INLINE_MAX && (uint64_t)n <= PINO_STR_INLINE_MAX - (uint64_t)b->len) {
+      memcpy(b->inl + b->len, p, (size_t)n);
+      b->len += n;
+      return;
+    }
+    int64_t need = b->len + n;
+    int64_t cap = need + 16;
+    if (b->hint_cap > cap) {
+      cap = b->hint_cap;
+    }
+    b->buf = pino_strbuf_alloc(cap);
+    if (b->len > 0) {
+      memcpy(b->buf->data, b->inl, (size_t)b->len);
+    }
+  } else if (b->len + n > b->buf->cap) {
     int64_t cap = b->buf->cap;
     int64_t new_cap = cap * 2;
     if (new_cap < b->len + n) {
@@ -2902,7 +2924,10 @@ PinoString pino_regex_replace(const PinoRegex* r, PinoString text, PinoString re
   bool has_prev_end = false;
   size_t prev_match_end = 0;
   bool any_match = false;
-  ReOutBuf out = {NULL, 0};
+  ReOutBuf out;
+  out.buf = NULL;
+  out.len = 0;
+  out.hint_cap = text_byte_len + repl_len + 16;
 
   while (pos <= text_len) {
     size_t m_start = 0;
@@ -2919,8 +2944,6 @@ PinoString pino_regex_replace(const PinoRegex* r, PinoString text, PinoString re
     }
 
     if (!any_match) {
-      out.buf = pino_strbuf_alloc(text_byte_len + repl_len + 16);
-      out.len = 0;
       any_match = true;
     }
     re_out_append(&out, text_data + copy_from, (int64_t)(m_start - copy_from));
@@ -2948,8 +2971,13 @@ PinoString pino_regex_replace(const PinoRegex* r, PinoString text, PinoString re
   }
   re_out_append(&out, text_data + copy_from, (int64_t)(text_len - copy_from));
   if (out.len == 0) {
-    pino_str_release(pino_strbuf_seal(out.buf, 0));
+    if (out.buf != NULL) {
+      pino_str_release(pino_strbuf_seal(out.buf, 0));
+    }
     return PINO_STR_EMPTY;
+  }
+  if (out.buf == NULL) {
+    return pino_str_make_inline(out.inl, (size_t)out.len);
   }
   if ((uint64_t)out.len <= PINO_STR_INLINE_MAX) {
     PinoString inl = pino_str_make_inline(out.buf->data, (size_t)out.len);

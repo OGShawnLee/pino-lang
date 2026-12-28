@@ -5,14 +5,44 @@
 #include "pino_threads.h"
 
 #ifdef PINO_THREADS
+#include <stdio.h>
 #include <stdlib.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+static CRITICAL_SECTION pino_stderr_mutex;
+static bool pino_stderr_mutex_ready;
+static void pino_stderr_mutex_init(void) {
+  if (!pino_stderr_mutex_ready) {
+    InitializeCriticalSection(&pino_stderr_mutex);
+    pino_stderr_mutex_ready = true;
+  }
+}
 #else
 #include <pthread.h>
 #include <time.h>
+static pthread_mutex_t pino_stderr_mutex = PTHREAD_MUTEX_INITIALIZER;
 #endif
+
+void pino_eprint_line_sync(PinoString line) {
+#ifdef _WIN32
+  pino_stderr_mutex_init();
+  EnterCriticalSection(&pino_stderr_mutex);
+#else
+  pthread_mutex_lock(&pino_stderr_mutex);
+#endif
+  int64_t len = pino_str_len(&line);
+  if (len > 0) {
+    fwrite(pino_str_data(&line), 1, (size_t)len, stderr);
+  }
+  fputc('\n', stderr);
+  fflush(stderr);
+#ifdef _WIN32
+  LeaveCriticalSection(&pino_stderr_mutex);
+#else
+  pthread_mutex_unlock(&pino_stderr_mutex);
+#endif
+}
 
 struct PinoStringPacket {
   size_t len;
@@ -88,6 +118,7 @@ PinoTask* pino_task_try_spawn(PinoTaskEntry entry, void* ctx, size_t result_size
   (void)pino_thread_state();
 #ifdef _WIN32
   (void)pino_time();
+  pino_stderr_mutex_init();
 #endif
   PinoTask* task = pino_packet_alloc(sizeof *task);
   if (task != NULL) {

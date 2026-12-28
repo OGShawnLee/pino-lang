@@ -488,13 +488,44 @@ static int32_t rune_upper(int32_t r) {
   return r;
 }
 
+static void map_case_ascii(const char* src, int64_t slen, char* dst, bool to_lower) {
+  if (to_lower) {
+    for (int64_t i = 0; i < slen; i++) {
+      unsigned char c = (unsigned char)src[i];
+      if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32u);
+      dst[i] = (char)c;
+    }
+  } else {
+    for (int64_t i = 0; i < slen; i++) {
+      unsigned char c = (unsigned char)src[i];
+      if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32u);
+      dst[i] = (char)c;
+    }
+  }
+}
+
 static void map_case_bytes(const char* src, int64_t slen, char* dst, int32_t (*fn)(int32_t)) {
   const char* p = src;
   const char* end = src + slen;
+  bool is_lower = (fn == rune_lower);
+  bool is_upper = (fn == rune_upper);
   while (p < end) {
+    unsigned char c = (unsigned char)*p;
+    if (c < 0x80u) {
+      if (is_lower) {
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32u);
+      } else if (is_upper) {
+        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32u);
+      } else {
+        c = (unsigned char)fn((int32_t)c);
+      }
+      *dst++ = (char)c;
+      p++;
+      continue;
+    }
     int used = 0;
     int32_t r = pino_utf8_decode(p, end, &used);
-    if (r == 0xFFFD && used == 1 && (unsigned char)*p >= 0x80u) {
+    if (r == 0xFFFD && used == 1) {
       *dst++ = *p++; /* keep invalid bytes unchanged */
       continue;
     }
@@ -517,12 +548,21 @@ static PinoString map_case(PinoString s, int32_t (*fn)(int32_t)) {
     return PINO_STR_EMPTY;
   }
   const char* sdata = pino_str_data(&s);
+  bool ascii = pino_str_is_ascii(&s);
   if ((uint64_t)slen <= PINO_STR_INLINE_MAX) {
     char tmp[PINO_STR_INLINE_CAP];
+    if (ascii) {
+      map_case_ascii(sdata, slen, tmp, fn == rune_lower);
+      return pino_str_make_inline_ascii(tmp, (size_t)slen);
+    }
     map_case_bytes(sdata, slen, tmp, fn);
     return pino_str_make_inline(tmp, (size_t)slen);
   }
   PinoStrBuf* b = pino_strbuf_alloc(slen);
+  if (ascii) {
+    map_case_ascii(sdata, slen, b->data, fn == rune_lower);
+    return pino_strbuf_seal_ascii(b, slen);
+  }
   map_case_bytes(sdata, slen, b->data, fn);
   return pino_strbuf_seal(b, slen);
 }
@@ -577,12 +617,25 @@ static const char* find_bytes(const char* h, int64_t hl, const char* n, int64_t 
   if (nl == 1) {
     return (const char*)memchr(h, first, (size_t)hl);
   }
-  const char* last = h + (hl - nl);
+  unsigned char last = (unsigned char)n[nl - 1];
+  const char* limit = h + (hl - nl);
   const char* p = h;
-  while (p <= last) {
-    const char* hit = (const char*)memchr(p, first, (size_t)(last - p + 1));
+  if (nl == 2) {
+    while (p <= limit) {
+      const char* hit = (const char*)memchr(p, first, (size_t)(limit - p + 1));
+      if (hit == NULL) return NULL;
+      if ((unsigned char)hit[1] == last) return hit;
+      p = hit + 1;
+    }
+    return NULL;
+  }
+  while (p <= limit) {
+    const char* hit = (const char*)memchr(p, first, (size_t)(limit - p + 1));
     if (hit == NULL) return NULL;
-    if (memcmp(hit + 1, n + 1, (size_t)(nl - 1)) == 0) return hit;
+    if ((unsigned char)hit[nl - 1] == last &&
+        memcmp(hit + 1, n + 1, (size_t)(nl - 2)) == 0) {
+      return hit;
+    }
     p = hit + 1;
   }
   return NULL;

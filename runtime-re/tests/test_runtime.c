@@ -791,6 +791,43 @@ static void test_strings(void) {
   CHECK(pino_stat_alloc_count == allocs_before && pino_str_is_inline(&up));
   CHECK(str_is(up, "ABC \xC3\x80\xC3\x89"));
   pino_str_release(up);
+  /* ASCII fast path: short inline & long heap with PINO_FLAG_ASCII, plus mixed UTF-8 (E-acute, sharp-s) */
+  allocs_before = pino_stat_alloc_count;
+  PinoString lo_a = pino_str_lower(LIT("Hello, WORLD! 123"));
+  CHECK(pino_stat_alloc_count == allocs_before && pino_str_is_inline(&lo_a) && pino_str_is_ascii(&lo_a));
+  CHECK(str_is(lo_a, "hello, world! 123"));
+  PinoString up_a = pino_str_upper(lo_a);
+  CHECK(pino_stat_alloc_count == allocs_before && pino_str_is_inline(&up_a) && pino_str_is_ascii(&up_a));
+  CHECK(str_is(up_a, "HELLO, WORLD! 123"));
+  pino_str_release(up_a);
+  pino_str_release(lo_a);
+  PinoString long_ascii = pino_str_to_owned(LIT("AbCdEfGhIjKlMnOpQrStUvWxYz_0123456789"));
+  CHECK(!pino_str_is_inline(&long_ascii) && pino_str_is_ascii(&long_ascii));
+  PinoString long_lo = pino_str_lower(long_ascii);
+  PinoString long_up = pino_str_upper(long_lo);
+  CHECK(!pino_str_is_inline(&long_lo) && pino_str_is_ascii(&long_lo));
+  CHECK(str_is(long_lo, "abcdefghijklmnopqrstuvwxyz_0123456789"));
+  CHECK(!pino_str_is_inline(&long_up) && pino_str_is_ascii(&long_up));
+  CHECK(str_is(long_up, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789"));
+  pino_str_release(long_up);
+  pino_str_release(long_lo);
+  pino_str_release(long_ascii);
+  PinoString mix_lo = pino_str_lower(LIT("A\xC3\x89z\xC3\x9F-X"));
+  PinoString mix_up = pino_str_upper(mix_lo);
+  CHECK(str_is(mix_lo, "a\xC3\xA9z\xC3\x9F-x"));
+  CHECK(str_is(mix_up, "A\xC3\x89Z\xC3\x9F-X"));
+  pino_str_release(mix_up);
+  pino_str_release(mix_lo);
+  PinoString long_mix = pino_str_to_owned(LIT("Prefix_AbC_\xC3\x89\xC3\x9F_Suffix_XyZ_12345"));
+  PinoString long_mix_lo = pino_str_lower(long_mix);
+  PinoString long_mix_up = pino_str_upper(long_mix_lo);
+  CHECK(!pino_str_is_inline(&long_mix_lo) && !pino_str_is_ascii(&long_mix_lo));
+  CHECK(str_is(long_mix_lo, "prefix_abc_\xC3\xA9\xC3\x9F_suffix_xyz_12345"));
+  CHECK(!pino_str_is_inline(&long_mix_up) && !pino_str_is_ascii(&long_mix_up));
+  CHECK(str_is(long_mix_up, "PREFIX_ABC_\xC3\x89\xC3\x9F_SUFFIX_XYZ_12345"));
+  pino_str_release(long_mix_up);
+  pino_str_release(long_mix_lo);
+  pino_str_release(long_mix);
 
   /* trim: short result -> inline SSO (0 allocs, 0 RC), long result -> zero-copy shared owner */
   PinoString padded = pino_str_concat(LIT("  \t padded text that exceeds twenty-two bytes \r\n"), LIT("."));
@@ -836,6 +873,15 @@ static void test_strings(void) {
   CHECK(pino_str_index_of(LIT("aaaaab"), LIT("aaab")) == 2);
   CHECK(pino_str_index_of(LIT("abababac"), LIT("abac")) == 4);
   CHECK(!pino_str_contains(LIT("abababab"), LIT("abac")));
+  /* nl == 2 and nl >= 3 repeated-prefix needles */
+  CHECK(pino_str_index_of(LIT("aaaaaXab"), LIT("ab")) == 6);
+  CHECK(pino_str_index_of(LIT("aaaab"), LIT("ac")) == -1);
+  CHECK(pino_str_index_of(LIT("aaaa"), LIT("aa")) == 0);
+  CHECK(pino_str_index_of(LIT("aa"), LIT("ab")) == -1);
+  CHECK(pino_str_index_of(LIT("aaaaaaaXaaab"), LIT("aaab")) == 8);
+  CHECK(pino_str_index_of(LIT("aaaaaaaa"), LIT("aaab")) == -1);
+  CHECK(pino_str_index_of(LIT("a\xC3\xA9""a\xC3\xA9""ab"), LIT("a\xC3\xA9""ab")) == 2);
+  CHECK(pino_str_index_of(LIT("abXabXaba"), LIT("aba")) == 6);
   {
     const char nul_hay[] = "ab\0cd\0ef\xFF\0\x80z";
     PinoString nh = PINO_STR_STATIC(nul_hay, (int64_t)(sizeof(nul_hay) - 1));
@@ -1887,6 +1933,67 @@ static void test_regex(void) {
   CHECK(str_is(rep_empty, "-b-c-"));
   pino_str_release(rep_empty);
   pino_regex_release(empty_rep);
+
+  /* ReOutBuf inline 22B SSO (0 heap allocs) and > 22B spill */
+  {
+    PinoRegex* rx = pino_regex_compile(LIT("[0-9]+"), PINO_HERE);
+    /* Warm up lazy DFA states so subsequent allocation checks measure ReOutBuf only. */
+    PinoString rx_warm = pino_regex_replace(rx, LIT("a1b22c333"), LIT("#"));
+    pino_str_release(rx_warm);
+    uint64_t a0 = pino_stat_alloc_count;
+    PinoString r_short = pino_regex_replace(rx, LIT("a1b22c333"), LIT("#"));
+    CHECK(pino_stat_alloc_count == a0 && pino_str_is_inline(&r_short) && str_is(r_short, "a#b#c#"));
+    pino_str_release(r_short);
+
+    /* Exact 22-byte boundary: stays inline with 0 heap allocs. */
+    PinoRegex* rx_x = pino_regex_compile(LIT("X"), PINO_HERE);
+    a0 = pino_stat_alloc_count;
+    PinoString r_22 = pino_regex_replace(rx_x, LIT("01234567890123456789X"), LIT("YZ"));
+    CHECK(pino_stat_alloc_count == a0 && pino_str_is_inline(&r_22));
+    CHECK(str_is(r_22, "01234567890123456789YZ"));
+    pino_str_release(r_22);
+
+    /* Exact 23-byte spill: allocates heap buffer. */
+    a0 = pino_stat_alloc_count;
+    PinoString r_23 = pino_regex_replace(rx_x, LIT("01234567890123456789X"), LIT("YZW"));
+    CHECK(pino_stat_alloc_count == a0 + 1 && !pino_str_is_inline(&r_23));
+    CHECK(str_is(r_23, "01234567890123456789YZW"));
+    pino_str_release(r_23);
+    pino_regex_release(rx_x);
+
+    /* Long input shrinking to <= 22 bytes stays inline with 0 heap allocs. */
+    PinoRegex* rx_runs = pino_regex_compile(LIT("x+"), PINO_HERE);
+    PinoString runs_warm = pino_regex_replace(rx_runs, LIT("axxxb"), LIT("-"));
+    pino_str_release(runs_warm);
+    a0 = pino_stat_alloc_count;
+    PinoString r_shrink = pino_regex_replace(rx_runs, LIT("a" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "b"), LIT("-"));
+    CHECK(pino_stat_alloc_count == a0 && pino_str_is_inline(&r_shrink) && str_is(r_shrink, "a-b"));
+    pino_str_release(r_shrink);
+    pino_regex_release(rx_runs);
+
+    /* Multi-chunk replacement crossing 22B mid-loop spills cleanly. */
+    a0 = pino_stat_alloc_count;
+    PinoString r_multi_in = pino_regex_replace(rx, LIT("aaaa1111bbbb2222cccc3333"), LIT("---"));
+    CHECK(pino_stat_alloc_count == a0 && pino_str_is_inline(&r_multi_in));
+    CHECK(str_is(r_multi_in, "aaaa---bbbb---cccc---"));
+    pino_str_release(r_multi_in);
+    a0 = pino_stat_alloc_count;
+    PinoString r_multi_sp = pino_regex_replace(rx, LIT("aaaa1111bbbb2222cccc3333"), LIT("----"));
+    CHECK(pino_stat_alloc_count > a0 && !pino_str_is_inline(&r_multi_sp));
+    CHECK(str_is(r_multi_sp, "aaaa----bbbb----cccc----"));
+    pino_str_release(r_multi_sp);
+    pino_regex_release(rx);
+
+    /* Assert-free non-ASCII Pike VM matching (including non-zero from_pos). */
+    PinoRegex* rx_u = pino_regex_compile(LIT("[a-z]+\xC3\xA9+"), PINO_HERE);
+    PinoString u_text = LIT("xx\xF0\x9F\x8C\xB2" "caf\xC3\xA9\xC3\xA9!\xF0\x9F\x8C\xB2" "th\xC3\xA9.");
+    PinoVec_string* u_all = pino_regex_find_all(rx_u, u_text);
+    CHECK(u_all->len == 2);
+    CHECK(str_is(u_all->data[0], "caf\xC3\xA9\xC3\xA9"));
+    CHECK(str_is(u_all->data[1], "th\xC3\xA9"));
+    pino_vec_string_release(u_all);
+    pino_regex_release(rx_u);
+  }
 }
 
 static void test_math(void) {
@@ -4426,7 +4533,30 @@ static void thread_leak(void* ctx, void* result, PinoString* panic) {
 }
 #endif
 
+static void thread_eprint_worker(void* ctx, void* result, PinoString* panic) {
+  (void)result;
+  (void)panic;
+  int id = *(const int*)ctx;
+  for (int j = 0; j < 16; j++) {
+    char buf[40];
+    int n = snprintf(buf, sizeof buf, "SYNC:W%d:%02d:0123456789abcdef", id, j);
+    PinoString line = pino_str_from_bytes(buf, n);
+    pino_eprint_line_sync(line);
+    pino_str_release(line);
+  }
+}
+
 static void thread_child(const char* name) {
+  if (!strcmp(name, "thread_eprint_sync")) {
+    int ids[4] = {0, 1, 2, 3};
+    PinoTask* tasks[4];
+    for (int i = 0; i < 4; i++) tasks[i] = pino_task_spawn(thread_eprint_worker, &ids[i], 0, NULL);
+    for (int i = 0; i < 4; i++) {
+      pino_task_join(tasks[i], NULL, NULL);
+      pino_task_release(tasks[i]);
+    }
+    return;
+  }
   if (!strcmp(name, "thread_zero")) pino_chan_new(0, sizeof(int), NULL);
   if (!strcmp(name, "thread_negative")) pino_chan_new(-1, sizeof(int), NULL);
   if (!strcmp(name, "thread_overflow")) pino_chan_new(INT64_MAX, sizeof(int), NULL);
@@ -4790,6 +4920,42 @@ static void test_threads(void) {
   pino_drop_string_packet(&item);
   pino_chan_release(ch);
   CHECK(thread_drops == 3);
+
+  /* Multi-threaded pino_eprint_line_sync: 4 workers x 16 lines, no interleaving. */
+  {
+    char err[4096];
+    CHECK(run_child("thread_eprint_sync", err, sizeof err) == 0);
+    int seen[4][16];
+    memset(seen, 0, sizeof seen);
+    int total_lines = 0;
+    const char* p = err;
+    while (*p != '\0') {
+      const char* nl = strchr(p, '\n');
+      size_t len = nl ? (size_t)(nl - p) : strlen(p);
+      if (len > 0 && p[len - 1] == '\r') len--;
+#ifdef PINO_STATS
+      if (len >= 11 && memcmp(p, "PINO_STATS ", 11) == 0) {
+        if (!nl) break;
+        p = nl + 1;
+        continue;
+      }
+#endif
+      CHECK(len == 27 && memcmp(p, "SYNC:W", 6) == 0 && p[7] == ':' && p[10] == ':' &&
+            memcmp(p + 11, "0123456789abcdef", 16) == 0);
+      int w = p[6] - '0';
+      int j = (p[8] - '0') * 10 + (p[9] - '0');
+      CHECK(w >= 0 && w < 4 && j >= 0 && j < 16);
+      if (w >= 0 && w < 4 && j >= 0 && j < 16) seen[w][j]++;
+      total_lines++;
+      if (!nl) break;
+      p = nl + 1;
+    }
+    CHECK(total_lines == 64);
+    for (int w = 0; w < 4; w++) {
+      for (int j = 0; j < 16; j++) CHECK(seen[w][j] == 1);
+    }
+  }
+
   CHECK(pino_stat_alloc_count - allocs == pino_stat_dealloc_count - frees);
   printf("test_threads: allocs=%llu frees=%llu\n", (unsigned long long)(pino_stat_alloc_count - allocs),
          (unsigned long long)(pino_stat_dealloc_count - frees));
