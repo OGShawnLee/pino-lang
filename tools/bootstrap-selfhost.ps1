@@ -49,6 +49,83 @@ function Invoke-BootstrapStep {
   [void]$rows.Add([pscustomobject]@{ Step = $Name; Milliseconds = $timer.ElapsedMilliseconds; Bytes = $bytes })
 }
 
+function Invoke-Stage2Suites {
+  param([string]$Compiler, [string[]]$NativeFlags)
+
+  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency'
+  $heavy = 'codegen', 'dirmod', 'checker'
+  $queue = $heavy + @($suites | Where-Object { $_ -notin $heavy })
+  $limit = [Math]::Min([Math]::Max([Environment]::ProcessorCount, 1), 4)
+  $running = @{}
+  $results = @{}
+  $next = 0
+  Write-Host "==> Stage 2 test suites (up to $limit at once)"
+  try {
+    while ($next -lt $queue.Count -or $running.Count) {
+      while ($next -lt $queue.Count -and $running.Count -lt $limit) {
+        $suite = $queue[$next++]
+        $proc = New-Object Diagnostics.Process
+        $job = @{ Process = $proc; Timer = [Diagnostics.Stopwatch]::StartNew() }
+        $running[$suite] = $job
+        $proc.StartInfo.FileName = $Compiler
+        $proc.StartInfo.WorkingDirectory = $root
+        $proc.StartInfo.Arguments = (@('test', "self-host/test/$($suite)_test.pino", '--strict') + $NativeFlags) -join ' '
+        $proc.StartInfo.UseShellExecute = $false
+        $proc.StartInfo.RedirectStandardInput = $true
+        $proc.StartInfo.RedirectStandardOutput = $true
+        $proc.StartInfo.RedirectStandardError = $true
+        [void]$proc.Start()
+        $proc.StandardInput.Close()
+        $job.Stdout = $proc.StandardOutput.ReadToEndAsync()
+        $job.Stderr = $proc.StandardError.ReadToEndAsync()
+      }
+
+      $active = $running.Count
+      foreach ($suite in @($running.Keys)) {
+        $job = $running[$suite]
+        $proc = $job.Process
+        if (-not $proc.HasExited) { continue }
+        $proc.WaitForExit()
+        $results[$suite] = @{
+          Milliseconds = $job.Timer.ElapsedMilliseconds
+          ExitCode = $proc.ExitCode
+          Stdout = $job.Stdout.GetAwaiter().GetResult()
+          Stderr = $job.Stderr.GetAwaiter().GetResult()
+        }
+        $running.Remove($suite)
+        $proc.Dispose()
+      }
+      if ($running.Count -eq $active) {
+        Start-Sleep -Milliseconds 15
+      }
+    }
+  } finally {
+    foreach ($job in $running.Values) {
+      $proc = $job.Process
+      try {
+        if (-not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+      } catch [InvalidOperationException] {
+        # Start failed or the process exited before Kill.
+      } catch {
+        Write-Warning "Could not stop Stage 2 process: $_"
+      } finally {
+        $proc.Dispose()
+      }
+    }
+  }
+
+  $failures = @()
+  foreach ($suite in $suites) {
+    $result = $results[$suite]
+    Write-Host "==> Stage 2 $suite"
+    if ($result.Stdout) { Write-Host -NoNewline $result.Stdout }
+    if ($result.Stderr) { [Console]::Error.Write($result.Stderr) }
+    [void]$rows.Add([pscustomobject]@{ Step = "Stage 2 $suite"; Milliseconds = $result.Milliseconds; Bytes = '-' })
+    if ($result.ExitCode -ne 0) { $failures += "$suite (exit code $($result.ExitCode))" }
+  }
+  if ($failures.Count) { throw "Stage 2 suites failed: $($failures -join ', ')" }
+}
+
 function New-LspFrame {
   param([string]$Body)
   $utf8 = New-Object Text.UTF8Encoding($false)
@@ -283,9 +360,7 @@ try {
   Invoke-BootstrapStep 'Stage 2 check --json' $two @('check', '--json', $sample) -Pattern '"ok":true'
   Invoke-BootstrapStep 'Stage 2 mcp ping' $two @('mcp') -InputLine '{"jsonrpc":"2.0","id":"probe","method":"ping"}' -Pattern '"result":\{\}'
   if (-not $SmokeOnly) {
-    foreach ($suite in 'lexer', 'parser', 'checker', 'ir', 'codegen', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency') {
-      Invoke-BootstrapStep "Stage 2 $suite" $two (@('test', "self-host/test/$($suite)_test.pino", '--strict') + $native)
-    }
+    Invoke-Stage2Suites -Compiler $two -NativeFlags $native
   }
   Invoke-LspStdioSmoke -Binary $two -Arguments @('lsp')
   Invoke-HttpServeSmoke -Compiler $two -NativeFlags $native -WorkDir $work
