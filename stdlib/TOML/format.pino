@@ -1,0 +1,80 @@
+module TOML
+
+fn less(a string, b string) bool {
+  for i in min(a:byte_len, b:byte_len) {
+    val x = int(a:byte_at(i))
+    val y = int(b:byte_at(i))
+    if x != y { return x < y }
+  }
+  return a:byte_len < b:byte_len
+}
+
+fn sorted(items []string) []string {
+  var out = items
+  for i, name in items {
+    var j = i
+    for j > 0 and less(name, out[j - 1]) {
+      out[j] = out[j - 1]
+      j -= 1
+    }
+    out[j] = name
+  }
+  return out
+}
+
+fn quote(s string) string {
+  val out = string_builder(s:byte_len + 2)
+  out:write_byte(byte('"'))
+  for b in s:bytes() {
+    match b {
+      when byte('"') { out:write_str("\\\"") }
+      when byte('\\') { out:write_str("\\\\") }
+      when byte('\n') { out:write_str("\\n") }
+      when byte('\r') { out:write_str("\\r") }
+      when byte('\t') { out:write_str("\\t") }
+      else {
+        if int(b) < 32 or int(b) == 127 { out:write_str("\\u00" + hex_encode([b])) }
+        else { out:write_byte(b) }
+      }
+    }
+  }
+  out:write_byte(byte('"'))
+  return out:to_string()
+}
+
+fn key_text(key string) string {
+  if key == "" { return quote(key) }
+  for b in key:bytes() {
+    if not bare(int(b)) { return quote(key) }
+  }
+  return key
+}
+
+fn render(v TOMLValue) string {
+  match v {
+    when TOMLValue::Str(s) { return quote(s) }
+    when TOMLValue::Int(n) { return str(n) }
+    when TOMLValue::Float(f) {
+      val text = str(f)
+      if text:contains(".") or text:lower():contains("e") { return text }
+      return text + ".0"
+    }
+    when TOMLValue::Bool(b) { return str(b) }
+    when TOMLValue::Array(items) {
+      var parts = []string
+      for item in items { parts:push(render(item)) }
+      return "[" + parts:join(", ") + "]"
+    }
+    when TOMLValue::Table(t) { return "{" + fields(t):join(", ") + "}" }
+  }
+}
+
+fn fields(doc map[string, TOMLValue]) []string {
+  var lines = []string
+  for key in sorted(doc:keys()) { lines:push(key_text(key) + " = " + render(doc[key])) }
+  return lines
+}
+
+pub fn stringify(doc map[string, TOMLValue]) string {
+  return fields(doc):join("\n")
+}

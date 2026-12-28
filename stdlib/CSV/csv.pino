@@ -1,0 +1,151 @@
+module CSV
+
+pub struct CSVOptions {
+  pub delimiter string = ","
+  pub has_header bool = true
+  pub trim_spaces bool = false
+}
+
+fn valid(opts CSVOptions) bool {
+  val d = opts:delimiter
+  return d:len == 1 and d != "\"" and d != "\r" and d != "\n"
+}
+
+# The cursor always points to the first byte of the next field or record.
+pub struct CSVReader {
+  pub src string
+  pub opts CSVOptions = CSVOptions {}
+  mut pos int = 0
+
+  fn delimiter() bool {
+    val end = self:pos + self:opts:delimiter:byte_len
+    if end > self:src:byte_len { return false }
+    for i in self:opts:delimiter:byte_len {
+      if self:src:byte_at(self:pos + i) != self:opts:delimiter:byte_at(i) { return false }
+    }
+    return true
+  }
+
+  fn space() bool {
+    val b = self:src:byte_at(self:pos)
+    return b == byte(' ') or b == byte('\t')
+  }
+
+  mut fn skip_spaces() {
+    if self:opts:trim_spaces {
+      for self:pos < self:src:byte_len and not self:delimiter() and self:space() { self:pos += 1 }
+    }
+  }
+
+  mut fn field() Result[string, string] {
+    self:skip_spaces()
+    val s = self:src
+    val start = self:pos
+    if start < s:byte_len and s:byte_at(start) == byte('"') {
+      self:pos += 1
+      val out = string_builder(32)
+      for self:pos < s:byte_len {
+        val b = s:byte_at(self:pos)
+        self:pos += 1
+        if b == byte('"') {
+          if self:pos == s:byte_len or s:byte_at(self:pos) != b {
+            self:skip_spaces()
+            return Result::Success(out:to_string())
+          }
+          self:pos += 1
+        }
+        out:write_byte(b)
+      }
+      return Result::Failure("Unclosed quote at byte $start.")
+    }
+    for self:pos < s:byte_len and not self:delimiter() {
+      val b = s:byte_at(self:pos)
+      if b == byte('\n') or b == byte('\r') { break }
+      if b == byte('"') { return Result::Failure("Unexpected quote at byte $(self:pos).") }
+      self:pos += 1
+    }
+    val value = s:byte_slice(start, self:pos)
+    return Result::Success(if self:opts:trim_spaces then value:trim() else value)
+  }
+
+  pub mut fn next_row() Result[[]string, string] {
+    if not valid(self:opts) { return Result::Failure("Expected one non-quote, non-newline delimiter.") }
+    var row = []string
+    val s = self:src
+    if self:pos == s:byte_len { return Result::Success(row) }
+    for {
+      val value = self:field()?
+      row:push(value)
+      if self:pos == s:byte_len { break }
+      if self:delimiter() {
+        self:pos += self:opts:delimiter:byte_len
+        continue
+      }
+      if s:byte_at(self:pos) == byte('\r') { self:pos += 1 }
+      if self:pos >= s:byte_len or s:byte_at(self:pos) != byte('\n') {
+        return Result::Failure("Expected delimiter or newline at byte $(self:pos).")
+      }
+      self:pos += 1
+      break
+    }
+    return Result::Success(row)
+  }
+}
+
+pub fn parse_with(src string, opts CSVOptions) Result[[][]string, string] {
+  var reader = CSVReader { src: src, opts: opts }
+  var rows = [][]string
+  for {
+    val row = reader:next_row()?
+    if row:len == 0 { break }
+    rows:push(row)
+  }
+  return Result::Success(rows)
+}
+
+pub fn parse(src string) Result[[][]string, string] {
+  return parse_with(src, CSVOptions {})
+}
+
+pub fn parse_records_with(src string, opts CSVOptions) Result[[]map[string, string], string] {
+  if not opts:has_header { return Result::Failure("Records require a header.") }
+  var reader = CSVReader { src: src, opts: opts }
+  val names = reader:next_row()?
+  if names:len == 0 { return Result::Failure("Missing header.") }
+  var seen = map[string, bool]
+  for name in names {
+    if name:trim() == "" or name in seen { return Result::Failure("Empty or duplicate column '$name'.") }
+    seen[name] = true
+  }
+  var records = []map[string, string]
+  for {
+    val row = reader:next_row()?
+    if row:len == 0 { break }
+    if row:len != names:len { return Result::Failure("Wrong column count in record $(records:len + 1).") }
+    var record = map[string, string]
+    for i, name in names { record[name] = row[i] }
+    records:push(record)
+  }
+  return Result::Success(records)
+}
+
+pub fn parse_records(src string) Result[[]map[string, string], string] {
+  return parse_records_with(src, CSVOptions {})
+}
+
+pub fn stringify_with(rows [][]string, opts CSVOptions) string {
+  if not valid(opts) { return "" }
+  var lines = []string
+  for row in rows {
+    var fields = []string
+    for value in row {
+      if value:contains(opts:delimiter) or value:contains("\"") or value:contains("\r") or value:contains("\n") or (opts:trim_spaces and value != value:trim()) or (row:len == 1 and value == "") {
+        fields:push("\"" + value:replace("\"", "\"\"") + "\"")
+      } else { fields:push(value) }
+    }
+    lines:push(fields:join(opts:delimiter))
+  }
+  return lines:join("\r\n")
+}
+
+pub fn stringify(rows [][]string) string { return stringify_with(rows, CSVOptions {}) }

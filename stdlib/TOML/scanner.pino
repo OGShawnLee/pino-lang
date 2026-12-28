@@ -1,0 +1,152 @@
+module TOML
+
+struct Cursor {
+  src string
+  mut pos int = 0
+
+  fn at(offset int) int {
+    if self:pos + offset >= self:src:byte_len { return -1 }
+    return int(self:src:byte_at(self:pos + offset))
+  }
+
+  fn peek() int { return self:at(0) }
+
+  mut fn take(n int) bool {
+    if self:peek() != n { return false }
+    self:pos += 1
+    return true
+  }
+
+  mut fn spaces() {
+    for self:peek() == 32 or self:peek() == 9 { self:pos += 1 }
+  }
+
+  mut fn comment() {
+    if self:take(35) {
+      for self:peek() >= 0 and self:peek() != 10 { self:pos += 1 }
+    }
+  }
+
+  mut fn skip() {
+    for {
+      self:spaces()
+      self:comment()
+      if not self:take(10) { break }
+    }
+  }
+
+  fn error(message string) string {
+    var line = 1
+    var col = 1
+    for i in self:pos {
+      val b = int(self:src:byte_at(i))
+      if b == 10 { line += 1 col = 1 } else if b < 128 or b >= 192 { col += 1 }
+    }
+    return "$(line):$(col): $message"
+  }
+}
+
+fn digit(n int) int {
+  if 48 <= n and n <= 57 { return n - 48 }
+  if 65 <= n and n <= 70 { return n - 55 }
+  if 97 <= n and n <= 102 { return n - 87 }
+  return -1
+}
+
+fn escape(mut p Cursor) Result[string, string] {
+  val n = p:peek()
+  if n < 0 { return Result::Failure(p:error("Incomplete escape.")) }
+  p:pos += 1
+  match n {
+    when 34 { return Result::Success("\"") }
+    when 92 { return Result::Success("\\") }
+    when 110 { return Result::Success("\n") }
+    when 114 { return Result::Success("\r") }
+    when 116 { return Result::Success("\t") }
+    when 98 { return Result::Success(str(rune(8))) }
+    when 102 { return Result::Success(str(rune(12))) }
+    when 117, 85 {
+      var code = 0
+      val count = if n == 117 then 4 else 8
+      for i in count {
+        val d = digit(p:peek())
+        if d < 0 { return Result::Failure(p:error("Invalid Unicode escape.")) }
+        code = code * 16 + d
+        p:pos += 1
+      }
+      if code > 1114111 or (code >= 55296 and code <= 57343) {
+        return Result::Failure(p:error("Invalid Unicode scalar."))
+      }
+      return Result::Success(str(rune(code)))
+    }
+    else { return Result::Failure(p:error("Unknown escape.")) }
+  }
+}
+
+fn quoted(mut p Cursor, allow_multi bool) Result[string, string] {
+  val q = p:peek()
+  p:pos += 1
+  val multi = allow_multi and p:peek() == q and p:at(1) == q
+  if multi {
+    p:pos += 2
+    if p:peek() == 10 { p:pos += 1 }
+  }
+  val out = string_builder(32)
+  for p:peek() >= 0 {
+    val n = p:peek()
+    if (n < 32 and n != 9 and not (multi and n == 10)) or n == 127 {
+      return Result::Failure(p:error("Invalid control character in string."))
+    }
+    p:pos += 1
+    if n == q {
+      if not multi { return Result::Success(out:to_string()) }
+      if p:peek() == q and p:at(1) == q {
+        p:pos += 2
+        for i in 2 {
+          if not p:take(q) { break }
+          out:write_byte(byte(q))
+        }
+        return Result::Success(out:to_string())
+      }
+    }
+    if n == 92 and q == 34 {
+      if multi {
+        val start = p:pos
+        p:spaces()
+        if p:pos != start and p:peek() != 10 { return Result::Failure(p:error("Expected a line continuation.")) }
+        if p:take(10) {
+          p:spaces()
+          for p:take(10) { p:spaces() }
+          continue
+        }
+      }
+      val text = escape(mut p)?
+      out:write_str(text)
+    } else { out:write_byte(byte(n)) }
+  }
+  return Result::Failure(p:error("Unclosed string."))
+}
+
+fn bare(n int) bool {
+  return (48 <= n and n <= 57) or (65 <= n and n <= 90) or (97 <= n and n <= 122) or n == 95 or n == 45
+}
+
+fn keys(mut p Cursor) Result[[]string, string] {
+  var path = []string
+  for {
+    p:spaces()
+    if p:peek() == 34 or p:peek() == 39 {
+      val key = quoted(mut p, false)?
+      path:push(key)
+    } else {
+      val start = p:pos
+      for bare(p:peek()) { p:pos += 1 }
+      if p:pos == start { return Result::Failure(p:error("Expected a key.")) }
+      path:push(p:src:byte_slice(start, p:pos))
+    }
+    p:spaces()
+    if not p:take(46) { break }
+    if path:len >= 128 { return Result::Failure(p:error("Key too deep.")) }
+  }
+  return Result::Success(path)
+}

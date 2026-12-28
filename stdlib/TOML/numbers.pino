@@ -1,0 +1,63 @@
+module TOML
+
+fn digits(mut p Cursor, base int) bool {
+  var found = false
+  for {
+    val d = digit(p:peek())
+    if d < 0 or d >= base { break }
+    found = true
+    p:pos += 1
+    if p:take(95) {
+      val next = digit(p:peek())
+      if next < 0 or next >= base { return false }
+    }
+  }
+  return found
+}
+
+fn number(mut p Cursor) Result[TOMLValue, string] {
+  val start = p:pos
+  if p:peek() == 48 {
+    var base = 0
+    match p:at(1) {
+      when 120 { base = 16 }
+      when 111 { base = 8 }
+      when 98 { base = 2 }
+      else {}
+    }
+    if base != 0 {
+      p:pos += 2
+      if not digits(mut p, base) { return Result::Failure(p:error("Expected digits.")) }
+      var value = 0
+      var i = start + 2
+      for i < p:pos {
+        val d = digit(int(p:src:byte_at(i)))
+        if d >= 0 {
+          if value > (9223372036854775807 - d) // base { return Result::Failure(p:error("Integer overflow.")) }
+          value = value * base + d
+        }
+        i += 1
+      }
+      return Result::Success(TOMLValue::Int(value))
+    }
+  }
+  if p:peek() == 43 or p:peek() == 45 { p:pos += 1 }
+  if not p:take(48) and not digits(mut p, 10) { return Result::Failure(p:error("Expected a value.")) }
+  var real = false
+  if p:take(46) {
+    real = true
+    if not digits(mut p, 10) { return Result::Failure(p:error("Expected fractional digits.")) }
+  }
+  if p:take(101) or p:take(69) {
+    real = true
+    if p:peek() == 43 or p:peek() == 45 { p:pos += 1 }
+    if not digits(mut p, 10) { return Result::Failure(p:error("Expected exponent digits.")) }
+  }
+  val token = p:src:byte_slice(start, p:pos):replace("_", "")
+  if real {
+    val f = float(token) or { return Result::Failure(p:error("Invalid float.")) }
+    return Result::Success(TOMLValue::Float(f))
+  }
+  val n = int(token) or { return Result::Failure(p:error("Invalid integer.")) }
+  return Result::Success(TOMLValue::Int(n))
+}

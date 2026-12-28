@@ -1,0 +1,82 @@
+module S3
+
+pub struct S3Config {
+  pub endpoint string
+  pub region string = "us-east-1"
+  pub access_key string
+  pub secret_key string
+  pub session_token string = ""
+  pub bucket string = ""
+  pub path_style bool = true
+}
+
+struct Address {
+  host string
+  uri string
+  url string
+}
+
+fn address(cfg S3Config, bucket string, key string) Address {
+  val name = if bucket == "" then cfg:bucket else bucket
+  val invalid = Address { host: "", uri: "", url: "" }
+  if name == "" or name:contains("/") or key == "" { return invalid }
+  if not cfg:endpoint:starts_with("http://") and not cfg:endpoint:starts_with("https://") { return invalid }
+  if cfg:endpoint:contains("?") or cfg:endpoint:contains("#") { return invalid }
+  val split = cfg:endpoint:index_of("://") + 3
+  val scheme = cfg:endpoint:byte_slice(0, split)
+  val rest = cfg:endpoint:byte_slice(split, cfg:endpoint:byte_len)
+  val authority = rest:split("/")[0]
+  if authority == "" or authority:contains("@") or authority:byte_len != authority:len { return invalid }
+  var host = authority:lower()
+  var path = rest:byte_slice(host:byte_len, rest:byte_len)
+  if path:ends_with("/") { path = path:byte_slice(0, path:byte_len - 1) }
+  if cfg:path_style { path += "/" + name } else { host = name + "." + host }
+  val uri = canonical_uri(path + "/" + key)
+  return Address { host: host, uri: uri, url: scheme + host + uri }
+}
+
+pub struct S3Client {
+  cfg S3Config
+
+  fn request(method string, bucket string, key string, body string, content_type string) Result[HTTPResponse, IOError] {
+    val addr = address(self:cfg, bucket, key)
+    if addr:host == "" { return Result::Failure(IOError::Gremlin("Invalid S3 endpoint, bucket or key.")) }
+    val stamp = timestamp(now_unix_ms())
+    val hash = sha256(body:bytes())
+    var values = map[string, string] { "host" -> addr:host, "x-amz-date" -> stamp, "x-amz-content-sha256" -> hash }
+    if content_type != "" { values["content-type"] = content_type }
+    if self:cfg:session_token != "" { values["x-amz-security-token"] = self:cfg:session_token }
+    val signed = sign(self:cfg, method, addr:uri, "", values, hash, stamp)
+    var headers = [HTTPHeader { name: "Authorization", value: signed:authorization }]
+    for k, v in values {
+      if k != "host" { headers:push(HTTPHeader { name: k, value: v }) }
+    }
+    return http_request(method, addr:url, headers, body)
+  }
+
+  pub fn put_object(bucket string, key string, body string, content_type string) Result[HTTPResponse, IOError] {
+    return self:request("PUT", bucket, key, body, content_type)
+  }
+
+  pub fn get_object(bucket string, key string) Result[HTTPResponse, IOError] {
+    return self:request("GET", bucket, key, "", "")
+  }
+
+  pub fn head_object(bucket string, key string) Result[HTTPResponse, IOError] {
+    return self:request("HEAD", bucket, key, "", "")
+  }
+
+  pub fn delete_object(bucket string, key string) Result[HTTPResponse, IOError] {
+    return self:request("DELETE", bucket, key, "", "")
+  }
+
+  pub fn presign_get(bucket string, key string, expires_sec int) string {
+    return presign(self:cfg, "GET", bucket, key, expires_sec, now_unix_ms())
+  }
+
+  pub fn presign_put(bucket string, key string, expires_sec int) string {
+    return presign(self:cfg, "PUT", bucket, key, expires_sec, now_unix_ms())
+  }
+}
+
+pub fn new(cfg S3Config) S3Client { return S3Client { cfg: cfg } }

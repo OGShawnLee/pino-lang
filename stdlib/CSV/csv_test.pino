@@ -1,0 +1,40 @@
+from STD::CSV import CSVOptions, CSVReader, parse, parse_with, parse_records, parse_records_with, stringify, stringify_with
+
+test "RFC 4180 quoting, UTF-8 and record boundaries" {
+  val text = "a,\"b,c\",\"x\"\"y\",\r\n\"雪\nπ\",,\"x\r\ny\",z\n"
+  val rows = parse(text):unwrap()
+  assert rows:len == 2
+  assert rows[0] == ["a", "b,c", "x\"y", ""]
+  assert rows[1] == ["雪\nπ", "", "x\r\ny", "z"]
+  assert parse(stringify(rows)):unwrap() == rows
+  assert parse(""):unwrap():len == 0
+  assert parse("a,,"):unwrap()[0] == ["a", "", ""]
+  assert parse(stringify([[""]])):unwrap() == [[""]]
+  assert stringify([["a", "b\rc"], ["a,b", "\""]]) == "a,\"b\rc\"\r\n\"a,b\",\"\"\"\""
+}
+
+test "custom delimiters and incremental rows" {
+  for d in [";", "\t", "·"] {
+    val opts = CSVOptions { delimiter: d, trim_spaces: true }
+    val rows = [[" x ", "a" + d + "b"], ["", "é"]]
+    val text = stringify_with(rows, opts)
+    assert parse_with(text, opts):unwrap() == rows
+    var reader = CSVReader { src: text, opts: opts }
+    assert reader:next_row():unwrap() == rows[0]
+    assert reader:next_row():unwrap() == rows[1]
+    assert reader:next_row():unwrap():len == 0
+  }
+  assert parse_with(" a ; \" b \" ", CSVOptions { delimiter: ";", trim_spaces: true }):unwrap()[0] == ["a", " b "]
+}
+
+test "header validation and malformed input" {
+  val records = parse_records("id,name\n1,\"A,B\"\n2,C"):unwrap()
+  assert records[0]["name"] == "A,B" and records[1]["id"] == "2"
+  for s in ["", "a,a", ",b", "a,b\n1", "a\n1,2"] {
+    match parse_records(s) { when Result::Failure(msg) { assert msg != "" } else { assert false } }
+  }
+  for s in ["\"oops", "a\"b", "\"x\"y", "a\rb"] {
+    match parse(s) { when Result::Failure(msg) { assert msg != "" } else { assert false } }
+  }
+  assert parse_records_with("a", CSVOptions { has_header: false }) == Result::Failure("Records require a header.")
+}

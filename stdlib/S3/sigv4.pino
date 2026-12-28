@@ -1,0 +1,109 @@
+module S3
+
+fn less(a string, b string) bool {
+  for i in min(a:byte_len, b:byte_len) {
+    val x = int(a:byte_at(i))
+    val y = int(b:byte_at(i))
+    if x != y { return x < y }
+  }
+  return a:byte_len < b:byte_len
+}
+
+fn sorted(items []string) []string {
+  var out = items
+  for i, name in items {
+    var j = i
+    for j > 0 and less(name, out[j - 1]) {
+      out[j] = out[j - 1]
+      j -= 1
+    }
+    out[j] = name
+  }
+  return out
+}
+
+pub fn canonical_query(params map[string, string]) string {
+  var encoded = map[string, string]
+  for k, v in params { encoded[url_encode(k)] = url_encode(v) }
+  var parts = []string
+  for k in sorted(encoded:keys()) { parts:push(k + "=" + encoded[k]) }
+  return parts:join("&")
+}
+
+pub fn canonical_uri(path string) string {
+  return url_encode(path):replace("%2F", "/")
+}
+
+fn normalize(value string) string {
+  var words = []string
+  for part in value:replace("\t", " "):split(" ") {
+    if part != "" { words:push(part) }
+  }
+  return words:join(" ")
+}
+
+pub struct SignedRequest {
+  pub canonical string
+  pub string_to_sign string
+  pub signature string
+  pub authorization string
+}
+
+fn timestamp(ms int) string {
+  return format_iso8601(ms):byte_slice(0, 19):replace("-", ""):replace(":", "") + "Z"
+}
+
+fn scope(cfg S3Config, date string) string {
+  return date + "/" + cfg:region + "/s3/aws4_request"
+}
+
+pub fn signing_key(cfg S3Config, date string) []byte {
+  val day = hmac_sha256(("AWS4" + cfg:secret_key):bytes(), date:bytes())
+  val region = hmac_sha256(day, cfg:region:bytes())
+  val service = hmac_sha256(region, "s3":bytes())
+  return hmac_sha256(service, "aws4_request":bytes())
+}
+
+# URI and query must be the already encoded strings sent on the wire.
+pub fn sign(cfg S3Config, method string, uri string, query string, headers map[string, string], hash string, stamp string) SignedRequest {
+  var values = map[string, string]
+  for k, v in headers { values[k:lower()] = normalize(v) }
+  val names = sorted(values:keys())
+  val signed = names:join(";")
+  var lines = ""
+  for k in names { lines += k + ":" + values[k] + "\n" }
+  val canonical = [method, uri, query, lines, signed, hash]:join("\n")
+  val date = stamp:byte_slice(0, 8)
+  val cred = scope(cfg, date)
+  val text = ["AWS4-HMAC-SHA256", stamp, cred, sha256(canonical:bytes())]:join("\n")
+  val sig = hex_encode(hmac_sha256(signing_key(cfg, date), text:bytes()))
+  val auth = "AWS4-HMAC-SHA256 Credential=$(cfg:access_key)/$cred,SignedHeaders=$signed,Signature=$sig"
+  return SignedRequest { canonical: canonical, string_to_sign: text, signature: sig, authorization: auth }
+}
+
+fn presign(cfg S3Config, method string, bucket string, key string, expires_sec int, now_ms int) string {
+  if expires_sec < 1 or expires_sec > 604800 { return "" }
+  val addr = address(cfg, bucket, key)
+  if addr:host == "" { return "" }
+  val stamp = timestamp(now_ms)
+  var params = map[string, string] {
+    "X-Amz-Algorithm" -> "AWS4-HMAC-SHA256",
+    "X-Amz-Credential" -> cfg:access_key + "/" + scope(cfg, stamp:byte_slice(0, 8)),
+    "X-Amz-Date" -> stamp,
+    "X-Amz-Expires" -> str(expires_sec),
+    "X-Amz-SignedHeaders" -> "host"
+  }
+  if cfg:session_token != "" { params["X-Amz-Security-Token"] = cfg:session_token }
+  val query = canonical_query(params)
+  val headers = map[string, string] { "host" -> addr:host }
+  val signed = sign(cfg, method, addr:uri, query, headers, "UNSIGNED-PAYLOAD", stamp)
+  return addr:url + "?" + query + "&X-Amz-Signature=" + signed:signature
+}
+
+pub fn presign_get(cfg S3Config, bucket string, key string, expires_sec int, now_ms int) string {
+  return presign(cfg, "GET", bucket, key, expires_sec, now_ms)
+}
+
+pub fn presign_put(cfg S3Config, bucket string, key string, expires_sec int, now_ms int) string {
+  return presign(cfg, "PUT", bucket, key, expires_sec, now_ms)
+}

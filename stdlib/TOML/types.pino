@@ -1,0 +1,82 @@
+module TOML
+
+pub union TOMLValue {
+  Str(string)
+  Int(int)
+  Float(float)
+  Bool(bool)
+  Array([]TOMLValue)
+  Table(map[string, TOMLValue])
+}
+
+fn lookup(doc map[string, TOMLValue], path string) Option[TOMLValue] {
+  if path == "" and path in doc { return Option::Some(doc[path]) }
+  var value = TOMLValue::Table(doc)
+  for key in path:split(".") {
+    match value {
+      when TOMLValue::Table(t) {
+        if not (key in t) { return Option::None }
+        value = t[key]
+      }
+      else { return Option::None }
+    }
+  }
+  return Option::Some(value)
+}
+
+pub fn get_string(doc map[string, TOMLValue], path string) Option[string] {
+  val value = lookup(doc, path) or { return Option::None }
+  match value {
+    when TOMLValue::Str(x) { return Option::Some(x) }
+    else { return Option::None }
+  }
+}
+
+pub fn get_int(doc map[string, TOMLValue], path string) Option[int] {
+  val value = lookup(doc, path) or { return Option::None }
+  match value {
+    when TOMLValue::Int(x) { return Option::Some(x) }
+    else { return Option::None }
+  }
+}
+
+pub fn get_bool(doc map[string, TOMLValue], path string) Option[bool] {
+  val value = lookup(doc, path) or { return Option::None }
+  match value {
+    when TOMLValue::Bool(x) { return Option::Some(x) }
+    else { return Option::None }
+  }
+}
+
+pub fn get_float(doc map[string, TOMLValue], path string) Option[float] {
+  val value = lookup(doc, path) or { return Option::None }
+  match value {
+    when TOMLValue::Float(x) { return Option::Some(x) }
+    else { return Option::None }
+  }
+}
+
+pub fn get_table(doc map[string, TOMLValue], path string) Option[map[string, TOMLValue]] {
+  val value = lookup(doc, path) or { return Option::None }
+  match value {
+    when TOMLValue::Table(x) { return Option::Some(x) }
+    else { return Option::None }
+  }
+}
+
+pub fn get_string_array(doc map[string, TOMLValue], path string) Option[[]string] {
+  val value = lookup(doc, path) or { return Option::None }
+  var out = []string
+  match value {
+    when TOMLValue::Array(items) {
+      for item in items {
+        match item {
+          when TOMLValue::Str(s) { out:push(s) }
+          else { return Option::None }
+        }
+      }
+    }
+    else { return Option::None }
+  }
+  return Option::Some(out)
+}

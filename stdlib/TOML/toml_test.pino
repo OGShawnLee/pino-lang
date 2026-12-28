@@ -1,0 +1,73 @@
+from STD::TOML import TOMLValue, parse, stringify, get_string, get_int, get_float, get_bool, get_table, get_string_array
+
+fn round_trip(text string) map[string, TOMLValue] {
+  val doc = parse(text):unwrap()
+  val canonical = stringify(doc)
+  val again = parse(canonical):unwrap()
+  assert stringify(again) == canonical
+  return again
+}
+
+test "workspace manifest and typed paths" {
+  val text = "# pino.toml\r\n[workspace]\nmembers = [\n 'apps/api', # server\n \"libs/core\",\n]\n[workspace.build]\nopt = 'medium'\njobs = 1_024\nstrict = true\n[dependencies]\n\"my.lib\" = { path = '../lib', version = '1' }"
+  val doc = round_trip(text)
+  assert get_string_array(doc, "workspace.members"):unwrap() == ["apps/api", "libs/core"]
+  val build = get_table(doc, "workspace.build"):unwrap()
+  assert get_string(build, "opt"):unwrap() == "medium"
+  assert get_bool(build, "strict"):unwrap()
+  assert get_int(doc, "workspace.build.jobs"):unwrap() == 1024
+  assert get_int(build, "opt") is Option::None
+  assert get_string(doc, "missing.key") is Option::None
+  assert "my.lib" in get_table(doc, "dependencies"):unwrap()
+}
+
+test "nested array of tables belongs to last parent" {
+  val doc = round_trip("[[pkg]]\nid=1\n[pkg.meta]\nname='a'\n[[pkg.dep]]\nx=2\n[[pkg.dep]]\nx=3\n[[pkg]]\nid=4\n[pkg.meta]\nname='b'")
+  match doc["pkg"] {
+    when TOMLValue::Array(items) {
+      assert items:len == 2
+      match items[0] {
+        when TOMLValue::Table(t) {
+          assert get_int(t, "id"):unwrap() == 1
+          assert get_string(t, "meta.name"):unwrap() == "a"
+          assert stringify(t):contains("dep = [{x = 2}, {x = 3}]")
+        }
+        else { assert false }
+      }
+    }
+    else { assert false }
+  }
+}
+
+test "strings, Unicode, dotted keys and multiline folding" {
+  val doc = round_trip("a . 'b' = \"\\u03C0\\n\\t\\r\\\\\\\"#\"\nlit='C:\\path'\nml=\"\"\"\nfirst\\\n  second\nthird\"\"\"\nraw='''\nx\\y\nz'''\n\"\" = 'empty key'")
+  assert get_string(doc, "a.b"):unwrap() == "π\n\t\r\\\"#"
+  assert get_string(doc, "lit"):unwrap() == "C:\\path"
+  assert get_string(doc, "ml"):unwrap() == "firstsecond\nthird"
+  assert get_string(doc, "raw"):unwrap() == "x\\y\nz"
+  assert get_string(doc, ""):unwrap() == "empty key"
+}
+
+test "numbers and stable canonical output" {
+  val doc = round_trip("hex=0xF_F\noct=0o17\nbin=0b101\nf=-2.5e+2\nnested=[[1,2],{a.b=3},false]\nx=+12")
+  assert get_int(doc, "hex"):unwrap() == 255
+  assert get_int(doc, "oct"):unwrap() == 15
+  assert get_int(doc, "bin"):unwrap() == 5
+  assert get_int(doc, "x"):unwrap() == 12
+  assert get_float(doc, "f"):unwrap() == -250.0
+  assert get_string_array(doc, "nested") is Option::None
+  assert stringify(parse("z=1\na=true"):unwrap()) == "a = true\nz = 1"
+}
+
+test "duplicate definitions, type conflicts and syntax diagnostics" {
+  for text in ["x=1\nx=2", "a=0\n[a]", "x.y=1\n[x]", "[a]\n[a]", "a={}\na.x=2", "a=[]\n[[a]]", "[[a]]\n[a]", "a={x=1,x=2}", "a={x=1,}", "a=[1 2]", "a=[", "a='bad", "[a", "a..b=1", "a=01", "a=1_", "a=1e", "a=0b2", "a=1.", "a=0x8000000000000000", "a=\"\\uD800\"", "a=\"\\q\"", "a=true extra"] {
+    match parse(text) {
+      when Result::Failure(msg) { assert msg:split(":"):len >= 3 }
+      else { panic("Accepted $text") }
+    }
+  }
+  match parse("# ok\nx = ]") {
+    when Result::Failure(msg) { assert msg:starts_with("2:5:") }
+    else { assert false }
+  }
+}

@@ -1,0 +1,157 @@
+module TOML
+
+# Keep definition history separate from the public value tree. Length prefixes
+# distinguish quoted dots, and array indices give each element its own namespace.
+struct Entry {
+  path []string
+  kind string
+  value TOMLValue
+  section_len int = 0
+}
+
+fn insert(mut doc map[string, TOMLValue], mut kinds map[string, string], entry Entry, i int, prefix string) string {
+  val key = entry:path[i]
+  val id = prefix + str(key:byte_len) + ":" + key
+  val last = i + 1 == entry:path:len
+  val prior = if id in kinds then kinds[id] else ""
+  if last and entry:kind == "value" {
+    if key in doc { return "Duplicate key '$key'." }
+    kinds[id] = "value"
+    doc[key] = entry:value
+    return ""
+  }
+  if prior == "value" { return "Cannot extend '$key' as a table." }
+  if prior == "array" or (last and entry:kind == "array") {
+    if prior != "" and prior != "array" { return "Cannot redefine '$key' as an array of tables." }
+    var items = []TOMLValue
+    if key in doc {
+      match doc[key] {
+        when TOMLValue::Array(a) { items = a }
+        else { return "Expected an array of tables." }
+      }
+    }
+    if last {
+      if entry:kind != "array" { return "Duplicate table '$key'." }
+      kinds[id] = "array"
+      items:push(entry:value)
+    } else {
+      val index = items:len - 1
+      match items[index] {
+        when TOMLValue::Table(t) {
+          var child = t
+          val message = insert(mut child, mut kinds, entry, i + 1, id + "[$index]")
+          if message != "" { return message }
+          items[index] = TOMLValue::Table(child)
+        }
+        else { return "Expected a table." }
+      }
+    }
+    doc[key] = TOMLValue::Array(items)
+    return ""
+  }
+  if last {
+    if prior != "" and prior != "implicit" { return "Duplicate table '$key'." }
+    kinds[id] = "table"
+    if not (key in doc) { doc[key] = entry:value }
+    return ""
+  }
+  if entry:kind == "value" and i >= entry:section_len {
+    if prior == "table" { return "Cannot redefine table '$key'." }
+    kinds[id] = "dotted"
+  } else if prior == "" { kinds[id] = "implicit" }
+  var child = map[string, TOMLValue]
+  if key in doc {
+    match doc[key] {
+      when TOMLValue::Table(t) { child = t }
+      else { return "Expected a table." }
+    }
+  }
+  val message = insert(mut child, mut kinds, entry, i + 1, id)
+  if message == "" { doc[key] = TOMLValue::Table(child) }
+  return message
+}
+
+fn assignment(mut p Cursor, section []string, depth int) Result[Entry, string] {
+  val names = keys(mut p)?
+  var path = section
+  for key in names { path:push(key) }
+  if not p:take(61) { return Result::Failure(p:error("Expected '='.")) }
+  p:spaces()
+  val v = value(mut p, depth)?
+  return Result::Success(Entry { path: path, kind: "value", value: v, section_len: section:len })
+}
+
+fn inline_table(mut p Cursor, depth int) Result[TOMLValue, string] {
+  var doc = map[string, TOMLValue]
+  var kinds = map[string, string]
+  p:spaces()
+  if not p:take(125) {
+    for {
+      val entry = assignment(mut p, []string, depth)?
+      val message = insert(mut doc, mut kinds, entry, 0, "")
+      if message != "" { return Result::Failure(p:error(message)) }
+      p:spaces()
+      if p:take(125) { break }
+      if not p:take(44) { return Result::Failure(p:error("Expected ',' or '}'.")) }
+    }
+  }
+  return Result::Success(TOMLValue::Table(doc))
+}
+
+fn value(mut p Cursor, depth int) Result[TOMLValue, string] {
+  if depth >= 128 { return Result::Failure(p:error("Value too deep.")) }
+  if p:peek() == 34 or p:peek() == 39 {
+    val s = quoted(mut p, true)?
+    return Result::Success(TOMLValue::Str(s))
+  }
+  if p:take(123) { return inline_table(mut p, depth + 1) }
+  if p:take(91) {
+    var items = []TOMLValue
+    p:skip()
+    for not p:take(93) {
+      val item = value(mut p, depth + 1)?
+      items:push(item)
+      p:skip()
+      if p:take(93) { break }
+      if not p:take(44) { return Result::Failure(p:error("Expected ',' or ']'.")) }
+      p:skip()
+    }
+    return Result::Success(TOMLValue::Array(items))
+  }
+  if p:peek() == 116 or p:peek() == 102 {
+    val start = p:pos
+    for bare(p:peek()) { p:pos += 1 }
+    val token = p:src:byte_slice(start, p:pos)
+    if token == "true" or token == "false" { return Result::Success(TOMLValue::Bool(token == "true")) }
+    return Result::Failure(p:error("Invalid boolean."))
+  }
+  return number(mut p)
+}
+
+pub fn parse(src string) Result[map[string, TOMLValue], string] {
+  var p = Cursor { src: src:replace("\r\n", "\n") }
+  var doc = map[string, TOMLValue]
+  var kinds = map[string, string]
+  var section = []string
+  p:skip()
+  for p:peek() >= 0 {
+    var message = ""
+    if p:take(91) {
+      val many = p:take(91)
+      section = keys(mut p)?
+      if not p:take(93) or (many and not p:take(93)) { return Result::Failure(p:error("Unclosed header.")) }
+      val kind = if many then "array" else "table"
+      val entry = Entry { path: section, kind: kind, value: TOMLValue::Table(map[string, TOMLValue]) }
+      message = insert(mut doc, mut kinds, entry, 0, "")
+    } else {
+      val entry = assignment(mut p, section, 0)?
+      message = insert(mut doc, mut kinds, entry, 0, "")
+    }
+    if message != "" { return Result::Failure(p:error(message)) }
+    p:spaces()
+    p:comment()
+    if p:peek() >= 0 and not p:take(10) { return Result::Failure(p:error("Expected end of line.")) }
+    p:skip()
+  }
+  return Result::Success(doc)
+}

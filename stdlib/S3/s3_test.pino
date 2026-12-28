@@ -1,0 +1,164 @@
+from STD::S3 import S3Config, new, sign, signing_key, canonical_query, canonical_uri, presign_get, presign_put
+
+# The test runner selects a test by zero-based index. Keep this test first
+# so both children run only the loopback case, including their leak checks.
+test "live signed object lifecycle over HTTP" {
+  val addr = env("PINO_S3_TEST_ADDR"):unwrap_or("")
+  if addr == "" {
+    val probe = tcp_listen("127.0.0.1:0"):unwrap()
+    val local = probe:local_addr():unwrap()
+    probe:close()
+    launch(local)
+  } else {
+    assert addr:starts_with("127.0.0.1:")
+    if env("PINO_S3_TEST_ROLE"):unwrap_or("") == "server" {
+      serve(addr)
+    } else {
+      val ready = spawn fn {
+        for i in 50 {
+          val stream = tcp_connect(addr) or { sleep_ms(20) continue }
+          stream:close()
+          return true
+        }
+        return false
+      }
+      assert ready:join()
+      assert round_trip(addr)
+    }
+  }
+}
+
+# Pino tasks cannot call tcp_listen or http_request. Run two copies of
+# this test binary and propagate both exit codes to the test runner.
+fn launch(addr string) {
+  val path = executable_path()
+  if env("OS"):unwrap_or("") == "Windows_NT" {
+    val script = "\$env:PINO_S3_TEST_ADDR='$addr'; \$exe='" + path:replace("'", "''") + "'; " +
+      "\$env:PINO_S3_TEST_ROLE='server'; \$server=Start-Process -WindowStyle Hidden -PassThru -FilePath \$exe -ArgumentList 0 -ErrorAction Stop; " +
+      "\$env:PINO_S3_TEST_ROLE='client'; & \$exe 0; \$code=\$LASTEXITCODE; " +
+      "if (!\$server.WaitForExit(5000)) { \$server.Kill(); exit 1 }; if (\$code) { exit \$code }; exit \$server.ExitCode"
+    val result = exec_process("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]):unwrap()
+    if result:exit_code != 0 { panic(result:stdout + result:stderr) }
+  } else {
+    val script = "export PINO_S3_TEST_ADDR=\$1; PINO_S3_TEST_ROLE=server \"\$2\" 0 & pid=\$!; " +
+      "PINO_S3_TEST_ROLE=client \"\$2\" 0 || { kill \"\$pid\"; exit 1; }; wait \"\$pid\""
+    val result = exec_process("sh", ["-c", script, "s3", addr, path]):unwrap()
+    if result:exit_code != 0 { panic(result:stdout + result:stderr) }
+  }
+}
+
+fn example() S3Config {
+  return S3Config {
+    endpoint: "https://s3.amazonaws.com", path_style: false, bucket: "examplebucket",
+    access_key: "AKIAIOSFODNN7EXAMPLE", secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+  }
+}
+
+test "AWS S3 GET Object with Range, 24 May 2013" {
+  val cfg = example()
+  val hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  val stamp = "20130524T000000Z"
+  val headers = map[string, string] {
+    "Range" -> " bytes=0-9 ", "Host" -> "examplebucket.s3.amazonaws.com",
+    "x-amz-date" -> stamp, "x-amz-content-sha256" -> hash
+  }
+  val signed = sign(cfg, "GET", "/test.txt", "", headers, hash, stamp)
+  assert signed:canonical == "GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nrange:bytes=0-9\nx-amz-content-sha256:$hash\nx-amz-date:20130524T000000Z\n\nhost;range;x-amz-content-sha256;x-amz-date\n$hash"
+  assert signed:string_to_sign == "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972"
+  assert hex_encode(signing_key(cfg, "20130524")) == "dbb893acc010964918f1fd433add87c70e8b0db6be30c1fbeafefa5ec6ba8378"
+  assert signed:signature == "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+  assert signed:authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=$(signed:signature)"
+}
+
+test "AWS presigned GET and canonical encoding" {
+  val cfg = example()
+  val ms = 1369353600000
+  assert presign_get(cfg, "", "test.txt", 86400, ms) == "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+  assert canonical_uri("/a b//é+%/") == "/a%20b//%C3%A9%2B%25/"
+  assert canonical_query(map[string, string] { "z" -> "/", "a" -> "", "é" -> "a b" }) == "%C3%A9=a%20b&a=&z=%2F"
+  assert presign_put(cfg, "", "test.txt", 604801, ms) == ""
+  assert presign_put(cfg, "", "test.txt", 86400, ms):ends_with("&X-Amz-Signature=f4db56459304dafaa603a99a23c6bea8821890259a65c18ff503a4a72a80efd9")
+  val tmp = config("localhost:9000")
+  val url = presign_get(tmp, "", "a+b", 60, ms)
+  assert url:starts_with("http://localhost:9000/files/a%2Bb?")
+  assert url:contains("&X-Amz-Security-Token=a%2Fb%2B%3D&X-Amz-SignedHeaders=host")
+}
+
+fn config(addr string) S3Config {
+  return S3Config { endpoint: "http://" + addr, access_key: "test", secret_key: "secret", bucket: "files", session_token: "a/b+=" }
+}
+
+fn round_trip(addr string) bool {
+  val client = new(config(addr))
+  assert client:put_object("", "a b", "café", "text/plain"):unwrap():status == 200
+  val meta = client:head_object("files", "a b"):unwrap()
+  assert meta:status == 200 and meta:body == ""
+  assert client:get_object("", "a b"):unwrap():body == "café"
+  assert client:delete_object("", "a b"):unwrap():status == 204
+  assert client:get_object("", "a b"):unwrap():status == 404
+  return true
+}
+
+fn receive(stream TCPStream, addr string, method string) string {
+  var head = ""
+  for not head:ends_with("\r\n\r\n") {
+    val data = stream:read_bytes(1):unwrap()
+    assert data:len == 1 and head:len < 8192
+    head += str(rune(int(data[0])))
+  }
+  val lines = head:split("\r\n")
+  assert lines[0] == method + " /files/a%20b HTTP/1.1"
+  var fields = map[string, string]
+  for line in lines {
+    val p = line:index_of(":")
+    if p > 0 { fields[line:byte_slice(0, p):lower()] = line:byte_slice(p + 1, line:byte_len):trim() }
+  }
+  val size = int(fields["content-length"]):unwrap()
+  val buf = string_builder(size)
+  var count = 0
+  for count < size {
+    val chunk = stream:read_bytes(size - count):unwrap()
+    assert chunk:len > 0
+    for b in chunk { buf:write_byte(b) }
+    count += chunk:len
+  }
+  val body = buf:to_string()
+  val hash = sha256(body:bytes())
+  val stamp = fields["x-amz-date"]
+  assert stamp:len == 16 and stamp:ends_with("Z")
+  assert fields["host"] == addr and fields["x-amz-content-sha256"] == hash
+  assert fields["x-amz-security-token"] == "a/b+="
+  var headers = map[string, string] { "host" -> addr, "x-amz-date" -> stamp, "x-amz-content-sha256" -> hash, "x-amz-security-token" -> "a/b+=" }
+  if method == "PUT" {
+    assert fields["content-type"] == "text/plain"
+    headers["content-type"] = "text/plain"
+  }
+  val expected = sign(config(addr), method, "/files/a%20b", "", headers, hash, stamp)
+  assert fields["authorization"] == expected:authorization
+  return body
+}
+
+fn serve(addr string) {
+  val listener = tcp_listen(addr):unwrap()
+  val probe = listener:accept():unwrap()
+  probe:close()
+  var stored = ""
+  for method in ["PUT", "HEAD", "GET", "DELETE", "GET"] {
+    val stream = listener:accept():unwrap()
+    val body = receive(stream, addr, method)
+    var status = "200 OK"
+    var reply = ""
+    if method == "PUT" { stored = body }
+    if method == "DELETE" { stored = "" status = "204 No Content" }
+    if method == "GET" or method == "HEAD" {
+      if stored == "" { status = "404 Not Found" } else { reply = stored }
+    }
+    var response = "HTTP/1.1 $status\r\nConnection: close\r\n"
+    if method != "DELETE" { response += "Content-Length: $(reply:byte_len)\r\n" }
+    response += "\r\n"
+    if method != "HEAD" { response += reply }
+    stream:write_bytes(response:bytes()):unwrap()
+    stream:close()
+  }
+  listener:close()
+}
