@@ -25,7 +25,10 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
   - `encoding/enc_crypto_time.inc`: SHA-256, HMAC-SHA256, constant-time equality, OS CSPRNG / UUID v4, and ISO-8601 UTC datetime.
 - `pino_threads.h` / `pino_threads.c` implement D-198 OS tasks and bounded FIFO channels. Define `PINO_THREADS` consistently for every translation unit and use `-pthread` on POSIX. Enable the stress suite with `PINO_TEST_THREADS`.
 - `pino_net.h` / `pino_net.c` implement blocking IPv4 TCP with opaque RC handles and monotonic deadlines (thread-safe tri-state `InterlockedCompareExchange` Win32 init for `WSAStartup` and TCC `GetTickCount64` under `PINO_THREADS`). Enable the loopback suite with `-DPINO_TEST_NET`.
-- `pino_http.h` / `pino_http.c`: thin hub compiling `http/*.inc` for HTTP/1.1 over TCP (D-197, D-202) for GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS. The sequential reader and writer share bit 15 of the stream's leading `PinoRcHeader.flags` for a pending HEAD response. Preserve this layout and flag when changing `pino_net.c`. HEAD validates the equivalent GET body and sends only headers. The client stops after the headers even without EOF. Enable framing and loopback tests with `-DPINO_TEST_HTTP`.
+- `pino_tls.h` / `pino_tls.c`: opt-in (`-DPINO_TLS`; empty ISO C99 TU when undefined) TLS 1.2/1.3 client over a retained `PinoTcpStream*` (supports `pino_tls_connect`, StartTLS `pino_tls_upgrade_tcp`, deadline-aware read/receive/write, and idempotent `close_notify`). Zero changes to `pino_net.{h,c}`.
+  - `tls/tls_win32.inc`: self-contained SSPI/SChannel ABI dynamically loading `secur32.dll` (tri-state atomic init under `PINO_THREADS`; zero OpenSSL, zero extra `.def`/link flags on TCC 0.9.27 & GCC 16).
+  - `tls/tls_posix.inc`: OpenSSL (`TLS_client_method()`, `SSL_CTX_set_default_verify_paths()`, SNI, `SSL_set1_host`, `SSL_VERIFY_PEER`) memory-BIO pair driving `PinoTcpStream*`.
+- `pino_http.h` / `pino_http.c`: thin hub compiling `http/*.inc` for HTTP/1.1 over TCP (D-197, D-202) and optional `https://` client transport under `-DPINO_TLS` (default `:443`, SNI hostname verification; returns `INVALID_REQUEST` when `!PINO_TLS`) for GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS. The sequential reader and writer share bit 15 of the stream's leading `PinoRcHeader.flags` for a pending HEAD response. Preserve this layout and flag when changing `pino_net.c`. HEAD validates the equivalent GET body and sends only headers. The client stops after the headers even without EOF. Enable framing and loopback tests with `-DPINO_TEST_HTTP`.
   - `http/http_wire.inc`: HTTP/1.1 validation, header/body framing, and sequential client/server exchanges.
   - `http/http_pool.inc`: `PINO_THREADS` keep-alive connection, borrowed writer, signal handlers, and D-202 worker pool.
 - `pino_winsock_tcc.h` and `ws2_32.def` supply the private Win64 Winsock declarations and imports for bundled TCC. Link the absolute `.def` path with TCC or append `-lws2_32` with Windows GCC/Clang. POSIX needs neither.
@@ -52,6 +55,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - `test_encoding.inc` (`PINO_TEST_ENCODING`): Base64/Base64url, hex, SHA-256, HMAC, URL, UUID v4, ISO-8601, and CSPRNG vectors.
 - `test_json_1.inc` / `test_json_2.inc` (`PINO_TEST_JSON`): RFC 8259 / D-196 parser sink/tests (1–8) and writer/leak tests (9–10).
 - `test_net.inc` (`PINO_TEST_NET`): blocking IPv4 TCP socket loopback tests.
+- `test_tls.inc` (`PINO_TEST_TLS`): offline TLS/StartTLS/HTTPS validation tests (and opt-in `PINO_TEST_TLS_LIVE=1` live HTTPS GET check).
 - `test_http.inc` (`PINO_TEST_HTTP`) / `test_http_pool.inc` (`PINO_TEST_HTTP && PINO_THREADS`): HTTP/1.1 framing/loopback and D-202 worker pool tests.
 - `test_threads.inc` (`PINO_TEST_THREADS`): D-198 OS tasks, inline results, timed/try channel ops, and stress tests.
 

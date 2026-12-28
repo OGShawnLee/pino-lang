@@ -264,7 +264,8 @@ try {
         @{ Name = 'default'; Flag = '' },
         @{ Name = '-DPINO_DEBUG_RC'; Flag = '-DPINO_DEBUG_RC' },
         @{ Name = '-DPINO_STATS'; Flag = '-DPINO_STATS' },
-        @{ Name = '-DPINO_THREADS'; Flag = '-DPINO_THREADS' }
+        @{ Name = '-DPINO_THREADS'; Flag = '-DPINO_THREADS' },
+        @{ Name = '-DPINO_TLS'; Flag = '-DPINO_TLS' }
       )
       $compileJobs = New-Object 'System.Collections.Generic.List[object]'
       foreach ($mode in $modes) {
@@ -289,6 +290,18 @@ try {
           Description = "TCC compile check: $relC"
         })
       }
+      if (Test-Path 'runtime-re\pino_tls.c') {
+        foreach ($tlsCf in @('pino_tls.c', 'pino_http.c')) {
+          $relC = "runtime-re/$tlsCf"
+          $objOut = Join-Path $tmpDir "tcc_tls_${tccJobIdx}_$($tlsCf -replace '\.c$','').o"
+          $tccJobIdx++
+          [void]$compileJobs.Add([pscustomobject]@{
+            FileName = $tcc
+            Arguments = "-DPINO_TLS -Iruntime-re -c `"$relC`" -o `"$objOut`""
+            Description = "TCC compile check (-DPINO_TLS): $relC"
+          })
+        }
+      }
       Invoke-ParallelProcesses -Jobs $compileJobs.ToArray() -Label 'compile check(s)'
 
       # 4. Build and run runtime-re/tests/test_runtime.c in all 4 modes concurrently.
@@ -296,6 +309,7 @@ try {
       $testFlags = if (Test-Path 'runtime-re\pino_json.c') { '-DPINO_TEST_JSON ' } else { '' }
       $testFlags += '-DPINO_THREADS -DPINO_TEST_THREADS -DPINO_TEST_ENCODING '
       if (Test-Path 'runtime-re\pino_http.c') { $testFlags += '-DPINO_TEST_HTTP ' }
+      if (Test-Path 'runtime-re\pino_tls.c') { $testFlags += '-DPINO_TLS -DPINO_TEST_TLS ' }
       $tccLink = ''
       $gccLink = ''
       if (Test-Path 'runtime-re\pino_net.c') {

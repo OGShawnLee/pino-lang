@@ -8,6 +8,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "pino_http.h"
+#ifdef PINO_TLS
+#include "pino_tls.h"
+#endif
 
 #include <stdio.h>
 #include <string.h>

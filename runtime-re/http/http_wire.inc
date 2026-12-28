@@ -232,13 +232,26 @@ PinoNetResult pino_http_encode_request(PinoString method, PinoString url, const 
   const char* p = pino_str_data(&url);
   const char* verb = pino_str_data(&method);
   size_t n = (size_t)pino_str_len(&url), m = (size_t)pino_str_len(&method);
-  if (n < 8 || n > HEADER_LIMIT + LINE_LIMIT || !named_len(p, 7, "http://") || !method_ok(verb, m)) return FAIL(INVALID_REQUEST);
+  bool is_https = false;
+  size_t scheme_len = 7;
+#ifdef PINO_TLS
+  if (n >= 9 && named_len(p, 8, "https://")) {
+    is_https = true;
+    scheme_len = 8;
+  } else
+#endif
+  if (n < 8 || !named_len(p, 7, "http://")) return FAIL(INVALID_REQUEST);
+  if (n > HEADER_LIMIT + LINE_LIMIT || !method_ok(verb, m)) return FAIL(INVALID_REQUEST);
   if (head_request(method) && pino_str_len(&body)) return FAIL(INVALID_REQUEST);
-  size_t k = 7;
+  size_t k = scheme_len;
   while (k < n && p[k] != '/' && p[k] != '?') k++;
-  const char* host = p + 7;
-  size_t h = k - 7;
+  const char* host = p + scheme_len;
+  size_t h = k - scheme_len;
   if (!authority(host, h)) return FAIL(INVALID_REQUEST);
+  size_t host_hdr_len = h;
+#ifdef PINO_TLS
+  if (is_https && h > 4 && !memcmp(host + h - 4, ":443", 4)) host_hdr_len = h - 4;
+#endif
   char line[LINE_LIMIT + 2];
   size_t path = m + 1, slash = k == n || p[k] == '?', t = slash + n - k;
   if (path + t + 9 > LINE_LIMIT) return FAIL(INVALID_REQUEST);
@@ -248,13 +261,14 @@ PinoNetResult pino_http_encode_request(PinoString method, PinoString url, const 
   memcpy(line + path + slash, p + k, n - k);
   if (!target(line + path, t)) return FAIL(INVALID_REQUEST);
   memcpy(line + path + t, " HTTP/1.1\r\n", 11);
-  if (!encode(line, path + t + 11, host, h, false, false, headers, count, body, wire)) return FAIL(INVALID_REQUEST);
+  if (!encode(line, path + t + 11, host, host_hdr_len, false, false, headers, count, body, wire)) return FAIL(INVALID_REQUEST);
   if (memchr(host, ':', h)) *address = pino_str_from_bytes(host, (int64_t)h);
   else {
-    char addr[257];
+    char addr[259];
+    size_t plen = is_https ? 4u : 3u;
     memcpy(addr, host, h);
-    memcpy(addr + h, ":80", 3);
-    *address = pino_str_from_bytes(addr, (int64_t)h + 3);
+    memcpy(addr + h, is_https ? ":443" : ":80", plen);
+    *address = pino_str_from_bytes(addr, (int64_t)(h + plen));
   }
   return OK;
 }
@@ -674,11 +688,37 @@ bool pino_http_receive_request(PinoTcpStream* stream, PinoHttpMessage* msg) {
   return false;
 }
 
+#ifdef PINO_TLS
+static PinoNetResult tls_receive(void* stream, uint8_t* data, size_t cap, int64_t deadline, size_t* count) {
+  return pino_tls_stream_receive(stream, data, cap, deadline, count);
+}
+#endif
+
 PinoNetResult pino_http_request(PinoString method, PinoString url, const PinoHttpHeader* headers,
                                 int64_t count, PinoString body, PinoHttpMessage* response) {
   PinoString addr, wire;
   PinoNetResult r = pino_http_encode_request(method, url, headers, count, body, &addr, &wire);
   if (r.err_kind) return r;
+#ifdef PINO_TLS
+  if (pino_str_len(&url) >= 8 && named_len(pino_str_data(&url), 8, "https://")) {
+    const char* hp = pino_str_data(&addr);
+    size_t hn = (size_t)pino_str_len(&addr);
+    const char* colon = memchr(hp, ':', hn);
+    PinoString sni = pino_str_from_bytes(hp, colon ? (int64_t)(colon - hp) : (int64_t)hn);
+    PinoTlsStreamResult tls = pino_tls_connect(addr, sni);
+    pino_str_release(sni);
+    pino_str_release(addr);
+    if (tls.err_kind) { pino_str_release(wire); return (PinoNetResult){tls.err_kind, tls.err_msg}; }
+    r = pino_tls_stream_write(tls.value, (const uint8_t*)pino_str_data(&wire), pino_str_len(&wire));
+    pino_str_release(wire);
+    if (!r.err_kind) {
+      int ignored;
+      r = decode_frame(tls_receive, tls.value, head_request(method) ? HTTP_HEAD_RESPONSE : HTTP_RESPONSE, response, &ignored);
+    }
+    pino_tls_stream_release(tls.value);
+    return r;
+  }
+#endif
   PinoTcpStreamResult conn = pino_net_connect(addr);
   pino_str_release(addr);
   if (conn.err_kind) {

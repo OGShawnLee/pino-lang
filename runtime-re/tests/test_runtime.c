@@ -22,6 +22,9 @@
 #ifdef PINO_TEST_NET
 #include "../pino_net.h"
 #endif
+#ifdef PINO_TEST_TLS
+#include "../pino_tls.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +54,9 @@
 #endif
 #ifdef PINO_TEST_NET
 #include "test_net.inc"
+#endif
+#ifdef PINO_TEST_TLS
+#include "test_tls.inc"
 #endif
 #ifdef PINO_TEST_HTTP
 #include "test_http.inc"
@@ -185,6 +191,9 @@ int main(int argc, char** argv) {
 #endif
 #ifdef PINO_TEST_NET
   test_net();
+#endif
+#ifdef PINO_TEST_TLS
+  test_tls();
 #endif
 #ifdef PINO_TEST_HTTP
   test_http();
