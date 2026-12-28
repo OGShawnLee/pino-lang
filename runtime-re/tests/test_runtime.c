@@ -187,16 +187,19 @@ static int child_readline_stack(void) {
        pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0;
   pino_str_release(out);
 
-  /* 5. Exact 23-byte line: spills to heap, exact content, balanced alloc/free */
+  /* 5. Exact 23-byte line: spills directly to PinoStrBuf (single alloc), exact content, balanced alloc/free */
   a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
   ok = ok && pino_readline(PINO_STR_EMPTY, &out) && !pino_str_is_inline(&out) && str_is(out, line23) &&
-       pino_stat_alloc_count > a0;
+       pino_stat_alloc_count == a0 + 1;
   pino_str_release(out);
   ok = ok && pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0;
 
-  /* 6. 200-byte line (triggers realloc): exact content, balanced alloc/free */
+  /* 6. 200-byte line (triggers PinoStrBuf realloc): single alloc in release, exact content, balanced alloc/free */
   a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
   ok = ok && pino_readline(PINO_STR_EMPTY, &out) && !pino_str_is_inline(&out) && str_is(out, line200);
+#ifndef PINO_DEBUG_RC
+  ok = ok && pino_stat_alloc_count == a0 + 1;
+#endif
   pino_str_release(out);
   ok = ok && pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0;
 
@@ -821,6 +824,32 @@ static void test_strings(void) {
   CHECK(pino_str_last_index_of(text, LIT("one")) == 8);
   CHECK(pino_str_last_index_of(LIT("aaa"), LIT("aa")) == 1);
   CHECK(pino_str_last_index_of(text, LIT("zzz")) == -1);
+
+  /* find_bytes edge cases: embedded NUL, 1-byte needle, end-of-haystack match, repeated prefix */
+  CHECK(pino_str_index_of(text, LIT("o")) == 0);
+  CHECK(pino_str_index_of(text, LIT("w")) == 5);
+  CHECK(pino_str_index_of(text, LIT("e")) == 2);
+  CHECK(pino_str_index_of(LIT("xyz!"), LIT("!")) == 3);
+  CHECK(pino_str_index_of(LIT("xyz!"), LIT("?")) == -1);
+  CHECK(pino_str_index_of(LIT("hello_end"), LIT("_end")) == 5);
+  CHECK(!pino_str_contains(LIT("hello_en"), LIT("_end")));
+  CHECK(pino_str_index_of(LIT("aaaaab"), LIT("aaab")) == 2);
+  CHECK(pino_str_index_of(LIT("abababac"), LIT("abac")) == 4);
+  CHECK(!pino_str_contains(LIT("abababab"), LIT("abac")));
+  {
+    const char nul_hay[] = "ab\0cd\0ef\xFF\0\x80z";
+    PinoString nh = PINO_STR_STATIC(nul_hay, (int64_t)(sizeof(nul_hay) - 1));
+    CHECK(pino_str_index_of(nh, LIT("\0")) == 2);
+    CHECK(pino_str_index_of(nh, LIT("\0ef")) == 5);
+    CHECK(!pino_str_contains(nh, LIT("\0eg")));
+    CHECK(pino_str_index_of(nh, LIT("\xFF\0\x80z")) == 8);
+    CHECK(pino_str_index_of(nh, LIT("z")) == 10); /* rune index: \x80 is a UTF-8 continuation byte */
+    const char nul_rep[] = "a\0a\0ab";
+    PinoString nr = PINO_STR_STATIC(nul_rep, (int64_t)(sizeof(nul_rep) - 1));
+    CHECK(pino_str_index_of(nr, LIT("a\0ab")) == 2);
+    CHECK(pino_str_contains(nr, LIT("ab")));
+    CHECK(!pino_str_contains(nr, LIT("abc")));
+  }
 
   /* replace */
   allocs_before = pino_stat_alloc_count;
@@ -2237,6 +2266,58 @@ static void test_file_stream(void) {
       pino_file_release(r.value);
     }
     pino_str_release(r.err_msg);
+
+    /* Case B2: 16 KiB line (4+ chunks) accumulates directly in PinoStrBuf (single alloc in release),
+     * and a <=22 B line straddling the 4 KiB boundary stays inline SSO with 0 allocs. */
+    {
+      char line16k[16384];
+      for (size_t i = 0; i < sizeof line16k; i++) line16k[i] = (char)('A' + (i % 26));
+      r = pino_file_open(path, LIT("w"));
+      CHECK(r.ok);
+      if (r.ok) {
+        check_file_status(pino_file_write(r.value, (const uint8_t*)line16k, (int64_t)sizeof line16k), NULL);
+        check_file_status(pino_file_write_str(r.value, LIT("\r\n")), NULL);
+        memset(seg, 'p', 4085);
+        seg[4085] = '\n';
+        check_file_status(pino_file_write(r.value, (const uint8_t*)seg, 4086), NULL);
+        check_file_status(pino_file_write_str(r.value, LIT("0123456789abcdefghij\n")), NULL);
+        pino_file_release(r.value);
+      }
+      pino_str_release(r.err_msg);
+
+      r = pino_file_open(path, LIT("r"));
+      CHECK(r.ok);
+      if (r.ok) {
+        uint64_t la0 = pino_stat_alloc_count;
+        uint64_t lf0 = pino_stat_dealloc_count;
+        PinoFileLineResult l = pino_file_read_line(r.value);
+        CHECK(l.ok && l.has_line && !pino_str_is_inline(&l.value) &&
+              pino_str_len(&l.value) == (int64_t)sizeof line16k &&
+              !memcmp(pino_str_data(&l.value), line16k, sizeof line16k));
+#ifndef PINO_DEBUG_RC
+        CHECK(pino_stat_alloc_count == la0 + 1);
+#endif
+        pino_str_release(l.value);
+        CHECK(pino_stat_alloc_count - la0 == pino_stat_dealloc_count - lf0);
+
+        /* Consume padding line before boundary-straddling 20-byte line. */
+        l = pino_file_read_line(r.value);
+        CHECK(l.ok && l.has_line && pino_str_len(&l.value) == 4085);
+        pino_str_release(l.value);
+
+        /* 20-byte line split across byte 4096 (8 bytes in chunk 5, 12 bytes in chunk 6): 0 allocs! */
+        la0 = pino_stat_alloc_count;
+        lf0 = pino_stat_dealloc_count;
+        l = pino_file_read_line(r.value);
+        CHECK(l.ok && l.has_line && pino_str_is_inline(&l.value) && str_is(l.value, "0123456789abcdefghij"));
+        CHECK(pino_stat_alloc_count == la0 && pino_stat_dealloc_count == lf0);
+        pino_str_release(l.value);
+
+        check_line(r.value, NULL);
+        pino_file_release(r.value);
+      }
+      pino_str_release(r.err_msg);
+    }
 
     /* Case C: mixed read_line -> read -> rw write -> flush (with unread buffered bytes) -> read_line. */
     r = pino_file_open(path, LIT("w"));

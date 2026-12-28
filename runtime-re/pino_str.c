@@ -573,9 +573,17 @@ PinoString pino_str_trim(PinoString s) {
 static const char* find_bytes(const char* h, int64_t hl, const char* n, int64_t nl) {
   if (nl == 0) return h;
   if (hl < nl) return NULL;
+  unsigned char first = (unsigned char)n[0];
+  if (nl == 1) {
+    return (const char*)memchr(h, first, (size_t)hl);
+  }
   const char* last = h + (hl - nl);
-  for (const char* p = h; p <= last; p++) {
-    if (*p == *n && memcmp(p, n, (size_t)nl) == 0) return p;
+  const char* p = h;
+  while (p <= last) {
+    const char* hit = (const char*)memchr(p, first, (size_t)(last - p + 1));
+    if (hit == NULL) return NULL;
+    if (memcmp(hit + 1, n + 1, (size_t)(nl - 1)) == 0) return hit;
+    p = hit + 1;
   }
   return NULL;
 }

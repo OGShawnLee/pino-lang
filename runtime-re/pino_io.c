@@ -266,41 +266,51 @@ bool pino_readline(PinoString prompt, PinoString* out) {
     fflush(stdout);
   }
   char inline_buf[PINO_STR_INLINE_CAP];
-  char* heap_buf = NULL;
-  size_t cap = 0;
-  size_t len = 0;
+  PinoStrBuf* buf = NULL;
+  int64_t cap = 0;
+  int64_t len = 0;
   int c;
   while ((c = fgetc(stdin)) != EOF && c != '\n') {
     if (c == '\r') {
       continue;
     }
-    if (heap_buf == NULL) {
-      if (len < PINO_STR_INLINE_MAX) {
+    if (buf == NULL) {
+      if ((uint64_t)len < PINO_STR_INLINE_MAX) {
         inline_buf[len++] = (char)c;
         continue;
       }
       cap = 128;
-      heap_buf = (char*)PINO_ALLOC(pino_cur_alloc, cap, "line buffer");
-      memcpy(heap_buf, inline_buf, len);
+      buf = pino_strbuf_alloc(cap);
+      memcpy(buf->data, inline_buf, (size_t)len);
     } else if (len == cap) {
-      heap_buf = (char*)PINO_REALLOC(pino_cur_alloc, heap_buf, cap, cap * 2, "line buffer");
-      cap *= 2;
+      if (len >= PINO_STR_MAX_BYTES) {
+        if (pino_rc_dec(&buf->hdr)) {
+          pino_str_free_buf(buf);
+        }
+        *out = PINO_STR_LIT("The line is too long.");
+        return false;
+      }
+      int64_t next_cap = cap > PINO_STR_MAX_BYTES / 2 ? PINO_STR_MAX_BYTES : cap * 2;
+      buf = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, buf, strbuf_size(cap), strbuf_size(next_cap), "string buffer");
+      cap = next_cap;
+      buf->cap = cap;
     }
-    heap_buf[len++] = (char)c;
+    buf->data[len++] = (char)c;
   }
   bool at_end = (c == EOF && len == 0) || ferror(stdin);
   if (at_end) {
-    if (heap_buf != NULL) {
-      pino_dealloc(pino_cur_alloc, heap_buf, cap);
+    if (buf != NULL) {
+      if (pino_rc_dec(&buf->hdr)) {
+        pino_str_free_buf(buf);
+      }
     }
     *out = PINO_STR_LIT("There is no more input to read.");
     return false;
   }
-  if (heap_buf == NULL) {
-    *out = len == 0 ? PINO_STR_EMPTY : pino_str_make_inline(inline_buf, len);
+  if (buf == NULL) {
+    *out = len == 0 ? PINO_STR_EMPTY : pino_str_make_inline(inline_buf, (size_t)len);
   } else {
-    *out = pino_str_from_bytes(heap_buf, (int64_t)len);
-    pino_dealloc(pino_cur_alloc, heap_buf, cap);
+    *out = pino_strbuf_seal(buf, len);
   }
   return true;
 }
@@ -525,19 +535,71 @@ PinoBytesResult pino_file_read(PinoFile* f, int64_t max_bytes) {
   return result;
 }
 
-static bool file_append_line_bytes(PinoString* dst, const char* data, size_t n) {
+typedef struct PinoLineAccum {
+  char inline_buf[PINO_STR_INLINE_CAP];
+  PinoStrBuf* heap;
+  int64_t len;
+} PinoLineAccum;
+
+static bool line_accum_append(PinoLineAccum* acc, const char* data, size_t n) {
   if (n == 0) return true;
-  int64_t used = pino_str_len(dst);
-  if (used > PINO_STR_MAX_BYTES - (int64_t)n) return false;
-  if (!used) *dst = pino_str_from_bytes(data, (int64_t)n);
-  else *dst = pino_str_append_owned(*dst, PINO_STR_STATIC(data, n));
+  if (acc->len > PINO_STR_MAX_BYTES - (int64_t)n) return false;
+  int64_t needed = acc->len + (int64_t)n;
+  if (acc->heap == NULL) {
+    if ((uint64_t)needed <= PINO_STR_INLINE_MAX) {
+      memcpy(acc->inline_buf + acc->len, data, n);
+      acc->len = needed;
+      return true;
+    }
+    int64_t cap = needed < 64 ? 64 : needed;
+    PinoStrBuf* b = pino_strbuf_alloc(cap);
+    if (acc->len > 0) {
+      memcpy(b->data, acc->inline_buf, (size_t)acc->len);
+    }
+    memcpy(b->data + acc->len, data, n);
+    acc->heap = b;
+    acc->len = needed;
+    return true;
+  }
+  if (needed > acc->heap->cap) {
+    int64_t old_cap = acc->heap->cap;
+    int64_t new_cap = old_cap > PINO_STR_MAX_BYTES / 2 ? PINO_STR_MAX_BYTES : old_cap * 2;
+    while (new_cap < needed) {
+      new_cap = new_cap > PINO_STR_MAX_BYTES / 2 ? PINO_STR_MAX_BYTES : new_cap * 2;
+    }
+    acc->heap = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, acc->heap, strbuf_size(old_cap),
+                                          strbuf_size(new_cap), "string buffer");
+    acc->heap->cap = new_cap;
+  }
+  memcpy(acc->heap->data + acc->len, data, n);
+  acc->len = needed;
   return true;
+}
+
+static PinoString line_accum_finish(PinoLineAccum* acc) {
+  if (acc->heap == NULL) {
+    return acc->len == 0 ? PINO_STR_EMPTY : pino_str_make_inline(acc->inline_buf, (size_t)acc->len);
+  }
+  return pino_strbuf_seal(acc->heap, acc->len);
+}
+
+static void line_accum_free(PinoLineAccum* acc) {
+  if (acc->heap != NULL) {
+    if (pino_rc_dec(&acc->heap->hdr)) {
+      pino_str_free_buf(acc->heap);
+    }
+    acc->heap = NULL;
+  }
+  acc->len = 0;
 }
 
 PinoFileLineResult pino_file_read_line(PinoFile* f) {
   PinoFileLineResult result = {0};
   const char* error = file_begin_read(f);
   if (error == NULL) {
+    PinoLineAccum acc;
+    acc.heap = NULL;
+    acc.len = 0;
     bool pending_cr = false;
     for (;;) {
       if (f->rbuf_pos == f->rbuf_len) {
@@ -548,12 +610,13 @@ PinoFileLineResult pino_file_read_line(PinoFile* f) {
             error = "Could not read the file.";
             break;
           }
-          if (pending_cr && !file_append_line_bytes(&result.value, "\r", 1)) {
+          if (pending_cr && !line_accum_append(&acc, "\r", 1)) {
             error = "The line is too long.";
             break;
           }
           result.ok = true;
-          result.has_line = pino_str_len(&result.value) > 0;
+          result.has_line = acc.len > 0;
+          result.value = line_accum_finish(&acc);
           return result;
         }
       }
@@ -568,24 +631,31 @@ PinoFileLineResult pino_file_read_line(PinoFile* f) {
           f->rbuf_len = 0;
         }
         if (chunk_len > 0) {
-          if (pending_cr && !file_append_line_bytes(&result.value, "\r", 1)) {
+          if (pending_cr && !line_accum_append(&acc, "\r", 1)) {
             error = "The line is too long.";
             break;
           }
           if (p[chunk_len - 1] == '\r') chunk_len--;
-          if (!file_append_line_bytes(&result.value, p, chunk_len)) {
+          if (acc.len == 0) {
+            result.ok = true;
+            result.has_line = true;
+            result.value = chunk_len == 0 ? PINO_STR_EMPTY : pino_str_from_bytes(p, (int64_t)chunk_len);
+            return result;
+          }
+          if (!line_accum_append(&acc, p, chunk_len)) {
             error = "The line is too long.";
             break;
           }
         }
         result.ok = true;
         result.has_line = true;
+        result.value = line_accum_finish(&acc);
         return result;
       }
       f->rbuf_pos = 0;
       f->rbuf_len = 0;
       if (pending_cr) {
-        if (!file_append_line_bytes(&result.value, "\r", 1)) {
+        if (!line_accum_append(&acc, "\r", 1)) {
           error = "The line is too long.";
           break;
         }
@@ -596,12 +666,12 @@ PinoFileLineResult pino_file_read_line(PinoFile* f) {
         pending_cr = true;
         chunk_len--;
       }
-      if (!file_append_line_bytes(&result.value, p, chunk_len)) {
+      if (!line_accum_append(&acc, p, chunk_len)) {
         error = "The line is too long.";
         break;
       }
     }
-    pino_str_release(result.value);
+    line_accum_free(&acc);
   }
   result.has_line = false;
   result.err_tag = PINO_IOERR_GREMLIN;

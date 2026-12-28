@@ -351,39 +351,50 @@ static void* pino_fl_alloc_slow(int cls) {
 #undef FL_LIVE_SLABS
 }
 
+static void* sys_alloc_small(
+#ifdef PINO_THREADS
+    PinoLocalHeap* heap,
+#endif
+    int cls) {
+#ifdef PINO_THREADS
+  PinoFlSlab** fl_partial = heap->partial;
+#else
+  PinoFlSlab** fl_partial = pino_fl_partial;
+#endif
+  PinoFlSlab* slab = fl_partial[cls];
+  if (slab != NULL) {
+    PinoFlNode* node = slab->free_head;
+    PinoFlNode* next = node->next;
+    slab->free_head = next;
+    slab->used_count++;
+    if (next == NULL) {
+      PinoFlSlab* after = slab->next;
+      fl_partial[cls] = after;
+      if (after != NULL) {
+        after->prev = NULL;
+      }
+      slab->next = NULL;
+      slab->prev = NULL;
+      slab->state = PINO_FL_STATE_FULL;
+    }
+    return (void*)node;
+  }
+#ifdef PINO_THREADS
+  return pino_fl_alloc_slow(heap, cls);
+#else
+  return pino_fl_alloc_slow(cls);
+#endif
+}
+
 static void* sys_alloc(void* ctx, size_t size) {
   (void)ctx;
   size_t eff = size == 0 ? 1u : size;
   int cls = pino_fl_class_for(eff);
   if (cls >= 0) {
 #ifdef PINO_THREADS
-    PinoLocalHeap* heap = pino_local_heap();
-    PinoFlSlab** fl_partial = heap->partial;
+    return sys_alloc_small(pino_local_heap(), cls);
 #else
-    PinoFlSlab** fl_partial = pino_fl_partial;
-#endif
-    PinoFlSlab* slab = fl_partial[cls];
-    if (slab != NULL) {
-      PinoFlNode* node = slab->free_head;
-      PinoFlNode* next = node->next;
-      slab->free_head = next;
-      slab->used_count++;
-      if (next == NULL) {
-        PinoFlSlab* after = slab->next;
-        fl_partial[cls] = after;
-        if (after != NULL) {
-          after->prev = NULL;
-        }
-        slab->next = NULL;
-        slab->prev = NULL;
-        slab->state = PINO_FL_STATE_FULL;
-      }
-      return (void*)node;
-    }
-#ifdef PINO_THREADS
-    return pino_fl_alloc_slow(heap, cls);
-#else
-    return pino_fl_alloc_slow(cls);
+    return sys_alloc_small(cls);
 #endif
   }
   void* p = malloc(eff);
@@ -451,10 +462,52 @@ static void sys_dealloc(void* ctx, void* ptr, size_t size) {
   free(ptr);
 }
 
+#ifdef PINO_THREADS
+static void* sys_realloc_local(PinoLocalHeap* heap, void* ptr, size_t old_size, size_t new_size) {
+  size_t eff_old = old_size == 0 ? 1u : old_size;
+  size_t eff_new = new_size == 0 ? 1u : new_size;
+  int old_cls = pino_fl_class_for(eff_old);
+  int new_cls = pino_fl_class_for(eff_new);
+  if (old_cls >= 0 && old_cls == new_cls) {
+    return ptr;
+  }
+  if (old_cls < 0 && new_cls < 0) {
+    void* p = realloc(ptr, eff_new);
+    if (p == NULL) {
+      pino_out_of_memory(new_size);
+    }
+    return p;
+  }
+  void* q;
+  if (new_cls >= 0) {
+    q = sys_alloc_small(heap, new_cls);
+  } else {
+    q = malloc(eff_new);
+    if (q == NULL) {
+      pino_out_of_memory(new_size);
+    }
+  }
+  size_t copy_n = old_size < new_size ? old_size : new_size;
+  if (copy_n > 0) {
+    memcpy(q, ptr, copy_n);
+  }
+  if (old_cls >= 0) {
+    sys_dealloc_small(heap, ptr, old_cls);
+  } else {
+    free(ptr);
+  }
+  return q;
+}
+#endif
+
 static void* sys_realloc(void* ctx, void* ptr, size_t old_size, size_t new_size) {
   if (ptr == NULL) {
     return sys_alloc(ctx, new_size);
   }
+#ifdef PINO_THREADS
+  (void)ctx;
+  return sys_realloc_local(pino_local_heap(), ptr, old_size, new_size);
+#else
   size_t eff_old = old_size == 0 ? 1u : old_size;
   size_t eff_new = new_size == 0 ? 1u : new_size;
   int old_cls = pino_fl_class_for(eff_old);
@@ -476,6 +529,7 @@ static void* sys_realloc(void* ctx, void* ptr, size_t old_size, size_t new_size)
   }
   sys_dealloc(ctx, ptr, old_size);
   return q;
+#endif
 }
 #else
 static void* sys_alloc(void* ctx, size_t size) {
@@ -574,15 +628,27 @@ void* pino_realloc_at(PinoAlloc* a, void* p, size_t old_size, size_t new_size, c
     return pino_alloc_at(a, new_size, type_name, file, line);
   }
 #ifdef PINO_THREADS
-  PinoThreadState* ts = pino_thread_state();
+  PinoLocalHeap* heap = pino_local_heap();
   if (new_size > old_size) {
-    ts->counts.bytes += new_size - old_size;
+    heap->state.counts.bytes += new_size - old_size;
   }
 #ifdef PINO_STATS
-  ts->counts.reallocs++;
+  heap->state.counts.reallocs++;
   if (new_size >= old_size) stats_on_alloc(new_size - old_size);
   else stats_on_dealloc(old_size - new_size);
 #endif
+  if (a == &pino_sys_alloc) {
+#ifdef PINO_USE_FREELIST
+    return sys_realloc_local(heap, p, old_size, new_size);
+#else
+    void* np = realloc(p, new_size == 0 ? 1u : new_size);
+    if (np == NULL) {
+      pino_out_of_memory(new_size);
+    }
+    return np;
+#endif
+  }
+  return a->realloc(a->ctx, p, old_size, new_size);
 #else
   if (new_size > old_size) {
     pino_stat_alloc_bytes += new_size - old_size;
@@ -599,8 +665,8 @@ void* pino_realloc_at(PinoAlloc* a, void* p, size_t old_size, size_t new_size, c
     stats_on_dealloc(old_size - new_size);
   }
 #endif
-#endif
   return a->realloc(a->ctx, p, old_size, new_size);
+#endif
 }
 
 void pino_dealloc(PinoAlloc* a, void* p, size_t size) {
