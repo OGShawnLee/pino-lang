@@ -1,0 +1,66 @@
+module App
+
+from STD::Log import Logger
+
+# HTTP workers can open TCP streams but cannot receive channel messages.
+# Keep the drivers and cache together in one owner. Exchange one JSON line
+# per connection so even a lost response never causes an automatic retry.
+fn line(stream TCPStream) Result[string, IOError] {
+  val buf = string_builder(1024)
+  var total = 0
+  for total < 262144 {
+    val chunk = stream:read_bytes(4096)?
+    if chunk:len == 0 { break }
+    for b in chunk {
+      if b == byte(10) { return Result::Success(buf:to_string()) }
+      buf:write_byte(b)
+    }
+    total += chunk:len
+  }
+  return Result::Failure(IOError::Gremlin("Invalid service frame."))
+}
+
+pub fn exchange(addr string, req HTTPRequest) HTTPResponse {
+  val failed = HTTPResponse { status: 503, headers: []HTTPHeader, body: "Service unavailable." }
+  if req:body:byte_len > 8192 {
+    return HTTPResponse { status: 413, headers: []HTTPHeader, body: "Request too large." }
+  }
+  val stream = tcp_connect(addr) or { return failed }
+  stream:write_bytes((json_encode(req) + "\n"):bytes()) or {
+    stream:close()
+    return failed
+  }
+  val result = line(stream)
+  stream:close()
+  val raw = result or { return failed }
+  return json_decode[HTTPResponse](raw) or { return failed }
+}
+
+fn forward(req HTTPRequest) HTTPResponse {
+  return exchange("127.0.0.1:18081", req)
+}
+
+pub fn edge() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  return Result::Success(forward)
+}
+
+pub fn serve_one(stream TCPStream, handler fn (HTTPRequest) -> HTTPResponse) Result[void, IOError] {
+  val raw = line(stream)?
+  val req = json_decode[HTTPRequest](raw) or { return Result::Failure(IOError::Gremlin("Invalid request.")) }
+  val response = handler(req)
+  stream:write_bytes((json_encode(response) + "\n"):bytes())?
+  return Result::Success
+}
+
+pub fn serve_core(handler fn (HTTPRequest) -> HTTPResponse) Result[void, IOError] {
+  val listener = tcp_listen("127.0.0.1:18081")?
+  for {
+    val stream = listener:accept() or {
+      listener:close()
+      return Result::Failure(err)
+    }
+    val result = serve_one(stream, handler)
+    stream:close()
+    if result is Result::Failure { Logger { service: "receipts" }:warn("Exchange failed") }
+  }
+}

@@ -1,0 +1,76 @@
+module App
+
+from STD::REST import Context
+from STD::Log import Logger
+from STD::MySQL import Param, Tx, MySQLError
+from STD::Redis import Conn, RedisError
+
+fn lookup(app Service, c Context, owner string) HTTPResponse {
+  val id = c:params:get("id") or { return c:status(400):send_text("Missing id.") }
+  if id:byte_len != 36 { return c:status(400):send_text("Expected a receipt UUID.") }
+  val key = "$owner:$id"
+  var state = app:slot:recv():unwrap()
+  val hit = state:cache:get(key, monotonic_ms())
+  val generation = state:generation
+  app:slot:send(state)
+  if hit is Option::Some(body) { return c:header("content-type", "application/json"):send_text(body) }
+
+  val unavailable = c:status(503):send_text("Read failed.")
+  val db = app:database() or { return unavailable }
+  val result = db:query_params("SELECT store, amount_cents, issued_at FROM receipts WHERE owner = ? AND id = ?", [Param::Text(owner), Param::Text(id)])
+  db:close()
+  val rows = result or { return unavailable }
+  if rows:rows:len == 0 { return c:status(404):send_text("Receipt not found.") }
+  val row = rows:rows[0]
+  val store = row:get_string(0) or { return unavailable }
+  val amount = row:get_int(1) or { return unavailable }
+  val issued = row:get_string(2) or { return unavailable }
+  val receipt = Receipt { id, store, amount_cents: amount, issued_at: issued }
+  val response = c:send_json(receipt)
+  var current = app:slot:recv():unwrap()
+  if generation == current:generation {
+    current:cache:set_tagged(key, response:body, 30000, ["receipts", "store:$store"], monotonic_ms())
+  }
+  app:slot:send(current)
+  return response
+}
+
+fn notify(redis Conn, receipt Receipt) Result[void, RedisError] {
+  redis:rpush("receipts:created", json_encode(receipt))?
+  redis:publish("receipts:invalidate", "store:$(receipt:store)")?
+  return Result::Success
+}
+
+fn issue(app Service, c Context, owner string) HTTPResponse {
+  val p = c:json[Payment]() or { return c:status(400):send_text("Invalid payment.") }
+  if p:amount_cents <= 0 or p:store:trim() == "" or p:store:byte_len > 100 {
+    return c:status(422):send_text("Expected a store and positive amount.")
+  }
+  val receipt = Receipt { id: uuid_v4(), store: p:store, amount_cents: p:amount_cents, issued_at: format_iso8601(now_unix_ms()) }
+  val unavailable = c:status(503):send_text("Write failed.")
+  val db = app:database() or { return unavailable }
+  val result = db:transaction(fn (tx Tx) Result[void, MySQLError] {
+    val sql = "INSERT INTO receipts (owner, id, store, amount_cents, issued_at) VALUES (?, ?, ?, ?, ?)"
+    tx:exec(sql, [Param::Text(owner), Param::Text(receipt:id), Param::Text(p:store), Param::Int(p:amount_cents), Param::Text(receipt:issued_at)])?
+    return Result::Success
+  })
+  db:close()
+  result or { return unavailable }
+
+  var s = app:slot:recv():unwrap()
+  s:generation += 1
+  s:cache:invalidate_tag("store:$(p:store)")
+  app:slot:send(s)
+
+  # A Redis failure must never invite a second committed insert.
+  val response = c:status(201):send_json(receipt)
+  val log = Logger { service: "receipts" }:with_field("receipt_id", receipt:id)
+  val redis = app:broker() or {
+    log:error("Redis unavailable after commit")
+    return response
+  }
+  val sent = notify(redis, receipt)
+  redis:close()
+  sent or { log:error("Redis notification failed after commit") }
+  return response
+}

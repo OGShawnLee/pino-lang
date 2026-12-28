@@ -1,0 +1,71 @@
+module App
+
+import STD::MySQL
+import STD::Redis
+from STD::Env import EnvMap, EnvError
+from STD::Cache import RateLimiter, LRUCache, IdempotencyStore
+
+@@JSON(rename_all = "camelCase")
+pub struct Payment {
+  pub store string
+  pub amount_cents int
+}
+
+@@JSON(rename_all = "camelCase")
+pub struct Receipt {
+  pub id string
+  pub store string
+  pub amount_cents int
+  pub issued_at string
+}
+
+pub struct Settings {
+  pub port int
+  pub secret string
+  pub limit int
+  pub mysql MySQL::Config
+  pub redis Redis::Config
+}
+
+pub fn settings(e EnvMap) Result[Settings, EnvError] {
+  val secret = e:require_string("JWT_SECRET")?
+  if secret:byte_len < 32 { return Result::Failure(EnvError::Invalid("JWT_SECRET", "Use at least 32 bytes.")) }
+  val limit = e:get_int("RATE_LIMIT_PER_MIN", 60)?
+  if limit < 1 { return Result::Failure(EnvError::Invalid("RATE_LIMIT_PER_MIN", "Expected a positive quota.")) }
+  val host = e:get_string("MYSQL_HOST", "127.0.0.1")
+  val port = e:require_port("MYSQL_PORT")?
+  return Result::Success(Settings {
+    port: e:require_port("APP_PORT")?,
+    secret,
+    limit,
+    mysql: MySQL::Config {
+      addr: "$host:$port",
+      user: e:get_string("MYSQL_USER", "app"),
+      password: e:get_string("MYSQL_PASSWORD", ""),
+      database: e:get_string("MYSQL_DATABASE", "shop")
+    },
+    redis: Redis::Config {
+      host: e:get_string("REDIS_HOST", "127.0.0.1"),
+      port: e:require_port("REDIS_PORT")?,
+      password: e:get_string("REDIS_PASSWORD", "")
+    }
+  })
+}
+
+pub struct State {
+  mut rates RateLimiter
+  mut keys IdempotencyStore
+  mut cache LRUCache
+  mut generation int = 0
+}
+
+# Only hold the state during in-memory operations, never during network I/O.
+pub fn shared(limit int) Channel[State] {
+  val slot = channel[State](1)
+  slot:send(State {
+    rates: RateLimiter::new(1024, limit, 60000),
+    keys: IdempotencyStore::new(1024, 900000),
+    cache: LRUCache::new(512)
+  })
+  return slot
+}

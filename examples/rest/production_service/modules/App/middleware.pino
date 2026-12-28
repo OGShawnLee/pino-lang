@@ -1,0 +1,117 @@
+module App
+
+import STD::MySQL
+import STD::Redis
+
+from STD::REST import Context, Router
+from STD::Log import Logger
+from STD::JWT import VerifyOptions, verify_hs256
+from STD::Cache import IdemDecision
+
+fn header(headers []HTTPHeader, name string) string {
+  var value = ""
+  var seen = false
+  for h in headers {
+    if h:name:lower() == name {
+      if seen { return "" }
+      seen = true
+      value = h:value
+    }
+  }
+  return value
+}
+
+fn access(c Context, next fn (Context) -> HTTPResponse) HTTPResponse {
+  val id = uuid_v4()
+  val log = Logger { service: "receipts" }:with_request_id(id)
+  val response = next(c)
+  log:with_field("route", c:params:route()):with_field("status", str(response:status)):info("Request served")
+  var headers = response:headers
+  headers:push(HTTPHeader { name: "x-request-id", value: id })
+  headers:push(HTTPHeader { name: "cache-control", value: "no-store" })
+  return HTTPResponse { status: response:status, headers, body: response:body }
+}
+
+fn health(c Context) HTTPResponse {
+  return c:send_json(map[string, string] { "status" -> "ok" })
+}
+
+pub struct Service {
+  pub secret string
+  pub slot Channel[State]
+  pub database fn () -> Result[MySQL::Conn, MySQL::MySQLError]
+  pub broker fn () -> Result[Redis::Conn, Redis::RedisError]
+
+  pub fn routes() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+    var r = Router::new()
+    r:use(access)
+    r:get("/healthz", health)
+    r:use(self:authenticate)
+    r:get("/api/v1/receipts/:id", self:read)
+    r:use(self:reserve)
+    r:post("/api/v1/receipts", self:create)
+    return r:freeze()
+  }
+
+  fn authenticate(c Context, next fn (Context) -> HTTPResponse) HTTPResponse {
+    val denied = c:status(401):header("www-authenticate", "Bearer"):send_text("Unauthorized.")
+    val auth = header(c:req:headers, "authorization"):split(" ")
+    if auth:len != 2 or auth[0]:lower() != "bearer" { return denied }
+    val claims = verify_hs256(auth[1], VerifyOptions { secret: self:secret }) or { return denied }
+    if claims:exp == 0 or claims:sub == "" { return denied }
+    # Rebuild the internal request. Never trust a caller-supplied principal.
+    val headers = [
+      HTTPHeader { name: "principal", value: sha256_str(claims:sub) },
+      HTTPHeader { name: "idempotency-key", value: header(c:req:headers, "idempotency-key") }
+    ]
+    val req = HTTPRequest { method: c:req:method, target: c:req:target, headers, body: c:req:body }
+    return next(Context { req, params: c:params, query: c:query })
+  }
+
+  fn reserve(c Context, next fn (Context) -> HTTPResponse) HTTPResponse {
+    val principal = header(c:req:headers, "principal")
+    var s = self:slot:recv():unwrap()
+    val rate = s:rates:allow(principal, monotonic_ms())
+    self:slot:send(s)
+    if not rate:allowed {
+      val wait = (rate:retry_after_ms + 999) // 1000
+      return c:status(429):header("retry-after", str(wait)):send_text("Quota exceeded.")
+    }
+    val raw = header(c:req:headers, "idempotency-key")
+    if raw == "" or raw:byte_len > 128 { return c:status(400):send_text("Expected an Idempotency-Key.") }
+    if c:req:body:byte_len > 8192 { return c:status(413):send_text("Payment too large.") }
+    val key = "$principal:create:$raw"
+    val digest = sha256_str(c:req:body)
+    var state = self:slot:recv():unwrap()
+    val decision = state:keys:begin(key, digest, monotonic_ms())
+    self:slot:send(state)
+    match decision {
+      when IdemDecision::Replay(status, body, kind) { return c:status(status):header("content-type", kind):send_text(body) }
+      when IdemDecision::InFlight { return c:status(409):send_text("Request in progress.") }
+      when IdemDecision::PayloadMismatch { return c:status(422):send_text("Payload mismatch.") }
+      when IdemDecision::Proceed {
+        val response = next(c)
+        var done = self:slot:recv():unwrap()
+        if response:status == 201 {
+          done:keys:complete(key, 201, response:body, "application/json", monotonic_ms())
+        } else {
+          done:keys:abort(key)
+        }
+        self:slot:send(done)
+        return response
+      }
+    }
+  }
+
+  fn read(c Context) HTTPResponse { return lookup(self, c, header(c:req:headers, "principal")) }
+  fn create(c Context) HTTPResponse { return issue(self, c, header(c:req:headers, "principal")) }
+}
+
+pub fn service(cfg Settings) Service {
+  return Service {
+    secret: cfg:secret,
+    slot: shared(cfg:limit),
+    database: fn () Result[MySQL::Conn, MySQL::MySQLError] { return MySQL::connect(cfg:mysql) },
+    broker: fn () Result[Redis::Conn, Redis::RedisError] { return Redis::connect(cfg:redis) }
+  }
+}

@@ -1,0 +1,258 @@
+import App
+import STD::Redis
+from STD::JWT import Claims, sign_hs256
+from STD::MySQL import Config, Conn, MySQLError, Wire, Packet, put_le, put_bytes, from_stream, read_exact
+from STD::Env import EnvMap, parse_dotenv
+
+fn secret() string { return "0123456789abcdef0123456789abcdef" }
+fn subject() string { return sha256_str("alice") }
+fn sample_id() string { return "dc3f52e2-fd14-450e-a475-692b23fdd648" }
+
+fn add(mut data []byte, extra []byte) {
+  for b in extra { data:push(b) }
+}
+
+fn nul(mut data []byte, text string) {
+  add(mut data, text:bytes())
+  data:push(byte(0))
+}
+
+fn ok(mut w Wire, active bool) {
+  w:send([byte(0), byte(0), byte(0), byte(if active then 3 else 2), byte(0), byte(0), byte(0)]):unwrap()
+}
+
+fn login(stream TCPStream) Wire {
+  var w = Wire { stream: stream }
+  var hello = [byte(10)]
+  nul(mut hello, "8.0.36")
+  put_le(mut hello, 100, 4)
+  nul(mut hello, "12345678")
+  put_le(mut hello, 0xffff, 2)
+  hello:push(byte(45))
+  put_le(mut hello, 2, 2)
+  put_le(mut hello, 264, 2)
+  hello:push(byte(21))
+  for 10 { hello:push(byte(0)) }
+  nul(mut hello, "901234567890")
+  nul(mut hello, "caching_sha2_password")
+  w:send(hello):unwrap()
+  assert w:receive():unwrap():len > 32
+  w:send([byte(1), byte(3)]):unwrap()
+  ok(mut w, false)
+  return w
+}
+
+fn expect(mut w Wire, code int, payload []byte) {
+  w:reset()
+  var expected = [byte(code)]
+  add(mut expected, payload)
+  val actual = w:receive() or { panic(str(err)) }
+  if expected != actual { panic("Expected $(hex_encode(expected)), received $(hex_encode(actual)).") }
+}
+
+fn quit(mut w Wire) {
+  expect(mut w, 1, []byte)
+  assert w:stream:read_bytes(1):unwrap():len == 0
+  w:stream:close()
+}
+
+fn field(mut w Wire, name string, kind int) {
+  var data = []byte
+  for text in ["def", "db", "t", "t", name, name] { put_bytes(mut data, text:bytes()) }
+  data:push(byte(12))
+  put_le(mut data, if kind == 252 then 63 else 45, 2)
+  put_le(mut data, 100, 4)
+  data:push(byte(kind))
+  put_le(mut data, 0, 5)
+  w:send(data):unwrap()
+}
+
+fn prepare_ok(mut w Wire, count int, kinds []int) {
+  var data = [byte(0)]
+  put_le(mut data, 42, 4)
+  put_le(mut data, kinds:len, 2)
+  put_le(mut data, count, 2)
+  put_le(mut data, 0, 3)
+  w:send(data):unwrap()
+  for count { field(mut w, "?", 253) }
+  for i, k in kinds { field(mut w, "col$i", k) }
+}
+
+fn execute(mut w Wire, types string) Packet {
+  w:reset()
+  var p = Packet { data: w:receive():unwrap() }
+  val prefix = hex_decode("172a00000000010000000001" + types):unwrap()
+  assert p:take(prefix:len) == prefix
+  assert p:lenenc_str() == subject()
+  return p
+}
+
+fn select_row(addr string, amount int) {
+  var w = login(tcp_connect(addr):unwrap())
+  expect(mut w, 0x16, "SELECT store, amount_cents, issued_at FROM receipts WHERE owner = ? AND id = ?":bytes())
+  val kinds = [253, 8, 253]
+  prepare_ok(mut w, 2, kinds)
+  var p = execute(mut w, "fd00fd00")
+  assert p:lenenc_str() == sample_id() and p:done()
+  w:send([byte(3)]):unwrap()
+  for i, kind in kinds { field(mut w, "col$i", kind) }
+  var row = [byte(0), byte(0)]
+  put_bytes(mut row, "north":bytes())
+  put_le(mut row, amount, 8)
+  put_bytes(mut row, "2026-01-01T00:00:00Z":bytes())
+  w:send(row):unwrap()
+  w:send(hex_decode("fe000002000000"):unwrap()):unwrap()
+  expect(mut w, 0x19, hex_decode("2a000000"):unwrap())
+  quit(mut w)
+}
+
+fn insert_row(addr string, fail bool) string {
+  var w = login(tcp_connect(addr):unwrap())
+  expect(mut w, 3, "START TRANSACTION":bytes())
+  ok(mut w, true)
+  expect(mut w, 0x16, "INSERT INTO receipts (owner, id, store, amount_cents, issued_at) VALUES (?, ?, ?, ?, ?)":bytes())
+  prepare_ok(mut w, 5, []int)
+  var p = execute(mut w, "fd00fd00fd000800fd00")
+  val id = p:lenenc_str()
+  assert id:byte_len == 36 and p:lenenc_str() == "north" and p:le(8) == 125
+  assert p:lenenc_str():byte_len > 0 and p:done()
+  if fail {
+    var data = [byte(255)]
+    put_le(mut data, 1062, 2)
+    add(mut data, "#23000Duplicate":bytes())
+    w:send(data):unwrap()
+  } else { ok(mut w, true) }
+  expect(mut w, 0x19, hex_decode("2a000000"):unwrap())
+  expect(mut w, 3, (if fail then "ROLLBACK" else "COMMIT"):bytes())
+  ok(mut w, false)
+  quit(mut w)
+  return id
+}
+
+fn request(token string, body string) HTTPRequest {
+  val path = "/api/v1/receipts"
+  var headers = [HTTPHeader { name: "Idempotency-Key", value: "order-1" }]
+  if token != "" { headers:push(HTTPHeader { name: "Authorization", value: "Bearer $token" }) }
+  if body == "" { return HTTPRequest { method: "GET", target: "$path/$(sample_id())", headers, body } }
+  return HTTPRequest { method: "POST", target: path, headers, body }
+}
+
+fn header(r HTTPResponse, name string) string {
+  for h in r:headers { if h:name == name { return h:value } }
+  return ""
+}
+
+test "configuration rejects invalid ports and short secrets" {
+  val e = EnvMap { use_os: false, values: parse_dotenv("APP_PORT=8080\nMYSQL_PORT=3306\nREDIS_PORT=6379\nJWT_SECRET=$(secret())") }
+  assert App::settings(e):unwrap():limit == 60
+  assert App::settings(EnvMap { use_os: false, values: parse_dotenv("JWT_SECRET=short") }) is Result::Failure
+  assert App::settings(EnvMap { use_os: false, values: parse_dotenv("JWT_SECRET=$(secret())\nMYSQL_PORT=65536") }) is Result::Failure
+}
+
+test "authenticated receipts, rollback, replay, quota and tagged read-through" {
+  val mysql = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = mysql:local_addr():unwrap()
+  val redis = tcp_listen("127.0.0.1:0"):unwrap()
+  val port = int(redis:local_addr():unwrap():split(":")[1]):unwrap()
+  val client = Redis::connect(Redis::Config { port }):unwrap()
+  val stream = redis:accept():unwrap()
+  redis:close()
+  stream:write_bytes(":1\r\n:0\r\n":bytes()):unwrap()
+  val app = App::Service {
+    secret: secret(),
+    slot: App::shared(4),
+    database: fn () Result[Conn, MySQLError] {
+      return from_stream(mysql:accept():unwrap(), Config { user: "tester", database: "db" })
+    },
+    broker: fn () Result[Redis::Conn, Redis::RedisError] { return Result::Success(client) }
+  }
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val endpoint = listener:local_addr():unwrap()
+  val handle = app:routes():unwrap()
+  # Reverse the MySQL dial direction so the task only needs tcp_connect.
+  val peer = spawn fn {
+    select_row(addr, 10)
+    insert_row(addr, true)
+    val id = insert_row(addr, false)
+    select_row(addr, 20)
+    return id
+  }
+  val browser = spawn fn { return exercise(endpoint) }
+  serve_requests(listener, handle)
+  val created = browser:join()
+  val receipt = json_decode[App::Receipt](created:body):unwrap()
+  assert peer:join() == receipt:id
+  mysql:close()
+  for frame in [Redis::encode_command(["RPUSH", "receipts:created", created:body]), Redis::encode_command(["PUBLISH", "receipts:invalidate", "store:north"])] {
+    assert read_exact(stream, frame:len):unwrap() == frame
+  }
+  assert stream:read_bytes(1):unwrap():len == 0
+  stream:close()
+}
+
+fn serve_requests(listener TCPListener, handle fn (HTTPRequest) -> HTTPResponse) {
+  # Health, eight denials, two reads, five writes and the refreshed read.
+  for 17 {
+    val client = listener:accept():unwrap()
+    val result = App::serve_one(client, handle)
+    client:close()
+    result:unwrap()
+  }
+  listener:close()
+}
+
+fn exercise(endpoint string) HTTPResponse {
+  val health = App::exchange(endpoint, HTTPRequest { method: "GET", target: "/healthz", headers: []HTTPHeader, body: "" })
+  assert health:status == 200 and header(health, "x-request-id"):byte_len == 36
+  val now = now_unix_ms() // 1000
+  val token = sign_hs256(Claims { sub: "alice", exp: now + 3600 }, secret())
+  val expired = sign_hs256(Claims { sub: "alice", exp: now - 1 }, secret())
+  val wrong = sign_hs256(Claims { sub: "alice", exp: now + 3600 }, secret() + "x")
+  val body = json_encode(App::Payment { store: "north", amount_cents: 125 })
+  for bad in ["", wrong, expired, token + "!"] {
+    assert App::exchange(endpoint, request(bad, "")):status == 401
+    assert App::exchange(endpoint, request(bad, body)):status == 401
+  }
+  val get = request(token, "")
+  val first = App::exchange(endpoint, get)
+  assert first:status == 200 and json_decode[App::Receipt](first:body):unwrap():amount_cents == 10
+  assert App::exchange(endpoint, get):body == first:body
+  val post = request(token, body)
+  assert App::exchange(endpoint, post):status == 503
+  val created = App::exchange(endpoint, post)
+  assert created:status == 201
+  val receipt = json_decode[App::Receipt](created:body):unwrap()
+  assert receipt:store == "north" and receipt:amount_cents == 125
+  val replay = App::exchange(endpoint, post)
+  assert replay:status == 201 and replay:body == created:body
+  assert header(replay, "content-type") == "application/json"
+  assert header(replay, "x-request-id") != header(created, "x-request-id")
+  assert App::exchange(endpoint, request(token, body + " ")):status == 422
+  val limited = App::exchange(endpoint, post)
+  assert limited:status == 429 and int(header(limited, "retry-after")):unwrap() > 0
+  val refreshed = App::exchange(endpoint, get)
+  assert refreshed:status == 200 and json_decode[App::Receipt](refreshed:body):unwrap():amount_cents == 20
+  return created
+}
+
+test "a reservation is visible before the database connection opens" {
+  val slot = App::shared(2)
+  val token = sign_hs256(Claims { sub: "alice", exp: now_unix_ms() // 1000 + 3600 }, secret())
+  val post = request(token, json_encode(App::Payment { store: "north", amount_cents: 125 }))
+  val duplicate = App::Service {
+    secret: secret(),
+    slot,
+    database: fn () Result[Conn, MySQLError] { panic("Duplicate reached MySQL.") },
+    broker: fn () Result[Redis::Conn, Redis::RedisError] { panic("Duplicate reached Redis.") }
+  }:routes():unwrap()
+  val first = App::Service {
+    secret: secret(),
+    slot,
+    database: fn () Result[Conn, MySQLError] {
+      assert duplicate(post):status == 409
+      return Result::Failure(MySQLError::IO("Unavailable."))
+    },
+    broker: fn () Result[Redis::Conn, Redis::RedisError] { panic("Failed write reached Redis.") }
+  }:routes():unwrap()
+  assert first(post):status == 503
+}

@@ -1,0 +1,25 @@
+import App
+from STD::Env import EnvMap
+from STD::Log import Logger
+from STD::REST import Server
+
+fn main() Result[void, IOError] {
+  val e = EnvMap {}
+  val mode = e:get_string("APP_MODE", "direct")
+  val log = Logger { service: "receipts" }:with_field("mode", mode)
+  if mode == "edge" {
+    val port = e:require_port("APP_PORT") or { return Result::Failure(IOError::Gremlin(str(err))) }
+    log:with_field("port", str(port)):info("Starting HTTP workers")
+    return Server::new(App::edge):listen(":$port")
+  }
+  val cfg = App::settings(e) or { return Result::Failure(IOError::Gremlin(str(err))) }
+  val handler = App::service(cfg):routes()?
+  if mode == "core" {
+    log:info("Starting receipt owner")
+    return App::serve_core(handler)
+  }
+  if mode != "direct" { return Result::Failure(IOError::Gremlin("Expected direct, core or edge.")) }
+  val addr = "127.0.0.1:$(cfg:port)"
+  log:with_field("address", addr):info("Starting receipt service")
+  return http_serve(addr, handler)
+}
