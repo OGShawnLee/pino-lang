@@ -17,7 +17,20 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - `pino_winsock_tcc.h` and `ws2_32.def` supply the private Win64 Winsock declarations and imports for bundled TCC. Link the absolute `.def` path with TCC or append `-lws2_32` with Windows GCC/Clang. POSIX needs neither.
 - `pino_json.h` / `pino_json.c`: strict RFC 8259 / D-196 UTF-8 JSON parser (explicit depth-64 stack, typed `PinoJsonCallbacks`, locale-invariant exact binary64 parsing) and streaming `PinoJsonWriter` sealing into `PinoString`.
 - `pino_regex.h` / `pino_regex.c` / `pino_casefold.h`: linear-time Thompson NFA regex engine and Unicode casefolding table.
-- `tests/test_runtime.c`: standalone C test suite verifying allocation, RC, debug checks, strings, I/O, and regex.
+- `tests/test_runtime.c`: single compiled C test hub (`<= 250` LOC) including modular domain suites (`<= 750` LOC each) and keeping panic/leak child cases in `test_runtime.c` so `__FILE__` stays `"test_runtime.c:"`.
+
+### Test Suite Map (`runtime-re/tests/`)
+- `test_harness.h`: shared `CHECK`/`LIT` macros, `str_is`, `run_child`, `contains`, `expect_panic`.
+- `test_alloc.inc`: layout, RC, slab freelist/reclaim, panics, `-DPINO_DEBUG_RC`, and `-DPINO_STATS` tests.
+- `test_str_1.inc`: core `PinoString`, UTF-8 SWAR boundary, and owned-append tests.
+- `test_str_2.inc`: SSO, string hashing, formatting, byte slice/stdio helpers, and `PinoStringBuilder` tests.
+- `test_regex.inc`: regex matching, counting, prefilter, and error tests.
+- `test_io.inc` / `test_io_streams.inc`: math, system, OS, process/temp, dir, file, clock/path, stdio child, and binary `PinoFile` stream tests.
+- `test_encoding.inc` (`PINO_TEST_ENCODING`): Base64/Base64url, hex, SHA-256, HMAC, URL, UUID v4, ISO-8601, and CSPRNG vectors.
+- `test_json_1.inc` / `test_json_2.inc` (`PINO_TEST_JSON`): RFC 8259 / D-196 parser sink/tests (1–8) and writer/leak tests (9–10).
+- `test_net.inc` (`PINO_TEST_NET`): blocking IPv4 TCP socket loopback tests.
+- `test_http.inc` (`PINO_TEST_HTTP`) / `test_http_pool.inc` (`PINO_TEST_HTTP && PINO_THREADS`): HTTP/1.1 framing/loopback and D-202 worker pool tests.
+- `test_threads.inc` (`PINO_TEST_THREADS`): D-198 OS tasks, inline results, timed/try channel ops, and stress tests.
 
 ## Encoding & Portability Rules
 - Every `.c` and `.h` file must be **UTF-8 without BOM** with **LF line endings** in git (TCC 0.9.27 rejects a UTF-8 BOM).

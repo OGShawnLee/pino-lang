@@ -1,0 +1,334 @@
+/* Multi-threaded native HTTP worker pool tests (D-202). */
+/* Included under #if defined(PINO_TEST_HTTP) && defined(PINO_THREADS) from test_runtime.c. */
+
+#include <signal.h>
+
+/* The owner publishes the ephemeral address after every factory succeeds.
+ * Only the test thread calls CHECK. Worker observations use atomic counters. */
+static struct {
+  int32_t ready, made, dropped, handled, finished, errors, held, resume, stop;
+  char address[32];
+} pool_test;
+
+typedef struct PoolTestContext {
+  PinoString large;
+  uint64_t before;
+} PoolTestContext;
+
+static bool pool_wait(int32_t* counter, int32_t value) {
+  int64_t until = pino_net_now_ms() + 4000;
+  while (pino_atomic_add_fetch(counter, 0) < value) {
+    if (pino_net_now_ms() >= until) return false;
+    pino_sleep_ms(1);
+  }
+  return true;
+}
+
+static PinoNetResult pool_test_make(int64_t factory_id, void** ctx) {
+  PoolTestContext* local = PINO_ALLOC(pino_cur_alloc, sizeof *local, "HTTP test handler");
+  local->large = PINO_STR_EMPTY;
+  *ctx = local;
+  int index = pino_atomic_add_fetch(&pool_test.made, 1);
+  if (factory_id == 1 && index == 2) {
+    return (PinoNetResult){PINO_IOERR_PERMISSION_DENIED,
+                           pino_str_to_owned(LIT("The second worker could not build its handler."))};
+  }
+  return (PinoNetResult){0, PINO_STR_EMPTY};
+}
+
+static void pool_test_ready(PinoString addr) {
+  snprintf(pool_test.address, sizeof pool_test.address, "%.*s", (int)pino_str_len(&addr), pino_str_data(&addr));
+  pino_atomic_add_fetch(&pool_test.ready, 1);
+}
+
+static void pool_test_handle(void* ctx, const PinoHttpMessage* req, PinoHttpResponse* out) {
+  PoolTestContext* local = ctx;
+  pino_atomic_add_fetch(&pool_test.handled, 1);
+  if (str_is(req->target, "/hold")) {
+    int order = pino_atomic_add_fetch(&pool_test.held, 1);
+    if (!pool_wait(&pool_test.resume, order)) pino_atomic_add_fetch(&pool_test.errors, 1);
+  }
+  out->status = 200;
+  out->body = pino_str_len(&req->body) ? req->body : req->method;
+  if (str_is(req->target, "/invalid")) out->status = 204;
+  if (str_is(req->target, "/large")) {
+    PinoStrBuf* b = pino_strbuf_alloc(1048576);
+    memset(b->data, 'a', 1048576);
+    out->body = local->large = pino_strbuf_seal(b, 1048576);
+  }
+  local->before = pino_stat_alloc_count;
+}
+
+static void pool_test_finish(void* ctx) {
+  PoolTestContext* local = ctx;
+  if (pino_stat_alloc_count != local->before) pino_atomic_add_fetch(&pool_test.errors, 1);
+  pino_str_release(local->large);
+  local->large = PINO_STR_EMPTY;
+  pino_atomic_add_fetch(&pool_test.finished, 1);
+}
+
+static void pool_test_drop(void* ctx) {
+  pino_dealloc(pino_cur_alloc, ctx, sizeof(PoolTestContext));
+  pino_atomic_add_fetch(&pool_test.dropped, 1);
+}
+
+static const PinoHttpPoolCallbacks pool_test_callbacks = {
+  pool_test_make, pool_test_handle, pool_test_finish, pool_test_drop, pool_test_ready
+};
+
+static void pool_test_owner(void* packet, void* result, PinoString* panic) {
+  (void)result;
+  PinoHttpPoolOptions* o = packet;
+  PinoNetResult r = pino_http_serve_pool(LIT("127.0.0.1:0"), o, &pool_test_callbacks, 0, &pool_test.stop);
+  pino_packet_free(o, sizeof *o);
+  if (r.err_kind) *panic = r.err_msg;
+}
+
+static PinoTask* pool_test_start(PinoHttpPoolOptions options) {
+  memset(&pool_test, 0, sizeof pool_test);
+  PinoHttpPoolOptions* copy = pino_packet_alloc(sizeof *copy);
+  *copy = options;
+  PinoTask* task = pino_task_spawn(pool_test_owner, copy, 0, NULL);
+  bool ready = pool_wait(&pool_test.ready, 1);
+  CHECK(ready);
+  if (ready) CHECK(pino_atomic_add_fetch(&pool_test.made, 0) == options.workers);
+  return task;
+}
+
+static void pool_test_join(PinoTask* owner) {
+  PinoString reason;
+  bool ok = pino_task_join(owner, NULL, &reason);
+  if (!ok) printf("HTTP pool failed: %.*s\n", (int)pino_str_len(&reason), pino_str_data(&reason));
+  CHECK(ok);
+  pino_str_release(reason);
+  pino_task_release(owner);
+  CHECK(pool_test.made == pool_test.dropped);
+  CHECK(pool_test.handled == pool_test.finished && pool_test.errors == 0);
+}
+
+static void pool_send(PinoTcpStream* stream, const char* text) {
+  if (!stream) return;
+  PinoNetResult r = pino_tcp_stream_write(stream, (const uint8_t*)text, (int64_t)strlen(text));
+  CHECK(!r.err_kind);
+  pino_str_release(r.err_msg);
+}
+
+static PinoTcpStream* pool_connect(const char* text) {
+  PinoString addr = PINO_STR_STATIC(pool_test.address, (int64_t)strlen(pool_test.address));
+  PinoTcpStreamResult c = pino_net_connect(addr);
+  CHECK(!c.err_kind && c.value);
+  pino_str_release(c.err_msg);
+  pool_send(c.value, text);
+  return c.value;
+}
+
+static void pool_expect(PinoTcpStream* stream, const char* expected) {
+  if (!stream) return;
+  char bytes[512];
+  size_t used = 0, length = strlen(expected);
+  int64_t deadline = pino_net_now_ms() + 4000;
+  while (used < length && length <= sizeof bytes) {
+    size_t n;
+    PinoNetResult r = pino_tcp_stream_receive(stream, (uint8_t*)bytes + used, length - used, deadline, &n);
+    pino_str_release(r.err_msg);
+    if (r.err_kind || !n) break;
+    used += n;
+  }
+  CHECK(used == length && !memcmp(bytes, expected, used));
+}
+
+static void pool_expect_closed(PinoTcpStream* stream) {
+  if (!stream) return;
+  uint8_t byte;
+  size_t n;
+  PinoNetResult r = pino_tcp_stream_receive(stream, &byte, 1, pino_net_now_ms() + 2500, &n);
+  CHECK(!r.err_kind && n == 0);
+  pino_str_release(r.err_msg);
+  pino_tcp_stream_release(stream);
+}
+
+#define POOL_KEEP "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: "
+#define POOL_CLOSE "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+#define POOL_END "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+#define POOL_HOST " HTTP/1.1\r\nHost: a\r\n"
+#define POOL_GET "GET /" POOL_HOST "\r\n"
+
+static void pool_test_requests(void) {
+  PinoTcpStream* peer = pool_connect("POST /" POOL_HOST "Content-Length: 3\r\n\r\nabc"
+                                    "HEAD /" POOL_HOST "Connection: keep-alive\r\n\r\n");
+  pool_expect(peer, POOL_KEEP "3\r\n\r\nabc" POOL_KEEP "4\r\n\r\n");
+  pool_send(peer, "PUT /" POOL_HOST "Connection: upgrade\r\nConnection: foo, ClOsE , other\r\n\r\n");
+  pool_expect(peer, POOL_CLOSE "3\r\n\r\nPUT");
+  pool_expect_closed(peer);
+
+  peer = pool_connect(POOL_GET POOL_GET POOL_GET POOL_GET);
+  pool_expect(peer, POOL_KEEP "3\r\n\r\nGET" POOL_KEEP "3\r\n\r\nGET"
+                    POOL_KEEP "3\r\n\r\nGET" POOL_CLOSE "3\r\n\r\nGET");
+  pool_expect_closed(peer);
+
+  peer = pool_connect("GET /invalid" POOL_HOST "\r\n");
+  pool_expect(peer, "HTTP/1.1 500 Internal Server Error" POOL_END);
+  pool_expect_closed(peer);
+  int before = pino_atomic_add_fetch(&pool_test.handled, 0);
+  const struct { const char* request; const char* error; } invalid[] = {
+    {"GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 400 Bad Request" POOL_END},
+    {"POST /" POOL_HOST "Content-Length: 1048577\r\n\r\n", "HTTP/1.1 413 Payload Too Large" POOL_END},
+    {"GET /" POOL_HOST "Transfer-Encoding: chunked\r\n\r\n", "HTTP/1.1 501 Not Implemented" POOL_END},
+    {"TRACE /" POOL_HOST "\r\n", "HTTP/1.1 501 Not Implemented" POOL_END}
+  };
+  for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+    peer = pool_connect(invalid[i].request);
+    pool_expect(peer, invalid[i].error);
+    pool_expect_closed(peer);
+  }
+  CHECK(pino_atomic_add_fetch(&pool_test.handled, 0) == before);
+
+  /* Keep one worker waiting on a truncated body while another serves a
+   * valid request. The absolute deadline also covers subsequent fragments. */
+  peer = pool_connect("PATCH /" POOL_HOST "Content-Length: 5\r\n\r\nab");
+  PinoTcpStream* fast = pool_connect("OPTIONS /" POOL_HOST "Connection: close\r\n\r\n");
+  pool_expect(fast, POOL_CLOSE "7\r\n\r\nOPTIONS");
+  pool_expect_closed(fast);
+  pool_send(peer, "c");
+  pool_expect(peer, "HTTP/1.1 408 Request Timeout" POOL_END);
+  pool_expect_closed(peer);
+  peer = pool_connect(POOL_GET);
+  pool_expect(peer, POOL_KEEP "3\r\n\r\nGET");
+  pool_expect_closed(peer); /* idle expiry is silent */
+
+  peer = pool_connect("GET /large" POOL_HOST "Connection: close\r\n\r\n");
+  pool_expect(peer, POOL_CLOSE "1048576\r\n\r\n");
+  size_t total = 0;
+  bool valid = true;
+  int64_t until = pino_net_now_ms() + 4000;
+  while (peer && total < 1048576) {
+    uint8_t data[8192];
+    size_t n;
+    PinoNetResult r = pino_tcp_stream_receive(peer, data, sizeof data, until, &n);
+    pino_str_release(r.err_msg);
+    if (r.err_kind || !n) break;
+    for (size_t i = 0; i < n; i++) if (data[i] != 'a') valid = false;
+    total += n;
+  }
+  CHECK(total == 1048576 && valid);
+  pool_expect_closed(peer);
+}
+
+static void pool_wait_accepts(int32_t expected) {
+  int64_t until = pino_net_now_ms() + 2000;
+  while (pino_net_test_accept_count() < expected && pino_net_now_ms() < until) pino_sleep_ms(1);
+  CHECK(pino_net_test_accept_count() == expected);
+}
+
+static void pool_test_backpressure(void) {
+  int32_t base = pino_net_test_accept_count();
+  PinoTcpStream* busy[4];
+  for (int i = 0; i < 4; i++) {
+    busy[i] = pool_connect(i == 0 ? "GET /hold" POOL_HOST "\r\n"
+                                  : "GET /hold" POOL_HOST "Connection: close\r\n\r\n");
+    CHECK(pool_wait(&pool_test.held, i + 1));
+  }
+  PinoTcpStream* queued = pool_connect("DELETE /" POOL_HOST "Connection: close\r\n\r\n");
+  PinoTcpStream* backlog = pool_connect("POST /" POOL_HOST "Connection: close\r\n\r\n");
+  pool_wait_accepts(base + 5);
+  pino_sleep_ms(100);
+  CHECK(pino_net_test_accept_count() == base + 5); /* four busy plus one queued */
+  /* Only the first worker may return. The full FIFO must force close
+   * on its reusable request before any worker can dequeue the next peer. */
+  pino_atomic_add_fetch(&pool_test.resume, 1);
+  pool_expect(busy[0], POOL_CLOSE "3\r\n\r\nGET");
+  pool_expect_closed(busy[0]);
+  pino_atomic_add_fetch(&pool_test.resume, 3);
+  for (int i = 1; i < 4; i++) {
+    pool_expect(busy[i], POOL_CLOSE "3\r\n\r\nGET");
+    pool_expect_closed(busy[i]);
+  }
+  pool_expect(queued, POOL_CLOSE "6\r\n\r\nDELETE");
+  pool_expect_closed(queued);
+  pool_expect(backlog, POOL_CLOSE "4\r\n\r\nPOST");
+  pool_expect_closed(backlog);
+  CHECK(pino_net_test_accept_count() == base + 6);
+  PinoTcpStream* recovered = pool_connect(POOL_GET "GET /" POOL_HOST "Connection: close\r\n\r\n");
+  pool_expect(recovered, POOL_KEEP "3\r\n\r\nGET" POOL_CLOSE "3\r\n\r\nGET");
+  pool_expect_closed(recovered);
+}
+
+static void pool_test_full_stop(PinoHttpPoolOptions o) {
+  /* A held handler cannot be forcibly reaped. Once the drain deadline
+   * passes, it must drop its result without starting a late write. */
+  o.workers = 1;
+  o.queue_capacity = 1;
+  o.drain_timeout_ms = 100;
+  int32_t base = pino_net_test_accept_count();
+  void (*previous)(int) = signal(SIGTERM, SIG_IGN);
+  PinoTask* owner = pool_test_start(o);
+  PinoTcpStream* active = pool_connect("GET /hold" POOL_HOST "\r\n");
+  CHECK(pool_wait(&pool_test.held, 1));
+  PinoTcpStream* queued = pool_connect("");
+  pool_wait_accepts(base + 2);
+  CHECK(raise(SIGTERM) == 0);
+  pool_expect_closed(queued);
+  pino_atomic_add_fetch(&pool_test.stop, 1); /* fallback if the signal was lost */
+  pino_sleep_ms(150);
+  pino_atomic_add_fetch(&pool_test.resume, 1);
+  pool_expect_closed(active);
+  pool_test_join(owner);
+  CHECK(signal(SIGTERM, previous) == SIG_IGN);
+  CHECK(pool_test.handled == 1);
+}
+
+static void test_http_pool(void) {
+  uint64_t allocs = pino_stat_alloc_count, frees = pino_stat_dealloc_count;
+  PinoHttpPoolOptions o = PINO_HTTP_POOL_DEFAULTS;
+  CHECK(pino_net_test_open_sockets() == 0);
+  o.workers = INT64_MAX;
+  PinoNetResult r = pino_http_serve_pool(LIT("127.0.0.1:0"), &o, &pool_test_callbacks, 0, NULL);
+  CHECK(r.err_kind == PINO_IOERR_GREMLIN && !pool_test.made);
+  pino_str_release(r.err_msg);
+  o.workers = 4;
+  r = pino_http_serve_pool(LIT("127.0.0.1:0"), &o, &pool_test_callbacks, 1, NULL);
+  CHECK(r.err_kind == PINO_IOERR_PERMISSION_DENIED && str_is(r.err_msg, "The second worker could not build its handler."));
+  CHECK(pool_test.made == 4 && pool_test.dropped == 4 && !pool_test.ready);
+  pino_str_release(r.err_msg);
+  CHECK(pino_stat_alloc_count - allocs == pino_stat_dealloc_count - frees);
+
+  o.idle_timeout_ms = 150;
+  o.read_timeout_ms = 600;
+  o.max_keepalive_requests = 4;
+  PinoTask* owner = pool_test_start(o);
+  pool_test_requests();
+  pino_atomic_add_fetch(&pool_test.stop, 1);
+  pool_test_join(owner);
+
+  o.idle_timeout_ms = 10000;
+  o.read_timeout_ms = 5000;
+  o.queue_capacity = 1;
+  owner = pool_test_start(o);
+  pool_test_backpressure();
+  pino_atomic_add_fetch(&pool_test.stop, 1);
+  pool_test_join(owner);
+
+  owner = pool_test_start(o);
+  r = pino_http_serve_pool(LIT("127.0.0.1:0"), &o, &pool_test_callbacks, 0, NULL);
+  CHECK(r.err_kind == PINO_IOERR_GREMLIN && str_is(r.err_msg, "An HTTP pool is already running."));
+  pino_str_release(r.err_msg);
+  PinoTcpStream* idle = pool_connect(POOL_GET);
+  pool_expect(idle, POOL_KEEP "3\r\n\r\nGET");
+  PinoTcpStream* active = pool_connect("GET /hold" POOL_HOST "\r\n");
+  CHECK(pool_wait(&pool_test.held, 1));
+  pino_atomic_add_fetch(&pool_test.stop, 1);
+  pool_expect_closed(idle); /* wakes well before the 10-second idle deadline */
+  pino_atomic_add_fetch(&pool_test.resume, 1);
+  pool_expect(active, POOL_CLOSE "3\r\n\r\nGET");
+  pool_expect_closed(active);
+  pool_test_join(owner);
+  CHECK(pool_test.handled == 2);
+  pool_test_full_stop(o);
+  CHECK(pino_net_test_open_sockets() == 0);
+  CHECK(pino_stat_alloc_count - allocs == pino_stat_dealloc_count - frees);
+}
+#undef POOL_KEEP
+#undef POOL_CLOSE
+#undef POOL_END
+#undef POOL_HOST
+#undef POOL_GET
