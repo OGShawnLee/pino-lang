@@ -195,7 +195,7 @@ static PinoNetResult read_chunked_body(HttpReader* in, PinoHttpMessage* msg, Pin
   char small[PINO_STR_INLINE_MAX];
   PinoStrBuf* buf = NULL;
   size_t used = 0, cap = 0;
-  unsigned char or_all = 0;
+  uint64_t high_bits = 0u;
   PinoNetResult res = OK;
   for (;;) {
     size_t chunk_size = 0;
@@ -203,17 +203,25 @@ static PinoNetResult read_chunked_body(HttpReader* in, PinoHttpMessage* msg, Pin
     uint8_t c = 0;
     bool eof = false;
     for (;;) {
-      res = read_byte(in, &c, &eof);
-      if (res.err_kind) goto done;
-      if (eof) { res = invalid; goto done; }
-      if (k_http_char[c] & HTTP_CH_HEX) {
-        if (++digits > 8u) { res = invalid; goto done; }
-        unsigned d = c <= '9' ? (unsigned)(c - '0') : (unsigned)((c | 32u) - 'a' + 10u);
-        chunk_size = (chunk_size << 4u) | d;
-        continue;
+      if (in->pos < in->end) {
+        size_t p = in->pos, end = in->end;
+        while (p < end) {
+          c = in->bytes[p++];
+          if (!(k_http_char[c] & HTTP_CH_HEX)) {
+            in->pos = p;
+            goto chunk_size_done;
+          }
+          if (++digits > 8u) { res = invalid; goto done; }
+          unsigned d = c <= '9' ? (unsigned)(c - '0') : (unsigned)((c | 32u) - 'a' + 10u);
+          chunk_size = (chunk_size << 4u) | d;
+        }
+        in->pos = p;
       }
-      break;
+      res = refill(in);
+      if (res.err_kind) goto done;
+      if (!in->end) { res = invalid; goto done; }
     }
+  chunk_size_done:
     if (digits == 0u) { res = invalid; goto done; }
     if (c == ';') {
       size_t ext_len = 0;
@@ -277,10 +285,20 @@ static PinoNetResult read_chunked_body(HttpReader* in, PinoHttpMessage* msg, Pin
       }
       size_t avail = in->end - in->pos;
       size_t take = avail < left ? avail : left;
-      if ((or_all & 0x80u) == 0u) {
-        for (size_t i = 0; i < take; i++) or_all |= in->bytes[in->pos + i];
+      const uint8_t* src = in->bytes + in->pos;
+      if ((high_bits & UINT64_C(0x8080808080808080)) == 0u) {
+        uint64_t hb = 0u;
+        size_t i = 0;
+        while (i + 8u <= take) {
+          uint64_t w;
+          memcpy(&w, src + i, 8u);
+          hb |= w;
+          i += 8u;
+        }
+        for (; i < take; i++) hb |= (uint64_t)src[i];
+        high_bits |= hb;
       }
-      memcpy(dst, in->bytes + in->pos, take);
+      memcpy(dst, src, take);
       in->pos += take;
       dst += take;
       left -= take;
@@ -295,12 +313,13 @@ static PinoNetResult read_chunked_body(HttpReader* in, PinoHttpMessage* msg, Pin
     if (eof || c != '\n') { res = invalid; goto done; }
   }
 
+  bool non_ascii = (high_bits & UINT64_C(0x8080808080808080)) != 0u;
   if (buf == NULL) {
-    if ((or_all & 0x80u) != 0u && !utf8(small, used)) { res = invalid; goto done; }
+    if (non_ascii && !utf8(small, used)) { res = invalid; goto done; }
     msg->body = pino_str_from_bytes(small, (int64_t)used);
     return OK;
   }
-  if ((or_all & 0x80u) != 0u && !utf8(buf->data, used)) { res = invalid; goto done; }
+  if (non_ascii && !utf8(buf->data, used)) { res = invalid; goto done; }
   msg->body = pino_strbuf_seal(buf, (int64_t)used);
   return OK;
 

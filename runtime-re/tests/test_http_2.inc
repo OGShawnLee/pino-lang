@@ -449,10 +449,195 @@ static void test_http_perf24_buffers_intern_swar(void) {
   CHECK(pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0);
 }
 
+static void test_http_perf20_sso_status(void) {
+  PinoString wire;
+  PinoNetResult r;
+  /* Perf pass 20: zero-alloc SSO read_body (buffered + fragmented), zero-alloc invalid UTF-8,
+   * static status lines, uncommon status fallback, and stack Content-Length formatting. */
+  static const char sso_req[] =
+      "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 20\r\n\r\n{\"amountCents\":1250}";
+  size_t frags[2] = {8192u, 58u};
+  for (int i = 0; i < 2; i++) {
+    HttpFixture f = {sso_req, sizeof sso_req - 1u, frags[i], 0};
+    PinoHttpMessage msg;
+    int rejection = 0;
+    uint64_t a0 = pino_stat_alloc_count, f0 = pino_stat_dealloc_count;
+#ifdef PINO_STATS
+    uint64_t l0 = pino_stat_live_bytes;
+#endif
+    r = pino_http_decode(http_fragment, &f, true, &msg, &rejection);
+    CHECK(!r.err_kind && str_is(msg.body, "{\"amountCents\":1250}") && pino_str_is_inline(&msg.body));
+    CHECK(pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0);
+#ifdef PINO_STATS
+    CHECK(pino_stat_live_bytes == l0);
+#endif
+    pino_http_release(&msg);
+  }
+  static const char bad_sso[] =
+      "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
+  size_t bad_frags[2] = {8192u, 49u};
+  for (int i = 0; i < 2; i++) {
+    HttpFixture f = {bad_sso, sizeof bad_sso - 1u, bad_frags[i], 0};
+    PinoHttpMessage msg;
+    int rejection = 0;
+    uint64_t a0 = pino_stat_alloc_count, f0 = pino_stat_dealloc_count;
+    r = pino_http_decode(http_fragment, &f, true, &msg, &rejection);
+    CHECK(r.err_kind == PINO_IOERR_GREMLIN && str_is(r.err_msg, "Invalid HTTP request."));
+    CHECK(pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0);
+    pino_str_release(r.err_msg);
+  }
+  static const char trunc_sso[] =
+      "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc";
+  {
+    HttpFixture f = {trunc_sso, sizeof trunc_sso - 1u, 49u, 0};
+    PinoHttpMessage msg;
+    int rejection = 0;
+    uint64_t a0 = pino_stat_alloc_count, f0 = pino_stat_dealloc_count;
+    r = pino_http_decode(http_fragment, &f, true, &msg, &rejection);
+    CHECK(r.err_kind == PINO_IOERR_GREMLIN && str_is(r.err_msg, "Invalid HTTP request."));
+    CHECK(pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0);
+    pino_str_release(r.err_msg);
+  }
+  static const char bad_buf[] =
+      "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 32\r\n\r\n"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\xff";
+  {
+    HttpFixture f = {bad_buf, sizeof bad_buf - 1u, 8192u, 0};
+    PinoHttpMessage msg;
+    int rejection = 0;
+    uint64_t a0 = pino_stat_alloc_count, f0 = pino_stat_dealloc_count;
+    r = pino_http_decode(http_fragment, &f, true, &msg, &rejection);
+    CHECK(r.err_kind == PINO_IOERR_GREMLIN && str_is(r.err_msg, "Invalid HTTP request."));
+    CHECK(pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0);
+    pino_str_release(r.err_msg);
+  }
+  const struct { int code; const char* line; bool omit_len; } status_cases[] = {
+    {200, "HTTP/1.1 200 OK\r\n", false},
+    {201, "HTTP/1.1 201 Created\r\n", false},
+    {204, "HTTP/1.1 204 No Content\r\n", true},
+    {404, "HTTP/1.1 404 Not Found\r\n", false},
+    {500, "HTTP/1.1 500 Internal Server Error\r\n", false},
+    {418, "HTTP/1.1 418 \r\n", false}
+  };
+  PinoString body20 = pino_str_from_bytes("{\"amountCents\":1250}", 20);
+  PinoHttpHeader x_ok = {LIT("X"), LIT("1")};
+  for (size_t i = 0; i < sizeof status_cases / sizeof status_cases[0]; i++) {
+    PinoString b = status_cases[i].omit_len ? PINO_STR_EMPTY : body20;
+    r = pino_http_encode_response(status_cases[i].code, &x_ok, 1, b, &wire);
+    CHECK(!r.err_kind);
+    char expected[256];
+    if (status_cases[i].omit_len) {
+      snprintf(expected, sizeof expected, "%sConnection: close\r\nX: 1\r\n\r\n", status_cases[i].line);
+    } else {
+      snprintf(expected, sizeof expected, "%sConnection: close\r\nContent-Length: 20\r\nX: 1\r\n\r\n{\"amountCents\":1250}",
+               status_cases[i].line);
+    }
+    CHECK(str_is(wire, expected));
+    pino_str_release(wire);
+  }
+  pino_str_release(body20);
+  r = pino_http_encode_response(200, &x_ok, 1, PINO_STR_EMPTY, &wire);
+  CHECK(!r.err_kind && str_is(wire, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\nX: 1\r\n\r\n"));
+  pino_str_release(wire);
+  char* body100k_raw = PINO_ALLOC(pino_cur_alloc, 100000, "http 100k");
+  memset(body100k_raw, 'z', 100000);
+  PinoString body100k = pino_str_from_bytes(body100k_raw, 100000);
+  pino_dealloc(pino_cur_alloc, body100k_raw, 100000);
+  CHECK(pino_str_is_ascii(&body100k));
+  r = pino_http_encode_response(200, NULL, 0, body100k, &wire);
+  CHECK(!r.err_kind);
+  static const char hdr100k[] = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 100000\r\n\r\n";
+  CHECK(pino_str_len(&wire) == (int64_t)(sizeof hdr100k - 1u + 100000u));
+  CHECK(!memcmp(pino_str_data(&wire), hdr100k, sizeof hdr100k - 1u));
+  pino_str_release(wire);
+  pino_str_release(body100k);
+  r = pino_http_encode_response(200, NULL, 0, LIT("\xff\xfe"), &wire);
+  CHECK(r.err_kind == PINO_IOERR_GREMLIN);
+  pino_str_release(r.err_msg);
+}
+
+static void test_http_perf25_swar(void) {
+  uint64_t a0 = pino_stat_alloc_count, f0 = pino_stat_dealloc_count;
+  PinoString addr, wire;
+  /* Exhaustive 0..255 byte x alignment 0..15 test for SWAR field_text(). */
+  char val[40];
+  for (size_t pad = 0; pad < 16u; pad++) {
+    memset(val, 'a', 32u);
+    for (int b = 0; b < 256; b++) {
+      val[pad] = (char)b;
+      bool expect_ok = (b >= 0x20 && b <= 0x7E);
+      PinoHttpHeader h = {LIT("X-SW"), pino_str_from_bytes(val, 32)};
+      PinoNetResult r = pino_http_encode_request(LIT("GET"), LIT("http://a/"), &h, 1, PINO_STR_EMPTY, &addr, &wire);
+      CHECK((r.err_kind == 0) == expect_ok);
+      if (r.err_kind) pino_str_release(r.err_msg);
+      else { pino_str_release(addr); pino_str_release(wire); }
+      pino_str_release(h.value);
+    }
+    /* Valid UTF-8 sequence at every alignment 0..15, plus trailing control byte rejection. */
+    memset(val, 'b', 32u);
+    memcpy(val + pad, "\xc3\xa9", 2u);
+    PinoHttpHeader hu = {LIT("X-SW"), pino_str_from_bytes(val, 32)};
+    PinoNetResult r = pino_http_encode_request(LIT("GET"), LIT("http://a/"), &hu, 1, PINO_STR_EMPTY, &addr, &wire);
+    CHECK(!r.err_kind);
+    pino_str_release(addr); pino_str_release(wire);
+    pino_str_release(hu.value);
+    val[31] = 0x1F;
+    hu.value = pino_str_from_bytes(val, 32);
+    r = pino_http_encode_request(LIT("GET"), LIT("http://a/"), &hu, 1, PINO_STR_EMPTY, &addr, &wire);
+    CHECK(r.err_kind == PINO_IOERR_GREMLIN);
+    pino_str_release(r.err_msg);
+    pino_str_release(hu.value);
+  }
+  /* Buffered hex chunk-size parser across refill boundaries + SWAR high_bits lanes 0..15. */
+  static const char hex_body[] =
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "001a\r\n0123456789abcdef0123456789\r\n0000\r\n\r\n";
+  const size_t hfrags[] = {1u, 2u, 3u, 7u, 8u, 9u, 15u, 16u, 50u, 8192u};
+  for (size_t i = 0; i < sizeof hfrags / sizeof hfrags[0]; i++) {
+    HttpFixture fx = {hex_body, sizeof hex_body - 1u, hfrags[i], 0};
+    PinoHttpMessage msg; int rej = 0;
+    PinoNetResult r = pino_http_decode(http_fragment, &fx, false, &msg, &rej);
+    CHECK(!r.err_kind && msg.status == 200 && str_is(msg.body, "0123456789abcdef0123456789"));
+    pino_http_release(&msg);
+  }
+  for (size_t off = 0; off < 16u; off++) {
+    char cbuf[128];
+    const char* pre = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n";
+    size_t pl = strlen(pre);
+    memcpy(cbuf, pre, pl);
+    memset(cbuf + pl, 'x', 32u);
+    memcpy(cbuf + pl + off, "\xc3\xa9", 2u);
+    memcpy(cbuf + pl + 32u, "\r\n0\r\n\r\n", 7u);
+    HttpFixture fx = {cbuf, pl + 39u, 8192u, 0};
+    PinoHttpMessage msg; int rej = 0;
+    PinoNetResult r = pino_http_decode(http_fragment, &fx, false, &msg, &rej);
+    CHECK(!r.err_kind && pino_str_len(&msg.body) == 32);
+    pino_http_release(&msg);
+    cbuf[pl + off] = (char)0xff;
+    cbuf[pl + off + 1u] = 'x';
+    HttpFixture fb = {cbuf, pl + 39u, 8192u, 0};
+    r = pino_http_decode(http_fragment, &fb, false, &msg, &rej);
+    CHECK(r.err_kind == PINO_IOERR_GREMLIN);
+    pino_str_release(r.err_msg);
+  }
+  /* >8 hex digits spanning refill boundary still rejected. */
+  {
+    static const char nine[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n000000001\r\nx\r\n0\r\n\r\n";
+    HttpFixture fx = {nine, sizeof nine - 1u, 4u, 0};
+    PinoHttpMessage msg; int rej = 0;
+    PinoNetResult r = pino_http_decode(http_fragment, &fx, false, &msg, &rej);
+    CHECK(r.err_kind == PINO_IOERR_GREMLIN);
+    pino_str_release(r.err_msg);
+  }
+  CHECK(pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0);
+}
+
 static void test_http_2(void) {
+  test_http_perf20_sso_status();
   test_http_chunked_sso();
   test_http_chunked_cases();
   test_http_chunked_limits_and_growth();
   test_http_split_line_fallback();
   test_http_perf24_buffers_intern_swar();
+  test_http_perf25_swar();
 }

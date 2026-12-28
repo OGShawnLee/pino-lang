@@ -48,18 +48,35 @@ static void tls_posix_init_shared_ctx(void) {
   g_tls_shared_ctx = ctx;
 }
 
-static SSL_CTX* tls_posix_get_ctx(void) {
+static SSL_CTX* tls_posix_get_ctx(char err_out[224]) {
 #ifdef PINO_THREADS
-  static pthread_once_t once = PTHREAD_ONCE_INIT;
-  pthread_once(&once, tls_posix_init_shared_ctx);
-#else
-  static bool init = false;
-  if (!init) {
-    init = true;
-    tls_posix_init_shared_ctx();
-  }
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  static SSL_CTX* cached = NULL;
+  SSL_CTX* ctx;
+#if defined(__GNUC__) || defined(__clang__)
+  ctx = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+  if (ctx != NULL) return ctx;
 #endif
+  pthread_mutex_lock(&mu);
+  if (g_tls_shared_ctx == NULL) {
+    tls_posix_init_shared_ctx();
+#if defined(__GNUC__) || defined(__clang__)
+    if (g_tls_shared_ctx != NULL) {
+      __atomic_store_n(&cached, g_tls_shared_ctx, __ATOMIC_RELEASE);
+    }
+#endif
+  }
+  ctx = g_tls_shared_ctx;
+  if (ctx == NULL) memcpy(err_out, g_tls_ctx_err, sizeof g_tls_ctx_err);
+  pthread_mutex_unlock(&mu);
+  return ctx;
+#else
+  if (g_tls_shared_ctx == NULL) {
+    tls_posix_init_shared_ctx();
+    if (g_tls_shared_ctx == NULL) memcpy(err_out, g_tls_ctx_err, sizeof g_tls_ctx_err);
+  }
   return g_tls_shared_ctx;
+#endif
 }
 
 static PinoNetResult tls_ssl_fail(const char* prefix) {
@@ -75,15 +92,12 @@ static PinoNetResult tls_ssl_fail(const char* prefix) {
 }
 
 static PinoNetResult tls_posix_flush(PinoTlsStream* s, int64_t deadline_ms) {
-  uint8_t tmp[TLS_WIRE_CHUNK];
-  for (;;) {
-    int pending = BIO_pending(s->wbio);
-    if (pending <= 0) return tls_ok();
-    int n = BIO_read(s->wbio, tmp, (int)sizeof tmp);
-    if (n <= 0) return tls_ok();
-    PinoNetResult wr = pino_tcp_stream_write_deadline(s->tcp, tmp, (int64_t)n, deadline_ms);
-    if (wr.err_kind != 0) return wr;
-  }
+  char* ptr = NULL;
+  long pending = BIO_get_mem_data(s->wbio, &ptr);
+  if (pending <= 0 || ptr == NULL) return tls_ok();
+  PinoNetResult wr = pino_tcp_stream_write_deadline(s->tcp, (const uint8_t*)ptr, (int64_t)pending, deadline_ms);
+  (void)BIO_reset(s->wbio);
+  return wr;
 }
 
 static PinoNetResult tls_posix_fill(PinoTlsStream* s, int64_t deadline_ms, bool* got_eof) {
@@ -106,9 +120,11 @@ static PinoNetResult tls_posix_fill(PinoTlsStream* s, int64_t deadline_ms, bool*
 }
 
 static PinoNetResult tls_backend_open(PinoTlsStream* s, const char* host, int64_t deadline_ms) {
-  SSL_CTX* ctx = tls_posix_get_ctx();
+  char ctx_err[224];
+  ctx_err[0] = '\0';
+  SSL_CTX* ctx = tls_posix_get_ctx(ctx_err);
   if (ctx == NULL) {
-    return tls_fail(g_tls_ctx_err[0] ? g_tls_ctx_err : "Could not create TLS context");
+    return tls_fail(ctx_err[0] ? ctx_err : "Could not create TLS context");
   }
   s->ssl = SSL_new(ctx);
   if (s->ssl == NULL) return tls_ssl_fail("Could not create TLS session");

@@ -208,10 +208,15 @@ static PinoNetResult tls_status_fail(const char* prefix, PINO_SEC_STATUS st) {
   return tls_fail(msg);
 }
 
+static void tls_win_reset_buf(TlsBuf* b, size_t* pos) {
+  b->len = 0u;
+  *pos = 0u;
+  if (b->cap > TLS_WIRE_CHUNK * 4u) tls_buf_free(b);
+}
+
 static void tls_win_consume(TlsBuf* b, size_t* pos, size_t n) {
   if (n >= b->len - *pos) {
-    b->len = 0u;
-    *pos = 0u;
+    tls_win_reset_buf(b, pos);
     return;
   }
   *pos += n;
@@ -311,8 +316,7 @@ static PinoNetResult tls_win32_handshake(PinoTlsStream* s, int64_t deadline_ms, 
           in_bufs[1].cbBuffer <= avail) {
         tls_win_consume(&s->in_buf, &s->in_pos, avail - in_bufs[1].cbBuffer);
       } else {
-        s->in_buf.len = 0u;
-        s->in_pos = 0u;
+        tls_win_reset_buf(&s->in_buf, &s->in_pos);
       }
       need_more = (s->in_buf.len == s->in_pos);
       continue;
@@ -472,8 +476,7 @@ static PinoNetResult tls_backend_receive(PinoTlsStream* s, uint8_t* data, size_t
         if (extra_ptr != NULL && extra_len > 0u && extra_len <= avail) {
           tls_win_consume(&s->in_buf, &s->in_pos, avail - extra_len);
         } else {
-          s->in_buf.len = 0u;
-          s->in_pos = 0u;
+          tls_win_reset_buf(&s->in_buf, &s->in_pos);
         }
         if (out_n > 0u) {
           *count = out_n;
@@ -486,8 +489,7 @@ static PinoNetResult tls_backend_receive(PinoTlsStream* s, uint8_t* data, size_t
         need_more = true;
       } else if (st == PINO_SEC_I_CONTEXT_EXPIRED) {
         s->eof = true;
-        s->in_buf.len = 0u;
-        s->in_pos = 0u;
+        tls_win_reset_buf(&s->in_buf, &s->in_pos);
         *count = 0u;
         return tls_ok();
       } else if (st == PINO_SEC_I_RENEGOTIATE) {
@@ -502,8 +504,7 @@ static PinoNetResult tls_backend_receive(PinoTlsStream* s, uint8_t* data, size_t
         if (extra_ptr != NULL && extra_len > 0u && extra_len <= avail) {
           tls_win_consume(&s->in_buf, &s->in_pos, avail - extra_len);
         } else {
-          s->in_buf.len = 0u;
-          s->in_pos = 0u;
+          tls_win_reset_buf(&s->in_buf, &s->in_pos);
         }
         PinoNetResult hr = tls_win32_handshake(s, deadline_ms, false);
         if (hr.err_kind != 0) return hr;

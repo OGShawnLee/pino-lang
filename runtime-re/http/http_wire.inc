@@ -12,13 +12,22 @@ static bool utf8(const char* p, size_t len) {
 }
 
 static bool field_text(const char* p, size_t len) {
+  size_t i = 0;
+  while (i + 8u <= len) {
+    uint64_t w;
+    memcpy(&w, p + i, 8u);
+    if (((w - UINT64_C(0x2020202020202020)) |
+         (w + UINT64_C(0x0101010101010101)) | w) &
+        UINT64_C(0x8080808080808080)) break;
+    i += 8u;
+  }
   unsigned char or_all = 0;
-  for (size_t i = 0; i < len; i++) {
-    unsigned char c = (unsigned char)p[i];
+  for (size_t j = i; j < len; j++) {
+    unsigned char c = (unsigned char)p[j];
     if (c < 32u || c == 127u) return false;
     or_all |= c;
   }
-  return (or_all & 0x80u) == 0u || utf8(p, len);
+  return (or_all & 0x80u) == 0u || utf8(p + i, len - i);
 }
 
 static char lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
