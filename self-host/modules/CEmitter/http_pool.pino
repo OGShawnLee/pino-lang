@@ -1,12 +1,58 @@
 module CEmitter
 
-from IR import IRModule, Role
+from IR import IRModule, Role, MemberKind
 
-fn http_pool_helpers(m IRModule) string {
+fn http_pool_helpers(m IRModule, a ABI) string {
   var opt_t = -1
+  var headers_t = -1
   for id, info in m:types:types {
-    if info:name == "HTTPServerOptions" { opt_t = id break }
+    if info:name == "HTTPServerOptions" { opt_t = id }
+    else if info:name == "HTTPResponse" {
+      for member in m:defs[id]:members {
+        if member:kind == MemberKind::Field and member:name == "headers" { headers_t = member:typ }
+      }
+    }
   }
+  val hdr_t = if headers_t >= 0 then m:types:arg(headers_t, 0) else -1
+  val hdr_native = headers_t >= 0 and hdr_t >= 0 and headers_t in a:used and a:records[hdr_t] and m:types:types[hdr_t]:name == "HTTPHeader"
+  val h_name = if hdr_native then offset(m, hdr_t, "name") else 0
+  val h_val = if hdr_native then offset(m, hdr_t, "value") else 1
+  val ctx_hdr_count = if hdr_native then "" else "  int64_t header_count;\n"
+  val req_hdrs = if hdr_native then """  SV headers=sh_new(SH_HTTP_HEADERS,0,req->count);
+  if (req->count>0) {
+    ShRec$hdr_t *dst=(ShRec$hdr_t *)headers.u.o->a;
+    for (int i=0;i<req->count;i++) {
+      dst[i].f$h_name=pino_str_retain(req->headers[i].name);
+      dst[i].f$h_val=pino_str_retain(req->headers[i].value);
+    }
+    headers.u.o->len=req->count;
+  }""" else """  SV headers=sh_new(SH_HTTP_HEADERS,0,req->count);
+  for (int i=0;i<req->count;i++) {
+    SV h=sh_new(sh_types[SH_HTTP_HEADERS].first,0,2);
+    sh_push(h.u.o,sh_str(pino_str_retain(req->headers[i].name)));
+    sh_push(h.u.o,sh_str(pino_str_retain(req->headers[i].value)));
+    sh_push(headers.u.o,h);
+  }"""
+  val resp_hdrs = if hdr_native then """  if (copy>0) {
+    const ShRec$hdr_t *src=(const ShRec$hdr_t *)rh->a;
+    for (int64_t i=0;i<copy;i++) {
+      ctx->out_headers[i].name=src[i].f$h_name;
+      ctx->out_headers[i].value=src[i].f$h_val;
+    }
+  }""" else """  for (int64_t i=0;i<copy;i++) {
+    SV h=sh_get(rh,i);
+    SV *hf=h.u.o->a;
+    ctx->out_headers[i].name=pino_str_retain(hf[0].u.s);
+    ctx->out_headers[i].value=pino_str_retain(hf[1].u.s);
+    sh_drop(h);
+  }
+  ctx->header_count=copy;"""
+  val finish_hdrs = if hdr_native then "" else """  for (int64_t i=0;i<ctx->header_count;i++) {
+    pino_str_release(ctx->out_headers[i].name);
+    pino_str_release(ctx->out_headers[i].value);
+  }
+  ctx->header_count=0;
+"""
   val f_workers = if opt_t >= 0 then offset(m, opt_t, "workers") else 0
   val f_queue = if opt_t >= 0 then offset(m, opt_t, "queue_capacity") else 1
   val f_keepalive = if opt_t >= 0 then offset(m, opt_t, "max_keepalive_requests") else 2
@@ -32,8 +78,7 @@ typedef struct {
   SV handler;
   SV pending_resp;
   PinoHttpHeader out_headers[PINO_HTTP_MAX_HEADERS];
-  int64_t header_count;
-  int req_t;
+$ctx_hdr_count  int req_t;
   int res_t;
 } ShPoolCtx;
 static PinoChannel *sh_pool_events;
@@ -64,13 +109,7 @@ $dispatch
 }
 static void sh_pool_handle(void *vctx,const PinoHttpMessage *req,PinoHttpResponse *response) {
   ShPoolCtx *ctx=vctx;
-  SV headers=sh_new(SH_HTTP_HEADERS,0,req->count);
-  for (int i=0;i<req->count;i++) {
-    SV h=sh_new(sh_types[SH_HTTP_HEADERS].first,0,2);
-    sh_push(h.u.o,sh_str(pino_str_retain(req->headers[i].name)));
-    sh_push(h.u.o,sh_str(pino_str_retain(req->headers[i].value)));
-    sh_push(headers.u.o,h);
-  }
+$req_hdrs
   SV r=sh_new(ctx->req_t,0,4);
   sh_push(r.u.o,sh_str(pino_str_retain(req->method)));
   sh_push(r.u.o,sh_str(pino_str_retain(req->target)));
@@ -83,14 +122,7 @@ static void sh_pool_handle(void *vctx,const PinoHttpMessage *req,PinoHttpRespons
   ShObj *rh=rf[1].u.o;
   int64_t hcount=rh->len;
   int64_t copy=hcount<PINO_HTTP_MAX_HEADERS ? hcount : PINO_HTTP_MAX_HEADERS;
-  for (int64_t i=0;i<copy;i++) {
-    SV h=sh_get(rh,i);
-    SV *hf=h.u.o->a;
-    ctx->out_headers[i].name=pino_str_retain(hf[0].u.s);
-    ctx->out_headers[i].value=pino_str_retain(hf[1].u.s);
-    sh_drop(h);
-  }
-  ctx->header_count=copy;
+$resp_hdrs
   ctx->pending_resp=resp;
   response->status=rf[0].u.i;
   response->headers=copy ? ctx->out_headers : NULL;
@@ -99,12 +131,7 @@ static void sh_pool_handle(void *vctx,const PinoHttpMessage *req,PinoHttpRespons
 }
 static void sh_pool_finish(void *vctx) {
   ShPoolCtx *ctx=vctx;
-  for (int64_t i=0;i<ctx->header_count;i++) {
-    pino_str_release(ctx->out_headers[i].name);
-    pino_str_release(ctx->out_headers[i].value);
-  }
-  ctx->header_count=0;
-  sh_drop(sh_take(&ctx->pending_resp));
+$finish_hdrs  sh_drop(sh_take(&ctx->pending_resp));
 }
 static void sh_pool_drop(void *vctx) {
   if (!vctx) return;

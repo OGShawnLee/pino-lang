@@ -18,6 +18,51 @@ fn collect_codec(m IRModule, t int, mut seen set[int]) {
   }
 }
 
+fn json_int_writer() string {
+  return """
+static bool sj_write_bytes(PinoJsonWriter *w,const char *s,size_t n) {
+  size_t max_payload=SIZE_MAX-sizeof(PinoStrBuf)-1;
+  if ((uint64_t)max_payload>(uint64_t)INT64_MAX) max_payload=(size_t)INT64_MAX;
+  if (n>max_payload || w->len>max_payload-n) return false;
+  size_t need=w->len+n;
+  if (!w->buf) {
+    if (need<=PINO_STR_INLINE_MAX) {
+      memcpy(w->inline_buf+w->len,s,n);
+      w->len=need;
+      return true;
+    }
+    size_t cap=64;
+    while (cap<need) {
+      if (cap>max_payload/2) { cap=need; break; }
+      cap*=2;
+    }
+    PinoStrBuf *b=pino_strbuf_alloc((int64_t)cap);
+    if (w->len) memcpy(b->data,w->inline_buf,w->len);
+    w->buf=b;
+  } else if (need>(size_t)w->buf->cap) {
+    size_t cap=(size_t)w->buf->cap<64 ? 64 : (size_t)w->buf->cap;
+    while (cap<need) {
+      if (cap>max_payload/2) { cap=need; break; }
+      cap*=2;
+    }
+    w->buf=PINO_REALLOC(pino_cur_alloc,w->buf,sizeof(PinoStrBuf)+(size_t)w->buf->cap+1,sizeof(PinoStrBuf)+cap+1,"string buffer");
+    w->buf->cap=(int64_t)cap;
+  }
+  memcpy((w->buf ? w->buf->data : w->inline_buf)+w->len,s,n);
+  w->len=need;
+  return true;
+}
+static bool sj_write_i64(PinoJsonWriter *w,int64_t v) {
+  char buf[24];
+  char *p=buf+sizeof(buf);
+  uint64_t u=v<0 ? 0-(uint64_t)v : (uint64_t)v;
+  do { *--p=(char)('0'+u%10); u/=10; } while (u);
+  if (v<0) *--p='-';
+  return sj_write_bytes(w,p,(size_t)(buf+sizeof(buf)-p));
+}
+"""
+}
+
 fn emit_codecs(mut w Writer) {
   var readers = set[int]
   var writers = set[int]
@@ -29,6 +74,7 @@ fn emit_codecs(mut w Writer) {
     }
   }
   if readers:len > 0 { w:add(json_events()) }
+  if integer in writers or octet in writers { w:add(json_int_writer()) }
   for t in readers {
     if w:m:types:types[t]:name == "JSON" { w:add(json_subtree()) }
     w:add("bool sj_read$t(SjInput *,size_t,SV *,const PinoString *);")
@@ -55,9 +101,7 @@ fn emit_writer(mut w Writer, t int) {
   else if t == decimal { w:add("return pino_json_write_number(w,v);") }
   else if t == boolean { w:add("return pino_json_write_bool(w,v);") }
   else if t == integer or t == octet {
-    w:add("PinoString n=pino_i64_to_str(v);bool ok=true;")
-    w:add("for(int64_t i=0;ok && i<pino_str_len(&n);i++)ok=pino_json_write_char(w,pino_str_data(&n)[i]);")
-    w:add("pino_str_release(n);return ok;")
+    w:add("return sj_write_i64(w,(int64_t)v);")
   } else if info:name == "JSON" { w:add("return sh_write_json(w,v,d);") }
   else if info:name == "Option" {
     val item = w:m:types:arg(t, 0)
@@ -144,27 +188,42 @@ fn emit_reader(mut w Writer, t int) {
   w:add("return true;}")
 }
 
+struct JsonKey {
+  index int
+  wire string
+}
+
 fn emit_record_reader(mut w Writer, t int) {
   expect_event(mut w, "e->kind!=SJ_OBJECT", "object")
   var count = 0
-  var visible = false
+  var groups = map[int, []JsonKey]
+  var lengths = []int
   for field in w:m:defs[t]:members {
     if field:kind != MemberKind::Field { continue }
     if not field:skip {
-      visible = true
+      val blen = field:wire:byte_len
+      if blen not in groups {
+        groups[blen] = []JsonKey
+        lengths:push(blen)
+      }
+      groups[blen]:push(JsonKey { index: count, wire: field:wire })
       w:add("size_t pos$count=0;PinoString key$count=SH_S($(quote(field:wire)));")
     }
     count += 1
   }
-  if visible {
+  if lengths:len > 0 {
     w:add("for(size_t k=i+1;k<e->end;k=a[k].end){if(!a[k].value)continue;")
-    var index = 0
-    for field in w:m:defs[t]:members {
-      if field:kind != MemberKind::Field { continue }
-      if not field:skip { w:add("if(pino_str_eq(a[k].u.text,key$index)){pos$index=a[k].value;continue;}") }
-      index += 1
+    w:add("int64_t kl=pino_str_len(&a[k].u.text);const char *kd=pino_str_data(&a[k].u.text);(void)kd;switch(kl){")
+    for blen in lengths {
+      w:add("case $blen:")
+      for entry in groups[blen] {
+        if blen == 0 { w:add("pos$(entry:index)=a[k].value;continue;") }
+        else if blen == 1 { w:add("if((unsigned char)kd[0]==$(int(entry:wire:byte_at(0)))){pos$(entry:index)=a[k].value;continue;}") }
+        else { w:add("if(memcmp(kd,$(quote(entry:wire)),$blen)==0){pos$(entry:index)=a[k].value;continue;}") }
+      }
+      if blen != 0 { w:add("break;") }
     }
-    w:add("}")
+    w:add("}}")
   }
   w:add("SV v=sh_new($t,0,$count);")
   var j = 0

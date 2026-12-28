@@ -101,6 +101,13 @@ test "specialization, recursive declarations, integer precision and depth" {
   assert json_encode(n) == "{\"item\":9007199254740993}"
   assert json_encode(json_decode[int]("-9223372036854775808"):unwrap()) == "-9223372036854775808"
   assert json_decode[int]("9223372036854775808"):is_failure()
+  assert json_encode(json_decode[int]("9223372036854775807"):unwrap()) == "9223372036854775807"
+  assert json_encode(json_decode[int]("0"):unwrap()) == "0"
+  assert json_decode[int]("1.0"):is_failure()
+  assert json_decode[int]("1e2"):is_failure()
+  assert json_decode[int]("1E2"):is_failure()
+  assert json_decode[float]("1e2"):unwrap() == 100.0
+  assert json_decode[float]("1.5E-1"):unwrap() == 0.15
   assert json_decode[Option[int]]("null"):unwrap():is_none()
   assert json_encode(json_decode[[]byte]("[0,255]"):unwrap()) == "[0,255]"
   var text = "{\"children\":[]}"

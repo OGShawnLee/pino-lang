@@ -1,7 +1,7 @@
 module CEmitter
 
 fn natives(threads bool) string {
-  val eprint_sync = if threads then "sh_eprint_line_sync(x.u.s);" else "pino_eprintln(&x.u.s,1);"
+  val eprint_sync = if threads then "pino_eprint_line_sync(x.u.s);" else "pino_eprintln(&x.u.s,1);"
   return """
 SV sh_error(int t,int tag,PinoString msg) {
   return sh_wrap(t,1,sh_wrap(sh_types[t].second,tag,sh_str(msg)));
@@ -254,6 +254,22 @@ static inline bool sh_parse_digits(PinoString s,int64_t *out) {
     return true;
   }
   return pino_parse_int(s,out);
+}
+static inline PinoString sh_substring(PinoString src,int64_t start,int64_t n,PinoLoc loc) {
+  if ((uint64_t)n<=PINO_STR_INLINE_MAX && start>=0 && pino_str_is_ascii(&src)) {
+    if (pino_str_is_inline(&src)) {
+      int64_t len=(int64_t)(src.u.inl.tag&PINO_STR_TAG_LEN_MASK);
+      if (start<=len-n) {
+        if (!n) return PINO_STR_EMPTY;
+        if ((uint64_t)start<=PINO_STR_INLINE_MAX && (uint64_t)n<=PINO_STR_INLINE_MAX-(uint64_t)start)
+          return pino_str_make_inline_ascii(src.u.inl.buf+start,(size_t)n);
+      }
+    } else if (start<=src.u.heap.byte_len-n) {
+      if (!n) return PINO_STR_EMPTY;
+      if (src.u.heap.ptr) return pino_str_make_inline_ascii(src.u.heap.ptr+start,(size_t)n);
+    }
+  }
+  return pino_str_substring_slow(src,start,n,loc);
 }
 static inline uint8_t sh_byte(PinoString s,int64_t i,PinoLoc loc) {
   int64_t len=pino_str_len(&s);

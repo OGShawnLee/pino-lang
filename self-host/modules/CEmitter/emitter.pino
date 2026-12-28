@@ -73,7 +73,7 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
   w:add("SV sh_call(int id,SV **args){ (void)args;switch(id){")
   for id in indirect { w:adapter(id, m:funcs[id]) }
   w:add("default: pino_panic_cstr_at(\"Missing function.\",PINO_HERE); return SH_ZERO; }}")
-  if options:http_pool { w:add(http_pool_helpers(m)) }
+  if options:http_pool { w:add(http_pool_helpers(m, types)) }
   # Compact each body before starting the next. Only the current body
   # needs individual lines and their backing allocations.
   var chunks = []string

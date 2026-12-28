@@ -28,10 +28,7 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
   }
   if x:text == "substring" and n == 3 and left == text_type {
     val len = w:plan:values[x:args[2]]
-    w:add("{PinoString src=$a;int64_t start=$b,n=$len;")
-    w:add("if((uint64_t)n<=PINO_STR_INLINE_MAX && start>=0 && start<=pino_str_len(&src)-n && pino_str_is_ascii(&src))")
-    w:add("{$dst=n ? pino_str_make_inline_ascii(pino_str_data(&src)+start,(size_t)n) : PINO_STR_EMPTY;}")
-    w:add("else{$dst=pino_str_substring_slow(src,start,n,loc);}}")
+    w:add("$dst=sh_substring($a,$b,$len,loc);")
     return true
   }
   if x:text == "byte_slice" and n == 3 and left == text_type {
@@ -91,7 +88,7 @@ fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right 
   val t = x:typ
   match x:text {
     when "eprint_line_sync" {
-      if w:threads { w:add("sh_eprint_line_sync($a);") }
+      if w:threads { w:add("pino_eprint_line_sync($a);") }
       else { w:add("{PinoString sh_el=$a;pino_eprintln(&sh_el,1);}") }
       return true
     }

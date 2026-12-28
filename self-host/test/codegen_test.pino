@@ -522,3 +522,35 @@ fn main {
   assert code:contains("*elem") and code:contains("=sh_parse_digits(")
   expect(run(m, "run", "tcc", true, []string), "195 364 0\n88\n89\n90\n2 3 7\nToken::Number(42)\nToken::Number(-10)\nToken::Number(-1)\nToken::Number(-1)\n7 3\n1\n0\n0\n1\n1\n39\n")
 }
+
+test "strict GCC -O2 accepts substring on empty-initialized strings and preserves UTF-8 slices" {
+  val m = lower_source("""
+fn parse_len(raw string, flag bool) int {
+  var low = ""
+  if flag { low = raw:lower() }
+  if low:starts_with("content-length:") {
+    return int(low:substring(15, low:len - 15):trim()):unwrap()
+  }
+  return -1
+}
+fn main {
+  val a = parse_len("Content-Length: 42", false)
+  val b = parse_len("Content-Length: 42", true)
+  val long_hdr = "Content-Length:     123456789012"
+  val c = parse_len(long_hdr, true)
+  val empty = ""
+  val d = empty:substring(0, 0)
+  val utf = "café🌲":substring(2, 3)
+  val small = "hello world":substring(6, 5)
+  println(a, b, c, d:len, utf, small)
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("sh_substring(")
+  var options = defaults()
+  options:cc = "gcc"
+  options:opt = "medium"
+  options:unity = true
+  options:memory = true
+  expect(execute(m, "run", options), "-1 42 123456789012 0 fé🌲 world\n")
+}

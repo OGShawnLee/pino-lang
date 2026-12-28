@@ -19,12 +19,101 @@ fn join_error(mut c State, token int, name string) {
   c:error(token, "PN3603", "Join task '$name' exactly once before leaving this block.")
 }
 
-fn separate_body(a ASTArena, start int, pos int) bool {
-  for e in a:exprs {
-    if e:kind == ExprKind::Lambda and e:first >= start and e:first < pos and pos < e:end { return true }
+struct SpanRange {
+  first int
+  end int
+}
+
+struct AssertMsgSpan {
+  stmt_first int
+  msg_first int
+  end int
+}
+
+struct ConcurrencyIndex {
+  bound_by_value map[int, int]
+  uses map[int, []int]
+  join_calls set[int]
+  bodies []SpanRange
+  callbacks []SpanRange
+  bubbles []SpanRange
+  branches []SpanRange
+  block_stmts []SpanRange
+  assert_msgs []AssertMsgSpan
+  for_stmts []SpanRange
+  exit_stmts []SpanRange
+}
+
+fn build_concurrency_index(c State, file int, a ASTArena) ConcurrencyIndex {
+  var bound_by_value = map[int, int]
+  for id, s in c:symbols {
+    if s:file != file or s:kind != Binding::Variable or s:decl < 0 { continue }
+    val v = a:decls[s:decl]:value
+    if v >= 0 and v not in bound_by_value { bound_by_value[v] = id }
+  }
+  val resolved = c:files[file]:resolved_syms
+  var uses = map[int, []int]
+  var join_calls = set[int]
+  var bodies = []SpanRange
+  var bubbles = []SpanRange
+  var branches = []SpanRange
+  for i, e in a:exprs {
+    if e:kind == ExprKind::Name {
+      val sym = resolved[i]
+      if sym >= 0 {
+        if sym not in uses { uses[sym] = []int }
+        uses[sym]:push(i)
+      }
+    } else if e:kind == ExprKind::Lambda {
+      bodies:push(SpanRange { first: e:first, end: e:end })
+    } else if e:kind == ExprKind::Call {
+      val member = a:exprs[e:left]
+      if member:kind == ExprKind::Member and a:spelling(member:token) == "join" {
+        join_calls:add(member:left)
+      }
+    } else if e:kind == ExprKind::Bubble {
+      bubbles:push(SpanRange { first: e:first, end: e:end })
+    } else if e:kind == ExprKind::If or e:kind == ExprKind::Match {
+      branches:push(SpanRange { first: a:exprs[e:left]:end, end: e:end })
+    } else if e:kind == ExprKind::Binary {
+      val op = a:tokens[e:token]:kind
+      if op == TokenKind::And or op == TokenKind::Or {
+        branches:push(SpanRange { first: a:exprs[e:right]:first, end: e:end })
+      }
+    }
   }
   for d in a:decls {
-    if d:kind == DeclKind::Fn and d:first >= start and d:first < pos and pos < d:end { return true }
+    if d:kind == DeclKind::Fn { bodies:push(SpanRange { first: d:first, end: d:end }) }
+  }
+  var callbacks = []SpanRange
+  for callback in c:callbacks {
+    if callback:file == file { callbacks:push(SpanRange { first: callback:first, end: callback:end }) }
+  }
+  var block_stmts = []SpanRange
+  var assert_msgs = []AssertMsgSpan
+  var for_stmts = []SpanRange
+  var exit_stmts = []SpanRange
+  for s in a:stmts {
+    if s:kind == StmtKind::Block {
+      block_stmts:push(SpanRange { first: s:first, end: s:end })
+    } else if s:kind == StmtKind::Assert and s:message >= 0 {
+      assert_msgs:push(AssertMsgSpan { stmt_first: s:first, msg_first: a:exprs[s:message]:first, end: s:end })
+    } else if s:kind == StmtKind::For {
+      for_stmts:push(SpanRange { first: s:first, end: s:end })
+    } else if s:kind == StmtKind::Return or s:kind == StmtKind::Yield or s:kind == StmtKind::Break or s:kind == StmtKind::Continue {
+      exit_stmts:push(SpanRange { first: s:first, end: s:end })
+    }
+  }
+  return ConcurrencyIndex {
+    bound_by_value: bound_by_value, uses: uses, join_calls: join_calls,
+    bodies: bodies, callbacks: callbacks, bubbles: bubbles, branches: branches,
+    block_stmts: block_stmts, assert_msgs: assert_msgs, for_stmts: for_stmts, exit_stmts: exit_stmts
+  }
+}
+
+fn separate_body(idx ConcurrencyIndex, start int, pos int) bool {
+  for b in idx:bodies {
+    if b:first >= start and b:first < pos and pos < b:end { return true }
   }
   return false
 }
@@ -32,45 +121,35 @@ fn separate_body(a ASTArena, start int, pos int) bool {
 # A unique use must be the receiver of a direct join. The join may be
 # embedded in a larger expression, but evaluation must reach it on every
 # normal path. Ignore exits belonging to intervening function bodies.
-fn joined_once(c State, sym int, start int) bool {
-  val a = c:a
-  val resolved = c:files[c:file]:resolved_syms
-  var use = -1
-  for i, e in a:exprs {
-    if e:kind != ExprKind::Name or resolved[i] != sym { continue }
-    if use >= 0 { return false }
-    use = i
-  }
-  if use < 0 { return false }
+fn joined_once(idx ConcurrencyIndex, a ASTArena, sym int, start int) bool {
+  if sym not in idx:uses or idx:uses[sym]:len != 1 { return false }
+  val use = idx:uses[sym][0]
+  if use not in idx:join_calls { return false }
   val pos = a:exprs[use]:first
-  if pos < start or separate_body(a, start, pos) { return false }
+  if pos < start or separate_body(idx, start, pos) { return false }
   # Implicit it callbacks have no Lambda node but can run repeatedly.
-  for callback in c:callbacks {
-    if callback:file == c:file and callback:first <= pos and pos < callback:end and callback:first >= start { return false }
+  for callback in idx:callbacks {
+    if callback:first <= pos and pos < callback:end and callback:first >= start { return false }
   }
-  var joined = false
-  for e in a:exprs {
-    if e:kind == ExprKind::Call {
-      val member = a:exprs[e:left]
-      if member:kind == ExprKind::Member and member:left == use and a:spelling(member:token) == "join" { joined = true }
-    }
-    if e:kind == ExprKind::Bubble and e:first >= start and e:end <= pos and not separate_body(a, start, e:first) { return false }
-    if e:first > pos or e:end <= pos { continue }
-    if (e:kind == ExprKind::If or e:kind == ExprKind::Match) and pos >= a:exprs[e:left]:end { return false }
-    if e:kind == ExprKind::Binary and pos >= a:exprs[e:right]:first {
-      val op = a:tokens[e:token]:kind
-      if op == TokenKind::And or op == TokenKind::Or { return false }
-    }
+  for b in idx:bubbles {
+    if b:first >= start and b:end <= pos and not separate_body(idx, start, b:first) { return false }
   }
-  for s in a:stmts {
-    if s:first < start or s:first > pos { continue }
-    if s:kind == StmtKind::Block and pos < s:end { return false }
-    if s:kind == StmtKind::Assert and s:message >= 0 and a:exprs[s:message]:first <= pos and pos < s:end { return false }
-    if s:kind == StmtKind::For or ((s:kind == StmtKind::Return or s:kind == StmtKind::Yield or s:kind == StmtKind::Break or s:kind == StmtKind::Continue) and s:end <= pos) {
-      if not separate_body(a, start, s:first) { return false }
-    }
+  for b in idx:branches {
+    if b:first <= pos and pos < b:end { return false }
   }
-  return joined
+  for s in idx:block_stmts {
+    if s:first >= start and s:first <= pos and pos < s:end { return false }
+  }
+  for s in idx:assert_msgs {
+    if s:stmt_first >= start and s:stmt_first <= pos and s:msg_first <= pos and pos < s:end { return false }
+  }
+  for s in idx:for_stmts {
+    if s:first >= start and s:first <= pos and not separate_body(idx, start, s:first) { return false }
+  }
+  for s in idx:exit_stmts {
+    if s:first >= start and s:end <= pos and not separate_body(idx, start, s:first) { return false }
+  }
+  return true
 }
 
 fn validate_concurrency(mut c State, unit CompiledUnit) {
@@ -82,26 +161,36 @@ fn validate_concurrency(mut c State, unit CompiledUnit) {
       c:error(item:token, "PN3606", "Cannot transfer '$(type_name(c:types, item:typ))' between threads.")
     }
   }
+  var file_exprs = map[int, FileExprIndex]
   for file, source in unit:files {
-    c:file = file
-    c:a = source:tree:arena
+    val a = source:tree:arena
     val checked = c:files[file]
-    if checked:expr_types:len != c:a:exprs:len { continue }
-    for i, e in c:a:exprs {
-      if e:kind != ExprKind::Spawn { continue }
-      var bound = false
-      for id, s in c:symbols {
-        if s:file != file or s:kind != Binding::Variable or s:decl < 0 { continue }
-        val d = c:a:decls[s:decl]
-        if d:value != i { continue }
-        bound = true
-        if d:kind != DeclKind::Val or d:mods:mutable or d:mods:exported or not joined_once(c, id, e:end) {
+    if checked:expr_types:len != a:exprs:len { continue }
+    var spawns = []int
+    for i, e in a:exprs {
+      if e:kind == ExprKind::Spawn { spawns:push(i) }
+    }
+    if spawns:len == 0 { continue }
+    c:file = file
+    c:a = a
+    val idx = build_concurrency_index(c, file, a)
+    var fn_decls = map[int, int]
+    for di, d in a:decls {
+      if d:kind == DeclKind::Fn { fn_decls[d:first] = di }
+    }
+    for i in spawns {
+      val e = a:exprs[i]
+      if i in idx:bound_by_value {
+        val id = idx:bound_by_value[i]
+        val s = c:symbols[id]
+        val d = a:decls[s:decl]
+        if d:kind != DeclKind::Val or d:mods:mutable or d:mods:exported or not joined_once(idx, a, id, e:end) {
           join_error(mut c, d:name, s:name)
         }
-        break
+      } else {
+        c:error(e:first, "PN3603", "Bind the task to a val and join it exactly once before leaving this block.")
       }
-      if not bound { c:error(e:first, "PN3603", "Bind the task to a val and join it exactly once before leaving this block.") }
-      check_worker(mut c, unit, e:first, e:end)
+      check_worker(mut c, unit, e:first, e:end, fn_decls, mut file_exprs)
     }
   }
 }

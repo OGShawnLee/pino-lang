@@ -47,11 +47,23 @@ bool sj_number(void *ctx,double v) {
     }
   }
   const char *start=p;
-  while (p<s->limit && ((*p>='0' && *p<='9') || *p=='-' || *p=='+' || *p=='e' || *p=='E' || *p=='.')) p++;
+  bool is_float=false;
+  while (p<s->limit) {
+    char c=*p;
+    if (c>='0' && c<='9') { p++; continue; }
+    if (c=='.' || c=='e' || c=='E') { is_float=true; p++; continue; }
+    if (c=='-' || c=='+') { p++; continue; }
+    break;
+  }
   s->cursor=p;
-  PinoString raw=pino_str_from_bytes(start,(int64_t)(p-start));
-  e->u.num.integral=pino_parse_int(raw,&e->u.num.i);
-  pino_str_release(raw);
+  if (is_float) {
+    e->u.num.i=0;
+    e->u.num.integral=false;
+  } else {
+    PinoString raw=pino_str_from_bytes(start,(int64_t)(p-start));
+    e->u.num.integral=pino_parse_int(raw,&e->u.num.i);
+    pino_str_release(raw);
+  }
   return true;
 }
 bool sj_string(void *ctx,const char *p,size_t n) {

@@ -14,12 +14,44 @@ fn worker_builtin(name string) bool {
   ]
 }
 
-fn check_capture(mut c State, token int, s Symbol) {
-  var writable = s:assignable or s:mods:mutable
-  if s:kind == Binding::Self {
-    for d in c:a:decls {
-      if d:kind == DeclKind::Fn and d:first == s:token { writable = d:mods:mutable }
+struct FileExprIndex {
+  stride int
+  buckets [][]int
+}
+
+fn build_file_expr_index(a ASTArena) FileExprIndex {
+  val stride = 16
+  val count = a:tokens:len // stride + 2
+  var buckets = [][]int { len: count, init: []int }
+  for i, e in a:exprs {
+    var b = e:first // stride
+    if b < 0 { b = 0 }
+    if b >= count { b = count - 1 }
+    buckets[b]:push(i)
+  }
+  return FileExprIndex { stride: stride, buckets: buckets }
+}
+
+fn collect_body_exprs(idx FileExprIndex, a ASTArena, first int, end int) []int {
+  var result = []int
+  if idx:buckets:len == 0 or first > end { return result }
+  var lo = first // idx:stride
+  var hi = end // idx:stride
+  if lo < 0 { lo = 0 }
+  if hi >= idx:buckets:len { hi = idx:buckets:len - 1 }
+  for off in (hi - lo + 1) {
+    for i in idx:buckets[lo + off] {
+      val e = a:exprs[i]
+      if e:first >= first and e:end <= end { result:push(i) }
     }
+  }
+  return result
+}
+
+fn check_capture(mut c State, token int, s Symbol, fn_decls map[int, int]) {
+  var writable = s:assignable or s:mods:mutable
+  if s:kind == Binding::Self and s:token in fn_decls {
+    writable = c:a:decls[fn_decls[s:token]]:mods:mutable
   }
   if writable {
     c:error(token, "PN3604", "Task cannot capture mutable '$(s:name)'. Copy it into a val first.")
@@ -96,7 +128,13 @@ fn schedule_worker_call(c State, unit CompiledUnit, id int, sig int, base int, m
   return true
 }
 
-fn check_worker(mut c State, unit CompiledUnit, start int, end int) {
+fn check_worker(mut c State, unit CompiledUnit, start int, end int, fn_decls map[int, int], mut file_exprs map[int, FileExprIndex]) {
+  var self_receivers = []int
+  for sid, receiver in c:symbols {
+    if receiver:kind != Binding::Self or receiver:file != c:file or receiver:token not in fn_decls { continue }
+    val d = c:a:decls[fn_decls[receiver:token]]
+    if d:first < start and start < d:end { self_receivers:push(sid) }
+  }
   var pending = [WorkerBody { file: c:file, first: start + 1, end: end, subst: map[int, int] }]
   var fields = set[string]
   var seen = set[string]
@@ -105,9 +143,11 @@ fn check_worker(mut c State, unit CompiledUnit, start int, end int) {
     pending:pop()
     val a = unit:files[body:file]:tree:arena
     val checked = c:files[body:file]
+    if body:file not in file_exprs { file_exprs[body:file] = build_file_expr_index(a) }
+    val expr_ids = collect_body_exprs(file_exprs[body:file], a, body:first, body:end)
     val root = body:file == c:file and body:first == start + 1
-    for i, e in a:exprs {
-      if e:first < body:first or e:end > body:end { continue }
+    for i in expr_ids {
+      val e = a:exprs[i]
       val token = if root then e:token else start
       if e:kind == ExprKind::Spawn {
         c:error(token, "PN3605", "A task cannot start another task.")
@@ -160,16 +200,15 @@ fn check_worker(mut c State, unit CompiledUnit, start int, end int) {
       }
       if e:kind != ExprKind::Name { continue }
       if body:file == c:file and s:kind == Binding::Field {
-        for receiver in c:symbols {
-          if receiver:kind != Binding::Self or receiver:file != c:file { continue }
-          for d in a:decls {
-            if d:first == receiver:token and d:first < start and start < d:end and d:first < e:first and e:first < d:end { check_capture(mut c, token, receiver) }
-          }
+        for rid in self_receivers {
+          val receiver = c:symbols[rid]
+          val d = a:decls[fn_decls[receiver:token]]
+          if d:first < e:first and e:first < d:end { check_capture(mut c, token, receiver, fn_decls) }
         }
       }
       if s:kind != Binding::Variable and s:kind != Binding::Argument and s:kind != Binding::Self { continue }
       if s:token >= body:first and s:token < body:end { continue }
-      if root or (s:file == c:file and s:token < start) { check_capture(mut c, token, s) }
+      if root or (s:file == c:file and s:token < start) { check_capture(mut c, token, s, fn_decls) }
       else if s:file != c:file or s:token < start or s:token >= end {
         c:error(token, "PN3605", "A worker call cannot access an enclosing local binding.")
         return
