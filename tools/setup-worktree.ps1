@@ -26,31 +26,55 @@ try {
     }
   }
 
-  $destTccDir = Join-Path $WorktreeRoot 'tooling\tcc'
+  $destToolingDir = Join-Path $WorktreeRoot 'tooling'
+  $destTccDir = Join-Path $destToolingDir 'tcc'
   $destTccExe = Join-Path $destTccDir 'tcc.exe'
-  $srcTccDir = Join-Path $MainRepo 'tooling\tcc'
+  $mainTccDir = Join-Path $MainRepo 'tooling\tcc'
+  $userPinoDir = if (-not [string]::IsNullOrEmpty($env:USERPROFILE)) { Join-Path $env:USERPROFILE '.pino' } else { '' }
+  $userToolingDir = if ($userPinoDir -ne '') { Join-Path $userPinoDir 'tooling' } else { '' }
+  $userTccDir = if ($userToolingDir -ne '') { Join-Path $userToolingDir 'tcc' } else { '' }
 
   if (-not (Test-Path $destTccExe)) {
-    if (-not (Test-Path (Join-Path $srcTccDir 'tcc.exe'))) {
-      throw "Source TCC not found at '$srcTccDir\tcc.exe'. Pass -MainRepo <path> or install TinyCC 0.9.27 in the main checkout."
+    $srcTccDir = ''
+    if (Test-Path (Join-Path $mainTccDir 'tcc.exe')) {
+      $srcTccDir = $mainTccDir
+    } elseif ($userTccDir -ne '' -and (Test-Path (Join-Path $userTccDir 'tcc.exe'))) {
+      $srcTccDir = $userTccDir
+    } else {
+      $checked = "'$mainTccDir\tcc.exe'"
+      if ($userTccDir -ne '') {
+        $checked = "$checked or '$userTccDir\tcc.exe'"
+      }
+      throw "Source TCC not found at $checked. Pass -MainRepo <path> or install TinyCC 0.9.27 in the main checkout or ~/.pino/tooling."
     }
-    New-Item -ItemType Directory -Force -Path (Join-Path $WorktreeRoot 'tooling') | Out-Null
+    New-Item -ItemType Directory -Force -Path $destToolingDir | Out-Null
     Copy-Item -Path $srcTccDir -Destination $destTccDir -Recurse -Force
     Write-Host "Copied tooling\tcc from '$srcTccDir' to '$destTccDir'."
   } else {
     Write-Host "tooling\tcc\tcc.exe already present at '$destTccExe'."
   }
 
-  $srcFtlcExe = Join-Path $MainRepo 'tooling\ftlc.exe'
-  $destFtlcExe = Join-Path $WorktreeRoot 'tooling\ftlc.exe'
-  if ((Test-Path -LiteralPath $srcFtlcExe -PathType Leaf) -and (-not (Test-Path -LiteralPath $destFtlcExe))) {
-    Copy-Item -LiteralPath $srcFtlcExe -Destination $destFtlcExe
-    Write-Host "Copied tooling\ftlc.exe from '$srcFtlcExe' to '$destFtlcExe'."
+  $destFtlcExe = Join-Path $destToolingDir 'ftlc.exe'
+  if (-not (Test-Path -LiteralPath $destFtlcExe)) {
+    $ftlcCandidates = @((Join-Path $MainRepo 'tooling\ftlc.exe'))
+    if ($userPinoDir -ne '') {
+      $ftlcCandidates += (Join-Path $userPinoDir 'ftlc.exe')
+      $ftlcCandidates += (Join-Path $userToolingDir 'ftlc\ftlc.exe')
+    }
+    foreach ($cand in $ftlcCandidates) {
+      if (Test-Path -LiteralPath $cand -PathType Leaf) {
+        New-Item -ItemType Directory -Force -Path $destToolingDir | Out-Null
+        Copy-Item -LiteralPath $cand -Destination $destFtlcExe
+        Write-Host "Copied tooling\ftlc.exe from '$cand' to '$destFtlcExe'."
+        break
+      }
+    }
   }
 
   $srcFtlcDir = Join-Path $MainRepo 'tooling\ftlc'
-  $destFtlcDir = Join-Path $WorktreeRoot 'tooling\ftlc'
+  $destFtlcDir = Join-Path $destToolingDir 'ftlc'
   if ((Test-Path -LiteralPath $srcFtlcDir -PathType Container) -and (-not (Test-Path -LiteralPath $destFtlcDir))) {
+    New-Item -ItemType Directory -Force -Path $destToolingDir | Out-Null
     Copy-Item -LiteralPath $srcFtlcDir -Destination $destFtlcDir -Recurse
     Write-Host "Copied tooling\ftlc from '$srcFtlcDir' to '$destFtlcDir'."
   }

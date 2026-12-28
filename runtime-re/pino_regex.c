@@ -1889,7 +1889,19 @@ static int32_t dfa_epsilon_closure(const PinoReProg* prog, const int32_t* seeds,
   }
 
   if (count > 1) {
-    qsort(out_pcs, (size_t)count, sizeof(int32_t), int32_cmp);
+    if (count <= 32) {
+      for (int32_t i = 1; i < count; i++) {
+        int32_t key = out_pcs[i];
+        int32_t j = i - 1;
+        while (j >= 0 && out_pcs[j] > key) {
+          out_pcs[j + 1] = out_pcs[j];
+          j--;
+        }
+        out_pcs[j + 1] = key;
+      }
+    } else {
+      qsort(out_pcs, (size_t)count, sizeof(int32_t), int32_cmp);
+    }
   }
   *is_match_out = is_match;
   return count;
@@ -2140,13 +2152,15 @@ static bool find_inner_start(const PinoReProg* prog, const char* text, size_t le
 
 /* Lazy transitions can resize the cache and retain allocations. Only the
  * compiling thread may use its local heap for these. Other callers use Pike. */
-static bool dfa_available(const ReDfa* dfa) {
 #ifdef PINO_THREADS
-  return dfa != NULL && dfa->owner == pino_thread_state();
-#else
-  return dfa != NULL;
-#endif
+static inline bool dfa_available(const ReDfa* dfa, const PinoThreadState* ts) {
+  return dfa != NULL && dfa->owner == ts;
 }
+#else
+static inline bool dfa_available(const ReDfa* dfa) {
+  return dfa != NULL;
+}
+#endif
 
 static int dfa_scan_for_match_ascii(const PinoReProg* prog, ReDfa* dfa, const char* text, size_t text_len,
                                     size_t from_pos, size_t* window_start, size_t* first_match_end) {
@@ -2322,6 +2336,19 @@ static void pike_add_thread(const PinoReProg* prog, PikeThread* list, size_t* co
   }
 }
 
+static inline int32_t re_decode_rune(const char* text, size_t text_len, size_t pos, int* width_out) {
+  if (pos >= text_len) {
+    *width_out = 0;
+    return -1;
+  }
+  unsigned char b = (unsigned char)text[pos];
+  if (b < 0x80u) {
+    *width_out = 1;
+    return (int32_t)b;
+  }
+  return pino_utf8_decode(text + pos, text + text_len, width_out);
+}
+
 static bool run_pike_vm(const PinoReProg* prog, const char* text, size_t text_len, size_t from_pos, bool anchored,
                         size_t* start_out, size_t* end_out) {
   size_t ninst = prog->inst_len;
@@ -2348,14 +2375,10 @@ static bool run_pike_vm(const PinoReProg* prog, const char* text, size_t text_le
 
   size_t byte_pos = from_pos;
   int32_t prev_rune = re_decode_before(text, byte_pos);
+  int width = 0;
+  int32_t cur_rune = re_decode_rune(text, text_len, byte_pos, &width);
 
   for (;;) {
-    int32_t cur_rune = -1;
-    int width = 0;
-    if (byte_pos < text_len) {
-      cur_rune = pino_utf8_decode(text + byte_pos, text + text_len, &width);
-    }
-
     if (!matched && (!anchored || byte_pos == from_pos)) {
       gen++;
       if (gen == 0) {
@@ -2373,11 +2396,8 @@ static bool run_pike_vm(const PinoReProg* prog, const char* text, size_t text_le
     }
 
     size_t next_byte_pos = byte_pos + (size_t)width;
-    int32_t next_rune = -1;
-    if (next_byte_pos < text_len) {
-      int dummy_w = 0;
-      next_rune = pino_utf8_decode(text + next_byte_pos, text + text_len, &dummy_w);
-    }
+    int next_width = 0;
+    int32_t next_rune = re_decode_rune(text, text_len, next_byte_pos, &next_width);
 
     gen++;
     if (gen == 0) {
@@ -2417,6 +2437,8 @@ static bool run_pike_vm(const PinoReProg* prog, const char* text, size_t text_le
     }
     prev_rune = cur_rune;
     byte_pos = next_byte_pos;
+    cur_rune = next_rune;
+    width = next_width;
   }
 
   if (!small) {
@@ -2547,6 +2569,11 @@ void pino_re_free(PinoReProg* prog) {
 
 bool pino_re_is_anchored_start(const PinoReProg* prog) { return prog->is_anchored_start; }
 
+#ifdef PINO_THREADS
+static bool re_find_from_ts(PinoReProg* prog, const char* text, size_t text_len, size_t from_pos,
+                            size_t* start_out, size_t* end_out, const PinoThreadState* ts);
+#endif
+
 bool pino_re_has_match(PinoReProg* prog, const char* text, size_t text_len) {
   if (prog->is_exact_literal) {
     size_t pos = 0;
@@ -2555,7 +2582,12 @@ bool pino_re_has_match(PinoReProg* prog, const char* text, size_t text_len) {
   if (prog->is_anchored_start) {
     return run_pike_vm(prog, text, text_len, 0, true, NULL, NULL);
   }
+#ifdef PINO_THREADS
+  const PinoThreadState* ts = pino_thread_state();
+  if (dfa_available(prog->unanchored_dfa, ts)) {
+#else
   if (dfa_available(prog->unanchored_dfa)) {
+#endif
     size_t from = 0, window, end;
     if (prog->inner_byte >= 0 && !find_inner_start(prog, text, text_len, &from)) {
       return false;
@@ -2566,7 +2598,11 @@ bool pino_re_has_match(PinoReProg* prog, const char* text, size_t text_len) {
     }
     return run_pike_vm(prog, text, text_len, window, false, NULL, NULL);
   }
+#ifdef PINO_THREADS
+  return re_find_from_ts(prog, text, text_len, 0, NULL, NULL, ts);
+#else
   return pino_re_find_from(prog, text, text_len, 0, NULL, NULL);
+#endif
 }
 
 bool pino_re_match_prefix(PinoReProg* prog, const char* text, size_t text_len, size_t* end_out) {
@@ -2584,7 +2620,12 @@ bool pino_re_match_prefix(PinoReProg* prog, const char* text, size_t text_len, s
       (text_len < prog->literal_prefix_len || memcmp(text, prog->literal_prefix, prog->literal_prefix_len) != 0)) {
     return false;
   }
+#ifdef PINO_THREADS
+  const PinoThreadState* ts = pino_thread_state();
+  if (dfa_available(prog->anchored_dfa, ts)) {
+#else
   if (dfa_available(prog->anchored_dfa)) {
+#endif
     size_t end = 0;
     int r = dfa_anchored_longest_ascii(prog, prog->anchored_dfa, text, text_len, 0, &end);
     if (r >= 0) {
@@ -2601,8 +2642,13 @@ bool pino_re_find(PinoReProg* prog, const char* text, size_t text_len, size_t* s
   return pino_re_find_from(prog, text, text_len, 0, start_out, end_out);
 }
 
+#ifdef PINO_THREADS
+static bool re_find_from_ts(PinoReProg* prog, const char* text, size_t text_len, size_t from_pos,
+                            size_t* start_out, size_t* end_out, const PinoThreadState* ts) {
+#else
 bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size_t from_pos,
                        size_t* start_out, size_t* end_out) {
+#endif
   if (prog->is_exact_literal) {
     size_t pos = 0;
     if (find_literal_bytes(text, text_len, from_pos, prog->literal_prefix, prog->literal_prefix_len, &pos)) {
@@ -2624,6 +2670,14 @@ bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size
     return run_pike_vm(prog, text, text_len, 0, true, start_out, end_out);
   }
 
+#ifdef PINO_THREADS
+  bool has_unanchored_dfa = dfa_available(prog->unanchored_dfa, ts);
+  bool has_anchored_dfa = dfa_available(prog->anchored_dfa, ts);
+#else
+  bool has_unanchored_dfa = dfa_available(prog->unanchored_dfa);
+  bool has_anchored_dfa = dfa_available(prog->anchored_dfa);
+#endif
+
   if (prog->literal_prefix_len > 0 || prog->inner_byte >= 0) {
     if (prog->inner_byte >= 0) {
       if (!find_inner_start(prog, text, text_len, &from_pos)) {
@@ -2634,7 +2688,7 @@ bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size
     }
     /* Try at most one anchored scan. On failure keep all overlapping
      * candidates in one unanchored search, even for an unbounded suffix. */
-    if (dfa_available(prog->anchored_dfa)) {
+    if (has_anchored_dfa) {
       size_t end;
       int r = dfa_anchored_longest_ascii(prog, prog->anchored_dfa, text, text_len, from_pos, &end);
       if (r == 1) {
@@ -2650,7 +2704,7 @@ bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size
     return run_pike_vm(prog, text, text_len, from_pos, false, start_out, end_out);
   }
 
-  if (dfa_available(prog->unanchored_dfa)) {
+  if (has_unanchored_dfa) {
     size_t window_start = from_pos;
     size_t first_match_end = from_pos;
     int status = dfa_scan_for_match_ascii(prog, prog->unanchored_dfa, text, text_len, from_pos,
@@ -2659,7 +2713,7 @@ bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size
       return false;
     }
     if (status == 1) {
-      if (dfa_available(prog->anchored_dfa) && first_match_end > 0 && window_start == first_match_end - 1) {
+      if (has_anchored_dfa && first_match_end > 0 && window_start == first_match_end - 1) {
         size_t end = 0;
         int r = dfa_anchored_longest_ascii(prog, prog->anchored_dfa, text, text_len, window_start, &end);
         if (r == 1) {
@@ -2679,6 +2733,13 @@ bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size
 
   return run_pike_vm(prog, text, text_len, from_pos, false, start_out, end_out);
 }
+
+#ifdef PINO_THREADS
+bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size_t from_pos,
+                       size_t* start_out, size_t* end_out) {
+  return re_find_from_ts(prog, text, text_len, from_pos, start_out, end_out, pino_thread_state());
+}
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* Pino runtime entry points (pino_rt.h)                                      */

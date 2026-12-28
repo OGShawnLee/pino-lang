@@ -625,9 +625,11 @@ int64_t pino_str_last_index_of(PinoString s, PinoString sub) {
   const char* sdata = pino_str_data(&s);
   const char* subdata = pino_str_data(&sub);
   char first = subdata[0];
-  int64_t end = slen - sublen + 1;
   size_t tail = (size_t)(sublen - 1);
+  char last = subdata[tail];
+  int64_t end = slen - sublen + 1;
   uint64_t repeated = (unsigned char)first * 0x0101010101010101ull;
+  uint64_t repeated_last = (unsigned char)last * 0x0101010101010101ull;
   while (end > 0) {
     int64_t begin = 0;
     if (slen >= 16 && end >= 8) {
@@ -637,14 +639,26 @@ int64_t pino_str_last_index_of(PinoString s, PinoString sub) {
       uint64_t word;
       memcpy(&word, sdata + begin, 8);
       uint64_t x = word ^ repeated;
-      if (!((x - 0x0101010101010101ull) & ~x & 0x8080808080808080ull)) {
+      uint64_t hit = (x - 0x0101010101010101ull) & ~x & 0x8080808080808080ull;
+      if (!hit) {
         end = begin;
         continue;
+      }
+      if (tail > 0) {
+        uint64_t last_word;
+        memcpy(&last_word, sdata + begin + tail, 8);
+        uint64_t y = last_word ^ repeated_last;
+        uint64_t last_hit = (y - 0x0101010101010101ull) & ~y & 0x8080808080808080ull;
+        if (!(hit & last_hit)) {
+          end = begin;
+          continue;
+        }
       }
     }
     while (end > begin) {
       int64_t i = --end;
-      if (sdata[i] == first && (!tail || memcmp(sdata + i + 1, subdata + 1, tail) == 0)) {
+      if (sdata[i] == first &&
+          (!tail || (sdata[i + tail] == last && (tail == 1 || memcmp(sdata + i + 1, subdata + 1, tail - 1) == 0)))) {
         return pino_str_is_ascii(&s) ? i : count_runes(sdata, i);
       }
     }

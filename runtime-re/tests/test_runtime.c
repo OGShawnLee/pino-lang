@@ -909,6 +909,33 @@ static void test_strings(void) {
   CHECK(pino_str_last_index_of(LIT("ababa"), LIT("ab")) == 2);
   CHECK(pino_str_last_index_of(LIT("ab"), LIT("abc")) == -1);
 
+  /* 2-byte SWAR prefilter: repeated prefix with matching/non-matching last byte and UTF-8 rune offsets */
+  {
+    const char rep_hay[] = "axxxxxxxxxxxxxxxxxxxxxxxxxxxabcy";
+    PinoString rh = PINO_STR_STATIC(rep_hay, (int64_t)(sizeof(rep_hay) - 1));
+    CHECK(pino_str_last_index_of(rh, LIT("ab")) == 28);
+    CHECK(pino_str_last_index_of(rh, LIT("ac")) == -1);
+    CHECK(pino_str_last_index_of(rh, LIT("ay")) == -1);
+    CHECK(pino_str_last_index_of(rh, LIT("ax")) == 0);
+    CHECK(pino_str_last_index_of(rh, LIT("abc")) == 28);
+    CHECK(pino_str_last_index_of(rh, LIT("axc")) == -1);
+    CHECK(pino_str_last_index_of(rh, LIT("cy")) == 30);
+
+    const char mid_diff[] = "aaaaaaaaaaaaaaaaabcaaaaaaaaaaaaz";
+    PinoString md = PINO_STR_STATIC(mid_diff, (int64_t)(sizeof(mid_diff) - 1));
+    CHECK(pino_str_last_index_of(md, LIT("az")) == 30);
+    CHECK(pino_str_last_index_of(md, LIT("aaz")) == 29);
+    CHECK(pino_str_last_index_of(md, LIT("axz")) == -1);
+    CHECK(pino_str_last_index_of(md, LIT("abcz")) == -1);
+    CHECK(pino_str_last_index_of(md, LIT("aaabc")) == 14);
+
+    /* Non-ASCII repeated prefix with 2-byte SWAR window and rune count return. */
+    PinoString u_hay = LIT("\xC3\xA9" "aaaaaaaaaaaaaaa\xF0\x9F\x8C\xB2" "aZaaaaaaaaaa");
+    CHECK(pino_str_last_index_of(u_hay, LIT("aZ")) == 17);
+    CHECK(pino_str_last_index_of(u_hay, LIT("a\xF0\x9F\x8C\xB2")) == 15);
+    CHECK(pino_str_last_index_of(u_hay, LIT("aX")) == -1);
+  }
+
   /* split: short parts are inline SSO (0 RC ops on parent), long parts share parent owner */
   PinoString csv = pino_str_concat(LIT("a,b,,"), LIT("this-segment-is-longer-than-22-bytes"));
   allocs_before = pino_stat_alloc_count;
@@ -1676,6 +1703,34 @@ static void test_regex_count(void) {
   check_regex_matches(LIT("^"), LIT("abc"), 1, "");
   check_regex_matches(LIT("$"), LIT("abc"), 1, "");
   check_regex_matches(LIT("\\b"), LIT("ab cd"), 4, "");
+  /* ASCII & multi-byte UTF-8 Pike VM \b word boundaries at start/middle/end */
+  check_regex_matches(LIT("\\bfoo\\b"), LIT("foo"), 1, "foo");
+  check_regex_matches(LIT("\\bfoo\\b"), LIT("foo bar"), 1, "foo");
+  check_regex_matches(LIT("\\bfoo\\b"), LIT("bar foo"), 1, "foo");
+  check_regex_matches(LIT("\\bfoo\\b"), LIT("bar foo baz"), 1, "foo");
+  check_regex_matches(LIT("\\bfoo\\b"), LIT("xfoo foox"), 0, NULL);
+  check_regex_matches(LIT("\\bfoo\\b"), LIT("\xC3\xA9" "foo\xF0\x9F\x8C\xB2"), 1, "foo");
+  check_regex_matches(LIT("\\b\\w+\\b"), LIT("\xC3\xA9" "ab cd\xF0\x9F\x8C\xB2" "ef"), 3, "ab");
+  {
+    /* Verify mid-string from_pos with multi-byte rune directly before word boundary. */
+    PinoRegex* wb = pino_regex_compile(LIT("\\bfoo\\b"), PINO_HERE);
+    const char wb_utf8[] = "\xC3\xA9" "foo\xF0\x9F\x8C\xB2" "foo";
+    size_t ms = 0, me = 0;
+    CHECK(pino_re_find_from(wb->prog, wb_utf8, sizeof(wb_utf8) - 1, 0, &ms, &me) && ms == 2 && me == 5);
+    CHECK(pino_re_find_from(wb->prog, wb_utf8, sizeof(wb_utf8) - 1, 2, &ms, &me) && ms == 2 && me == 5);
+    CHECK(pino_re_find_from(wb->prog, wb_utf8, sizeof(wb_utf8) - 1, 3, &ms, &me) && ms == 9 && me == 12);
+    CHECK(pino_re_find_from(wb->prog, wb_utf8, sizeof(wb_utf8) - 1, 9, &ms, &me) && ms == 9 && me == 12);
+    pino_regex_release(wb);
+  }
+  /* Large NFA epsilon closure (> 32 states) exercising insertion-sort fallback to qsort */
+  check_regex_matches(LIT("(?:a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z|0|1|2|3|4|5|6|7|8|9)Z"),
+                      LIT("xx0Z yyZ zZ"), 3, "0Z");
+  check_regex_matches(LIT("(?:a?){40}a{40}"), LIT("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 1,
+                      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  check_regex_matches(LIT("(?:[a-c]|[b-d]|[c-e]|[d-f]|[e-g]|[f-h]|[g-i]|[h-j]|[i-k]|[j-l]|[k-m]|[l-n]|"
+                          "[m-o]|[n-p]|[o-q]|[p-r]|[q-s]|[r-t]|[s-u]|[t-v]|[u-w]|[v-x]|[w-y]|[x-z]|"
+                          "[0-2]|[1-3]|[2-4]|[3-5]|[4-6]|[5-7]|[6-8]|[7-9]|[A-C]|[B-D]|[C-E])+!"),
+                      LIT("99zB!"), 1, "99zB!");
   check_regex_matches(LIT(""), LIT(""), 1, "");
   check_regex_matches(LIT("a*"), LIT("baaac"), 3, "");
   check_regex_matches(LIT("a*"), LIT("aaa"), 1, "aaa");
