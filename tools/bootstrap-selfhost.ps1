@@ -283,7 +283,7 @@ try {
   Invoke-BootstrapStep 'Stage 2 check --json' $two @('check', '--json', $sample) -Pattern '"ok":true'
   Invoke-BootstrapStep 'Stage 2 mcp ping' $two @('mcp') -InputLine '{"jsonrpc":"2.0","id":"probe","method":"ping"}' -Pattern '"result":\{\}'
   if (-not $SmokeOnly) {
-    foreach ($suite in 'lexer', 'parser', 'checker', 'ir', 'codegen', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06') {
+    foreach ($suite in 'lexer', 'parser', 'checker', 'ir', 'codegen', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency') {
       Invoke-BootstrapStep "Stage 2 $suite" $two (@('test', "self-host/test/$($suite)_test.pino", '--strict') + $native)
     }
   }

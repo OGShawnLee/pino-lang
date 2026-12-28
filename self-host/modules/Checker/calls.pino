@@ -15,6 +15,7 @@ fn check_identifier(mut c State, id int) int {
   }
   c:resolved[id] = sym
   val s = c:symbols[sym]
+  if s:kind == Binding::Builtin and name == "channel" { c:error(token, "PN3110", "Call channel with an explicit element type.") }
   if s:kind == Binding::Variable and not s:ready { c:error(token, "PN3001", "'$name' has not been initialized yet.") }
   if s:kind == Binding::Argument and s:mods:mutable and c:ctx:boundary > s:scope {
     c:error(token, "PN3228", "A closure cannot capture a mutable parameter.")
@@ -45,6 +46,8 @@ fn check_access(mut c State, id int, calling bool, arity int, hint int) int {
       c:error(e:token, code, "Type '$(type_name(c:types, base))' does not have member '$name'.")
     } else if c:types:types[base]:kind == TypeTag::Resource and (static_access or (root >= 0 and c:symbols[root]:kind == Binding::Type)) {
       c:error(e:token, "PN3209", "Use an instance to call '$name'.")
+    } else if not calling and c:types:types[base]:kind == TypeTag::Resource and c:types:types[base]:count > 0 {
+      c:error(e:token, "PN3208", "Call this method directly.")
     } else if c:types:types[base]:kind != TypeTag::Resource and (name == "push" or name == "pop" or name == "add" or name == "remove" or name == "reserve" or name == "clear" or name == "swap") {
       if calling { check_place(mut c, e:left, false) }
       else { c:error(e:token, "PN3227", "Call this mutating method directly.") }
@@ -172,8 +175,15 @@ fn check_call(mut c State, e Expr, hint int) int {
     val sym = c:lookup(name)
     if sym >= 0 and c:symbols[sym]:kind == Binding::Builtin {
       c:resolved[callee] = sym
-      sig = check_builtin(mut c, name, count, unknown, unknown)
-      builtin = name
+      if name == "channel" {
+        if explicit:len != 1 { c:error(e:first, "PN3110", "Specify one channel element type.") return unknown }
+        transfer(mut c, explicit[0], e:first)
+        val result = c:types:intern(TypeTag::Resource, "Channel", -1, explicit, []string)
+        sig = builtin_signature(mut c, [integer], result)
+      } else {
+        sig = check_builtin(mut c, name, count, unknown, unknown)
+        builtin = name
+      }
     }
     if sig == unknown { sig = check_identifier(mut c, callee) }
   } else { sig = eval(mut c, callee, unknown) }
@@ -267,6 +277,7 @@ fn check_argument(mut c State, id int, expected int) int {
         c:open(outer)
         val item = c:types:arg(expected, 0)
         c:define("it", Binding::Argument, e:first, item)
+        c:callbacks:push(WorkerBody { file: c:file, first: e:first, end: e:end, subst: map[int, int] })
         val target = c:types:result(expected)
         val ret = eval(mut c, id, target)
         c:scope = outer

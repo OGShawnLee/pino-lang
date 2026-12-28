@@ -98,10 +98,14 @@ pub struct Features {
   pub mut net bool
   pub mut http bool
   pub mut encoding bool
+  pub mut threads bool
 }
 
 pub fn features(m IRModule) Features {
-  var result = Features { json: false, net: false, http: false, encoding: false }
+  var result = Features { json: false, net: false, http: false, encoding: false, threads: false }
+  for info in m:types:types {
+    if info:kind == TypeTag::Resource and info:count > 0 { result:threads = true break }
+  }
   for f in m:funcs {
     for x in f:insts {
       if x:op != Op::Intrinsic and x:op != Op::Closure { continue }
@@ -121,6 +125,7 @@ pub fn features(m IRModule) Features {
 
 pub fn runtime_files(options Features) []string {
   var files = ["pino_alloc.c", "pino_str.c", "pino_io.c", "pino_regex.c"]
+  if options:threads { files:push(thread_file("c")) }
   if options:json { files:push("pino_json.c") }
   if options:encoding { files:push("pino_encoding.c") }
   if options:net { files:push("pino_net.c") }
@@ -186,7 +191,10 @@ fn metadata(m IRModule, options Features) string {
     }
     val first = m:types:arg(id, 0)
     val second = if info:kind == TypeTag::Function then m:types:result(id) else m:types:arg(id, 1)
-    val tag = kind(info:kind)
+    var tag = kind(info:kind)
+    if info:kind == TypeTag::Resource and info:count > 0 {
+      tag = if info:name == "Task" then "SH_TASK" else "SH_CHANNEL"
+    }
     descriptors:push("{$tag,$first,$second,$(info:count - 1),$(fields:len),$(quote(info:name)),$(quote(info:display)),$names,$tuple_types},")
   }
   descriptors:push("};")

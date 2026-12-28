@@ -20,7 +20,7 @@ pub enum ExprKind {
   Missing Name Literal Group Unary Binary Assign Is IsNot
   Call Index Member StaticMember Generic Bubble Recover
   Vector VectorInit Set Map Pool Handle Struct Tuple StringParts
-  Lambda If Match Do
+  Lambda Spawn If Match Do
 }
 
 # left/right/third are expression IDs (If uses all three). Is stores a
@@ -428,6 +428,7 @@ struct Printer {
       when ExprKind::StringParts -> "string"
       when ExprKind::Map -> "map"
       when ExprKind::Set -> "set"
+      when ExprKind::Spawn -> "spawn"
       when ExprKind::Lambda -> "lambda"
       when ExprKind::Recover -> "recover"
       when ExprKind::IsNot -> "is not"

@@ -116,7 +116,7 @@ fn make_seed() State {
     words: []string, constants: []int, expr_types: []int, resolved: []int, declarations: []int,
     diagnostics: []Diagnostic, diagnostic_files: []int,
     ctx: frame(), level: 0, hidden_scope: -1,
-    comparisons: []Comparison, instances: map[int, []int]
+    callbacks: []WorkerBody, transfers: []Transfer, comparisons: []Comparison, instances: map[int, []int]
   }
   c:open(-1)
   for id in (c:types:types:len - 1) {
@@ -145,6 +145,7 @@ pub fn check_unit(unit CompiledUnit) CheckResult {
     visit_module(mut c, unit, mod_id)
   }
   validate_comparisons(mut c)
+  validate_concurrency(mut c, unit)
   return CheckResult {
     types: c:types, scopes: c:scopes, symbols: c:symbols, files: c:files,
     expr_types: c:files[0]:expr_types, resolved_syms: c:files[0]:resolved_syms,
@@ -234,6 +235,8 @@ struct State {
   mut ctx Frame
   mut level int
   mut hidden_scope int
+  mut callbacks []WorkerBody
+  mut transfers []Transfer
   mut comparisons []Comparison
   mut instances map[int, []int]
 

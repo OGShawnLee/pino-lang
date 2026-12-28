@@ -3,7 +3,7 @@ module Lowerer
 from Modules import CompiledUnit
 from Checker import CheckResult, Binding
 from AST import DeclKind, TypeKind
-from Types import TypeTag, is_refcounted, unit_type
+from Types import unify, TypeTag, is_refcounted, unit_type
 from IR import IRModule, IRFunc, IRSlot, IRTypeDef, IRMember, MemberKind, Role, function, slot
 
 fn lower_descriptors(mut b Builder) {
@@ -45,17 +45,36 @@ fn find_captures(b Builder, first int, end int) []int {
   var ids = []int
   var seen = set[int]
   val refs = b:files[b:file]:references
-  for pos in end - first {
-    val i = refs[first + pos]
-    if i < 0 or b:a:exprs[i]:end > end { continue }
-    var id = b:syms[i]
-    if id < 0 { continue }
-    val s = b:checked:symbols[id]
-    if s:kind == Binding::Field { id = b:receiver }
-    if id < 0 or id in seen or id in b:globals or id not in b:locals { continue }
-    if s:token >= first and s:token < end and s:kind != Binding::Field { continue }
-    seen:add(id)
-    ids:push(id)
+  # A local direct callee may be the only reader of a captured name.
+  # Discover those dependencies before the worker environment is frozen.
+  var starts = [first]
+  var ends = [end]
+  for starts:len > 0 {
+    val begin = starts[starts:len - 1]
+    val limit = ends[ends:len - 1]
+    starts:pop()
+    ends:pop()
+    for pos in limit - begin {
+      val i = refs[begin + pos]
+      if i < 0 or b:a:exprs[i]:end > limit { continue }
+      var id = b:syms[i]
+      if id < 0 { continue }
+      val s = b:checked:symbols[id]
+      if s:kind == Binding::Function and s:file == b:file and s:scope not in b:owners and s:scope != b:checked:files[b:file]:module_scope {
+        if id not in seen and s:decl >= 0 {
+          seen:add(id)
+          val d = b:a:decls[s:decl]
+          starts:push(d:first)
+          ends:push(d:end)
+        }
+        continue
+      }
+      if s:kind == Binding::Field { id = b:receiver }
+      if id < 0 or id in seen or id in b:globals or id not in b:locals { continue }
+      if s:token >= first and s:token < end and s:kind != Binding::Field { continue }
+      seen:add(id)
+      ids:push(id)
+    }
   }
   return ids
 }

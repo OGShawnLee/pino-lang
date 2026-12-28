@@ -1,0 +1,107 @@
+module Checker
+
+from AST import ExprKind, StmtKind, DeclKind, ASTArena
+from Modules import CompiledUnit
+from Tokens import TokenKind
+from Types import TypeTag, type_name
+
+struct Transfer {
+  file int
+  token int
+  typ int
+}
+
+fn transfer(mut c State, typ int, token int) {
+  c:transfers:push(Transfer { file: c:file, token: token, typ: typ })
+}
+
+fn join_error(mut c State, token int, name string) {
+  c:error(token, "PN3603", "Join task '$name' exactly once before leaving this block.")
+}
+
+fn separate_body(a ASTArena, start int, pos int) bool {
+  for e in a:exprs {
+    if e:kind == ExprKind::Lambda and e:first >= start and e:first < pos and pos < e:end { return true }
+  }
+  for d in a:decls {
+    if d:kind == DeclKind::Fn and d:first >= start and d:first < pos and pos < d:end { return true }
+  }
+  return false
+}
+
+# A unique use must be the receiver of a direct join. The join may be
+# embedded in a larger expression, but evaluation must reach it on every
+# normal path. Ignore exits belonging to intervening function bodies.
+fn joined_once(c State, sym int, start int) bool {
+  val a = c:a
+  val resolved = c:files[c:file]:resolved_syms
+  var use = -1
+  for i, e in a:exprs {
+    if e:kind != ExprKind::Name or resolved[i] != sym { continue }
+    if use >= 0 { return false }
+    use = i
+  }
+  if use < 0 { return false }
+  val pos = a:exprs[use]:first
+  if pos < start or separate_body(a, start, pos) { return false }
+  # Implicit it callbacks have no Lambda node but can run repeatedly.
+  for callback in c:callbacks {
+    if callback:file == c:file and callback:first <= pos and pos < callback:end and callback:first >= start { return false }
+  }
+  var joined = false
+  for e in a:exprs {
+    if e:kind == ExprKind::Call {
+      val member = a:exprs[e:left]
+      if member:kind == ExprKind::Member and member:left == use and a:spelling(member:token) == "join" { joined = true }
+    }
+    if e:kind == ExprKind::Bubble and e:first >= start and e:end <= pos and not separate_body(a, start, e:first) { return false }
+    if e:first > pos or e:end <= pos { continue }
+    if (e:kind == ExprKind::If or e:kind == ExprKind::Match) and pos >= a:exprs[e:left]:end { return false }
+    if e:kind == ExprKind::Binary and pos >= a:exprs[e:right]:first {
+      val op = a:tokens[e:token]:kind
+      if op == TokenKind::And or op == TokenKind::Or { return false }
+    }
+  }
+  for s in a:stmts {
+    if s:first < start or s:first > pos { continue }
+    if s:kind == StmtKind::Block and pos < s:end { return false }
+    if s:kind == StmtKind::Assert and s:message >= 0 and a:exprs[s:message]:first <= pos and pos < s:end { return false }
+    if s:kind == StmtKind::For or ((s:kind == StmtKind::Return or s:kind == StmtKind::Yield or s:kind == StmtKind::Break or s:kind == StmtKind::Continue) and s:end <= pos) {
+      if not separate_body(a, start, s:first) { return false }
+    }
+  }
+  return joined
+}
+
+fn validate_concurrency(mut c State, unit CompiledUnit) {
+  if c:transfers:len == 0 { return }
+  for item in c:transfers {
+    if blocked_type(c, item:typ, true) {
+      c:file = item:file
+      c:a = unit:files[item:file]:tree:arena
+      c:error(item:token, "PN3606", "Cannot transfer '$(type_name(c:types, item:typ))' between threads.")
+    }
+  }
+  for file, source in unit:files {
+    c:file = file
+    c:a = source:tree:arena
+    val checked = c:files[file]
+    if checked:expr_types:len != c:a:exprs:len { continue }
+    for i, e in c:a:exprs {
+      if e:kind != ExprKind::Spawn { continue }
+      var bound = false
+      for id, s in c:symbols {
+        if s:file != file or s:kind != Binding::Variable or s:decl < 0 { continue }
+        val d = c:a:decls[s:decl]
+        if d:value != i { continue }
+        bound = true
+        if d:kind != DeclKind::Val or d:mods:mutable or d:mods:exported or not joined_once(c, id, e:end) {
+          join_error(mut c, d:name, s:name)
+        }
+        break
+      }
+      if not bound { c:error(e:first, "PN3603", "Bind the task to a val and join it exactly once before leaving this block.") }
+      check_worker(mut c, unit, e:first, e:end)
+    }
+  }
+}

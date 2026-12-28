@@ -223,7 +223,7 @@ fn uniqueness(mut f IRFunc) {
           if obj:aux in unique { f:insts[n]:unique = true }
           if x:text != "push" and x:text != "add" { unique:remove(obj:aux) }
         } else { unique = set[int] }
-      } else if x:op == Op::Call or x:op == Op::Invoke or x:op == Op::Dispatch or x:op == Op::Write or x:op == Op::Closure or x:op == Op::Read {
+      } else if x:op == Op::Call or x:op == Op::Invoke or x:op == Op::Dispatch or x:op == Op::Write or x:op == Op::Closure or x:op == Op::Spawn or x:op == Op::Read {
         unique = set[int]
       }
     }

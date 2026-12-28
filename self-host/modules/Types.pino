@@ -153,3 +153,13 @@ pub fn substitute_type_params(mut table TypeTable, id int, replacements map[int,
   if not changed { return id }
   return table:intern(t:kind, t:name, t:owner, parts, names)
 }
+
+# Worker effect checking and lowering must resolve the same specialization.
+pub fn unify(table TypeTable, formal int, actual int, mut subst map[int, int]) {
+  if formal == actual or actual == 0 { return }
+  val info = table:types[formal]
+  if info:kind == TypeTag::Parameter { subst[formal] = actual }
+  else if info:kind == table:types[actual]:kind and info:count == table:types[actual]:count {
+    for i in info:count { unify(table, table:arg(formal, i), table:arg(actual, i), mut subst) }
+  }
+}

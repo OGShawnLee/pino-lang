@@ -3,7 +3,15 @@ module CEmitter
 # Direct calls and storage use the PIR type. SV is the interchange format
 # for dynamic operations, closures, interfaces and heterogeneous containers.
 
-fn prelude() string {
+fn prelude(threads bool) string {
+  val retain = if threads then """
+  else if (sh_kind(v.t)==SH_CHANNEL) pino_chan_retain(v.u.ptr);
+  else if (sh_kind(v.t)==SH_TASK) pino_task_retain(v.u.ptr);
+""" else ""
+  val release = if threads then """
+  else if (sh_kind(v.t)==SH_CHANNEL) pino_chan_release(v.u.ptr);
+  else if (sh_kind(v.t)==SH_TASK) pino_task_release(v.u.ptr);
+""" else ""
   return """
 #include "pino_rt.h"
 #include "pino_regex.h"
@@ -108,6 +116,7 @@ SV sh_copy(SV v) {
 #endif
   else if (v.t==12) pino_file_retain(v.u.ptr);
   else if (v.t==13) pino_sb_retain(v.u.ptr);
+""" + retain + """
   else if (sh_kind(v.t)>=SH_VECTOR) pino_rc_inc(&v.u.o->hdr);
   return v;
 }
@@ -121,6 +130,7 @@ void sh_drop(SV v) {
 #endif
   else if (v.t==12) pino_file_release(v.u.ptr);
   else if (v.t==13) pino_sb_release(v.u.ptr);
+""" + release + """
   else if (sh_kind(v.t)>=SH_VECTOR && pino_rc_dec(&v.u.o->hdr)) {
     ShObj *o=v.u.o;
     sh_items(o,0,false);

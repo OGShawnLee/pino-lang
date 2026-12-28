@@ -3,7 +3,7 @@ module Lowerer
 from Modules import CompiledUnit
 from Checker import CheckResult, Binding
 from AST import ASTArena, ExprKind
-from Types import TypeTable, TypeTag, substitute_type_params, is_refcounted, unit_type, never
+from Types import unify, TypeTag, substitute_type_params, is_refcounted, unit_type, never
 from IR import IRModule, IRFunc, Op, End, Role, slot, inst, term
 
 struct FileInfo {
@@ -64,15 +64,6 @@ struct Job {
 
 fn job(file int, name string) Job {
   return Job { file: file, name: name, sym: -1, receiver: -1, base: 0, params: []int, captures: []int, body: -1, value: -1, sig: 0, subst: map[int, int] }
-}
-
-fn unify(table TypeTable, formal int, actual int, mut subst map[int, int]) {
-  if formal == actual or actual == 0 { return }
-  val info = table:types[formal]
-  if info:kind == TypeTag::Parameter { subst[formal] = actual }
-  else if info:kind == table:types[actual]:kind and info:count == table:types[actual]:count {
-    for i in info:count { unify(table, table:arg(formal, i), table:arg(actual, i), mut subst) }
-  }
 }
 
 fn mutator(name string) bool {

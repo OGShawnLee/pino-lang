@@ -6,7 +6,7 @@ from Checker import check_unit, CheckResult
 from Lowerer import lower
 from IR import verify_module, IRModule, print_module
 from RCPasses import run_passes
-from CEmitter import emit_c, features, runtime_files, Features
+from CEmitter import thread_flag, emit_c, features, runtime_files, Features
 import Formatter
 import MCP
 import LSP
@@ -145,6 +145,10 @@ fn compile_c(source string, exe string, options Options, used Features) Output {
   if cc == "ftlc" {
     if windows() { flags:push("-DSH_FTLC_WINDOWS") }
     flags:push(if options:opt == "low" then "-O0" else "-O3")
+  }
+  if used:threads {
+    if not options:unity { flags:push("-D$(thread_flag())") }
+    if not windows() { flags:push("-pthread") }
   }
   if options:memory { flags:push("-DPINO_DEBUG_RC") }
   flags:push(source)

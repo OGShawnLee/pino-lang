@@ -70,6 +70,13 @@ fn check_expr(mut c State, id int, e Expr, hint int) int {
       val no = eval(mut c, e:third, hint)
       return join_types(mut c, e:first, yes, no, "PN3103")
     }
+    when ExprKind::Spawn {
+      val sig = eval(mut c, e:left, unknown)
+      val item = c:types:result(sig)
+      if item <= never { c:error(e:first, "PN3601", "A task must return a concrete value.") }
+      transfer(mut c, item, e:first)
+      return c:types:intern(TypeTag::Resource, "Task", -1, [item], []string)
+    }
     when ExprKind::Lambda { return check_lambda(mut c, e, hint) }
     when ExprKind::Bubble, ExprKind::Recover, ExprKind::Do { return check_recover(mut c, e) }
     when ExprKind::Match { return check_match_body(mut c, e, hint, false) }

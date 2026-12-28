@@ -6,6 +6,22 @@ from Types import integer, character, text_type, file_type, string_builder_type
 fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int, a string, b string) bool {
   val n = x:args:len
   val t = x:typ
+  if w:m:types:types[left]:name == "Task" and x:text == "join" {
+    w:add("$dst=$(w:types:unbox(t, "sh_join($a)", true));")
+    return true
+  }
+  if w:m:types:types[left]:name == "Channel" {
+    match x:text {
+      when "send" {
+        val item = w:boxed(right, b)
+        w:add("$dst=sh_send($a,$item);")
+      }
+      when "recv" { w:add("$dst=sh_recv($a,$t);") }
+      when "close" { w:add("pino_chan_close($a.u.ptr);") }
+      else { return false }
+    }
+    return true
+  }
   if x:text == "byte_at" and n == 2 and left == text_type {
     w:add("$dst=sh_byte($a,$b,loc);")
     return true
@@ -70,6 +86,7 @@ fn emit_intrinsic(mut w Writer, x IRInst, dst string, left int, a string, b stri
   val n = x:args:len
   val t = x:typ
   match x:text {
+    when "channel" { w:add("$dst=sh_channel($t,$a);") return true }
     when "string_builder" { if n == 1 { w:add("$dst=SH_ZERO;$dst.t=13;$dst.u.ptr=pino_sb_new($a);") return true } }
     when "file_open" {
       if n == 2 {

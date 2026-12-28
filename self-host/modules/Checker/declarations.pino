@@ -11,7 +11,7 @@ fn register(mut c State, index int) {
   if nominal(d:kind) {
     kind = Binding::Type
     if not capital(name) { c:error(d:name, "PN3010", "A type name must start with an uppercase letter.") }
-    if c:scope != 0 and (name in c:scopes[0]:names or name == "Pool" or name == "Handle") {
+    if c:scope != 0 and (name in c:scopes[0]:names or name == "Pool" or name == "Handle" or name == "Task" or name == "Channel") {
       c:error(d:name, "PN3002", "'$name' is a built-in type.")
     }
   } else if d:kind == DeclKind::Fn { kind = Binding::Function }

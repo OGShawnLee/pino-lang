@@ -26,7 +26,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap-selfhost.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap-selfhost.ps1 -RunConformance
 ```
 
-The installed compiler (Stage 0) builds Stage 1 with low optimization. Stage 1 builds Stage 2 and Stage 2 builds Stage 3 from the same entry point. The gate hashes the actual unity C inputs saved by `build --emit-c <path>` and fails on a SHA-256 mismatch. It checks the Stage 3 version and exercises Stage 2 with a sample program, help, formatting, both IR modes, diagnostic explanations, JSON checking and an MCP ping. Stage 2 runs ten strict suites covering the lexer, parser, checker, IR, code generation, directory modules, formatter, MCP, LSP and standard library. It also exercises live LSP stdio and `http_serve` requests. All stages use debug RC and inherit `PINO_FAIL_ON_LEAK=1`. The script restores the previous setting, removes its private temporary directory unless `-KeepTemp` is set, and reports elapsed milliseconds and binary sizes.
+The installed compiler (Stage 0) builds Stage 1 with low optimization. Stage 1 builds Stage 2 and Stage 2 builds Stage 3 from the same entry point. The gate hashes the actual unity C inputs saved by `build --emit-c <path>` and fails on a SHA-256 mismatch. It checks the Stage 3 version and exercises Stage 2 with a sample program, help, formatting, both IR modes, diagnostic explanations, JSON checking and an MCP ping. Stage 2 runs eleven strict suites covering the lexer, parser, checker, IR, code generation, directory modules, formatter, MCP, LSP, standard library and concurrency. It also exercises live LSP stdio and `http_serve` requests. All stages use debug RC and inherit `PINO_FAIL_ON_LEAK=1`. The script restores the previous setting, removes its private temporary directory unless `-KeepTemp` is set, and reports elapsed milliseconds and binary sizes.
 
 The default is `-Cc tcc`. Select `-Cc gcc` or `-Cc ftlc` for optimized Stages 2 and 3. This choice also selects the compiler for the smoke test, suites and optional conformance run.
 
@@ -43,6 +43,8 @@ The runner calls the self-host driver's `file` entry point and visits all 749 so
 For the 221 compile errors, the runner shares [the reference diagnostic codes](test/modules/Conformance.pino) with the checker suite. The 37 runtime errors require a failed main (1) or a panic (101) and the corresponding error text or explicit exit expectation. The other 12 files are helper modules without standalone expectations. The runner checks them individually in addition to their use in import cases. Missing or conflicting case expectations fail the run.
 
 ## Individual suites
+
+Use the rebuilt compiler for formatting and running the concurrency suite. An older Stage 0 can build the compiler but cannot parse the suite's new [task and channel syntax](../spec/stdlib/concurrency.md).
 
 ```powershell
 pino fmt --check self-host
@@ -61,6 +63,7 @@ pino test --c --strict self-host/test/formatter_test.pino
 pino test --c --strict self-host/test/mcp_test.pino
 pino test --c --strict self-host/test/lsp_test.pino
 pino test --c --strict self-host/test/stdlib06_test.pino
+pino test --c --strict self-host/test/concurrency_test.pino
 pino build --opt medium self-host/test/lexer_test.pino -o self-host/lexer-bench.exe
 self-host/lexer-bench.exe
 pino build --opt medium self-host/test/parser_test.pino -o self-host/parser-bench.exe

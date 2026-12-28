@@ -1,0 +1,259 @@
+from Source import SourceFile, Severity
+from Checker import check, check_unit
+from Modules import load, load_with
+from Driver import generate, execute, defaults
+from CEmitter import emit_c
+from Formatter import format_text
+
+fn rejects(source string, code string, message string) {
+  val result = check(SourceFile::new("bad.pino", source))
+  for d in result:diagnostics {
+    if d:severity == Severity::Error and d:code == code and d:message:contains(message) { return }
+  }
+  panic("Expected $code $message for $source")
+}
+
+fn rejected_body(body string, code string) {
+  rejects("fn main { $body }", code, "")
+}
+
+fn expect_panic(source string, text string) {
+  val m = generate(load(SourceFile::new("panic.pino", source))) or { panic(err) }
+  var options = defaults()
+  options:cc = "tcc"
+  options:memory = true
+  val output = execute(m, "run", options)
+  if output:code != 101 or not output:stderr:contains(text) { panic("$(output:code) $(output:stderr)") }
+}
+
+test "contextual spawn, formatting and non-threaded output" {
+  val spawn = 21
+  val task = spawn fn { return spawn * 2 }
+  assert task:join() == 42
+  val canonical = "fn main { val t = spawn fn { return 1 } println(t:join()) }\n"
+  assert format_text("fn main{val t=spawn fn{return 1} println(t:join())}") == canonical
+  assert format_text(canonical) == canonical
+  val plain = generate(load(SourceFile::new("plain.pino", "val spawn = fn() -> 7 println(spawn())"))) or { panic(err) }
+  for unity in [true, false] {
+    val code = emit_c(plain, unity, false)
+    assert not code:contains("PINO_THREADS") and not code:contains("pino_threads")
+  }
+}
+
+struct Pair {
+  left []string
+  right []string
+}
+
+union Message { Data(Pair) Stop }
+enum Color { Red Green }
+
+test "snapshots copy visible bytes, active payloads, shared vectors and capacities" {
+  val text = "abcdefghijklmnopqrstuvwxyz0123456789":substring(2, 28)
+  var local = [text]
+  local:reserve(40)
+  val value = Pair { left: local, right: local }
+  val t = spawn fn {
+    var items = value:left
+    items:push("new")
+    assert value:right:len == 1
+    return Message::Data(Pair { left: items, right: value:right })
+  }
+  local:push("parent")
+  val result = t:join()
+  match result {
+    when Message::Data(pair) {
+      assert pair:left[1] == "new" and pair:right:len == 1
+      assert pair:right:cap == value:right:cap and pair:right[0] == text
+    }
+    else { panic("wrong variant") }
+  }
+  assert local[1] == "parent" and value:left:len == 1
+  val channel_of_messages = channel[Message](1)
+  val sender = spawn fn { return channel_of_messages:send(Message::Data(value)) }
+  val message = channel_of_messages:recv() or { panic("missing payload") }
+  assert sender:join()
+  match message {
+    when Message::Data(payload) { assert payload:left == [text] }
+    else { panic("wrong message") }
+  }
+  val records = spawn fn { return [value, value] }
+  assert records:join()[1]:right[0] == text
+  val label = spawn fn { return text + "!" }
+  assert label:join() == text + "!"
+  val color = spawn fn { return Color::Green }
+  assert color:join() == Color::Green
+}
+
+struct Tree { children []Tree }
+
+test "shared recursive snapshots do not expand a DAG into a tree" {
+  var root = Tree { children: []Tree }
+  for 25 { root = Tree { children: [root, root] } }
+  val snapshot = root
+  val worker = spawn fn { return snapshot }
+  var node = worker:join()
+  for 25 {
+    assert node:children:len == 2
+    node = node:children[1]
+  }
+  assert node:children:len == 0
+}
+
+test "map and set order, tuples and channel packet ownership" {
+  val data = map[string, int] { "b" -> 2, "a" -> 1 }
+  val table = spawn fn { return data }
+  val received = table:join()
+  assert received:keys() == ["b", "a"] and received["a"] == 1
+  val members = spawn fn { return set[int] { 7, 3 } }
+  val values = members:join()
+  assert 7 in values and 3 in values
+  var order = []int
+  for value in values { order:push(value) }
+  assert order == [7, 3]
+  val tuple = spawn fn { return @(name: "hello", count: 5) }
+  val @(name, count) = tuple:join()
+  assert name == "hello" and count == 5
+  val q = channel[[]string](2)
+  val alias = q
+  val item = ["long heap-allocated message discarded on drop"]
+  assert q:send(item)
+  assert alias:send(item)
+  alias:close()
+  q:close()
+  assert not q:send(item)
+  val first = q:recv() or { panic("missing item") }
+  assert first == item
+  # Final release discards the other queued packet.
+}
+
+fn produce(q Channel[int], base int) int {
+  for i in 200 { assert q:send(base + i) }
+  return 200
+}
+
+fn drain(q Channel[int], base int) int {
+  var sum = 0
+  for i in 200 {
+    val item = q:recv() or { panic("closed early") }
+    assert item == base + i
+    sum += item
+  }
+  return sum
+}
+
+test "direct local and generic callees see immutable snapshot values" {
+  val outside = 28
+  fn read() int { return outside }
+  val input = Entry { value: 14 }
+  val t = spawn fn { return identity(read()) + unwrap(input) }
+  assert t:join() == 42
+}
+
+interface Read { fn get() int }
+
+struct Entry {
+  value int
+  fn get() int { return value }
+}
+
+@@Generic[T is Read]
+fn unwrap(item T) int { return item:get() }
+
+@@Generic[T]
+fn identity(value T) T { return value }
+
+test "bounded FIFO applies backpressure and drains before None" {
+  val queue = channel[int](2)
+  val producer = spawn fn {
+    val sent = produce(queue, 0)
+    queue:close()
+    return sent
+  }
+  val sum = drain(queue, 0)
+  assert producer:join() == 200 and sum == 19900
+  assert queue:recv() is Option::None
+  assert not queue:send(10)
+}
+
+fn relay(input Channel[int], output Channel[int]) int {
+  var n = 0
+  for {
+    val item = input:recv() or { break }
+    assert output:send(item)
+    n += 1
+  }
+  return n
+}
+
+test "two workers share channel pins and wake after close" {
+  val input = channel[int](2)
+  val output = channel[int](200)
+  val a = spawn fn { return relay(input, output) }
+  val b = spawn fn { return relay(input, output) }
+  produce(input, 0)
+  input:close()
+  val total = a:join() + b:join()
+  assert total == 200
+  output:close()
+  var seen = set[int]
+  for {
+    val value = output:recv() or { break }
+    seen:add(value)
+  }
+  assert seen:len == 200
+}
+
+test "join is mandatory, lexical, unconditional and unique" {
+  for suffix in ["", "t:join() t:join()", "val other = t t:join()", "println(t)", "if true { t:join() }", "if false { return } t:join()", "for 2 {} t:join()", "val f = fn() -> t:join()", "val x = false and t:join()", "val a = [t]"] {
+    rejects("fn main { val t = spawn fn { return true } $suffix }", "PN3603", "Join task 't' exactly once before leaving this block.")
+  }
+  rejects("fn f(x Option[int]) Option[int] { val t = spawn fn { return 1 } val n = x? return Option::Some(n + t:join()) }", "PN3603", "")
+  rejects("fn f() Task[int] { val t = spawn fn { return 1 } return t }", "PN3603", "")
+  rejected_body("val t = spawn fn { return 2 } val xs = [1, 2] val result = xs:map(it + t:join())", "PN3603")
+  rejected_body("spawn fn { return 1 }", "PN3603")
+  rejected_body("var t = spawn fn { return 1 } t:join()", "PN3603")
+  rejected_body("val t = spawn fn {} t:join()", "PN3601")
+  rejected_body("val t = spawn fn { return panic(\"never\") } t:join()", "PN3601")
+}
+
+test "worker safety includes outer bindings, imported callees and recursive effects" {
+  for prefix in ["var x = [1]", "val mut x = [1]"] {
+    rejects("fn main { $prefix val t = spawn fn { return x:len } t:join() }", "PN3604", "Task cannot capture mutable 'x'. Copy it into a val first.")
+  }
+  rejects("fn f(mut x int) { val t = spawn fn { return x } t:join() }", "PN3604", "")
+  rejects("val x = 1 fn main { val t = spawn fn { return x } t:join() }", "PN3605", "")
+  rejected_body("val t = spawn fn { val u = spawn fn { return 1 } return u:join() } t:join()", "PN3605")
+  rejected_body("val t = spawn fn { exit(1) return true } t:join()", "PN3605")
+  rejected_body("val t = spawn fn { exec_process(\"test\", []string) return true } t:join()", "PN3605")
+  rejects("val g = 1 struct Box { n int = g } fn main { val t = spawn fn { return Box {} } t:join() }", "PN3605", "")
+  rejects("struct Box { mut n int mut fn f() int { val t = spawn fn { return n } return t:join() } }", "PN3604", "")
+  rejected_body("var n = 1 fn f() int { return n } val t = spawn fn { return f() } t:join()", "PN3604")
+  rejects("interface I { fn get() int } struct X { fn get() int { return g } } val g = 1 @@Generic[T is I] fn value(x T) int { return x:get() } fn main { val t = spawn fn { return value(X {}) } t:join() }", "PN3605", "")
+  rejected_body("val t = spawn fn { val f = fn() -> 3 return f() } t:join()", "PN3605")
+  rejected_body("val t = spawn fn { tcp_connect(\"localhost\", 80) return true } t:join()", "PN3605")
+  val lib = SourceFile::new("demo/modules/Lib.pino", "module Lib val g = 42 pub fn a(n int) int { return b(n) } fn b(n int) int { if n == 0 { return g } return a(n - 1) }")
+  val root = SourceFile::new("demo/main.pino", "import Lib fn main { val t = spawn fn { return Lib::a(3) } t:join() }")
+  val r = check_unit(load_with(root, [lib]))
+  var rejected = false
+  for d in r:diagnostics { if d:code == "PN3605" { rejected = true } }
+  assert rejected
+}
+
+test "opaque resources and non-transferable representations are rejected" {
+  for typ in ["File", "TCPStream", "TCPListener", "StringBuilder", "Regex", "Channel[int]", "[]Channel[string]", "fn() -> int", "Pool[int]", "Handle[int]", "Task[int]"] {
+    rejected_body("val q = channel[$typ](1)", "PN3606")
+  }
+  rejects("struct Wrap { q Channel[int] } fn main { val w = Wrap { q: channel[int](1) } val t = spawn fn { return w:q:send(1) } t:join() }", "PN3606", "")
+  rejected_body("val t = spawn fn { return channel[int](1) } t:join()", "PN3606")
+  rejected_body("val f = fn() -> 2 val t = spawn fn { return f } t:join()", "PN3606")
+  rejects("@@Generic[T] struct Box { value T } fn main { val ch = channel[Box[File]](1) }", "PN3606", "")
+  rejected_body("val ch = channel[int](1) println(ch == ch)", "PN3203")
+  rejected_body("val xs = set[Channel[int]]", "PN3102")
+  rejected_body("val xs = map[Channel[int], int]", "PN3102")
+}
+
+test "invalid capacities and worker panics are fatal" {
+  expect_panic("val q = channel[int](0)", "Channel capacity must be positive and fit in memory.")
+  expect_panic("fn main { val t = spawn fn { if true { panic(\"worker failure\") } return 1 } t:join() }", "worker failure")
+}

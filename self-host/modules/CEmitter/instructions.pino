@@ -21,6 +21,7 @@ fn emit_instruction(mut w Writer, f IRFunc, id int) {
   var rhs = ""
   var dynamic = ""
   match op {
+    when Op::Spawn { w:add("$dst=sh_spawn($t,$a);") }
     when Op::Literal { emit_literal(mut w, x, dst) }
     when Op::Load, Op::Borrow, Op::Move, Op::Store, Op::Global, Op::SetGlobal, Op::DropSlot {
       emit_slot(mut w, f, id, x, dst, left, a)

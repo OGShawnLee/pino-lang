@@ -1,0 +1,179 @@
+module Checker
+
+from AST import ExprKind, DeclKind, Expr, ASTArena
+from Modules import CompiledUnit
+from Types import TypeTag, type_name, string_builder_type, unify, substitute_type_params
+
+fn worker_builtin(name string) bool {
+  return name in [
+    "channel", "len", "str", "type", "byte", "int", "float", "bool", "rune", "panic",
+    "min", "max", "abs", "floor", "ceil", "sqrt", "round", "sin", "cos", "pow", "log",
+    "regex", "json_parse", "json_stringify", "string_builder", "path_join", "path_dir",
+    "path_base", "path_ext", "base64_encode", "base64_decode", "hex_encode", "hex_decode",
+    "sha256", "sha256_str"
+  ]
+}
+
+fn check_capture(mut c State, token int, s Symbol) {
+  var writable = s:assignable or s:mods:mutable
+  if s:kind == Binding::Self {
+    for d in c:a:decls {
+      if d:kind == DeclKind::Fn and d:first == s:token { writable = d:mods:mutable }
+    }
+  }
+  if writable {
+    c:error(token, "PN3604", "Task cannot capture mutable '$(s:name)'. Copy it into a val first.")
+  } else if c:types:types[s:typ]:name == "Task" {
+    join_error(mut c, token, s:name)
+  } else if c:types:types[s:typ]:name != "Channel" and blocked_type(c, s:typ, true) {
+    c:error(token, "PN3606", "Cannot transfer '$(type_name(c:types, s:typ))' between threads.")
+  }
+}
+
+# Analyze resolved references after all module bodies have been checked.
+# Follow each specialization once per worker, including recursive components.
+# The root span includes nested lambdas, whose free names also cross heaps.
+struct WorkerBody {
+  file int
+  first int
+  end int
+  subst map[int, int]
+}
+
+# Struct defaults execute at the construction site, even when their
+# declarations live in another module. Only omitted fields are evaluated.
+fn worker_defaults(c State, unit CompiledUnit, a ASTArena, e Expr, typ int, mut pending []WorkerBody, mut seen set[string]) {
+  val owner = type_owner(c, typ)
+  if owner < 0 { return }
+  val s = c:symbols[owner]
+  if s:file < 0 or s:decl < 0 { return }
+  val tree = unit:files[s:file]:tree:arena
+  val fields = tree:decls[s:decl]:fields
+  for i in fields:count {
+    val field = tree:fields[fields:start + i]
+    if field:default_value < 0 { continue }
+    val name = tree:spelling(field:name)
+    val member = find_member(c, typ, name)
+    val key = "$typ/$member"
+    if member < 0 or key in seen { continue }
+    var supplied = false
+    for j in e:items:count {
+      if a:spelling(a:struct_fields[e:items:start + j]:name) == name { supplied = true break }
+    }
+    if supplied { continue }
+    seen:add(key)
+    val value = tree:exprs[field:default_value]
+    pending:push(WorkerBody { file: s:file, first: value:first, end: value:end, subst: substitutions(c, typ) })
+  }
+}
+
+# A constrained method becomes a direct call after specialization.
+# Check its concrete body, never the interface declaration. If the spawn
+# itself is generic, visit all known instances of its enclosing parameter.
+fn schedule_worker_call(c State, unit CompiledUnit, id int, sig int, base int, mut pending []WorkerBody, mut seen set[string]) bool {
+  val key = "$id/$sig/$base"
+  if key in seen { return true }
+  seen:add(key)
+  val info = c:types:types[base]
+  if info:kind == TypeTag::Parameter {
+    if base not in c:instances { return false }
+    for actual in c:instances[base] {
+      if not schedule_worker_call(c, unit, id, sig, actual, mut pending, mut seen) { return false }
+    }
+    return true
+  }
+  if info:kind == TypeTag::Interface { return false }
+  var target = id
+  if base > 0 { target = find_member(c, base, c:symbols[id]:name) }
+  if target < 0 { return false }
+  val s = c:symbols[target]
+  if s:decl < 0 or s:file < 0 { return false }
+  val d = unit:files[s:file]:tree:arena:decls[s:decl]
+  if d:body < 0 { return false }
+  var sub = substitutions(c, base)
+  unify(c:types, s:typ, sig, mut sub)
+  pending:push(WorkerBody { file: s:file, first: d:first, end: d:end, subst: sub })
+  return true
+}
+
+fn check_worker(mut c State, unit CompiledUnit, start int, end int) {
+  var pending = [WorkerBody { file: c:file, first: start + 1, end: end, subst: map[int, int] }]
+  var fields = set[string]
+  var seen = set[string]
+  for pending:len > 0 {
+    val body = pending[pending:len - 1]
+    pending:pop()
+    val a = unit:files[body:file]:tree:arena
+    val checked = c:files[body:file]
+    val root = body:file == c:file and body:first == start + 1
+    for i, e in a:exprs {
+      if e:first < body:first or e:end > body:end { continue }
+      val token = if root then e:token else start
+      if e:kind == ExprKind::Spawn {
+        c:error(token, "PN3605", "A task cannot start another task.")
+        return
+      }
+      if e:kind == ExprKind::Struct {
+        val typ = substitute_type_params(mut c:types, checked:expr_types[i], body:subst)
+        worker_defaults(c, unit, a, e, typ, mut pending, mut fields)
+      }
+      if e:kind == ExprKind::Call {
+        val target = a:exprs[e:left]
+        val callee = checked:resolved_syms[e:left]
+        var direct = false
+        if callee >= 0 {
+          val kind = c:symbols[callee]:kind
+          direct = kind == Binding::Function or kind == Binding::Builtin or kind == Binding::Variant
+        }
+        if target:kind == ExprKind::Member {
+          val base = checked:expr_types[target:left]
+          val info = c:types:types[base]
+          if callee < 0 { direct = true }
+          if info:kind == TypeTag::Interface or (info:kind == TypeTag::Resource and info:name != "Channel" and base != string_builder_type) { direct = false }
+        }
+        if not direct {
+          c:error(token, "PN3605", "A task can only make direct calls to worker-safe functions.")
+          return
+        }
+      }
+      val id = checked:resolved_syms[i]
+      if id < 0 { continue }
+      val s = c:symbols[id]
+      if s:kind == Binding::Builtin and not worker_builtin(s:name) {
+        c:error(token, "PN3605", "A task cannot use '$(s:name)'.")
+        return
+      }
+      if s:kind == Binding::Variable and s:file >= 0 and s:scope == c:files[s:file]:module_scope {
+        c:error(token, "PN3605", "A task cannot access global '$(s:name)'.")
+        return
+      }
+      if s:kind == Binding::Function and s:file >= 0 and s:decl >= 0 and e:kind != ExprKind::Generic {
+        val sig = substitute_type_params(mut c:types, checked:expr_types[i], body:subst)
+        var base = 0
+        if e:kind == ExprKind::Member {
+          base = substitute_type_params(mut c:types, checked:expr_types[e:left], body:subst)
+        }
+        if not schedule_worker_call(c, unit, id, sig, base, mut pending, mut seen) {
+          c:error(token, "PN3605", "A task cannot call an unresolved interface method.")
+          return
+        }
+      }
+      if e:kind != ExprKind::Name { continue }
+      if body:file == c:file and s:kind == Binding::Field {
+        for receiver in c:symbols {
+          if receiver:kind != Binding::Self or receiver:file != c:file { continue }
+          for d in a:decls {
+            if d:first == receiver:token and d:first < start and start < d:end and d:first < e:first and e:first < d:end { check_capture(mut c, token, receiver) }
+          }
+        }
+      }
+      if s:kind != Binding::Variable and s:kind != Binding::Argument and s:kind != Binding::Self { continue }
+      if s:token >= body:first and s:token < body:end { continue }
+      if root or (s:file == c:file and s:token < start) { check_capture(mut c, token, s) }
+      else if s:file != c:file or s:token < start or s:token >= end {
+        c:error(token, "PN3605", "A worker call cannot access an enclosing local binding.")
+        return
+      }
+    }
+  }
+}

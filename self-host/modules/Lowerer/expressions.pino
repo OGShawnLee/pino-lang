@@ -3,7 +3,7 @@ module Lowerer
 from Checker import Binding
 from AST import Expr, ExprKind
 from Tokens import TokenKind
-from Types import TypeTag, unit_type, integer
+from Types import unify, TypeTag, unit_type, integer
 from IR import Op
 
 fn lower_environment(mut b Builder, ids []int) []int {
@@ -266,6 +266,10 @@ fn lower_value(mut b Builder, id int) int {
     }
     when ExprKind::Name, ExprKind::Member, ExprKind::StaticMember { return lower_access(mut b, id, e, typ) }
     when ExprKind::Group, ExprKind::Generic { return lower_value(mut b, e:left) }
+    when ExprKind::Spawn {
+      val worker = lower_value(mut b, e:left)
+      return b:emit(Op::Spawn, typ, "", -1, [worker])
+    }
     when ExprKind::Lambda { return lower_lambda(mut b, id, typ, -1) }
     when ExprKind::Call { return lower_call(mut b, e, typ) }
     when ExprKind::Match { return lower_match_expr(mut b, e, typ) }

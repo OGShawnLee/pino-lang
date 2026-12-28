@@ -1,0 +1,175 @@
+module CEmitter
+
+# Keep the compiler itself a non-threaded program. Construct runtime
+# names here so bootstrap artifacts contain no thread feature directives.
+pub fn thread_flag() string { return "PINO_" + "THREADS" }
+
+fn thread_file(ext string) string { return "pino_" + "threads.$ext" }
+
+fn snapshot_helpers() string {
+  return """
+/* A packet owns process allocations only. An edge is a scalar, a visible
+ * string packet, a channel pin or an integer node index. Local objects
+ * stay pinned while packing and are cleared before publication. */
+typedef struct {
+  int t,tag;
+  int64_t len,cap;
+  SV *edges;
+  SV local;
+} ShNode;
+typedef struct {
+  SV root;
+  size_t count,cap;
+  ShNode *nodes;
+} ShPacket;
+typedef struct { ShPacket *packet; size_t *slots; } ShPacker;
+
+static void *sh_packet_array(size_t n,size_t width) {
+  if (!n) return NULL;
+  void *p=n<=SIZE_MAX/width ? pino_packet_alloc(n*width) : NULL;
+  if (!p) pino_panic_cstr_at("Could not copy a task or channel value.",PINO_HERE);
+  return p;
+}
+static size_t sh_memo_slot(ShPacker *w,SV v) {
+  size_t mask=2*w->packet->cap-1;
+  size_t i=(size_t)sh_mix((uintptr_t)v.u.o ^ (uint64_t)v.t)&mask;
+  while (w->slots[i]) {
+    ShNode *n=&w->packet->nodes[w->slots[i]-1];
+    if (n->t==v.t && n->local.u.o==v.u.o) break;
+    i=(i+1)&mask;
+  }
+  return i;
+}
+static void sh_packet_grow(ShPacker *w) {
+  ShPacket *p=w->packet;
+  size_t old=p->cap;
+  if (old>SIZE_MAX/4) pino_panic_cstr_at("Too many snapshot objects.",PINO_HERE);
+  p->cap=old ? old*2 : 8;
+  ShNode *nodes=sh_packet_array(p->cap,sizeof *nodes);
+  if (old) memcpy(nodes,p->nodes,old*sizeof *nodes);
+  pino_packet_free(p->nodes,old*sizeof *nodes);
+  p->nodes=nodes;
+  pino_packet_free(w->slots,2*old*sizeof *w->slots);
+  w->slots=sh_packet_array(2*p->cap,sizeof *w->slots);
+  memset(w->slots,0,2*p->cap*sizeof *w->slots);
+  for (size_t i=0;i<p->count;i++) w->slots[sh_memo_slot(w,nodes[i].local)]=i+1;
+}
+/* Consume one local reference. A queued record box may be a temporary
+ * created by sh_get, so the memo table pins it until the scan finishes. */
+static SV sh_pack_edge(ShPacker *w,SV v) {
+  ShPacket *p=w->packet;
+  if (v.t==8) {
+    PinoStringPacket *s=pino_pack_string(v.u.s);
+    sh_drop(v);
+    v=SH_ZERO; v.t=8; v.u.ptr=s;
+    return v;
+  }
+  if (sh_kind(v.t)<SH_VECTOR) return v;
+  if (p->count==p->cap) sh_packet_grow(w);
+  size_t k=sh_memo_slot(w,v);
+  if (!w->slots[k]) {
+    ShObj *o=v.u.o;
+    ShNode *node=&p->nodes[p->count++];
+    node->t=v.t; node->tag=o->tag; node->len=o->len; node->cap=o->cap;
+    node->local=v;
+    node->edges=sh_packet_array((size_t)o->len,sizeof(SV));
+    w->slots[k]=p->count;
+  } else sh_drop(v);
+  return sh_int(v.t,(int64_t)(w->slots[k]-1));
+}
+static ShPacket *sh_snapshot(SV value) {
+  ShPacket *p=sh_packet_array(1,sizeof *p);
+  *p=(ShPacket){0};
+  ShPacker w={p,NULL};
+  p->root=sh_pack_edge(&w,sh_copy(value));
+  for (size_t i=0;i<p->count;i++) {
+    /* Appending nodes can relocate the table, but never the edges. */
+    ShObj *o=p->nodes[i].local.u.o;
+    SV *edges=p->nodes[i].edges;
+    for (int64_t j=0;j<o->len;j++) edges[j]=sh_pack_edge(&w,sh_get(o,j));
+  }
+  for (size_t i=0;i<p->count;i++) sh_drop(sh_take(&p->nodes[i].local));
+  pino_packet_free(w.slots,2*p->cap*sizeof *w.slots);
+  return p;
+}
+static void sh_drop_edge(SV v) {
+  if (v.t==8) {
+    PinoStringPacket *s=v.u.ptr;
+    pino_drop_string_packet(&s);
+  } else if (sh_kind(v.t)==SH_CHANNEL) pino_chan_release(v.u.ptr);
+}
+static void sh_packet_drop(void *slot) {
+  ShPacket *p=*(ShPacket**)slot;
+  sh_drop_edge(p->root);
+  for (size_t i=0;i<p->count;i++) {
+    ShNode *node=&p->nodes[i];
+    for (int64_t j=0;j<node->len;j++) sh_drop_edge(node->edges[j]);
+    pino_packet_free(node->edges,(size_t)node->len*sizeof(SV));
+  }
+  pino_packet_free(p->nodes,p->cap*sizeof(ShNode));
+  pino_packet_free(p,sizeof *p);
+}
+static SV sh_unpack_edge(ShPacket *p,SV *edge) {
+  SV v=sh_take(edge);
+  if (v.t==8) return sh_str(pino_unpack_string(v.u.ptr));
+  if (sh_kind(v.t)>=SH_VECTOR) return sh_copy(p->nodes[v.u.i].local);
+  return v;
+}
+static SV sh_restore(ShPacket *p) {
+  /* Allocate all identities first. Reverse discovery order initializes
+   * freshly boxed native record fields before sh_put unboxes them.
+   * Shared collections can point in either direction in this table. */
+  for (size_t i=0;i<p->count;i++) {
+    ShNode *n=&p->nodes[i];
+    n->local=sh_new(n->t,n->tag,n->cap);
+  }
+  for (size_t i=p->count;i>0;i--) {
+    ShNode *n=&p->nodes[i-1];
+    ShObj *o=n->local.u.o;
+    for (int64_t j=0;j<n->len;j++) sh_push(o,sh_unpack_edge(p,&n->edges[j]));
+  }
+  SV value=sh_unpack_edge(p,&p->root);
+  for (size_t i=0;i<p->count;i++) sh_drop(p->nodes[i].local);
+  sh_packet_drop(&p);
+  return value;
+}
+
+/* pino_task_spawn enters this callback through pino_thread_run. Its
+ * closure and return value both live exclusively on the worker heap. */
+static void sh_worker(void *ctx,void *out,PinoString *panic) {
+  (void)panic;
+  SV fn=sh_restore(ctx);
+  SV result=sh_invoke(fn,sh_types[fn.t].second,0,NULL,PINO_HERE);
+  *(ShPacket**)out=sh_snapshot(result);
+  sh_drop(result);
+  sh_drop(fn);
+}
+SV sh_spawn(int t,SV fn) {
+  SV v={0}; v.t=t;
+  v.u.ptr=pino_task_spawn(sh_worker,sh_snapshot(fn),sizeof(ShPacket*),sh_packet_drop);
+  return v;
+}
+SV sh_join(SV task) {
+  ShPacket *p=NULL;
+  PinoString panic=PINO_STR_EMPTY;
+  if (!pino_task_join(task.u.ptr,&p,&panic)) pino_panic_at(panic,PINO_HERE);
+  return sh_restore(p);
+}
+SV sh_channel(int t,int64_t capacity) {
+  SV v={0}; v.t=t;
+  v.u.ptr=pino_chan_new(capacity,sizeof(ShPacket*),sh_packet_drop);
+  return v;
+}
+bool sh_send(SV ch,SV value) {
+  ShPacket *p=sh_snapshot(value);
+  if (pino_chan_send(ch.u.ptr,&p)) return true;
+  sh_packet_drop(&p);
+  return false;
+}
+SV sh_recv(SV ch,int t) {
+  ShPacket *p=NULL;
+  if (!pino_chan_recv(ch.u.ptr,&p)) return sh_new(t,1,0);
+  return sh_wrap(t,0,sh_restore(p));
+}
+"""
+}

@@ -51,6 +51,7 @@ fn check_annotation(mut c State, index int) int {
   val tag = match name {
     when "map" -> TypeTag::Map
     when "set" -> TypeTag::Set
+    when "Task", "Channel" -> TypeTag::Resource
     when "Pool" -> TypeTag::Pool
     when "Handle" -> TypeTag::Handle
     else -> TypeTag::Unknown
@@ -61,6 +62,7 @@ fn check_annotation(mut c State, index int) int {
       val key = c:a:types[c:a:int_lists[t:items:start]]
       check_comparison(mut c, args[0], name, key:first, key:end)
     }
+    if tag == TypeTag::Resource and args:len == 1 { transfer(mut c, args[0], t:name) }
     return c:types:intern(tag, name, -1, args, []string)
   }
   if primitive(name) != unknown { return primitive(name) }
@@ -123,12 +125,16 @@ fn check_comparison(mut c State, typ int, operation string, first int, end int) 
 }
 
 fn record_instance(mut c State, param int, actual int) {
-  if actual <= regex_type or actual == param { return }
+  if actual == unknown or actual == param { return }
   if param not in c:instances { c:instances[param] = []int }
-  c:instances[param]:push(actual)
+  if actual not in c:instances[param] { c:instances[param]:push(actual) }
 }
 
-fn contains_resource(c State, typ int) bool {
+fn contains_resource(c State, typ int) bool { return blocked_type(c, typ, false) }
+
+# Comparability and snapshot transfer both depend on stored fields, not
+# method signatures. Snapshot transfer additionally excludes opaque values.
+fn blocked_type(c State, typ int, snapshot bool) bool {
   var pending = [typ]
   var seen = set[int]
   var arguments = map[int, []int]
@@ -138,6 +144,11 @@ fn contains_resource(c State, typ int) bool {
     if id in seen { continue }
     seen:add(id)
     val info = c:types:types[id]
+    if snapshot {
+      if id <= never or id == regex_type or info:kind == TypeTag::Pool or info:kind == TypeTag::Handle { return true }
+      if info:kind == TypeTag::Function or info:kind == TypeTag::Interface { return true }
+      if info:kind == TypeTag::Parameter and id not in arguments and id not in c:instances { return true }
+    }
     match info:kind {
       when TypeTag::Resource { return true }
       when TypeTag::Parameter {
@@ -204,6 +215,7 @@ fn compatible(mut c State, expected int, actual int) bool {
   if expected == decimal and actual == integer { return true }
   val lhs = c:types:types[expected]
   val rhs = c:types:types[actual]
+  if lhs:kind == TypeTag::Resource and lhs:name != rhs:name { return false }
   if lhs:kind == TypeTag::Interface {
     val members = c:scopes[c:symbols[lhs:owner]:members]:names
     for name, id in members {

@@ -10,7 +10,7 @@ pub enum Op {
   Literal Unary Binary Convert Interpolate
   Load Store Move Borrow Addr Global GlobalAddr SetGlobal FieldAddr IndexAddr Read Write
   Field Index Struct Tuple Variant Tag Payload Vector VectorInit Map Set Pool Handle
-  Call Intrinsic Method Closure Invoke Box Dispatch
+  Call Intrinsic Method Closure Invoke Box Dispatch Spawn
   HasNext IterKey IterValue Assert
   Inc Dec DropSlot Keep
 }
@@ -202,6 +202,11 @@ fn shape(m IRModule, f IRFunc, x IRInst) string {
     if op == Op::SetGlobal {
       if n != 1 or f:insts[x:args[0]]:typ != typ { return "Invalid global store" }
     } else if typ != x:typ { return "Invalid global type" }
+  }
+  if op == Op::Spawn {
+    if n != 1 or m:types:types[x:typ]:name != "Task" { return "Invalid task" }
+    val worker = f:insts[x:args[0]]
+    if worker:op != Op::Closure or m:types:types[worker:typ]:count != 1 or m:types:result(worker:typ) != m:types:arg(x:typ, 0) { return "Invalid worker" }
   }
   if op == Op::Call or (op == Op::Closure and x:aux >= 0) {
     if not valid(x:aux, m:funcs:len) { return "Invalid target" }

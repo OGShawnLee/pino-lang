@@ -282,6 +282,15 @@ fn parse_primary(mut p Reader, context Context) int {
 
 fn parse_identifier(mut p Reader, context Context) int {
   val first = p:pos
+  if p:word(first, "spawn") and p:peek(1) == TokenKind::FnKeyword and p:peek(2) == TokenKind::OpenBrace {
+    p:advance()
+    p:advance()
+    var worker = expr(ExprKind::Lambda, first + 1)
+    worker:body = parse_block(mut p)
+    var task = expr(ExprKind::Spawn, first)
+    task:left = save_expr(mut p, worker)
+    return save_expr(mut p, task)
+  }
   if p:peek(1) == TokenKind::OpenBracket and p:same_line(p:pos + 1) {
     if p:word(p:pos, "map") { return parse_collection(mut p, ExprKind::Map, context) }
     if p:word(p:pos, "set") { return parse_collection(mut p, ExprKind::Set, context) }
