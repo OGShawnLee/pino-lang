@@ -2,6 +2,9 @@
  * Drives all encrypted socket I/O through PinoTcpStream so monotonic deadlines
  * and socket accounting match Win32 SChannel identically. */
 #include <limits.h>
+#ifdef PINO_THREADS
+#include <pthread.h>
+#endif
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -9,13 +12,55 @@
 struct PinoTlsStream {
   PinoRcHeader hdr;
   PinoTcpStream* tcp;
-  SSL_CTX* ctx;
   SSL* ssl;
   BIO* rbio;
   BIO* wbio;
   bool eof;
   bool closed;
 };
+
+static SSL_CTX* g_tls_shared_ctx = NULL;
+static char g_tls_ctx_err[224];
+
+static void tls_posix_record_err(const char* prefix) {
+  unsigned long code = ERR_get_error();
+  if (code != 0ul) {
+    char detail[160];
+    ERR_error_string_n(code, detail, sizeof detail);
+    snprintf(g_tls_ctx_err, sizeof g_tls_ctx_err, "%s: %s", prefix, detail);
+  } else {
+    snprintf(g_tls_ctx_err, sizeof g_tls_ctx_err, "%s", prefix);
+  }
+}
+
+static void tls_posix_init_shared_ctx(void) {
+  SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+  if (ctx == NULL) {
+    tls_posix_record_err("Could not create TLS context");
+    return;
+  }
+  if (!SSL_CTX_set_default_verify_paths(ctx)) {
+    tls_posix_record_err("Could not load OS TLS trust store");
+    SSL_CTX_free(ctx);
+    return;
+  }
+  SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+  g_tls_shared_ctx = ctx;
+}
+
+static SSL_CTX* tls_posix_get_ctx(void) {
+#ifdef PINO_THREADS
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, tls_posix_init_shared_ctx);
+#else
+  static bool init = false;
+  if (!init) {
+    init = true;
+    tls_posix_init_shared_ctx();
+  }
+#endif
+  return g_tls_shared_ctx;
+}
 
 static PinoNetResult tls_ssl_fail(const char* prefix) {
   unsigned long code = ERR_get_error();
@@ -61,13 +106,11 @@ static PinoNetResult tls_posix_fill(PinoTlsStream* s, int64_t deadline_ms, bool*
 }
 
 static PinoNetResult tls_backend_open(PinoTlsStream* s, const char* host, int64_t deadline_ms) {
-  s->ctx = SSL_CTX_new(TLS_client_method());
-  if (s->ctx == NULL) return tls_ssl_fail("Could not create TLS context");
-  if (!SSL_CTX_set_default_verify_paths(s->ctx)) {
-    return tls_ssl_fail("Could not load OS TLS trust store");
+  SSL_CTX* ctx = tls_posix_get_ctx();
+  if (ctx == NULL) {
+    return tls_fail(g_tls_ctx_err[0] ? g_tls_ctx_err : "Could not create TLS context");
   }
-  SSL_CTX_set_verify(s->ctx, SSL_VERIFY_PEER, NULL);
-  s->ssl = SSL_new(s->ctx);
+  s->ssl = SSL_new(ctx);
   if (s->ssl == NULL) return tls_ssl_fail("Could not create TLS session");
   s->rbio = BIO_new(BIO_s_mem());
   s->wbio = BIO_new(BIO_s_mem());
@@ -180,9 +223,5 @@ static void tls_backend_close(PinoTlsStream* s, bool notify) {
     s->ssl = NULL;
     s->rbio = NULL;
     s->wbio = NULL;
-  }
-  if (s->ctx != NULL) {
-    SSL_CTX_free(s->ctx);
-    s->ctx = NULL;
   }
 }

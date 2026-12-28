@@ -59,6 +59,16 @@ static void tls_fake_peer(void* ctx, void* result, PinoString* panic) {
   pino_str_release(peer.err_msg);
   *(bool*)result = ok;
 }
+
+static void tls_concurrent_client(void* ctx, void* result, PinoString* panic) {
+  (void)panic;
+  PinoString addr = pino_unpack_string(ctx);
+  PinoTlsStreamResult tr = pino_tls_connect(addr, LIT("localhost"));
+  pino_str_release(addr);
+  bool ok = (tr.err_kind == PINO_IOERR_GREMLIN && tr.value == NULL);
+  pino_str_release(tr.err_msg);
+  *(bool*)result = ok;
+}
 #endif
 
 static void test_tls(void) {
@@ -221,6 +231,44 @@ static void test_tls(void) {
           bool peer_ok = false;
           CHECK(pino_task_join(task, &peer_ok, NULL) && peer_ok);
           pino_task_release(task);
+        }
+        /* 5b. Cached CredHandle/SSL_CTX stays valid across repeated sequential & concurrent connects. */
+        {
+          for (int i = 0; i < 3; i++) {
+            TlsPeerSpec spec = {(uintptr_t)lst.value, false, true};
+            PinoTask* task = pino_task_spawn(tls_fake_peer, &spec, sizeof(bool), NULL);
+            PinoTlsStreamResult tr = pino_tls_connect(laddr.value, LIT("localhost"));
+            CHECK(tr.err_kind == PINO_IOERR_GREMLIN && tr.value == NULL);
+            pino_str_release(tr.err_msg);
+            bool peer_ok = false;
+            CHECK(pino_task_join(task, &peer_ok, NULL) && peer_ok);
+            pino_task_release(task);
+          }
+          PinoTcpListenerResult lst2 = pino_net_listen(LIT("127.0.0.1:0"));
+          CHECK(!lst2.err_kind);
+          if (!lst2.err_kind) {
+            PinoNetAddrResult laddr2 = pino_tcp_listener_local_addr(lst2.value);
+            CHECK(!laddr2.err_kind);
+            if (!laddr2.err_kind) {
+              TlsPeerSpec spec1 = {(uintptr_t)lst.value, false, true};
+              TlsPeerSpec spec2 = {(uintptr_t)lst2.value, false, true};
+              PinoTask* p1 = pino_task_spawn(tls_fake_peer, &spec1, sizeof(bool), NULL);
+              PinoTask* p2 = pino_task_spawn(tls_fake_peer, &spec2, sizeof(bool), NULL);
+              PinoTask* c1 = pino_task_spawn(tls_concurrent_client, pino_pack_string(laddr.value), sizeof(bool), NULL);
+              PinoTask* c2 = pino_task_spawn(tls_concurrent_client, pino_pack_string(laddr2.value), sizeof(bool), NULL);
+              bool ok1 = false, ok2 = false, co1 = false, co2 = false;
+              CHECK(pino_task_join(c1, &co1, NULL) && co1);
+              CHECK(pino_task_join(c2, &co2, NULL) && co2);
+              CHECK(pino_task_join(p1, &ok1, NULL) && ok1);
+              CHECK(pino_task_join(p2, &ok2, NULL) && ok2);
+              pino_task_release(c1); pino_task_release(c2);
+              pino_task_release(p1); pino_task_release(p2);
+              pino_str_release(laddr2.value);
+            }
+            pino_str_release(laddr2.err_msg);
+            pino_tcp_listener_release(lst2.value);
+          }
+          pino_str_release(lst2.err_msg);
         }
 #endif
         pino_str_release(laddr.value);

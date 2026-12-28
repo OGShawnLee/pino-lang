@@ -197,7 +197,6 @@ struct PinoTlsStream {
   TlsBuf plain_buf;
   size_t plain_pos;
   TlsBuf write_buf;
-  bool has_cred;
   bool has_ctx;
   bool eof;
   bool closed;
@@ -326,13 +325,8 @@ static PinoNetResult tls_win32_handshake(PinoTlsStream* s, int64_t deadline_ms, 
   return tls_ok();
 }
 
-static PinoNetResult tls_backend_open(PinoTlsStream* s, const char* host, int64_t deadline_ms) {
-  const PinoSspiApi* api = tls_sspi_get();
-  if (api == NULL) return tls_fail("Could not load Windows SChannel (secur32.dll).");
-  s->api = api;
-  size_t hlen = strlen(host);
-  memcpy(s->server_name, host, hlen + 1u);
-
+static bool tls_win32_acquire_shared_cred(const PinoSspiApi* api, PinoSecHandle* out_cred,
+                                          PINO_SEC_STATUS* out_st) {
   PinoSchannelCred cred_cfg;
   memset(&cred_cfg, 0, sizeof cred_cfg);
   cred_cfg.dwVersion = PINO_SCHANNEL_CRED_VERSION;
@@ -340,9 +334,89 @@ static PinoNetResult tls_backend_open(PinoTlsStream* s, const char* host, int64_
   LARGE_INTEGER expiry;
   char pkg[] = "Microsoft Unified Security Protocol Provider";
   PINO_SEC_STATUS st = api->acquire_cred(NULL, pkg, PINO_SECPKG_CRED_OUTBOUND, NULL,
-                                         &cred_cfg, NULL, NULL, &s->cred, &expiry);
+                                         &cred_cfg, NULL, NULL, out_cred, &expiry);
+  *out_st = st;
+  return st == PINO_SEC_E_OK;
+}
+
+static PINO_SEC_STATUS tls_win32_get_cred(const PinoSspiApi* api, PinoSecHandle* out_cred) {
+  static PinoSecHandle cached;
+#if defined(__GNUC__) || defined(__clang__)
+  static int state = 0;
+  int cur = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+  if (cur == 2) {
+    *out_cred = cached;
+    return PINO_SEC_E_OK;
+  }
+  for (;;) {
+    cur = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (cur == 2) {
+      *out_cred = cached;
+      return PINO_SEC_E_OK;
+    }
+    int expected = 0;
+    if (cur == 0 && __atomic_compare_exchange_n(&state, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      PinoSecHandle tmp;
+      memset(&tmp, 0, sizeof tmp);
+      PINO_SEC_STATUS st = PINO_SEC_E_OK;
+      if (tls_win32_acquire_shared_cred(api, &tmp, &st)) {
+        cached = tmp;
+        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+        *out_cred = cached;
+        return PINO_SEC_E_OK;
+      }
+      __atomic_store_n(&state, 0, __ATOMIC_RELEASE);
+      return st;
+    }
+    Sleep(0);
+  }
+#elif defined(__TINYC__) && defined(PINO_THREADS)
+  static volatile long state = 0; /* 0=uninit, 1=initializing, 2=ready */
+  for (;;) {
+    long cur = InterlockedCompareExchange(&state, 0, 0);
+    if (cur == 2) {
+      *out_cred = cached;
+      return PINO_SEC_E_OK;
+    }
+    if (cur == 0 && InterlockedCompareExchange(&state, 1, 0) == 0) {
+      PinoSecHandle tmp;
+      memset(&tmp, 0, sizeof tmp);
+      PINO_SEC_STATUS st = PINO_SEC_E_OK;
+      if (tls_win32_acquire_shared_cred(api, &tmp, &st)) {
+        cached = tmp;
+        InterlockedExchange(&state, 2);
+        *out_cred = cached;
+        return PINO_SEC_E_OK;
+      }
+      InterlockedExchange(&state, 0);
+      return st;
+    }
+    Sleep(0);
+  }
+#else
+  static bool ready = false;
+  if (ready) {
+    *out_cred = cached;
+    return PINO_SEC_E_OK;
+  }
+  PINO_SEC_STATUS st = PINO_SEC_E_OK;
+  if (tls_win32_acquire_shared_cred(api, &cached, &st)) {
+    ready = true;
+    *out_cred = cached;
+    return PINO_SEC_E_OK;
+  }
+  return st;
+#endif
+}
+
+static PinoNetResult tls_backend_open(PinoTlsStream* s, const char* host, int64_t deadline_ms) {
+  const PinoSspiApi* api = tls_sspi_get();
+  if (api == NULL) return tls_fail("Could not load Windows SChannel (secur32.dll).");
+  s->api = api;
+  size_t hlen = strlen(host);
+  memcpy(s->server_name, host, hlen + 1u);
+  PINO_SEC_STATUS st = tls_win32_get_cred(api, &s->cred);
   if (st != PINO_SEC_E_OK) return tls_status_fail("Could not acquire TLS credentials", st);
-  s->has_cred = true;
   return tls_win32_handshake(s, deadline_ms, true);
 }
 
@@ -513,10 +587,6 @@ static void tls_backend_close(PinoTlsStream* s, bool notify) {
   if (s->api != NULL && s->has_ctx) {
     s->api->delete_ctx(&s->ctx);
     s->has_ctx = false;
-  }
-  if (s->api != NULL && s->has_cred) {
-    s->api->free_cred(&s->cred);
-    s->has_cred = false;
   }
   tls_buf_free(&s->in_buf);
   s->in_pos = 0u;

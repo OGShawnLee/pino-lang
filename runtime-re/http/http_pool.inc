@@ -194,23 +194,42 @@ static bool http_send(PinoTcpStream* stream, const char* bytes, int64_t len, int
  * a prefix, so only validation failures can be replaced with a 500. */
 static bool write_borrowed(PinoTcpStream* stream, const PinoHttpResponse* resp, bool head,
                            bool keep_alive, int64_t deadline, const HttpDrain* drain, int64_t timeout_ms) {
-  char block[64 + HEADER_LIMIT];
-  size_t used;
+  char fast[2048];
+  char* heap = NULL;
+  char* block = fast;
+  size_t used = 0;
   int n = -1;
   if (resp->status >= 200 && resp->status <= 599 && (!resp->count || resp->headers)) {
     n = write_status_line(block, 64, (int)resp->status);
   }
-  if (n < 0 || !format_headers(block + n, &used, NULL, 0, no_body(resp->status), keep_alive,
-                                resp->headers, resp->count, resp->body)) {
+  bool ok = false;
+  if (n >= 0) {
+    bool overflow = false;
+    ok = format_headers(block + n, sizeof fast - (size_t)n, &used, NULL, 0,
+                        no_body(resp->status), keep_alive, resp->headers, resp->count,
+                        resp->body, &overflow);
+    if (!ok && overflow) {
+      heap = (char*)PINO_ALLOC(pino_cur_alloc, 64u + HEADER_LIMIT, "HTTP response block");
+      memcpy(heap, block, (size_t)n);
+      block = heap;
+      overflow = false;
+      ok = format_headers(block + n, HEADER_LIMIT, &used, NULL, 0,
+                          no_body(resp->status), keep_alive, resp->headers, resp->count,
+                          resp->body, &overflow);
+    }
+  }
+  if (!ok) {
     static const char err500[] =
         "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    if (heap != NULL) pino_dealloc(pino_cur_alloc, heap, 64u + HEADER_LIMIT);
     http_send(stream, err500, (int64_t)(sizeof err500 - 1u), deadline, drain, timeout_ms);
     return false;
   }
   used += (size_t)n;
   int64_t body_len = head ? 0 : pino_str_len(&resp->body);
-  /* Bound the copy even though the header scratch space is much larger. */
-  if (body_len > 0 && used < 4096 && (uint64_t)body_len <= 4096 - used) {
+  /* Coalesce small bodies directly into the active buffer (2 KiB stack or heap). */
+  size_t coalesce_cap = heap != NULL ? 4096u : sizeof fast;
+  if (body_len > 0 && used < coalesce_cap && (uint64_t)body_len <= coalesce_cap - used) {
     memcpy(block + used, pino_str_data(&resp->body), (size_t)body_len);
     used += (size_t)body_len;
     body_len = 0;
@@ -220,7 +239,9 @@ static bool write_borrowed(PinoTcpStream* stream, const PinoHttpResponse* resp, 
     deadline = pino_net_now_ms() + timeout_ms;
     timeout_ms = 0;
   }
-  if (!http_send(stream, block, (int64_t)used, deadline, drain, timeout_ms)) return false;
+  bool sent = http_send(stream, block, (int64_t)used, deadline, drain, timeout_ms);
+  if (heap != NULL) pino_dealloc(pino_cur_alloc, heap, 64u + HEADER_LIMIT);
+  if (!sent) return false;
   return !body_len || http_send(stream, pino_str_data(&resp->body), body_len, deadline, drain, 0);
 }
 

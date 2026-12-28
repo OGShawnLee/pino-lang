@@ -195,6 +195,7 @@ static PinoNetResult read_chunked_body(HttpReader* in, PinoHttpMessage* msg, Pin
   char small[PINO_STR_INLINE_MAX];
   PinoStrBuf* buf = NULL;
   size_t used = 0, cap = 0;
+  unsigned char or_all = 0;
   PinoNetResult res = OK;
   for (;;) {
     size_t chunk_size = 0;
@@ -233,8 +234,12 @@ static PinoNetResult read_chunked_body(HttpReader* in, PinoHttpMessage* msg, Pin
     if (eof || c != '\n') { res = invalid; goto done; }
 
     if (chunk_size == 0u) {
-      res = read_trailers(in, invalid);
-      if (res.err_kind) goto done;
+      if (in->end - in->pos >= 2u && in->bytes[in->pos] == '\r' && in->bytes[in->pos + 1] == '\n') {
+        in->pos += 2u;
+      } else {
+        res = read_trailers(in, invalid);
+        if (res.err_kind) goto done;
+      }
       break;
     }
     if (chunk_size > BODY_LIMIT - used) { res = invalid; goto done; }
@@ -272,6 +277,9 @@ static PinoNetResult read_chunked_body(HttpReader* in, PinoHttpMessage* msg, Pin
       }
       size_t avail = in->end - in->pos;
       size_t take = avail < left ? avail : left;
+      if ((or_all & 0x80u) == 0u) {
+        for (size_t i = 0; i < take; i++) or_all |= in->bytes[in->pos + i];
+      }
       memcpy(dst, in->bytes + in->pos, take);
       in->pos += take;
       dst += take;
@@ -288,11 +296,11 @@ static PinoNetResult read_chunked_body(HttpReader* in, PinoHttpMessage* msg, Pin
   }
 
   if (buf == NULL) {
-    if (!utf8(small, used)) { res = invalid; goto done; }
+    if ((or_all & 0x80u) != 0u && !utf8(small, used)) { res = invalid; goto done; }
     msg->body = pino_str_from_bytes(small, (int64_t)used);
     return OK;
   }
-  if (!utf8(buf->data, used)) { res = invalid; goto done; }
+  if ((or_all & 0x80u) != 0u && !utf8(buf->data, used)) { res = invalid; goto done; }
   msg->body = pino_strbuf_seal(buf, (int64_t)used);
   return OK;
 
@@ -327,18 +335,28 @@ static PinoNetResult encode_request_ex(PinoString method, PinoString url, const 
 #ifdef PINO_TLS
   if (is_https && h > 4 && !memcmp(host + h - 4, ":443", 4)) host_hdr_len = h - 4;
 #endif
-  char line[LINE_LIMIT + 2];
   size_t path = m + 1, slash = k == n || p[k] == '?', t = slash + n - k;
   if (path + t + 9 > LINE_LIMIT) return FAIL(INVALID_REQUEST);
+  size_t line_len = path + t + 11;
+  char fast[512];
+  char* line_heap = NULL;
+  char* line = fast;
+  if (line_len > sizeof fast) {
+    line_heap = (char*)PINO_ALLOC(pino_cur_alloc, line_len, "HTTP request line");
+    line = line_heap;
+  }
   memcpy(line, verb, m);
   line[m] = ' ';
   if (slash) line[path] = '/';
   memcpy(line + path + slash, p + k, n - k);
-  if (!target(line + path, t)) return FAIL(INVALID_REQUEST);
-  memcpy(line + path + t, " HTTP/1.1\r\n", 11);
-  if (!encode(line, path + t + 11, host, host_hdr_len, false, false, headers, count, body, wire)) {
+  if (!target(line + path, t)) {
+    if (line_heap != NULL) pino_dealloc(pino_cur_alloc, line_heap, line_len);
     return FAIL(INVALID_REQUEST);
   }
+  memcpy(line + path + t, " HTTP/1.1\r\n", 11);
+  bool enc_ok = encode(line, line_len, host, host_hdr_len, false, false, headers, count, body, wire);
+  if (line_heap != NULL) pino_dealloc(pino_cur_alloc, line_heap, line_len);
+  if (!enc_ok) return FAIL(INVALID_REQUEST);
   if (memchr(host, ':', h)) *address = pino_str_from_bytes(host, (int64_t)h);
   else {
     char addr[259];

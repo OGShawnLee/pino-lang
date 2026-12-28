@@ -130,14 +130,7 @@ static bool no_body(int64_t status) { return status == 204 || status == 304; }
 
 /* Construct the header block separately so even invalid user fields cannot
  * grow the output beyond the cap. Allocate only the bytes sent on the wire. */
-static bool append(char* block, size_t* used, const char* bytes, size_t n) {
-  if (n > HEADER_LIMIT - *used) return false;
-  memcpy(block + *used, bytes, n);
-  *used += n;
-  return true;
-}
-
-static bool format_content_length(char* block, size_t* used, size_t len) {
+static bool format_content_length(char* block, size_t block_cap, size_t* used, size_t len, bool* overflow) {
   static const char prefix[] = "Content-Length: ";
   char digits[20];
   size_t d = sizeof digits;
@@ -152,7 +145,10 @@ static bool format_content_length(char* block, size_t* used, size_t len) {
   }
   size_t dlen = sizeof digits - d;
   size_t total = (sizeof prefix - 1u) + dlen + 2u;
-  if (total > HEADER_LIMIT - *used) return false;
+  if (total > block_cap - *used) {
+    if (block_cap < HEADER_LIMIT) *overflow = true;
+    return false;
+  }
   char* dst = block + *used;
   memcpy(dst, prefix, sizeof prefix - 1u);
   dst += sizeof prefix - 1u;
@@ -164,8 +160,9 @@ static bool format_content_length(char* block, size_t* used, size_t len) {
   return true;
 }
 
-static bool format_headers(char* block, size_t* size, const char* host, size_t host_len, bool omit_length,
-                           bool keep_alive, const PinoHttpHeader* headers, int64_t count, PinoString body) {
+static bool format_headers(char* block, size_t block_cap, size_t* size, const char* host, size_t host_len,
+                           bool omit_length, bool keep_alive, const PinoHttpHeader* headers, int64_t count,
+                           PinoString body, bool* overflow) {
   size_t used = 0, len = (size_t)pino_str_len(&body);
   int reserved = 1 + (host != NULL) + !omit_length;
   if (count < 0 || count > PINO_HTTP_MAX_HEADERS - reserved || len > BODY_LIMIT ||
@@ -183,7 +180,10 @@ static bool format_headers(char* block, size_t* size, const char* host, size_t h
   /* Single bounds check covering both Host and Connection lines. */
   if (host && host_len > HEADER_LIMIT - 8u) return false;
   size_t preamble = (host ? host_len + 8u : 0u) + connection_len;
-  if (preamble > HEADER_LIMIT - used) return false;
+  if (preamble > block_cap - used) {
+    if (block_cap < HEADER_LIMIT) *overflow = true;
+    return false;
+  }
   {
     char* dst = block + used;
     if (host) {
@@ -198,7 +198,7 @@ static bool format_headers(char* block, size_t* size, const char* host, size_t h
     memcpy(dst, connection, connection_len);
     used += preamble;
   }
-  if (!omit_length && !format_content_length(block, &used, len)) return false;
+  if (!omit_length && !format_content_length(block, block_cap, &used, len, overflow)) return false;
   for (int i = 0; i < count; i++) {
     const char* name = pino_str_data(&headers[i].name);
     const char* value = pino_str_data(&headers[i].value);
@@ -211,7 +211,10 @@ static bool format_headers(char* block, size_t* size, const char* host, size_t h
       case 17: if (named_len(name, 17, "transfer-encoding")) return false; break;
       default: break;
     }
-    if (n + v + 4 > HEADER_LIMIT - used) return false;
+    if (n + v + 4 > block_cap - used) {
+      if (block_cap < HEADER_LIMIT) *overflow = true;
+      return false;
+    }
     char* dst = block + used;
     memcpy(dst, name, n);
     dst += n;
@@ -224,22 +227,42 @@ static bool format_headers(char* block, size_t* size, const char* host, size_t h
     dst[1] = '\n';
     used += n + v + 4;
   }
-  if (!append(block, &used, "\r\n", 2)) return false;
+  if (2u > block_cap - used) {
+    if (block_cap < HEADER_LIMIT) *overflow = true;
+    return false;
+  }
+  block[used++] = '\r';
+  block[used++] = '\n';
   *size = used;
   return true;
 }
 
 static bool encode(const char* line, size_t line_len, const char* host, size_t host_len, bool omit_length, bool head,
                    const PinoHttpHeader* headers, int64_t count, PinoString body, PinoString* wire) {
-  char block[HEADER_LIMIT];
-  size_t used, len = head ? 0 : (size_t)pino_str_len(&body);
-  if (!format_headers(block, &used, host, host_len, omit_length, false, headers, count, body)) return false;
-  PinoStrBuf* buf = pino_strbuf_alloc((int64_t)(line_len + used + len));
-  memcpy(buf->data, line, line_len);
-  memcpy(buf->data + line_len, block, used);
-  if (len) memcpy(buf->data + line_len + used, pino_str_data(&body), len);
-  *wire = pino_strbuf_seal(buf, buf->cap);
-  return true;
+  char fast[1024];
+  char* heap = NULL;
+  char* block = fast;
+  size_t used = 0;
+  bool overflow = false;
+  bool ok = format_headers(block, sizeof fast, &used, host, host_len, omit_length, false,
+                           headers, count, body, &overflow);
+  if (!ok && overflow) {
+    heap = (char*)PINO_ALLOC(pino_cur_alloc, HEADER_LIMIT, "HTTP header block");
+    block = heap;
+    overflow = false;
+    ok = format_headers(block, HEADER_LIMIT, &used, host, host_len, omit_length, false,
+                        headers, count, body, &overflow);
+  }
+  if (ok) {
+    size_t len = head ? 0 : (size_t)pino_str_len(&body);
+    PinoStrBuf* buf = pino_strbuf_alloc((int64_t)(line_len + used + len));
+    memcpy(buf->data, line, line_len);
+    memcpy(buf->data + line_len, block, used);
+    if (len) memcpy(buf->data + line_len + used, pino_str_data(&body), len);
+    *wire = pino_strbuf_seal(buf, buf->cap);
+  }
+  if (heap != NULL) pino_dealloc(pino_cur_alloc, heap, HEADER_LIMIT);
+  return ok;
 }
 
 void pino_http_release(PinoHttpMessage* msg) {
@@ -317,15 +340,33 @@ static bool header(PinoHttpMessage* msg, char* p, size_t n, HttpFrame frame,
   while (value < end && end[-1] == ' ') end--;
   size_t v = (size_t)(end - value);
   if (!field_text(value, v)) return false;
+  PinoString hname = PINO_STR_EMPTY;
   switch (k) {
     case 4:
-      if (frame == HTTP_REQUEST && !memcmp(p, "host", 4)) {
-        if (*host || !authority(value, v)) return false;
-        *host = true;
+      if (!memcmp(p, "host", 4)) {
+        if (frame == HTTP_REQUEST && (*host || !authority(value, v))) return false;
+        if (frame == HTTP_REQUEST) *host = true;
+        hname = PINO_STR_LIT("host");
       }
       break;
+    case 6:
+      if (!memcmp(p, "accept", 6)) hname = PINO_STR_LIT("accept");
+      break;
     case 10:
-      if (!memcmp(p, "connection", 10)) *has_conn = true;
+      if (!memcmp(p, "connection", 10)) {
+        *has_conn = true;
+        hname = PINO_STR_LIT("connection");
+      } else if (!memcmp(p, "user-agent", 10)) {
+        hname = PINO_STR_LIT("user-agent");
+      }
+      break;
+    case 12:
+      if (!memcmp(p, "content-type", 12)) hname = PINO_STR_LIT("content-type");
+      else if (!memcmp(p, "x-request-id", 12)) hname = PINO_STR_LIT("x-request-id");
+      break;
+    case 13:
+      if (!memcmp(p, "authorization", 13)) hname = PINO_STR_LIT("authorization");
+      else if (!memcmp(p, "cache-control", 13)) hname = PINO_STR_LIT("cache-control");
       break;
     case 14:
       if (!memcmp(p, "content-length", 14)) {
@@ -343,7 +384,11 @@ static bool header(PinoHttpMessage* msg, char* p, size_t n, HttpFrame frame,
         }
         /* HEAD advertises representation size, not bytes to allocate or read. */
         *length = frame == HTTP_HEAD_RESPONSE ? 0 : (int)bytes;
+        hname = PINO_STR_LIT("content-length");
       }
+      break;
+    case 15:
+      if (!memcmp(p, "accept-encoding", 15)) hname = PINO_STR_LIT("accept-encoding");
       break;
     case 17:
       if (!memcmp(p, "transfer-encoding", 17)) {
@@ -359,7 +404,7 @@ static bool header(PinoHttpMessage* msg, char* p, size_t n, HttpFrame frame,
       break;
   }
   PinoHttpHeader* h = &msg->headers[msg->count++];
-  h->name = pino_str_from_bytes(p, (int64_t)k);
+  h->name = pino_str_len(&hname) ? hname : pino_str_from_bytes(p, (int64_t)k);
   h->value = pino_str_from_bytes(value, (int64_t)v);
   return true;
 }
@@ -434,7 +479,26 @@ static PinoNetResult read_body(HttpReader* in, int length, PinoHttpMessage* msg,
 }
 
 static size_t scan_eol(const uint8_t* start, size_t len, bool* bad_lf) {
-  for (size_t i = 0; i < len; i++) {
+  size_t i = 0;
+  while (i + 8u <= len) {
+    uint64_t w;
+    memcpy(&w, start + i, 8u);
+    uint64_t mask = (w - UINT64_C(0x0E0E0E0E0E0E0E0E)) & ~w & UINT64_C(0x8080808080808080);
+    if (mask != 0u) {
+      for (size_t j = i; j < i + 8u; j++) {
+        uint8_t c = start[j];
+        if (c <= '\r') {
+          if (c == '\r') return j;
+          if (c == '\n') {
+            *bad_lf = true;
+            return j;
+          }
+        }
+      }
+    }
+    i += 8u;
+  }
+  for (; i < len; i++) {
     uint8_t c = start[i];
     if (c <= '\r') {
       if (c == '\r') return i;

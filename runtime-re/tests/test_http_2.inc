@@ -253,9 +253,206 @@ static void test_http_split_line_fallback(void) {
   CHECK(pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0);
 }
 
+static void test_http_perf24_buffers_intern_swar(void) {
+  uint64_t a0 = pino_stat_alloc_count, f0 = pino_stat_dealloc_count;
+  PinoString addr, wire;
+
+  /* 1. encode_request_ex() fast path (<= 512 B line) and lazy heap fallback (> 512 B up to LINE_LIMIT). */
+  char* target_buf = PINO_ALLOC(pino_cur_alloc, 8200u, "http perf24 target");
+  memcpy(target_buf, "http://a/", 9u);
+  memset(target_buf + 9u, 'p', 8190u);
+  const struct { size_t url_len; bool ok; } line_cases[] = {
+    {64u, true},     /* fast stack path */
+    {505u, true},    /* near 512 B boundary */
+    {520u, true},    /* triggers lazy heap fallback */
+    {8187u, true},   /* "GET " (4) + "/" + 8178 + " HTTP/1.1" (9) = 8192 exact */
+    {8188u, false},  /* 8193 > LINE_LIMIT rejected */
+  };
+  for (size_t i = 0; i < sizeof line_cases / sizeof line_cases[0]; i++) {
+    PinoString u = pino_str_from_bytes(target_buf, (int64_t)line_cases[i].url_len);
+    PinoNetResult r = pino_http_encode_request(LIT("GET"), u, NULL, 0, PINO_STR_EMPTY, &addr, &wire);
+    CHECK((r.err_kind == 0) == line_cases[i].ok);
+    if (r.err_kind) pino_str_release(r.err_msg);
+    else { pino_str_release(addr); pino_str_release(wire); }
+    pino_str_release(u);
+  }
+  /* Invalid target (> 512 B) frees lazy line buffer with 0 leaks. */
+  target_buf[700u] = ' ';
+  {
+    PinoString u = pino_str_from_bytes(target_buf, 800u);
+    PinoNetResult r = pino_http_encode_request(LIT("GET"), u, NULL, 0, PINO_STR_EMPTY, &addr, &wire);
+    CHECK(r.err_kind == PINO_IOERR_GREMLIN);
+    pino_str_release(r.err_msg);
+    pino_str_release(u);
+  }
+  pino_dealloc(pino_cur_alloc, target_buf, 8200u);
+
+  /* 2. encode() fast path (<= 1 KiB headers) and lazy heap fallback (> 1 KiB / > 2 KiB / ~32 KiB, valid & invalid). */
+  char* hval = PINO_ALLOC(pino_cur_alloc, 32768u, "http perf24 hval");
+  memset(hval, 'h', 32768u);
+  const size_t hsizes[] = {64u, 960u, 1100u, 2500u, 32700u};
+  for (size_t i = 0; i < sizeof hsizes / sizeof hsizes[0]; i++) {
+    PinoHttpHeader h = {LIT("X-Big"), pino_str_from_bytes(hval, (int64_t)hsizes[i])};
+    PinoNetResult r = pino_http_encode_response(200, &h, 1, PINO_STR_EMPTY, &wire);
+    CHECK(!r.err_kind && pino_str_len(&wire) > (int64_t)hsizes[i]);
+    pino_str_release(wire);
+    r = pino_http_encode_request(LIT("GET"), LIT("http://a/"), &h, 1, PINO_STR_EMPTY, &addr, &wire);
+    CHECK(!r.err_kind && pino_str_len(&wire) > (int64_t)hsizes[i]);
+    pino_str_release(addr);
+    pino_str_release(wire);
+    pino_str_release(h.value);
+  }
+  /* Valid large header followed by invalid header (triggers heap fallback, then fails cleanly). */
+  {
+    PinoHttpHeader pair[2] = {
+      {LIT("X-Big"), pino_str_from_bytes(hval, 2500)},
+      {LIT("Bad Name"), LIT("v")},
+    };
+    PinoNetResult r = pino_http_encode_response(200, pair, 2, PINO_STR_EMPTY, &wire);
+    CHECK(r.err_kind == PINO_IOERR_GREMLIN);
+    pino_str_release(r.err_msg);
+    pino_str_release(pair[0].value);
+  }
+
+  /* 3. write_borrowed() fast path (<= 2 KiB + coalesced body) and lazy heap fallback (valid & invalid > 2 KiB). */
+#ifdef PINO_THREADS
+  {
+    PinoTcpListenerResult lst = pino_net_listen(LIT("127.0.0.1:0"));
+    CHECK(!lst.err_kind);
+    if (!lst.err_kind) {
+      PinoNetAddrResult laddr = pino_tcp_listener_local_addr(lst.value);
+      CHECK(!laddr.err_kind);
+      if (!laddr.err_kind) {
+        const struct { size_t hlen; bool invalid; bool body; } wb_cases[] = {
+          {32u, false, true},     /* fast 2 KiB + coalesced body */
+          {2500u, false, true},   /* heap fallback + body */
+          {2500u, true, false},   /* heap fallback + invalid 2nd header -> 500 */
+        };
+        for (size_t i = 0; i < sizeof wb_cases / sizeof wb_cases[0]; i++) {
+          PinoTcpStreamResult cli = pino_net_connect(laddr.value);
+          PinoTcpStreamResult srv = pino_tcp_listener_accept(lst.value);
+          CHECK(!cli.err_kind && !srv.err_kind);
+          if (!cli.err_kind && !srv.err_kind) {
+            PinoHttpHeader hdrs[2];
+            hdrs[0].name = LIT("X-WB");
+            hdrs[0].value = pino_str_from_bytes(hval, (int64_t)wb_cases[i].hlen);
+            hdrs[1].name = LIT("Bad Name");
+            hdrs[1].value = LIT("v");
+            PinoHttpResponse resp = {200, hdrs, wb_cases[i].invalid ? 2 : 1,
+                                     wb_cases[i].body ? LIT("ok-body") : PINO_STR_EMPTY};
+            bool ok = pino_http_write_response_ex(srv.value, &resp, false, false,
+                                                  pino_net_now_ms() + 2000);
+            CHECK(ok == !wb_cases[i].invalid);
+            pino_str_release(hdrs[0].value);
+            pino_tcp_stream_release(srv.value);
+            char rbuf[4096];
+            size_t rused = 0;
+            int64_t dl = pino_net_now_ms() + 2000;
+            while (rused < sizeof rbuf - 1u) {
+              size_t got = 0;
+              PinoNetResult rr = pino_tcp_stream_receive(
+                  cli.value, (uint8_t*)rbuf + rused, sizeof rbuf - 1u - rused, dl, &got);
+              pino_str_release(rr.err_msg);
+              if (rr.err_kind || !got) break;
+              rused += got;
+            }
+            rbuf[rused] = '\0';
+            if (wb_cases[i].invalid) CHECK(strstr(rbuf, "500 Internal Server Error") != NULL);
+            else CHECK(strstr(rbuf, "200 OK") != NULL && strstr(rbuf, "ok-body") != NULL);
+            pino_tcp_stream_release(cli.value);
+          } else {
+            if (!cli.err_kind) pino_tcp_stream_release(cli.value);
+            if (!srv.err_kind) pino_tcp_stream_release(srv.value);
+          }
+          pino_str_release(cli.err_msg);
+          pino_str_release(srv.err_msg);
+        }
+        pino_str_release(laddr.value);
+      }
+      pino_str_release(laddr.err_msg);
+      pino_tcp_listener_release(lst.value);
+    }
+    pino_str_release(lst.err_msg);
+  }
+#endif
+  pino_dealloc(pino_cur_alloc, hval, 32768u);
+
+  /* 4. Static-literal interned header names vs inline custom header name. */
+  static const char intern_req[] =
+      "GET /intern HTTP/1.1\r\n"
+      "HoSt: example.com\r\n"
+      "CoNnEcTiOn: close\r\n"
+      "Content-Length: 0\r\n"
+      "Content-Type: application/json\r\n"
+      "User-Agent: pino-test\r\n"
+      "Accept: */*\r\n"
+      "Authorization: Bearer tok\r\n"
+      "Accept-Encoding: identity\r\n"
+      "Cache-Control: no-cache\r\n"
+      "X-Request-Id: abc123\r\n"
+      "X-Custom: val\r\n\r\n";
+  static const char* const expected_intern[] = {
+    "host", "connection", "content-length", "content-type", "user-agent",
+    "accept", "authorization", "accept-encoding", "cache-control", "x-request-id", "x-custom"
+  };
+  for (int fsz = 0; fsz < 2; fsz++) {
+    HttpFixture fx = {intern_req, sizeof intern_req - 1u, fsz ? 8192u : 1u, 0};
+    PinoHttpMessage msg;
+    int rej = 0;
+    PinoNetResult r = pino_http_decode(http_fragment, &fx, true, &msg, &rej);
+    CHECK(!r.err_kind && msg.count == 11);
+    for (int i = 0; i < 11; i++) {
+      PinoString hn = msg.headers[i].name;
+      CHECK(str_is(hn, expected_intern[i]));
+      if (i < 10) CHECK(!pino_str_is_inline(&hn) && hn.u.heap.owner == NULL);
+      else CHECK(pino_str_is_inline(&hn));
+    }
+    pino_http_release(&msg);
+  }
+
+  /* 5. SWAR scan_eol() alignment (0..15 B) & 0x0E false-positive guard. */
+  {
+    char swar[128];
+    for (size_t pad = 0; pad < 16u; pad++) {
+      size_t p = (size_t)snprintf(swar, sizeof swar, "GET / HTTP/1.1\r\nHost: a\r\nX-P: ");
+      memset(swar + p, 'z', pad);
+      p += pad;
+      memcpy(swar + p, "\r\n\r\n", 4u);
+      p += 4u;
+      HttpFixture fx = {swar, p, 8192u, 0};
+      PinoHttpMessage msg;
+      int rej = 0;
+      PinoNetResult r = pino_http_decode(http_fragment, &fx, true, &msg, &rej);
+      CHECK(!r.err_kind && msg.count == 2 && pino_str_len(&msg.headers[1].value) == (int64_t)pad);
+      pino_http_release(&msg);
+    }
+  }
+
+  /* 6. Chunked pure-ASCII vs non-ASCII UTF-8 (> 22 B) with empty-trailer fast skip. */
+  {
+    static const char ascii_big[] =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "20\r\n0123456789abcdef0123456789abcdef\r\n0\r\n\r\n";
+    static const char utf8_big[] =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "22\r\n0123456789abcdef0123456789abcdef\xc3\xa9\r\n0\r\n\r\n";
+    static const char bad_utf8_big[] =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "21\r\n0123456789abcdef0123456789abcdef\xff\r\n0\r\n\r\n";
+    http_response(200, ascii_big, sizeof ascii_big - 1u,
+                  "0123456789abcdef0123456789abcdef", "transfer-encoding=chunked|");
+    http_response(200, utf8_big, sizeof utf8_big - 1u,
+                  "0123456789abcdef0123456789abcdef\xc3\xa9", "transfer-encoding=chunked|");
+    http_response(0, bad_utf8_big, sizeof bad_utf8_big - 1u, "", "");
+  }
+
+  CHECK(pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0);
+}
+
 static void test_http_2(void) {
   test_http_chunked_sso();
   test_http_chunked_cases();
   test_http_chunked_limits_and_growth();
   test_http_split_line_fallback();
+  test_http_perf24_buffers_intern_swar();
 }
