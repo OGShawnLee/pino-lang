@@ -45,6 +45,10 @@ typedef struct PinoLocalHeap {
 
 static PinoLocalHeap pino_main_heap;
 static bool pino_tls_ready;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+#define PINO_HEAP_TLS_CACHE 1
+__extension__ static __thread PinoLocalHeap* pino_tls_cached_heap = NULL;
+#endif
 
 static void pino_main_finish(void);
 
@@ -54,11 +58,18 @@ static void pino_set_heap(PinoLocalHeap* heap) {
 #else
   if (pthread_setspecific(pino_tls_key, heap) != 0) abort();
 #endif
+#ifdef PINO_HEAP_TLS_CACHE
+  /* pino_thread_run also comes through here with NULL before its stack unwinds. */
+  pino_tls_cached_heap = heap;
+#endif
 }
 
 /* Only main can be running until spawn has forced initialization. The key
  * and the initialized flag are then immutable until all workers are joined. */
 static PinoLocalHeap* pino_local_heap(void) {
+#ifdef PINO_HEAP_TLS_CACHE
+  if (pino_tls_cached_heap != NULL) return pino_tls_cached_heap;
+#endif
   if (!pino_tls_ready) {
 #ifdef _WIN32
     pino_tls_key = TlsAlloc();
@@ -73,6 +84,7 @@ static PinoLocalHeap* pino_local_heap(void) {
     pino_set_heap(&pino_main_heap);
     if (atexit(pino_main_finish) != 0) abort();
     pino_tls_ready = true;
+    return &pino_main_heap;
   }
 #ifdef _WIN32
   return TlsGetValue(pino_tls_key);
@@ -184,6 +196,8 @@ typedef struct PinoFlSlab {
   struct PinoFlSlab* next;
   uint32_t used_count;
   uint32_t capacity;
+  uint32_t bump_used;
+  uint32_t slot_size;
   uint32_t cls;
   uint32_t state;
 } PinoFlSlab;
@@ -272,37 +286,21 @@ static void* pino_fl_alloc_slow(int cls) {
   if (slab != NULL) {
     pino_fl_list_remove(&fl_idle[cls], slab);
     fl_idle_count[cls]--;
-    PinoFlNode* node = slab->free_head;
-    slab->free_head = node->next;
-    slab->used_count = 1u;
-    slab->state = PINO_FL_STATE_PARTIAL;
-    pino_fl_list_push(&fl_partial[cls], slab);
-    return (void*)node;
+  } else {
+    slab = pino_fl_alloc_slab_mem();
+    FL_LIVE_SLABS++;
+    slab->cls = (uint32_t)cls;
+    slab->slot_size = (uint32_t)pino_fl_class_sizes[cls];
+    slab->capacity = (PINO_FL_SLAB_BYTES - PINO_FL_HDR_BYTES) / slab->slot_size;
   }
 
-  size_t slot_size = pino_fl_class_sizes[cls];
-  size_t count = (PINO_FL_SLAB_BYTES - PINO_FL_HDR_BYTES) / slot_size;
-  slab = pino_fl_alloc_slab_mem();
-  FL_LIVE_SLABS++;
-
-  unsigned char* base = (unsigned char*)(void*)slab + PINO_FL_HDR_BYTES;
-  /* Carve slots 1..count-1 in contiguous forward order for cache locality; return slot 0. */
-  PinoFlNode* head = (PinoFlNode*)(void*)(base + slot_size);
-  PinoFlNode* cur = head;
-  for (size_t i = 2; i < count; i++) {
-    PinoFlNode* next = (PinoFlNode*)(void*)(base + i * slot_size);
-    cur->next = next;
-    cur = next;
-  }
-  cur->next = NULL;
-
-  slab->free_head = head;
+  /* Fresh and drained slabs both start at slot zero. Leave untouched pages cold. */
+  slab->free_head = NULL;
+  slab->bump_used = 1u;
   slab->used_count = 1u;
-  slab->capacity = (uint32_t)count;
-  slab->cls = (uint32_t)cls;
   slab->state = PINO_FL_STATE_PARTIAL;
   pino_fl_list_push(&fl_partial[cls], slab);
-  return (void*)base;
+  return (unsigned char*)slab + PINO_FL_HDR_BYTES;
 #undef FL_LIVE_SLABS
 }
 
@@ -319,10 +317,14 @@ static void* sys_alloc_small(
   PinoFlSlab* slab = fl_partial[cls];
   if (slab != NULL) {
     PinoFlNode* node = slab->free_head;
-    PinoFlNode* next = node->next;
-    slab->free_head = next;
-    slab->used_count++;
-    if (next == NULL) {
+    if (node != NULL) {
+      slab->free_head = node->next;
+    } else {
+      unsigned char* base = (unsigned char*)slab + PINO_FL_HDR_BYTES;
+      node = (PinoFlNode*)(void*)(base + (size_t)slab->bump_used++ * slab->slot_size);
+    }
+    /* used_count = bump_used - free list length. Full requires both sources exhausted. */
+    if (++slab->used_count == slab->capacity) {
       PinoFlSlab* after = slab->next;
       fl_partial[cls] = after;
       if (after != NULL) {

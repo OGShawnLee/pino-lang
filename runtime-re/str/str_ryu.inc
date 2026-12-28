@@ -278,10 +278,30 @@ static uint64_t ryu_mul_shift_all64(uint64_t m, const uint64_t mul[2], uint32_t 
   return vr;
 }
 
+/* ceil(2^66 / 5) is also ceil(2^67 / 10). TCC does not lower constant
+ * division to a high multiply. Let optimizing compilers do that themselves. */
+#ifdef __TINYC__
+static inline uint64_t ryu_div_high(uint64_t x) {
+  const uint64_t reciprocal = UINT64_C(0xcccccccccccccccd);
+  uint64_t hi;
+#if defined(__x86_64__)
+  __asm__("mulq %2" : "=d"(hi), "+a"(x) : "r"(reciprocal) : "cc");
+#else
+  (void)ryu_umul128(x, reciprocal, &hi);
+#endif
+  return hi;
+}
+static inline uint64_t ryu_div10(uint64_t x) { return ryu_div_high(x) >> 3; }
+static inline uint64_t ryu_div5(uint64_t x) { return ryu_div_high(x) >> 2; }
+#else
+static inline uint64_t ryu_div10(uint64_t x) { return x / 10u; }
+static inline uint64_t ryu_div5(uint64_t x) { return x / 5u; }
+#endif
+
 static uint32_t ryu_pow5_factor(uint64_t value) {
   uint32_t count = 0u;
   for (;;) {
-    uint64_t q = value / 5u;
+    uint64_t q = ryu_div5(value);
     if (value - q * 5u != 0u) break;
     value = q;
     count++;
@@ -332,7 +352,7 @@ static RyuDecimal64 ryu_d2d(uint64_t ieee_mantissa, uint32_t ieee_exponent) {
     uint32_t i = (uint32_t)(-e2 + (int32_t)q + k);
     vr = ryu_mul_shift_all64(m2, k_ryu_pow5_inv_split[q], i, &vp, &vm, mm_shift);
     if (q <= 21u) {
-      if (mv % 5u == 0u) {
+      if (mv == ryu_div5(mv) * 5u) {
         vr_trailing_zeros = ryu_multiple_of_pow5(mv, q);
       } else if (even_bounds) {
         vm_trailing_zeros = ryu_multiple_of_pow5(mv - 1u - mm_shift, q);
@@ -361,11 +381,11 @@ static RyuDecimal64 ryu_d2d(uint64_t ieee_mantissa, uint32_t ieee_exponent) {
   uint64_t output;
   if (vm_trailing_zeros || vr_trailing_zeros) {
     for (;;) {
-      uint64_t vp10 = vp / 10u, vm10 = vm / 10u;
+      uint64_t vp10 = ryu_div10(vp), vm10 = ryu_div10(vm);
       if (vp10 <= vm10) break;
-      uint32_t vm_mod = (uint32_t)(vm % 10u);
-      uint64_t vr10 = vr / 10u;
-      uint32_t vr_mod = (uint32_t)(vr % 10u);
+      uint32_t vm_mod = (uint32_t)(vm - vm10 * 10u);
+      uint64_t vr10 = ryu_div10(vr);
+      uint32_t vr_mod = (uint32_t)(vr - vr10 * 10u);
       vm_trailing_zeros = vm_trailing_zeros && (vm_mod == 0u);
       vr_trailing_zeros = vr_trailing_zeros && (last_digit == 0u);
       last_digit = (uint8_t)vr_mod;
@@ -374,13 +394,13 @@ static RyuDecimal64 ryu_d2d(uint64_t ieee_mantissa, uint32_t ieee_exponent) {
     }
     if (vm_trailing_zeros) {
       for (;;) {
-        uint64_t vm10 = vm / 10u;
+        uint64_t vm10 = ryu_div10(vm);
         if (vm - vm10 * 10u != 0u) break;
-        uint64_t vp10 = vp / 10u, vr10 = vr / 10u;
-        uint32_t vr_mod = (uint32_t)(vr % 10u);
+        uint64_t vr10 = ryu_div10(vr);
+        uint32_t vr_mod = (uint32_t)(vr - vr10 * 10u);
         vr_trailing_zeros = vr_trailing_zeros && (last_digit == 0u);
         last_digit = (uint8_t)vr_mod;
-        vr = vr10; vp = vp10; vm = vm10;
+        vr = vr10; vm = vm10;
         removed++;
       }
     }
@@ -397,9 +417,9 @@ static RyuDecimal64 ryu_d2d(uint64_t ieee_mantissa, uint32_t ieee_exponent) {
       removed += 2;
     }
     for (;;) {
-      uint64_t vp10 = vp / 10u, vm10 = vm / 10u;
+      uint64_t vp10 = ryu_div10(vp), vm10 = ryu_div10(vm);
       if (vp10 <= vm10) break;
-      uint64_t vr10 = vr / 10u;
+      uint64_t vr10 = ryu_div10(vr);
       round_up = (vr - vr10 * 10u) >= 5u;
       vr = vr10; vp = vp10; vm = vm10;
       removed++;
@@ -410,12 +430,9 @@ static RyuDecimal64 ryu_d2d(uint64_t ieee_mantissa, uint32_t ieee_exponent) {
   return res;
 }
 
-static int ryu_write_digits(uint64_t v, char digits[20]) {
-  int n = 1;
-  uint64_t t = v;
-  while (t >= 100u) { t /= 100u; n += 2; }
-  if (t >= 10u) n++;
-  int i = n;
+static int ryu_write_digits(uint64_t v, char out[20]) {
+  char digits[20];
+  int i = 20;
   while (v >= 100u) {
     uint64_t q = v / 100u;
     uint32_t c = (uint32_t)(v - q * 100u) * 2u;
@@ -424,11 +441,13 @@ static int ryu_write_digits(uint64_t v, char digits[20]) {
     memcpy(digits + i, k_ryu_digits2 + c, 2u);
   }
   if (v >= 10u) {
-    memcpy(digits, k_ryu_digits2 + (uint32_t)v * 2u, 2u);
+    i -= 2;
+    memcpy(digits + i, k_ryu_digits2 + (uint32_t)v * 2u, 2u);
   } else {
-    digits[0] = (char)('0' + (int)v);
+    digits[--i] = (char)('0' + (int)v);
   }
-  return n;
+  memcpy(out, digits + i, (size_t)(20 - i));
+  return 20 - i;
 }
 
 static size_t ryu_format_f64_buf(double v, char out[64]) {
@@ -446,19 +465,24 @@ static size_t ryu_format_f64_buf(double v, char out[64]) {
     if (neg) { memcpy(out, "-0.0", 4u); return 4u; }
     memcpy(out, "0.0", 3u); return 3u;
   }
-  /* Fast path: exact integers in [1, 2^53 - 1] (always fixed notation "<digits>.0", <= 16 digits). */
+  /* Exact magnitudes through 2^53 always use fixed notation with a .0 suffix. */
+  uint64_t iv = 0u;
   if (ieee_exp >= 1023u && ieee_exp <= 1075u) {
     uint32_t frac_bits = 1075u - ieee_exp;
     uint64_t frac_mask = (UINT64_C(1) << frac_bits) - 1u;
     if ((ieee_mant & frac_mask) == 0u) {
-      uint64_t iv = ((UINT64_C(1) << 52) | ieee_mant) >> frac_bits;
-      size_t pos = 0u;
-      if (neg) out[pos++] = '-';
-      pos += (size_t)ryu_write_digits(iv, out + pos);
-      out[pos++] = '.';
-      out[pos++] = '0';
-      return pos;
+      iv = ((UINT64_C(1) << 52) | ieee_mant) >> frac_bits;
     }
+  } else if (ieee_exp == 1076u && ieee_mant == 0u) {
+    iv = UINT64_C(1) << 53;
+  }
+  if (iv != 0u) {
+    size_t pos = 0u;
+    if (neg) out[pos++] = '-';
+    pos += (size_t)ryu_write_digits(iv, out + pos);
+    out[pos++] = '.';
+    out[pos++] = '0';
+    return pos;
   }
   RyuDecimal64 dec = ryu_d2d(ieee_mant, ieee_exp);
   char digits[20];

@@ -578,8 +578,10 @@ static void test_f64_ryu_parity(void) {
     {UINT64_C(0xc0fe240c9fbe76c9), "-123456.789"},
     {UINT64_C(0x433fffffffffffff), "9007199254740991.0"}, /* 2^53 - 1 exact int fast path */
     {UINT64_C(0xc33fffffffffffff), "-9007199254740991.0"},
-    {UINT64_C(0x4340000000000000), "9007199254740992.0"}, /* 2^53 */
+    {UINT64_C(0x4340000000000000), "9007199254740992.0"}, /* inclusive fast path limit */
     {UINT64_C(0xc340000000000000), "-9007199254740992.0"},
+    {UINT64_C(0x4340000000000001), "9007199254740994.0"}, /* first values outside it */
+    {UINT64_C(0xc340000000000001), "-9007199254740994.0"},
     {UINT64_C(0x4341c37937e08000), "10000000000000000.0"}, /* 1e16 */
     {UINT64_C(0x4376345785d8a000), "1E+17"},               /* 1e17 */
   };
@@ -602,6 +604,11 @@ static void test_f64_ryu_parity(void) {
     size_t n = pino_format_f64_buf(v, buf);
     buf[n] = '\0';
     CHECK(strcmp(buf, exact[i].expect) == 0);
+  }
+  for (int offset = -1; offset <= 2; offset++) {
+    double v = 9007199254740992.0 + (double)offset;
+    check_f64_one(v);
+    check_f64_one(-v);
   }
   const double ties[] = {0.5, 1.5, 2.5, 3.5, 4.5, -0.5, -2.5, 1e-4, 1e-5, 1e14, 1e15, 1e16, 1e17};
   for (size_t i = 0; i < sizeof ties / sizeof ties[0]; i++) check_f64_one(ties[i]);

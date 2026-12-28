@@ -13,7 +13,8 @@ static void thread_fatal(void* ctx, void* result, PinoString* panic) {
 
 static void thread_value(void* ctx, void* result, PinoString* panic) {
   (void)ctx;
-  if (pino_frame_top != NULL || pino_cur_alloc != &pino_sys_alloc) {
+  PinoThreadState* local = pino_thread_state();
+  if (!local->worker || pino_frame_top != NULL || pino_cur_alloc != &pino_sys_alloc) {
     *panic = LIT("inherited parent state");
     return;
   }
@@ -21,14 +22,22 @@ static void thread_value(void* ctx, void* result, PinoString* panic) {
   pino_rand_seed(77);
   double first = pino_rand_float();
   /* Exercise all six slab classes and local RC while other workers run. */
+  uint64_t allocs = local->counts.allocs, frees = local->counts.frees;
   for (int i = 0; i < 128; i++) {
     size_t n = (size_t)i + 1;
     void* p = PINO_ALLOC(pino_cur_alloc, n, "worker block");
     p = PINO_REALLOC(pino_cur_alloc, p, n, n + 1, "worker block");
     pino_dealloc(pino_cur_alloc, p, n + 1);
   }
+  /* Debug realloc counts a second allocation and free for each block. */
+  uint64_t allocated = local->counts.allocs - allocs;
+  bool heap_ok = pino_thread_state() == local && allocated >= 128u &&
+                 local->counts.frees - frees == allocated;
+#if !defined(PINO_DEBUG_RC) && !defined(TEST_PINO_HAS_ASAN)
+  heap_ok = heap_ok && pino_fl_live_slab_count() == 6u;
+#endif
   pino_rand_seed(77);
-  if (first != pino_rand_float() || pino_frame_top->prev != NULL) {
+  if (!heap_ok || first != pino_rand_float() || pino_frame_top->prev != NULL) {
     *panic = LIT("corrupted worker state");
   } else {
     PinoString value = pino_str_to_owned(LIT("a heap string returned from a worker"));
@@ -148,6 +157,7 @@ static void test_task_lifetime(void) {
   parent_alloc = pino_sys_alloc;
   pino_cur_alloc = &parent_alloc;
   PinoTask* tasks[8];
+  PinoThreadState* parent = pino_thread_state();
   for (int i = 0; i < 8; i++) {
     tasks[i] = pino_task_spawn(thread_value, NULL, sizeof(PinoStringPacket*), pino_drop_string_packet);
   }
@@ -165,6 +175,7 @@ static void test_task_lifetime(void) {
       pino_str_release(value);
     }
   }
+  CHECK(pino_thread_state() == parent && !parent->worker);
   CHECK(pino_cur_alloc == &parent_alloc);
   pino_cur_alloc = &pino_sys_alloc;
   CHECK(pino_rand_float() == expected);

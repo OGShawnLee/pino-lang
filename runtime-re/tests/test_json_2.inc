@@ -34,6 +34,41 @@ static void test_json_writer(void) {
                  "\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\""));
     pino_str_release(ctrl_out);
 
+    /* Ten short escapes fill SSO exactly. The eleventh must move the prefix. */
+    for (size_t n = 10u; n <= 11u; n++) {
+      char raw[11], expected[25];
+      memset(raw, '\n', n);
+      expected[0] = '"';
+      for (size_t j = 0; j < n; j++) memcpy(expected + 1u + j * 2u, "\\n", 2u);
+      expected[1u + 2u * n] = '"';
+      expected[2u + 2u * n] = '\0';
+      pino_json_writer_init(&w);
+      CHECK(pino_json_write_string(&w, raw, n));
+      CHECK((w.buf == NULL) == (n == 10u));
+      check_owned_string(pino_json_writer_finish(&w), expected);
+    }
+
+    /* Cross multiple growth boundaries with a prefix, NULs and mixed UTF-8 runs. */
+    {
+      static const char input[] = "\0\x1f\n\"\\\xc3\xa9-0123456789-";
+      static const char escaped[] = "\\u0000\\u001f\\n\\\"\\\\\xc3\xa9-0123456789-";
+      enum { REPEATS = 257 };
+      char raw[REPEATS * (sizeof input - 1u)];
+      char expected[REPEATS * (sizeof escaped - 1u) + 5u];
+      memcpy(expected, "[\"", 2u);
+      for (size_t j = 0; j < REPEATS; j++) {
+        memcpy(raw + j * (sizeof input - 1u), input, sizeof input - 1u);
+        memcpy(expected + 2u + j * (sizeof escaped - 1u), escaped, sizeof escaped - 1u);
+      }
+      memcpy(expected + sizeof expected - 3u, "\"]", 3u);
+      pino_json_writer_init(&w);
+      CHECK(!pino_json_write_string(&w, raw, SIZE_MAX));
+      CHECK(pino_json_write_array_begin(&w));
+      CHECK(pino_json_write_string(&w, raw, sizeof raw));
+      CHECK(pino_json_write_array_end(&w));
+      check_owned_string(pino_json_writer_finish(&w), expected);
+    }
+
     pino_json_writer_init(&w);
     const char* raw_utf8 = "\"\\<>&'/\x7F\xE2\x80\xA8\xE2\x80\xA9\xF0\x9F\x98\x80";
     CHECK(pino_json_write_pino_str(&w, pino_str_make_heap(NULL, raw_utf8, (int64_t)strlen(raw_utf8))));

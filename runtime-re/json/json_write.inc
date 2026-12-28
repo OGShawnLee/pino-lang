@@ -173,53 +173,42 @@ bool pino_json_write_string(PinoJsonWriter* w, const char* utf8, size_t len) {
     memcpy(dst + w->len, utf8, i);
     w->len += i;
   }
-  size_t run_start = i;
-  for (;;) {
-    if (i > run_start) {
-      if (!writer_append_bytes(w, utf8 + run_start, i - run_start)) {
+  /* Keep the entire unescaped tail and closing quote covered. Only expansion
+   * consumes spare capacity. Grow geometrically when that chunk runs out. */
+  size_t cap = w->buf != NULL ? (size_t)w->buf->cap : PINO_STR_INLINE_MAX;
+  size_t spare = cap - w->len - (len - i) - 1u;
+  while (i < len) {
+    unsigned char c = (unsigned char)utf8[i++];
+    char code;
+    switch (c) {
+      case '"':  code = '"';  break;
+      case '\\': code = '\\'; break;
+      case '\b': code = 'b';  break;
+      case '\f': code = 'f';  break;
+      case '\n': code = 'n';  break;
+      case '\r': code = 'r';  break;
+      case '\t': code = 't';  break;
+      default:   code = 'u';  break;
+    }
+    size_t extra = code == 'u' ? 5u : 1u;
+    if (spare < extra) {
+      size_t remaining = len - i;
+      if (remaining > SIZE_MAX - extra - 2u || !writer_reserve(w, remaining + extra + 2u)) {
         return false;
       }
+      dst = w->buf->data;
+      spare = (size_t)w->buf->cap - w->len - remaining - 2u;
     }
-    if (i >= len) {
-      break;
+    spare -= extra;
+    dst[w->len++] = '\\';
+    dst[w->len++] = code;
+    if (code == 'u') {
+      dst[w->len++] = '0';
+      dst[w->len++] = '0';
+      dst[w->len++] = k_hex[c >> 4];
+      dst[w->len++] = k_hex[c & 0x0Fu];
     }
-    unsigned char c = (unsigned char)utf8[i];
-    switch (c) {
-      case '"':
-        if (!writer_append_bytes(w, "\\\"", 2u)) return false;
-        break;
-      case '\\':
-        if (!writer_append_bytes(w, "\\\\", 2u)) return false;
-        break;
-      case '\b':
-        if (!writer_append_bytes(w, "\\b", 2u)) return false;
-        break;
-      case '\f':
-        if (!writer_append_bytes(w, "\\f", 2u)) return false;
-        break;
-      case '\n':
-        if (!writer_append_bytes(w, "\\n", 2u)) return false;
-        break;
-      case '\r':
-        if (!writer_append_bytes(w, "\\r", 2u)) return false;
-        break;
-      case '\t':
-        if (!writer_append_bytes(w, "\\t", 2u)) return false;
-        break;
-      default: {
-        char esc[6];
-        esc[0] = '\\';
-        esc[1] = 'u';
-        esc[2] = '0';
-        esc[3] = '0';
-        esc[4] = k_hex[(c >> 4) & 0x0Fu];
-        esc[5] = k_hex[c & 0x0Fu];
-        if (!writer_append_bytes(w, esc, 6u)) return false;
-        break;
-      }
-    }
-    i++;
-    run_start = i;
+    size_t run_start = i;
     while (i + 8u <= len) {
       uint64_t word = 0u;
       memcpy(&word, utf8 + i, 8u);
@@ -235,9 +224,13 @@ bool pino_json_write_string(PinoJsonWriter* w, const char* utf8, size_t len) {
       }
       i++;
     }
+    if (i > run_start) {
+      memcpy(dst + w->len, utf8 + run_start, i - run_start);
+      w->len += i - run_start;
+    }
   }
-
-  return pino_json_write_char(w, '"');
+  dst[w->len++] = '"';
+  return true;
 }
 
 bool pino_json_write_pino_str(PinoJsonWriter* w, PinoString s) {

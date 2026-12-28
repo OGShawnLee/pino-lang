@@ -201,6 +201,44 @@ static void test_small_freelist(void) {
 
 #if !defined(PINO_DEBUG_RC) && !defined(TEST_PINO_HAS_ASAN)
 extern size_t pino_fl_live_slab_count(void);
+
+static void test_slab_transitions(void) {
+  enum { SLOTS = (8192 - 64) / 32 };
+  void* held[2 * SLOTS];
+  void* slots[SLOTS];
+  /* Occupy both possible idle slabs so the next allocation starts a fresh one. */
+  for (int i = 0; i < 2 * SLOTS; i++) held[i] = PINO_ALLOC(pino_cur_alloc, 32u, "held");
+  size_t before = pino_fl_live_slab_count();
+  for (int i = 0; i < 4; i++) slots[i] = PINO_ALLOC(pino_cur_alloc, 32u, "bump");
+  uintptr_t start = (uintptr_t)slots[0];
+  CHECK(start % 8192u == 64u);
+  CHECK(pino_fl_live_slab_count() == before + 1u);
+  pino_dealloc(pino_cur_alloc, slots[1], 32u);
+  pino_dealloc(pino_cur_alloc, slots[2], 32u);
+  slots[2] = PINO_ALLOC(pino_cur_alloc, 32u, "LIFO");
+  slots[1] = PINO_ALLOC(pino_cur_alloc, 32u, "LIFO");
+  for (int i = 4; i < SLOTS; i++) slots[i] = PINO_ALLOC(pino_cur_alloc, 32u, "bump");
+  for (int i = 0; i < SLOTS; i++) CHECK((uintptr_t)slots[i] == start + (size_t)i * 32u);
+  CHECK(pino_fl_live_slab_count() == before + 1u);
+
+  /* A full slab leaves the list, then takes priority when a slot opens. */
+  void* spill = PINO_ALLOC(pino_cur_alloc, 32u, "spill");
+  CHECK(pino_fl_live_slab_count() == before + 2u);
+  pino_dealloc(pino_cur_alloc, slots[7], 32u);
+  slots[7] = PINO_ALLOC(pino_cur_alloc, 32u, "refill");
+  CHECK((uintptr_t)slots[7] == start + 7u * 32u);
+  pino_dealloc(pino_cur_alloc, spill, 32u);
+  for (int i = 0; i < SLOTS; i++) pino_dealloc(pino_cur_alloc, slots[i], 32u);
+  /* Draining in ascending order must restart at zero, not the last free. */
+  for (int i = 0; i < SLOTS; i++) {
+    slots[i] = PINO_ALLOC(pino_cur_alloc, 32u, "idle reuse");
+    CHECK((uintptr_t)slots[i] == start + (size_t)i * 32u);
+  }
+  CHECK(pino_fl_live_slab_count() == before + 2u);
+  for (int i = 0; i < SLOTS; i++) pino_dealloc(pino_cur_alloc, slots[i], 32u);
+  for (int i = 0; i < 2 * SLOTS; i++) pino_dealloc(pino_cur_alloc, held[i], 32u);
+  CHECK(pino_fl_live_slab_count() == before);
+}
 #endif
 
 static void test_freelist_slab_reclaim(void) {
@@ -211,6 +249,7 @@ static void test_freelist_slab_reclaim(void) {
   uint64_t live_before = pino_stat_live_bytes;
 #endif
 #if !defined(PINO_DEBUG_RC) && !defined(TEST_PINO_HAS_ASAN)
+  test_slab_transitions();
   size_t slabs_before = pino_fl_live_slab_count();
 #endif
 
