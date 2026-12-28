@@ -1,0 +1,53 @@
+from STD::Log import Field, Level, Logger, format_entry
+
+test "one compact line with deterministic timestamp and escaped fields" {
+  val logger = Logger { service: "shop" }:with_field("path", "a\nb"):with_request_id("r1")
+  val line = format_entry(logger, Level::Warn, "a \"quote\"\t\\\n", 0)
+  assert not line:contains("\n")
+  val entry = json_decode[map[string, string]](line):unwrap()
+  assert entry:len == 6 and entry["ts"] == "1970-01-01T00:00:00.000Z"
+  assert entry["level"] == "warn" and entry["service"] == "shop"
+  assert entry["msg"] == "a \"quote\"\t\\\n"
+  assert entry["path"] == "a\nb" and entry["request_id"] == "r1"
+}
+
+test "child loggers leave parents unchanged and protect core fields" {
+  val base = Logger { service: "shop", fields: [Field { key: "level", value: "fake" }] }
+  val a = base:with_request_id("one")
+  val b = a:with_request_id("two"):with_field("service", "fake"):with_field("ts", "fake"):with_field("msg", "fake")
+  assert base:fields:len == 1 and a:fields:len == 2
+  val entry = json_decode[map[string, string]](format_entry(b, Level::Error, "oops", 1000)):unwrap()
+  assert entry["request_id"] == "two" and entry["level"] == "error"
+  assert entry["ts"] == "1970-01-01T00:00:01.000Z" and entry["msg"] == "oops" and entry["service"] == "shop"
+}
+
+test "filter before formatting, including inside tasks" {
+  val logger = Logger { service: "orders", min_level: Level::Warn }
+  assert not logger:enabled(Level::Debug) and not logger:enabled(Level::Info)
+  assert logger:enabled(Level::Warn) and logger:enabled(Level::Error)
+  val worker = spawn fn {
+    logger:debug("filtered")
+    logger:info("filtered")
+    return format_entry(logger, Level::Info, "message", 1)
+  }
+  assert worker:join() == format_entry(logger, Level::Info, "message", 1)
+}
+
+# Standalone stderr probe. The test runner stays silent.
+fn write_entries(logger Logger) bool {
+  for i in 25 {
+    logger:debug("debug $i")
+    logger:info("info $i")
+    logger:warn("warn $i")
+    logger:error("error $i")
+  }
+  return true
+}
+
+fn main {
+  val base = Logger { service: "orders", min_level: Level::Debug }
+  val a = spawn fn { return write_entries(base:with_request_id("a")) }
+  val b = spawn fn { return write_entries(base:with_request_id("b")) }
+  assert a:join()
+  assert b:join()
+}

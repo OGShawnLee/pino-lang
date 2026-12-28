@@ -1,0 +1,221 @@
+module Cache
+
+# Slot numbers are stable until removal. Keep the least recent key at the
+# head and the most recent key at the tail. Payloads live in parallel vectors.
+struct Link {
+  key string = ""
+  mut prev int = -1
+  mut next int = -1
+}
+
+struct Index {
+  capacity int
+  mut slots map[string, int] = map[string, int]
+  mut links []Link = []Link
+  mut free []int = []int
+  mut head int = -1
+  mut tail int = -1
+  mut count int = 0
+
+  fn find(key string) int {
+    if key in self:slots { return self:slots[key] }
+    return -1
+  }
+
+  mut fn unlink(i int) {
+    val prev = self:links[i]:prev
+    val next = self:links[i]:next
+    if prev < 0 { self:head = next } else { self:links[prev]:next = next }
+    if next < 0 { self:tail = prev } else { self:links[next]:prev = prev }
+  }
+
+  mut fn append(i int) {
+    self:links[i]:prev = self:tail
+    self:links[i]:next = -1
+    if self:tail < 0 { self:head = i } else { self:links[self:tail]:next = i }
+    self:tail = i
+  }
+
+  mut fn touch(i int) {
+    if i == self:tail { return }
+    self:unlink(i)
+    self:append(i)
+  }
+
+  # Native map removal moves the ordered suffix and drops the hash index.
+  # Mark dead keys instead, rebuilding only after enough removals to pay
+  # for a single traversal of the remaining live entries.
+  mut fn remove(i int) {
+    self:unlink(i)
+    self:slots[self:links[i]:key] = -1
+    self:links[i] = Link {}
+    self:free:push(i)
+    self:count -= 1
+    if self:slots:len - self:count >= max(1, self:count) {
+      var fresh = map[string, int]
+      var j = self:head
+      for j >= 0 {
+        fresh[self:links[j]:key] = j
+        j = self:links[j]:next
+      }
+      self:slots = fresh
+    }
+  }
+
+  # Caller has checked the key is absent and reserved room.
+  mut fn insert(key string) int {
+    var i = self:links:len
+    if self:free:len > 0 {
+      i = self:free:pop():unwrap()
+      self:links[i] = Link { key: key }
+    } else {
+      self:links:push(Link { key: key })
+    }
+    self:slots[key] = i
+    self:append(i)
+    self:count += 1
+    return i
+  }
+}
+
+fn deadline(now_ms int, ttl_ms int) int {
+  if ttl_ms <= 0 { return now_ms }
+  if now_ms > 0x7fffffffffffffff - ttl_ms { return 0x7fffffffffffffff }
+  return now_ms + ttl_ms
+}
+
+struct Entry {
+  value string = ""
+  tags []string = []string
+  expires_at int = 0
+}
+
+pub struct CacheStats {
+  pub hits int
+  pub misses int
+  pub evictions int
+  pub invalidations int
+}
+
+pub struct LRUCache {
+  mut index Index
+  mut entries []Entry = []Entry
+  mut hits int = 0
+  mut misses int = 0
+  mut evictions int = 0
+  mut invalidations int = 0
+
+  pub static fn new(max_entries int) LRUCache {
+    return LRUCache { index: Index { capacity: max(0, max_entries) } }
+  }
+
+  pub fn len() int { return self:index:count }
+
+  pub fn stats() CacheStats {
+    return CacheStats {
+      hits: self:hits, misses: self:misses, evictions: self:evictions, invalidations: self:invalidations
+    }
+  }
+
+  mut fn erase(i int) {
+    self:index:remove(i)
+    self:entries[i] = Entry {}
+  }
+
+  pub mut fn set(key string, value string, ttl_ms int, now_ms int) {
+    self:set_tagged(key, value, ttl_ms, []string, now_ms)
+  }
+
+  pub mut fn set_tagged(key string, value string, ttl_ms int, tags []string, now_ms int) {
+    if self:index:capacity == 0 { return }
+    var i = self:index:find(key)
+    if ttl_ms <= 0 {
+      if i >= 0 { self:erase(i) }
+      return
+    }
+    if i >= 0 {
+      self:index:touch(i)
+    } else {
+      if self:index:count == self:index:capacity {
+        val oldest = self:index:head
+        if self:entries[oldest]:expires_at > now_ms { self:evictions += 1 }
+        self:erase(oldest)
+      }
+      i = self:index:insert(key)
+    }
+    val entry = Entry { value: value, tags: tags, expires_at: deadline(now_ms, ttl_ms) }
+    if i == self:entries:len { self:entries:push(entry) } else { self:entries[i] = entry }
+  }
+
+  pub mut fn get(key string, now_ms int) Option[string] {
+    val i = self:index:find(key)
+    if i >= 0 {
+      if now_ms < self:entries[i]:expires_at {
+        self:index:touch(i)
+        self:hits += 1
+        return Option::Some(self:entries[i]:value)
+      }
+      self:erase(i)
+    }
+    self:misses += 1
+    return Option::None
+  }
+
+  pub mut fn invalidate(key string) bool {
+    val i = self:index:find(key)
+    if i < 0 { return false }
+    self:erase(i)
+    self:invalidations += 1
+    return true
+  }
+
+  pub mut fn invalidate_prefix(prefix string) int {
+    var removed = 0
+    var i = self:index:head
+    for i >= 0 {
+      val link = self:index:links[i]
+      if link:key:starts_with(prefix) {
+        self:erase(i)
+        removed += 1
+      }
+      i = link:next
+    }
+    self:invalidations += removed
+    return removed
+  }
+
+  pub mut fn invalidate_tag(tag string) int {
+    var removed = 0
+    var i = self:index:head
+    for i >= 0 {
+      val next = self:index:links[i]:next
+      if tag in self:entries[i]:tags {
+        self:erase(i)
+        removed += 1
+      }
+      i = next
+    }
+    self:invalidations += removed
+    return removed
+  }
+
+  pub mut fn sweep_expired(now_ms int) int {
+    var removed = 0
+    var i = self:index:head
+    for i >= 0 {
+      val next = self:index:links[i]:next
+      if self:entries[i]:expires_at <= now_ms {
+        self:erase(i)
+        removed += 1
+      }
+      i = next
+    }
+    return removed
+  }
+
+  pub mut fn clear() {
+    self:invalidations += self:index:count
+    self:index = Index { capacity: self:index:capacity }
+    self:entries = []Entry
+  }
+}

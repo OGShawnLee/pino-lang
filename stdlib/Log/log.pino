@@ -1,0 +1,69 @@
+module Log
+
+pub enum Level { Debug Info Warn Error }
+
+pub struct Field {
+  pub key string
+  pub value string
+}
+
+fn rank(level Level) int {
+  return match level {
+    when Level::Debug -> 0
+    when Level::Info -> 1
+    when Level::Warn -> 2
+    when Level::Error -> 3
+  }
+}
+
+fn label(level Level) string {
+  return match level {
+    when Level::Debug -> "debug"
+    when Level::Info -> "info"
+    when Level::Warn -> "warn"
+    when Level::Error -> "error"
+  }
+}
+
+fn reserved(key string) bool { return key in ["ts", "level", "service", "msg"] }
+
+pub fn format_entry(logger Logger, level Level, msg string, unix_ms int) string {
+  var entry = map[string, string] {
+    "ts" -> format_iso8601(unix_ms),
+    "level" -> label(level),
+    "service" -> logger:service,
+    "msg" -> msg
+  }
+  for field in logger:fields {
+    if not reserved(field:key) { entry[field:key] = field:value }
+  }
+  return json_encode(entry)
+}
+
+pub struct Logger {
+  pub service string
+  pub min_level Level = Level::Info
+  pub fields []Field = []Field
+
+  pub fn with_field(key string, value string) Logger {
+    if reserved(key) { return self }
+    var fields = self:fields
+    fields:push(Field { key: key, value: value })
+    return Logger { service: self:service, min_level: self:min_level, fields: fields }
+  }
+
+  pub fn with_request_id(id string) Logger { return self:with_field("request_id", id) }
+
+  pub fn enabled(level Level) bool { return rank(level) >= rank(self:min_level) }
+
+  fn emit(level Level, msg string) {
+    if self:enabled(level) {
+      eprint_line_sync(format_entry(self, level, msg, now_unix_ms()))
+    }
+  }
+
+  pub fn debug(msg string) { self:emit(Level::Debug, msg) }
+  pub fn info(msg string) { self:emit(Level::Info, msg) }
+  pub fn warn(msg string) { self:emit(Level::Warn, msg) }
+  pub fn error(msg string) { self:emit(Level::Error, msg) }
+}

@@ -1,0 +1,82 @@
+from STD::JWT import Claims, JWTError, VerifyOptions, sign_hs256, verify_hs256
+
+fn secret() string { return "0123456789abcdef0123456789abcdef" }
+fn options(now int, skew int) VerifyOptions {
+  return VerifyOptions { secret: secret(), now_unix_sec: now, leeway_sec: skew }
+}
+
+fn token(header string, body string) string {
+  val data = base64url_encode(header:bytes()) + "." + base64url_encode(body:bytes())
+  return data + "." + base64url_encode(hmac_sha256(secret():bytes(), data:bytes()))
+}
+
+fn signed(body string) string { return token("{\"alg\":\"HS256\"}", body) }
+
+test "independent HS256 vector and flat custom claims" {
+  val expected = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImlzcyI6Imlzc3VlciIsImF1ZCI6ImFwaSIsImV4cCI6MjAwLCJuYmYiOjkwLCJpYXQiOjgwLCJqdGkiOiJpZCIsInJvbGUiOiJlZGl0b3IifQ.DstKxi8MjzK7BwddZ6MAXit10gM7O9tckX0rs5UotXs"
+  val claims = Claims {
+    sub: "alice", iss: "issuer", aud: "api", exp: 200, nbf: 90, iat: 80, jti: "id",
+    custom: map[string, string] { "role" -> "editor" }
+  }
+  assert sign_hs256(claims, secret()) == expected
+  val opts = VerifyOptions { secret: secret(), now_unix_sec: 100, expected_iss: "issuer", expected_aud: "api" }
+  assert verify_hs256(expected, opts):unwrap() == claims
+  val extra = Claims { custom: map[string, string] { "a:b" -> "a\"b\\c\n", "exp" -> "never" } }
+  val decoded = verify_hs256(sign_hs256(extra, secret()), options(1, 0)):unwrap()
+  assert decoded:custom:len == 1 and decoded:custom["a:b"] == "a\"b\\c\n"
+}
+
+test "exact expiration, not-before, leeway, audience and issuer" {
+  val t = sign_hs256(Claims { nbf: 10, exp: 20, aud: "a", iss: "b" }, secret())
+  assert verify_hs256(t, options(9, 0)) == Result::Failure(JWTError::NotYetValid)
+  assert verify_hs256(t, options(9, 1)):unwrap():nbf == 10
+  assert verify_hs256(t, options(10, 0)):unwrap():exp == 20
+  assert verify_hs256(t, options(20, 0)) == Result::Failure(JWTError::Expired)
+  assert verify_hs256(t, options(20, 1)):unwrap():exp == 20
+  assert verify_hs256(t, options(21, 1)) == Result::Failure(JWTError::Expired)
+  assert verify_hs256(t, options(0, 0)) == Result::Failure(JWTError::Expired)
+  assert verify_hs256(signed("{\"exp\":0}"), options(1, 0)) == Result::Failure(JWTError::Expired)
+  val iss = VerifyOptions { secret: secret(), now_unix_sec: 11, expected_iss: "a" }
+  val aud = VerifyOptions { secret: secret(), now_unix_sec: 11, expected_aud: "b" }
+  assert verify_hs256(t, iss) == Result::Failure(JWTError::IssuerMismatch)
+  assert verify_hs256(t, aud) == Result::Failure(JWTError::AudienceMismatch)
+  assert verify_hs256(t, options(10, -1)) == Result::Failure(JWTError::InvalidOptions)
+}
+
+test "reject malformed, unsigned, unsupported and ambiguous inputs" {
+  val opts = options(100, 0)
+  for header in ["{}", "{\"alg\":\"none\"}", "{\"alg\":\"RS256\"}", "{\"alg\":1}"] {
+    assert verify_hs256(token(header, "{}"), opts) == Result::Failure(JWTError::InvalidAlgorithm)
+  }
+  for header in ["[]", "{\"alg\":\"none\",\"alg\":\"HS256\"}", "{\"alg\":\"HS256\",\"crit\":[\"x\"]}"] {
+    assert verify_hs256(token(header, "{}"), opts) == Result::Failure(JWTError::Malformed)
+  }
+  for s in ["null", "{", "[]", "{\"exp\":\"1\"}", "{\"exp\":1.5}", "{\"exp\":0,\"\\u0065xp\":200}", "{\"sub\":false}"] {
+    assert verify_hs256(signed(s), opts) == Result::Failure(JWTError::Malformed)
+  }
+  val good = signed("{}")
+  for s in ["", "...", "a.b.c", good + ".", good + "=", "a..", "x.y", ".."] {
+    assert verify_hs256(s, opts) is Result::Failure
+  }
+  val parts = good:split(".")
+  val changed = parts[0] + "." + base64url_encode("{\"sub\":\"a\"}":bytes()) + "." + parts[2]
+  assert verify_hs256(changed, opts) == Result::Failure(JWTError::InvalidSignature)
+  assert verify_hs256(good, VerifyOptions { secret: "another key" }) == Result::Failure(JWTError::InvalidSignature)
+  assert verify_hs256(good, VerifyOptions { secret: "" }) == Result::Failure(JWTError::InvalidOptions)
+}
+
+test "binary signature mismatch, exact integer claims and worker round trip" {
+  val t = signed("{\"exp\":9007199254740993}")
+  val opts = options(9007199254740992, 0)
+  assert verify_hs256(t, opts):unwrap():exp == 9007199254740993
+  val parts = t:split(".")
+  var bytes = base64url_decode(parts[2]):unwrap()
+  bytes[31] ^= byte(1)
+  val changed = parts[0] + "." + parts[1] + "." + base64url_encode(bytes)
+  assert verify_hs256(changed, opts) == Result::Failure(JWTError::InvalidSignature)
+  val worker = spawn fn {
+    val claims = Claims { sub: "client", exp: 200 }
+    return verify_hs256(sign_hs256(claims, secret()), options(100, 0)):unwrap():sub
+  }
+  assert worker:join() == "client"
+}

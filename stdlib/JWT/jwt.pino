@@ -1,0 +1,154 @@
+module JWT
+
+pub struct Claims {
+  pub sub string = ""
+  pub iss string = ""
+  pub aud string = ""
+  pub exp int = 0
+  pub nbf int = 0
+  pub iat int = 0
+  pub jti string = ""
+  pub custom map[string, string] = map[string, string]
+}
+
+pub struct VerifyOptions {
+  pub secret string
+  pub now_unix_sec int = 0
+  pub leeway_sec int = 0
+  pub expected_iss string = ""
+  pub expected_aud string = ""
+}
+
+pub union JWTError {
+  Malformed
+  InvalidAlgorithm
+  InvalidSignature
+  InvalidOptions
+  Expired
+  NotYetValid
+  IssuerMismatch
+  AudienceMismatch
+}
+
+fn registered(key string) bool {
+  return key in ["sub", "iss", "aud", "exp", "nbf", "iat", "jti"]
+}
+
+# Encode NumericDates as exact integers and custom claims at the top level.
+fn payload(c Claims) string {
+  var fields = []string
+  if c:sub != "" { fields:push("\"sub\":" + json_encode(c:sub)) }
+  if c:iss != "" { fields:push("\"iss\":" + json_encode(c:iss)) }
+  if c:aud != "" { fields:push("\"aud\":" + json_encode(c:aud)) }
+  if c:exp != 0 { fields:push("\"exp\":" + str(c:exp)) }
+  if c:nbf != 0 { fields:push("\"nbf\":" + str(c:nbf)) }
+  if c:iat != 0 { fields:push("\"iat\":" + str(c:iat)) }
+  if c:jti != "" { fields:push("\"jti\":" + json_encode(c:jti)) }
+  for key, value in c:custom {
+    if not registered(key) { fields:push(json_encode(key) + ":" + json_encode(value)) }
+  }
+  return "{" + fields:join(",") + "}"
+}
+
+pub fn sign_hs256(claims Claims, secret string) string {
+  if secret == "" { return "" }
+  val header = base64url_encode("{\"alg\":\"HS256\",\"typ\":\"JWT\"}":bytes())
+  val input = header + "." + base64url_encode(payload(claims):bytes())
+  return input + "." + base64url_encode(hmac_sha256(secret:bytes(), input:bytes()))
+}
+
+fn decode(part string) Result[[]byte, JWTError] {
+  val raw = base64url_decode(part) or { return Result::Failure(JWTError::Malformed) }
+  if raw:len == 0 or base64url_encode(raw) != part { return Result::Failure(JWTError::Malformed) }
+  return Result::Success(raw)
+}
+
+fn text(raw []byte) string {
+  val sb = string_builder(raw:len)
+  for b in raw { sb:write_byte(b) }
+  return sb:to_string()
+}
+
+# json_parse keeps the last occurrence of a key. Count top-level members
+# in already validated JSON to reject ambiguous duplicates, even escaped keys.
+fn member_count(s string) int {
+  var count = 0
+  var quoted = false
+  var depth = 0
+  var i = 0
+  for i < s:byte_len {
+    val b = s:byte_at(i)
+    if quoted {
+      if b == byte('\\') { i += 1 }
+      else if b == byte('"') { quoted = false }
+    } else if b == byte('"') { quoted = true }
+    else if b == byte('{') or b == byte('[') { depth += 1 }
+    else if b == byte('}') or b == byte(']') { depth -= 1 }
+    else if b == byte(':') and depth == 1 { count += 1 }
+    i += 1
+  }
+  return count
+}
+
+fn object(s string) Result[map[string, JSON], JWTError] {
+  val value = json_parse(s) or { return Result::Failure(JWTError::Malformed) }
+  if value is JSON::Object(fields) {
+    if fields:len == member_count(s) { return Result::Success(fields) }
+  }
+  return Result::Failure(JWTError::Malformed)
+}
+
+# Decode dates without converting the dynamic JSON float to int.
+struct Registered {
+  sub string = ""
+  iss string = ""
+  aud string = ""
+  exp int = 0
+  nbf int = 0
+  iat int = 0
+  jti string = ""
+}
+
+fn check_claims(s string, opts VerifyOptions) Result[Claims, JWTError] {
+  val fields = object(s)?
+  val c = json_decode[Registered](s) or { return Result::Failure(JWTError::Malformed) }
+  var custom = map[string, string]
+  for key, value in fields {
+    if registered(key) { continue }
+    if value is JSON::String(v) { custom[key] = v }
+    else { return Result::Failure(JWTError::Malformed) }
+  }
+  val now = if opts:now_unix_sec == 0 then now_unix_ms() // 1000 else opts:now_unix_sec
+  # Compare against the clock, avoiding overflow in exp + leeway.
+  if "exp" in fields and c:exp <= now - opts:leeway_sec { return Result::Failure(JWTError::Expired) }
+  if c:nbf > now and c:nbf - now > opts:leeway_sec { return Result::Failure(JWTError::NotYetValid) }
+  if opts:expected_iss != "" and c:iss != opts:expected_iss { return Result::Failure(JWTError::IssuerMismatch) }
+  if opts:expected_aud != "" and c:aud != opts:expected_aud { return Result::Failure(JWTError::AudienceMismatch) }
+  return Result::Success(Claims {
+    sub: c:sub, iss: c:iss, aud: c:aud, exp: c:exp, nbf: c:nbf, iat: c:iat, jti: c:jti, custom: custom
+  })
+}
+
+pub fn verify_hs256(token string, opts VerifyOptions) Result[Claims, JWTError] {
+  if opts:secret == "" or opts:leeway_sec < 0 or opts:now_unix_sec < 0 {
+    return Result::Failure(JWTError::InvalidOptions)
+  }
+  # Find the two separators without allocating an array for every dot.
+  val first = token:index_of(".")
+  val last = token:last_index_of(".")
+  if first <= 0 or last <= first + 1 or last == token:byte_len - 1 {
+    return Result::Failure(JWTError::Malformed)
+  }
+  val body = token:byte_slice(first + 1, last)
+  if body:contains(".") { return Result::Failure(JWTError::Malformed) }
+  val header = object(text(decode(token:byte_slice(0, first))?))?
+  if "alg" not in header or header["alg"] != JSON::String("HS256") {
+    return Result::Failure(JWTError::InvalidAlgorithm)
+  }
+  if "crit" in header or "b64" in header { return Result::Failure(JWTError::Malformed) }
+  val signature = decode(token:byte_slice(last + 1, token:byte_len))?
+  val input = token:byte_slice(0, last)
+  val expected = hmac_sha256(opts:secret:bytes(), input:bytes())
+  if not constant_time_eq(expected, signature) { return Result::Failure(JWTError::InvalidSignature) }
+  return check_claims(text(decode(body)?), opts)
+}

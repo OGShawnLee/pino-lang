@@ -1,0 +1,99 @@
+module Cache
+
+pub struct RateDecision {
+  pub allowed bool
+  pub remaining int
+  pub retry_after_ms int
+  pub limit int
+}
+
+fn decision(allowed bool, remaining int, retry int, limit int) RateDecision {
+  return RateDecision { allowed: allowed, remaining: remaining, retry_after_ms: retry, limit: limit }
+}
+
+fn ceil_ratio(n int, rate int) int { return 1 + (n - 1) // rate }
+
+# One bucket for one resource. A millisecond adds refill_per_sec
+# thousandths of a token, so short intervals retain fractional credit.
+pub struct TokenBucket {
+  capacity int
+  rate int
+  mut credit int
+  mut last int = -1
+
+  pub static fn new(capacity int, refill_per_sec int) TokenBucket {
+    val size = max(0, min(capacity, 0x7fffffffffffffff // 1000))
+    return TokenBucket { capacity: size, rate: max(0, refill_per_sec), credit: size * 1000 }
+  }
+
+  pub mut fn allow(now_ms int) RateDecision {
+    val now = max(0, now_ms)
+    if self:last < 0 { self:last = now }
+    if now > self:last and self:rate > 0 {
+      val elapsed = now - self:last
+      val missing = self:capacity * 1000 - self:credit
+      if missing > 0 {
+        if elapsed >= ceil_ratio(missing, self:rate) { self:credit = self:capacity * 1000 }
+        else { self:credit += elapsed * self:rate }
+      }
+      self:last = now
+    }
+    if self:credit >= 1000 {
+      self:credit -= 1000
+      return decision(true, self:credit // 1000, 0, self:capacity)
+    }
+    if self:rate == 0 or self:capacity == 0 { return decision(false, 0, 0, self:capacity) }
+    val wait = ceil_ratio(1000 - self:credit, self:rate)
+    return decision(false, 0, deadline(self:last - now, wait), self:capacity)
+  }
+}
+
+struct Window {
+  end int
+  mut used int
+}
+
+# Each key starts a fixed window on its first accepted request.
+pub struct RateLimiter {
+  mut index Index
+  limit int
+  window_ms int
+  mut windows []Window = []Window
+
+  pub static fn new(max_keys int, limit int, window_ms int) RateLimiter {
+    return RateLimiter {
+      index: Index { capacity: max(0, max_keys) },
+      limit: max(0, limit),
+      window_ms: window_ms
+    }
+  }
+
+  pub fn len() int { return self:index:count }
+
+  pub mut fn allow(key string, now_ms int) RateDecision {
+    if self:index:capacity == 0 or self:limit == 0 or self:window_ms <= 0 {
+      return decision(false, 0, 0, self:limit)
+    }
+    val now = max(0, now_ms)
+    var i = self:index:find(key)
+    if i < 0 {
+      if self:index:count == self:index:capacity {
+        val oldest = self:index:head
+        self:index:remove(oldest)
+      }
+      i = self:index:insert(key)
+      val window = Window { end: deadline(now, self:window_ms), used: 0 }
+      if i == self:windows:len { self:windows:push(window) } else { self:windows[i] = window }
+    } else {
+      self:index:touch(i)
+      if now >= self:windows[i]:end {
+        self:windows[i] = Window { end: deadline(now, self:window_ms), used: 0 }
+      }
+    }
+    if self:windows[i]:used >= self:limit {
+      return decision(false, 0, self:windows[i]:end - now, self:limit)
+    }
+    self:windows[i]:used += 1
+    return decision(true, self:limit - self:windows[i]:used, 0, self:limit)
+  }
+}

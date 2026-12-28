@@ -1,0 +1,47 @@
+from STD::Env import EnvMap, EnvError, parse_dotenv, load_dotenv
+
+fn isolated(text string) EnvMap {
+  return EnvMap { values: parse_dotenv(text), use_os: false }
+}
+
+test "dotenv comments, quoting, escapes, export and last assignment" {
+  val text = " # skip\r\n\r\nexport A = old\nA=one=two#3  # ignored\nexport\tB=' # inside '\nC=\"a\\nb\\tc\\\"d\\\\\" # tail\nD='it\\'s'\nEMPTY= \n"
+  val v = parse_dotenv(text)
+  assert v:len == 5
+  assert v["A"] == "one=two#3" and v["B"] == " # inside "
+  assert v["C"] == "a\nb\tc\"d\\" and v["D"] == "it's" and v["EMPTY"] == ""
+  val invalid = parse_dotenv("=none\nno assignment\n1BAD=a\nBAD KEY=b\nBAD=\"missing\nBAD='x' tail\n")
+  assert invalid:len == 0
+}
+
+test "fallbacks distinguish missing from empty or invalid input" {
+  val e = isolated("NEG=-2\nEMPTY=\nBAD=not-an-int\n")
+  assert e:get_string("NO", "default") == "default"
+  assert e:require_string("EMPTY"):unwrap() == ""
+  assert e:require_string("NO") == Result::Failure(EnvError::Missing("NO"))
+  assert e:get_int("NO", 42):unwrap() == 42 and e:require_int("NEG"):unwrap() == -2
+  assert e:require_int("NO") == Result::Failure(EnvError::Missing("NO"))
+  assert e:get_int("BAD", 1) == Result::Failure(EnvError::Invalid("BAD", "Expected an integer."))
+  assert e:get_int("EMPTY", 1) is Result::Failure
+  assert e:get_bool("NO", true):unwrap() and e:get_bool("BAD", true) is Result::Failure
+}
+
+test "boolean aliases and port boundaries" {
+  for s in ["YES", "1", "true", "On"] { assert isolated("X=$s"):get_bool("X", false):unwrap() }
+  for s in ["No", "0", "false", "OFF"] { assert not isolated("X=$s"):get_bool("X", true):unwrap() }
+  for n in [1, 65535] { assert isolated("P=$n"):require_port("P"):unwrap() == n }
+  for n in [0, -1, 65536] { assert isolated("P=$n"):require_port("P") is Result::Failure }
+  assert isolated(""):require_port("P") == Result::Failure(EnvError::Missing("P"))
+}
+
+test "file loading and OS override do not mutate the environment" {
+  val path = path_join(temp_dir(), "pino-env-$(uuid_v4()).env")
+  write_file(path, "PATH=from_file\nAPP_SAMPLE=it works\n"):unwrap()
+  val loaded = load_dotenv(path)
+  remove_file(path):unwrap()
+  val e = loaded:unwrap()
+  assert e:values["APP_SAMPLE"] == "it works"
+  assert e:get_string("PATH", "") == env("PATH"):unwrap_or("from_file")
+  assert isolated("PATH=from_file"):require_string("PATH"):unwrap() == "from_file"
+  assert load_dotenv(path) is Result::Failure
+}

@@ -1,0 +1,104 @@
+module Cache
+
+pub union IdemDecision {
+  Proceed
+  Replay(int, string, string)
+  InFlight
+  PayloadMismatch
+}
+
+struct Request {
+  hash string = ""
+  expires_at int = 0
+}
+
+struct Response {
+  request Request = Request {}
+  status int = 0
+  body string = ""
+  content_type string = ""
+}
+
+# Pending requests are ordered by start time. Completed responses have
+# their own LRU so capacity pressure never evicts an active request.
+pub struct IdempotencyStore {
+  ttl_ms int
+  mut pending Index
+  mut completed Index
+  mut requests []Request = []Request
+  mut responses []Response = []Response
+
+  pub static fn new(max_entries int, ttl_ms int) IdempotencyStore {
+    return IdempotencyStore {
+      ttl_ms: ttl_ms,
+      pending: Index { capacity: max(0, max_entries) },
+      completed: Index { capacity: max(0, max_entries) }
+    }
+  }
+
+  pub fn len() int { return self:pending:count + self:completed:count }
+
+  mut fn forget_request(i int) {
+    self:pending:remove(i)
+    self:requests[i] = Request {}
+  }
+
+  mut fn forget_response(i int) {
+    self:completed:remove(i)
+    self:responses[i] = Response {}
+  }
+
+  pub mut fn begin(key string, payload_hash string, now_ms int) IdemDecision {
+    if self:ttl_ms <= 0 or self:pending:capacity == 0 { return IdemDecision::InFlight }
+    for self:pending:head >= 0 {
+      val oldest = self:pending:head
+      if self:requests[oldest]:expires_at > now_ms { break }
+      self:forget_request(oldest)
+    }
+    val active = self:pending:find(key)
+    if active >= 0 {
+      if self:requests[active]:hash != payload_hash { return IdemDecision::PayloadMismatch }
+      return IdemDecision::InFlight
+    }
+    val saved = self:completed:find(key)
+    if saved >= 0 {
+      val r = self:responses[saved]
+      if r:request:expires_at > now_ms {
+        if r:request:hash != payload_hash { return IdemDecision::PayloadMismatch }
+        self:completed:touch(saved)
+        return IdemDecision::Replay(r:status, r:body, r:content_type)
+      }
+      self:forget_response(saved)
+    }
+    if self:len() >= self:pending:capacity {
+      val oldest = self:completed:head
+      if oldest < 0 { return IdemDecision::InFlight }
+      self:forget_response(oldest)
+    }
+    val i = self:pending:insert(key)
+    val req = Request { hash: payload_hash, expires_at: deadline(now_ms, self:ttl_ms) }
+    if i == self:requests:len { self:requests:push(req) } else { self:requests[i] = req }
+    return IdemDecision::Proceed
+  }
+
+  pub mut fn complete(key string, status int, body string, content_type string, now_ms int) {
+    val i = self:pending:find(key)
+    if i < 0 { return }
+    val original = self:requests[i]
+    self:forget_request(i)
+    if now_ms >= original:expires_at { return }
+    val entry = Response {
+      request: Request { hash: original:hash, expires_at: deadline(now_ms, self:ttl_ms) },
+      status: status,
+      body: body,
+      content_type: content_type
+    }
+    val slot = self:completed:insert(key)
+    if slot == self:responses:len { self:responses:push(entry) } else { self:responses[slot] = entry }
+  }
+
+  pub mut fn abort(key string) {
+    val i = self:pending:find(key)
+    if i >= 0 { self:forget_request(i) }
+  }
+}
