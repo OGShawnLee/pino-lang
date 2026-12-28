@@ -208,6 +208,32 @@ test "REST handler releases both successful and rejected requests" {
   }
 }
 
+struct WideTarget {
+  id int
+  name string
+  @@JSON(skip = true) secret string = "keep"
+}
+
+test "streaming decode skips wide unknown fields, escaped strings, and mismatched containers" {
+  val long = "a very long unknown string exceeding inline SSO storage by far"
+  val raw = """
+  {"u0":"$long","u1":[1,2,3,{"nested":["$long",true,null,9876543210,{}]}],"u2":"esc\\"quote\\n123","secret":"ignored","u3":{},
+   "i\\u0064":9007199254740993,"u4":false,"u5":null,"name":"kept","u6":[-1.5e2,0,"ok"],"u0":{"replaced":true}}
+  """
+  val decoded = json_decode[WideTarget](raw):unwrap()
+  assert decoded:id == 9007199254740993
+  assert decoded:name == "kept"
+  assert decoded:secret == "keep"
+  assert json_decode[WideTarget]("{\"id\":{\"id\":1,\"name\":\"wrong\"},\"name\":\"x\"}") == Result::Failure("Expected int for JSON field 'id'.")
+  assert json_decode[WideTarget]("{\"u0\":[1,2,},\"id\":1,\"name\":\"x\"}") == Result::Failure("Invalid JSON.")
+  assert json_decode[int]("{\"huge\":[\"$long\",1,2,3]}") == Result::Failure("Expected int.")
+  assert json_decode[WideTarget]("{\"id\":\"bad\",\"id\":42,\"name\":\"after-dup\"}"):unwrap() == WideTarget { id: 42, name: "after-dup", secret: "keep" }
+  val nested = json_decode[Payload]("{\"items\":[{\"u_a\":{\"x\":[1,\"$long\"]},\"id\":7,\"name\":\"n\",\"u_b\":123}],\"lookup\":{\"k\":{\"junk\":[true,false],\"id\":8,\"name\":\"m\"}},\"counts\":{},\"code\":5,\"active\":true,\"score\":2.0,\"extra\":{\"keep_unknown\":true},\"maybe\":null}"):unwrap()
+  assert nested:items[0]:id == 7 and nested:items[0]:name == "n"
+  assert nested:lookup["k"]:id == 8 and nested:lookup["k"]:name == "m"
+  assert json_encode(nested:extra) == "{\"keep_unknown\":true}"
+}
+
 # Bootstrap starts this file as a server and as a separate client. Exercise
 # the same handler in the strict test runner above for per-request leak checks.
 fn main {

@@ -63,6 +63,64 @@ static bool sj_write_i64(PinoJsonWriter *w,int64_t v) {
 """
 }
 
+fn unwrap_json_opt(m IRModule, t int) int {
+  var cur = t
+  for m:types:types[cur]:name == "Option" {
+    cur = m:types:arg(cur, 0)
+  }
+  return cur
+}
+
+fn emit_schema_tables(mut w Writer, readers set[int]) {
+  w:add("static void sj_type_mode(int t,uint8_t *mode,int *child_t){")
+  w:add("switch(t){")
+  for t in readers {
+    val u = unwrap_json_opt(w:m, t)
+    val info = w:m:types:types[u]
+    if info:name == "JSON" {
+      w:add("case $t:*mode=SJ_MODE_DYNAMIC;*child_t=SJ_T_DYNAMIC;return;")
+    } else if info:kind == TypeTag::Vector {
+      val item = unwrap_json_opt(w:m, w:m:types:arg(u, 0))
+      w:add("case $t:*mode=SJ_MODE_ARRAY;*child_t=$item;return;")
+    } else if info:kind == TypeTag::Map {
+      val item = unwrap_json_opt(w:m, w:m:types:arg(u, 1))
+      w:add("case $t:*mode=SJ_MODE_MAP;*child_t=$item;return;")
+    } else if info:kind == TypeTag::Struct {
+      w:add("case $t:*mode=SJ_MODE_STRUCT;*child_t=$u;return;")
+    }
+  }
+  w:add("default:*mode=SJ_MODE_SCALAR;*child_t=SJ_T_SKIP;return;}}")
+  w:add("static int sj_key_type(int t,const char *kd,size_t kl){(void)kd;(void)kl;switch(t){")
+  for t in readers {
+    val info = w:m:types:types[t]
+    if info:kind != TypeTag::Struct { continue }
+    var groups = map[int, []JsonKey]
+    var lengths = []int
+    for field in w:m:defs[t]:members {
+      if field:kind != MemberKind::Field or field:skip { continue }
+      val blen = field:wire:byte_len
+      if blen not in groups {
+        groups[blen] = []JsonKey
+        lengths:push(blen)
+      }
+      groups[blen]:push(JsonKey { index: unwrap_json_opt(w:m, field:typ), wire: field:wire })
+    }
+    if lengths:len == 0 { continue }
+    w:add("case $t:switch(kl){")
+    for blen in lengths {
+      w:add("case $blen:")
+      for entry in groups[blen] {
+        if blen == 0 { w:add("return $(entry:index);") }
+        else if blen == 1 { w:add("if((unsigned char)kd[0]==$(int(entry:wire:byte_at(0))))return $(entry:index);") }
+        else { w:add("if(memcmp(kd,$(quote(entry:wire)),$blen)==0)return $(entry:index);") }
+      }
+      if blen != 0 { w:add("break;") }
+    }
+    w:add("}return SJ_T_SKIP;")
+  }
+  w:add("default:return SJ_T_SKIP;}}")
+}
+
 fn emit_codecs(mut w Writer) {
   var readers = set[int]
   var writers = set[int]
@@ -73,7 +131,10 @@ fn emit_codecs(mut w Writer) {
       if x:text == "json_encode" { collect_codec(w:m, x:aux, mut writers) }
     }
   }
-  if readers:len > 0 { w:add(json_events()) }
+  if readers:len > 0 {
+    w:add(json_events())
+    emit_schema_tables(mut w, readers)
+  }
   if integer in writers or octet in writers { w:add(json_int_writer()) }
   for t in readers {
     if w:m:types:types[t]:name == "JSON" { w:add(json_subtree()) }

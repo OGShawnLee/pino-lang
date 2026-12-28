@@ -5,16 +5,17 @@ from Modules import CompiledUnit
 from Types import TypeTag, type_name, string_builder_type, tcp_stream, unify, substitute_type_params
 
 fn worker_builtin(name string) bool {
-  return name in [
-    "channel", "len", "str", "type", "byte", "int", "float", "bool", "rune", "panic",
+  return match name {
+    when "channel", "len", "str", "type", "byte", "int", "float", "bool", "rune", "panic",
     "min", "max", "abs", "floor", "ceil", "sqrt", "round", "sin", "cos", "pow", "log",
     "regex", "json_parse", "json_stringify", "string_builder", "path_join", "path_dir",
     "path_base", "path_ext", "base64_encode", "base64_decode", "hex_encode", "hex_decode",
     "sha256", "sha256_str", "base64url_encode", "base64url_decode", "hmac_sha256",
     "hmac_sha256_hex", "constant_time_eq", "random_bytes", "uuid_v4", "url_encode", "url_decode",
     "json_decode", "json_encode", "now_unix_ms", "monotonic_ms", "sleep_ms", "format_iso8601",
-    "parse_iso8601", "eprint_line_sync", "tcp_connect"
-  ]
+    "parse_iso8601", "eprint_line_sync", "tcp_connect" -> true
+    else -> false
+  }
 }
 
 struct FileExprIndex {

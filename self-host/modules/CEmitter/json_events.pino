@@ -6,17 +6,37 @@ module CEmitter
 fn json_events() string {
   return """
 enum { SJ_NULL, SJ_BOOL, SJ_NUMBER, SJ_STRING, SJ_ARRAY, SJ_OBJECT, SJ_KEY };
+enum { SJ_T_SKIP = -1, SJ_T_DYNAMIC = -2 };
+enum { SJ_MODE_SCALAR = 0, SJ_MODE_ARRAY = 1, SJ_MODE_STRUCT = 2, SJ_MODE_MAP = 3, SJ_MODE_DYNAMIC = 4, SJ_MODE_SKIP_CONTAINER = 5 };
+static void sj_type_mode(int t,uint8_t *mode,int *child_t);
+static int sj_key_type(int t,const char *p,size_t n);
 typedef struct {
   int kind;
   size_t end, value;
   union { PinoString text; struct { double real; int64_t i; bool integral; } num; } u;
 } SjEvent;
 typedef struct {
+  size_t event_idx;
+  int child_t;
+  uint8_t mode;
+} SjFrame;
+typedef struct {
   SjEvent *items;
-  size_t count,cap,stack[PINO_JSON_MAX_DEPTH],depth;
-  const char *cursor,*limit;
+  size_t count,cap,depth;
+  SjFrame stack[PINO_JSON_MAX_DEPTH];
+  int root_t,next_t,skip_depth;
+  bool skip_val;
+  const char *base,*cursor,*limit;
   PinoString error;
 } SjInput;
+static inline void sj_cursor_after_str(SjInput *s,const char *p,size_t n) {
+  uintptr_t up=(uintptr_t)p,ub=(uintptr_t)s->base,ul=(uintptr_t)s->limit;
+  if (up>=ub && up<=ul && n<=(size_t)(ul-up)) {
+    const char *end=p+n;
+    if (end<s->limit && *end=='"') end++;
+    if (end>s->cursor) s->cursor=end;
+  }
+}
 SjEvent *sj_event(SjInput *s,int kind) {
   if (s->count==s->cap) {
     size_t n=s->cap ? s->cap*2 : 16;
@@ -29,10 +49,19 @@ SjEvent *sj_event(SjInput *s,int kind) {
   e->kind=kind; e->end=s->count; e->value=0;
   return e;
 }
-bool sj_null(void *ctx) { sj_event(ctx,SJ_NULL); return true; }
-bool sj_bool(void *ctx,bool b) { sj_event(ctx,SJ_BOOL)->value=b; return true; }
+bool sj_null(void *ctx) {
+  SjInput *s=ctx;
+  if (s->skip_val) { if (!s->skip_depth) s->skip_val=false; return true; }
+  sj_event(s,SJ_NULL); return true;
+}
+bool sj_bool(void *ctx,bool b) {
+  SjInput *s=ctx;
+  if (s->skip_val) { if (!s->skip_depth) s->skip_val=false; return true; }
+  sj_event(s,SJ_BOOL)->value=b; return true;
+}
 bool sj_number(void *ctx,double v) {
   SjInput *s=ctx;
+  if (s->skip_val) { if (!s->skip_depth) s->skip_val=false; return true; }
   SjEvent *e=sj_event(s,SJ_NUMBER);
   e->u.num.real=v;
   /* The callback reports binary64. Recover the original integer token
@@ -80,22 +109,79 @@ bool sj_number(void *ctx,double v) {
   return true;
 }
 bool sj_string(void *ctx,const char *p,size_t n) {
-  sj_event(ctx,SJ_STRING)->u.text=pino_str_from_bytes(p,(int64_t)n); return true;
+  SjInput *s=ctx;
+  sj_cursor_after_str(s,p,n);
+  if (s->skip_val) { if (!s->skip_depth) s->skip_val=false; return true; }
+  sj_event(s,SJ_STRING)->u.text=pino_str_from_bytes(p,(int64_t)n); return true;
 }
 bool sj_key(void *ctx,const char *p,size_t n) {
-  SjEvent *e=sj_event(ctx,SJ_KEY);
+  SjInput *s=ctx;
+  sj_cursor_after_str(s,p,n);
+  if (s->skip_val) return true;
+  if (s->depth>0) {
+    SjFrame *top=&s->stack[s->depth-1];
+    if (top->mode==SJ_MODE_STRUCT) {
+      int ft=sj_key_type(top->child_t,p,n);
+      if (ft==SJ_T_SKIP) { s->skip_val=true; s->skip_depth=0; return true; }
+      s->next_t=ft;
+    } else if (top->mode==SJ_MODE_MAP) {
+      s->next_t=top->child_t;
+    } else if (top->mode==SJ_MODE_DYNAMIC) {
+      s->next_t=SJ_T_DYNAMIC;
+    }
+  }
+  SjEvent *e=sj_event(s,SJ_KEY);
   e->u.text=pino_str_from_bytes(p,(int64_t)n); e->value=e->end; return true;
 }
+static inline int sj_expected_type(SjInput *s) {
+  if (!s->depth) return s->root_t;
+  SjFrame *top=&s->stack[s->depth-1];
+  if (top->mode==SJ_MODE_ARRAY) return top->child_t;
+  if (top->mode==SJ_MODE_DYNAMIC) return SJ_T_DYNAMIC;
+  return s->next_t;
+}
 bool sj_begin(SjInput *s,int kind) {
+  if (s->skip_val) { s->skip_depth++; return true; }
   if (s->depth>=PINO_JSON_MAX_DEPTH) return false;
-  s->stack[s->depth++]=s->count;
-  sj_event(s,kind); return true;
+  int exp_t=sj_expected_type(s);
+  uint8_t mode=SJ_MODE_SCALAR;
+  int child_t=SJ_T_SKIP;
+  if (exp_t==SJ_T_DYNAMIC) { mode=SJ_MODE_DYNAMIC; child_t=SJ_T_DYNAMIC; }
+  else if (exp_t>=0) sj_type_mode(exp_t,&mode,&child_t);
+  bool ok=(mode==SJ_MODE_DYNAMIC)
+    || (kind==SJ_ARRAY && mode==SJ_MODE_ARRAY)
+    || (kind==SJ_OBJECT && (mode==SJ_MODE_STRUCT || mode==SJ_MODE_MAP));
+  size_t idx=s->count;
+  sj_event(s,kind);
+  s->stack[s->depth].event_idx=idx;
+  if (!ok) {
+    s->stack[s->depth].child_t=SJ_T_SKIP;
+    s->stack[s->depth].mode=SJ_MODE_SKIP_CONTAINER;
+    s->depth++;
+    s->skip_val=true;
+    s->skip_depth=1;
+    return true;
+  }
+  s->stack[s->depth].child_t=child_t;
+  s->stack[s->depth].mode=mode;
+  s->depth++;
+  return true;
 }
 bool sj_array(void *ctx) { return sj_begin(ctx,SJ_ARRAY); }
 bool sj_object(void *ctx) { return sj_begin(ctx,SJ_OBJECT); }
 bool sj_end(void *ctx) {
   SjInput *s=ctx;
-  size_t first=s->stack[--s->depth];
+  if (s->skip_val && s->skip_depth>0) {
+    if (--s->skip_depth==0) {
+      s->skip_val=false;
+      if (s->depth>0 && s->stack[s->depth-1].mode==SJ_MODE_SKIP_CONTAINER) {
+        size_t first=s->stack[--s->depth].event_idx;
+        s->items[first].end=s->count;
+      }
+    }
+    return true;
+  }
+  size_t first=s->stack[--s->depth].event_idx;
   SjEvent *a=s->items;
   a[first].end=s->count;
   if (a[first].kind!=SJ_OBJECT) return true;
@@ -124,9 +210,10 @@ bool sj_expected(SjInput *s,const char *expected,const PinoString *field) {
   sh_append(&s->error,SH_S(".")); return false;
 }
 typedef bool (*SjReader)(SjInput *,size_t,SV *,const PinoString *);
-SV sj_decode(int t,PinoString text,SjReader read_value) {
+SV sj_decode(int t,int root_t,PinoString text,SjReader read_value) {
   SjInput s={0};
-  s.cursor=pino_str_data(&text); s.limit=s.cursor+pino_str_len(&text);
+  s.root_t=root_t; s.next_t=root_t;
+  s.base=pino_str_data(&text); s.cursor=s.base; s.limit=s.base+pino_str_len(&text);
   const PinoJsonCallbacks cb={sj_null,sj_bool,sj_number,sj_string,sj_array,sj_end,sj_object,sj_key,sj_end};
   SV v=SH_ZERO;
   if (!pino_json_parse_str(text,&cb,&s)) s.error=SH_S(PINO_JSON_INVALID_ERR);

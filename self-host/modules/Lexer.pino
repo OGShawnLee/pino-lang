@@ -110,6 +110,7 @@ struct Scanner {
   mut pos int
   mut row int
   mut singles int
+  skip_newlines bool
   mut stack []Frame
   mut tokens []Token
   mut diagnostics []Diagnostic
@@ -129,6 +130,7 @@ struct Scanner {
   }
 
   mut fn emit(kind TokenKind, start int) {
+    if skip_newlines and kind == TokenKind::Newline { return }
     for row + 1 < source:line_starts:len and source:line_starts[row + 1] <= start { row += 1 }
     tokens:push(Token { kind: kind, start: start, len: pos - start, line: row + 1, col: start - source:line_starts[row] + 1 })
   }
@@ -421,7 +423,10 @@ struct Scanner {
     }
     match b {
       when 9, 11, 12, 32 { pos += 1 }
-      when 10, 13 { self:take(TokenKind::Newline, if b == 13 and self:peek(1) == 10 then 2 else 1) }
+      when 10, 13 {
+        val size = if b == 13 and self:peek(1) == 10 then 2 else 1
+        if skip_newlines { pos += size } else { self:take(TokenKind::Newline, size) }
+      }
       when 35 {
         for pos < text:byte_len and not newline(int(text:byte_at(pos))) { pos += 1 }
       }
@@ -533,16 +538,24 @@ struct Scanner {
   }
 }
 
-pub fn lex(source SourceFile) LexResult {
+fn lex_with(source SourceFile, skip_newlines bool) LexResult {
   val text = source:text
   var scanner = Scanner {
-    source: source, text: text, pos: 0, row: 0, singles: 0,
+    source: source, text: text, pos: 0, row: 0, singles: 0, skip_newlines: skip_newlines,
     stack: []Frame, tokens: []Token, diagnostics: []Diagnostic
   }
-  scanner:tokens:reserve(text:byte_len // 4 + 1)
+  scanner:tokens:reserve(text:byte_len // (if skip_newlines then 5 else 4) + 1)
   if scanner:peek(0) == 239 and scanner:peek(1) == 187 and scanner:peek(2) == 191 { scanner:pos = 3 }
   for scanner:pos < text:byte_len { scanner:scan() }
   for scanner:stack:len > 0 { scanner:recover() }
   scanner:emit(TokenKind::EOF, scanner:pos)
   return LexResult { tokens: scanner:tokens, diagnostics: scanner:diagnostics }
+}
+
+pub fn lex(source SourceFile) LexResult {
+  return lex_with(source, false)
+}
+
+pub fn lex_without_newlines(source SourceFile) LexResult {
+  return lex_with(source, true)
 }

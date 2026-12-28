@@ -4,19 +4,14 @@ from IR import IRModule, Role, MemberKind
 
 fn http_pool_helpers(m IRModule, a ABI) string {
   var opt_t = -1
-  var headers_t = -1
   for id, info in m:types:types {
     if info:name == "HTTPServerOptions" { opt_t = id }
-    else if info:name == "HTTPResponse" {
-      for member in m:defs[id]:members {
-        if member:kind == MemberKind::Field and member:name == "headers" { headers_t = member:typ }
-      }
-    }
   }
-  val hdr_t = if headers_t >= 0 then m:types:arg(headers_t, 0) else -1
-  val hdr_native = headers_t >= 0 and hdr_t >= 0 and headers_t in a:used and a:records[hdr_t] and m:types:types[hdr_t]:name == "HTTPHeader"
-  val h_name = if hdr_native then offset(m, hdr_t, "name") else 0
-  val h_val = if hdr_native then offset(m, hdr_t, "value") else 1
+  val hl = http_header_layout(m, a)
+  val hdr_t = hl:hdr_t
+  val hdr_native = hl:native
+  val h_name = hl:name_off
+  val h_val = hl:val_off
   val ctx_hdr_count = if hdr_native then "" else "  int64_t header_count;\n"
   val req_hdrs = if hdr_native then """  SV headers=sh_new(SH_HTTP_HEADERS,0,req->count);
   if (req->count>0) {

@@ -2,7 +2,7 @@ module Parser
 
 from Source import SourceFile, Diagnostic, Severity
 from Tokens import TokenKind, Token
-from Lexer import lex
+from Lexer import lex_without_newlines
 from AST import ASTArena, Program, Slice, empty, TypeExpr, TypeKind, Param, FieldDecl, VariantDecl, MatchArm, CallArg, MapEntry, StructInitField
 
 pub struct ParseResult {
@@ -12,14 +12,12 @@ pub struct ParseResult {
 }
 
 pub fn parse(source SourceFile) ParseResult {
-  val scanned = lex(source)
-  var tokens = []Token
-  tokens:reserve(scanned:tokens:len)
+  val scanned = lex_without_newlines(source)
+  val tokens = scanned:tokens
   var braces = 0
-  for t in scanned:tokens {
+  for t in tokens {
     if t:kind == TokenKind::OpenBrace { braces += 1 }
-    if t:kind == TokenKind::CloseBrace { braces -= 1 }
-    if t:kind != TokenKind::Newline { tokens:push(t) }
+    else if t:kind == TokenKind::CloseBrace { braces -= 1 }
   }
   var p = Reader {
     tokens: tokens, text: source:text, pos: 0, depth: 0, previous_error: -1, unclosed: braces > 0,

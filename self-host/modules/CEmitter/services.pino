@@ -75,7 +75,14 @@ SV sh_stringify(SV v,PinoLoc loc) {
 """
 }
 
-fn http_helpers(m IRModule, a ABI) string {
+struct HttpHeaderLayout {
+  hdr_t int
+  native bool
+  name_off int
+  val_off int
+}
+
+fn http_header_layout(m IRModule, a ABI) HttpHeaderLayout {
   var headers_t = -1
   for id, info in m:types:types {
     if info:name == "HTTPResponse" {
@@ -85,9 +92,21 @@ fn http_helpers(m IRModule, a ABI) string {
     }
   }
   val hdr_t = if headers_t >= 0 then m:types:arg(headers_t, 0) else -1
-  val hdr_native = headers_t >= 0 and hdr_t >= 0 and headers_t in a:used and a:records[hdr_t] and m:types:types[hdr_t]:name == "HTTPHeader"
-  val h_name = if hdr_native then offset(m, hdr_t, "name") else 0
-  val h_val = if hdr_native then offset(m, hdr_t, "value") else 1
+  val native = headers_t >= 0 and hdr_t >= 0 and headers_t in a:used and a:records[hdr_t] and m:types:types[hdr_t]:name == "HTTPHeader"
+  return HttpHeaderLayout {
+    hdr_t: hdr_t,
+    native: native,
+    name_off: if native then offset(m, hdr_t, "name") else 0,
+    val_off: if native then offset(m, hdr_t, "value") else 1
+  }
+}
+
+fn http_helpers(m IRModule, a ABI) string {
+  val hl = http_header_layout(m, a)
+  val hdr_t = hl:hdr_t
+  val hdr_native = hl:native
+  val h_name = hl:name_off
+  val h_val = hl:val_off
   val read_client_hdrs = if hdr_native then """    if (headers->len>0) {
       const ShRec$hdr_t *src=(const ShRec$hdr_t *)headers->a;
       for (int64_t i=0;i<headers->len && i<PINO_HTTP_MAX_HEADERS;i++) {

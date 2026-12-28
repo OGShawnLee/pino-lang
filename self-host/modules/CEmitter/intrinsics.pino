@@ -120,7 +120,7 @@ fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right 
     when "uuid_v4" { w:add("$dst=pino_uuid_v4();") return true }
     when "url_decode" { w:add("$dst=sh_url_result($t,pino_url_decode($a));") return true }
     when "parse_iso8601" { w:add("$dst=sh_iso_result($t,pino_parse_iso8601($a));") return true }
-    when "json_decode" { w:add("$dst=sj_decode($t,$a,sj_read$(x:aux));") return true }
+    when "json_decode" { w:add("$dst=sj_decode($t,$(x:aux),$a,sj_read$(x:aux));") return true }
     when "json_encode" {
       w:add("{PinoJsonWriter jw;pino_json_writer_init(&jw);")
       w:add("if(!sj_write$(x:aux)(&jw,$a,0)){pino_json_writer_free(&jw);pino_panic_cstr_at(PINO_JSON_WRITE_PANIC,loc);}")

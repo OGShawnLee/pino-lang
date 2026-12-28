@@ -139,10 +139,10 @@ pub struct CompiledRouter {
     if method < 0 {
       return HTTPResponse { status: 501, headers: self:text_headers, body: "Not Implemented" }
     }
-    if not validate_target_bytes(req:target) {
+    val path_len = validate_and_path_len(req:target)
+    if path_len < 0 {
       return HTTPResponse { status: 400, headers: self:text_headers, body: "Bad Request" }
     }
-    val path_len = raw_path_len(req:target)
     val ep = self:matcher:match_path(req:target, path_len)
     if ep < 0 {
       return HTTPResponse { status: 404, headers: self:text_headers, body: "Not Found" }

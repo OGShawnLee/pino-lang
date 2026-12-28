@@ -32,6 +32,28 @@ struct RouteBuild {
   mut cap_meta []CaptureMeta = []CaptureMeta
 }
 
+struct NfaGraph {
+  nfa []NfaState
+  entry_nfa []int
+  lit_nfa []int
+  param_nfa []int
+  wild_nfa []int
+}
+
+struct DfaBuild {
+  mut single_to_dfa []int = []int
+  mut seen map[string, int] = map[string, int]
+  mut work_ref []int = []int
+  mut multi_start []int = []int
+  mut multi_count []int = []int
+  mut work_pool []int = []int
+  mut dfa_accept []int = []int
+  mut dfa_slash []int = []int
+  mut dfa_default []int = []int
+  mut dfa_edge_start []int = []int
+  mut dfa_edge_count []int = []int
+}
+
 fn ensure_lit_child(mut b RouteBuild, lit_id int, byte_val int) int {
   var eid = b:lit_first_edge[lit_id]
   for eid >= 0 {
@@ -49,18 +71,20 @@ fn ensure_lit_child(mut b RouteBuild, lit_id int, byte_val int) int {
   return new_id
 }
 
-fn find_lit_child(first_edge []int, edge_byte []int, edge_child []int, edge_next []int, lit_id int, byte_val int) int {
-  var eid = first_edge[lit_id]
+fn find_lit_child(mut b RouteBuild, lit_id int, byte_val int) int {
+  var eid = b:lit_first_edge[lit_id]
   for eid >= 0 {
-    if edge_byte[eid] == byte_val { return edge_child[eid] }
-    eid = edge_next[eid]
+    if b:edge_byte[eid] == byte_val { return b:edge_child[eid] }
+    eid = b:edge_next[eid]
   }
   return -1
 }
 
-fn has_capture_name(caps []CaptureMeta, name string) bool {
-  for existing in caps {
-    if existing:name == name { return true }
+fn has_capture_name(mut caps []CaptureMeta, name string) bool {
+  var i = 0
+  for i < caps:len {
+    if caps[i]:name == name { return true }
+    i += 1
   }
   return false
 }
@@ -109,7 +133,7 @@ fn parse_and_insert(mut b RouteBuild, spec RouteSpec, mut tmp_caps []CaptureMeta
             return Result::Failure("Route parameter name cannot be empty.")
           }
           val name = pattern:byte_slice(pos + 1, seg_end)
-          if has_capture_name(tmp_caps, name) {
+          if has_capture_name(mut tmp_caps, name) {
             return Result::Failure("Duplicate capture name '$name'.")
           }
           tmp_caps:push(CaptureMeta { name: name, kind: 0, seg: seg_num })
@@ -128,7 +152,7 @@ fn parse_and_insert(mut b RouteBuild, spec RouteSpec, mut tmp_caps []CaptureMeta
             return Result::Failure("Route wildcard name cannot be empty.")
           }
           val name = pattern:byte_slice(pos + 1, seg_end)
-          if has_capture_name(tmp_caps, name) {
+          if has_capture_name(mut tmp_caps, name) {
             return Result::Failure("Duplicate capture name '$name'.")
           }
           tmp_caps:push(CaptureMeta { name: name, kind: 1, seg: seg_num })
@@ -228,58 +252,47 @@ fn push_unique_int(mut list []int, value int) {
   list:push(value)
 }
 
-fn step_nfa_state(
-  nfa []NfaState,
-  trie []TrieNode,
-  first_edge []int,
-  edge_byte []int,
-  edge_child []int,
-  edge_next []int,
-  lit_trie_node []int,
-  entry_nfa []int,
-  lit_nfa []int,
-  param_nfa []int,
-  wild_nfa []int,
-  state_id int,
-  byte_val int,
-  mut out []int
-) {
-  val st = nfa[state_id]
+fn step_nfa_state(mut b RouteBuild, mut g NfaGraph, state_id int, byte_val int, mut out []int) {
+  val st = g:nfa[state_id]
   if st:kind == 4 {
-    if byte_val == 47 { push_unique_int(mut out, entry_nfa[0]) }
+    if byte_val == 47 { push_unique_int(mut out, g:entry_nfa[0]) }
     return
   }
   if st:kind == 0 {
-    val tn = trie[st:ref_id]
+    val ti = st:ref_id
     if byte_val == 47 {
-      if tn:empty_child >= 0 { push_unique_int(mut out, entry_nfa[tn:empty_child]) }
+      val ec = b:trie[ti]:empty_child
+      if ec >= 0 { push_unique_int(mut out, g:entry_nfa[ec]) }
       return
     }
-    if tn:lit_root >= 0 {
-      val next_lit = find_lit_child(first_edge, edge_byte, edge_child, edge_next, tn:lit_root, byte_val)
-      if next_lit >= 0 { push_unique_int(mut out, lit_nfa[next_lit]) }
+    val lr = b:trie[ti]:lit_root
+    if lr >= 0 {
+      val next_lit = find_lit_child(mut b, lr, byte_val)
+      if next_lit >= 0 { push_unique_int(mut out, g:lit_nfa[next_lit]) }
     }
-    if tn:param_child >= 0 {
-      push_unique_int(mut out, param_nfa[tn:param_child])
+    val pc = b:trie[ti]:param_child
+    if pc >= 0 {
+      push_unique_int(mut out, g:param_nfa[pc])
     }
-    if tn:wild_child >= 0 {
-      push_unique_int(mut out, wild_nfa[tn:wild_child])
+    val wc = b:trie[ti]:wild_child
+    if wc >= 0 {
+      push_unique_int(mut out, g:wild_nfa[wc])
     }
     return
   }
   if st:kind == 1 {
     if byte_val == 47 {
-      val tn_id = lit_trie_node[st:ref_id]
-      if tn_id >= 0 { push_unique_int(mut out, entry_nfa[tn_id]) }
+      val tn_id = b:lit_trie_node[st:ref_id]
+      if tn_id >= 0 { push_unique_int(mut out, g:entry_nfa[tn_id]) }
       return
     }
-    val next_lit = find_lit_child(first_edge, edge_byte, edge_child, edge_next, st:ref_id, byte_val)
-    if next_lit >= 0 { push_unique_int(mut out, lit_nfa[next_lit]) }
+    val next_lit = find_lit_child(mut b, st:ref_id, byte_val)
+    if next_lit >= 0 { push_unique_int(mut out, g:lit_nfa[next_lit]) }
     return
   }
   if st:kind == 2 {
     if byte_val == 47 {
-      push_unique_int(mut out, entry_nfa[st:ref_id])
+      push_unique_int(mut out, g:entry_nfa[st:ref_id])
     } else {
       push_unique_int(mut out, state_id)
     }
@@ -290,30 +303,25 @@ fn step_nfa_state(
   }
 }
 
-fn collect_exceptional_bytes(
-  nfa []NfaState,
-  trie []TrieNode,
-  first_edge []int,
-  edge_byte []int,
-  edge_next []int,
-  active []int,
-  mut bytes []int
-) {
+fn collect_exceptional_bytes(mut b RouteBuild, mut g NfaGraph, mut active []int, mut bytes []int) {
   bytes:clear()
-  for sid in active {
-    val st = nfa[sid]
+  var ai = 0
+  for ai < active:len {
+    val st = g:nfa[active[ai]]
     var lit_id = -1
     if st:kind == 0 {
-      lit_id = trie[st:ref_id]:lit_root
+      lit_id = b:trie[st:ref_id]:lit_root
     } else if st:kind == 1 {
       lit_id = st:ref_id
     }
-    if lit_id < 0 { continue }
-    var eid = first_edge[lit_id]
-    for eid >= 0 {
-      push_unique_int(mut bytes, edge_byte[eid])
-      eid = edge_next[eid]
+    if lit_id >= 0 {
+      var eid = b:lit_first_edge[lit_id]
+      for eid >= 0 {
+        push_unique_int(mut bytes, b:edge_byte[eid])
+        eid = b:edge_next[eid]
+      }
     }
+    ai += 1
   }
   var i = 1
   for i < bytes:len {
@@ -328,72 +336,63 @@ fn collect_exceptional_bytes(
   }
 }
 
-fn compute_accept(nfa []NfaState, active []int) int {
-  for sid in active {
-    val ep = nfa[sid]:accept_ep
+fn compute_accept(mut g NfaGraph, mut active []int) int {
+  var i = 0
+  for i < active:len {
+    val ep = g:nfa[active[i]]:accept_ep
     if ep >= 0 { return ep }
+    i += 1
   }
   return -1
 }
 
-fn intern_dfa_state(
-  active []int,
-  nfa []NfaState,
-  mut single_to_dfa []int,
-  mut seen map[string, int],
-  mut work_ref []int,
-  mut multi_start []int,
-  mut multi_count []int,
-  mut work_pool []int,
-  mut dfa_accept []int,
-  mut dfa_slash []int,
-  mut dfa_default []int,
-  mut dfa_edge_start []int,
-  mut dfa_edge_count []int,
-  mut key_buf StringBuilder
-) Result[int, string] {
+fn intern_dfa_state(mut d DfaBuild, mut g NfaGraph, mut active []int, mut key_buf StringBuilder) Result[int, string] {
   if active:len == 0 { return Result::Success(-1) }
   if active:len == 1 {
     val only = active[0]
-    val existing = single_to_dfa[only]
+    val existing = d:single_to_dfa[only]
     if existing >= 0 { return Result::Success(existing) }
-    if dfa_accept:len >= max_dfa_states() {
+    if d:dfa_accept:len >= max_dfa_states() {
       return Result::Failure("The route table is too large.")
     }
-    val id = dfa_accept:len
-    single_to_dfa[only] = id
-    work_ref:push(only)
-    dfa_accept:push(nfa[only]:accept_ep)
-    dfa_slash:push(-1)
-    dfa_default:push(-1)
-    dfa_edge_start:push(0)
-    dfa_edge_count:push(0)
+    val id = d:dfa_accept:len
+    d:single_to_dfa[only] = id
+    d:work_ref:push(only)
+    d:dfa_accept:push(g:nfa[only]:accept_ep)
+    d:dfa_slash:push(-1)
+    d:dfa_default:push(-1)
+    d:dfa_edge_start:push(0)
+    d:dfa_edge_count:push(0)
     return Result::Success(id)
   }
   key_buf:clear()
-  for i, sid in active {
-    if i > 0 { key_buf:write_byte(byte(44)) }
-    key_buf:write_int(sid)
+  var ai = 0
+  for ai < active:len {
+    if ai > 0 { key_buf:write_byte(byte(44)) }
+    key_buf:write_int(active[ai])
+    ai += 1
   }
   val key = key_buf:to_string()
-  if key in seen { return Result::Success(seen[key]) }
-  if dfa_accept:len >= max_dfa_states() {
+  if key in d:seen { return Result::Success(d:seen[key]) }
+  if d:dfa_accept:len >= max_dfa_states() {
     return Result::Failure("The route table is too large.")
   }
-  val id = dfa_accept:len
-  seen[key] = id
-  val multi_id = multi_start:len
-  multi_start:push(work_pool:len)
-  multi_count:push(active:len)
-  for sid in active {
-    work_pool:push(sid)
+  val id = d:dfa_accept:len
+  d:seen[key] = id
+  val multi_id = d:multi_start:len
+  d:multi_start:push(d:work_pool:len)
+  d:multi_count:push(active:len)
+  var pi = 0
+  for pi < active:len {
+    d:work_pool:push(active[pi])
+    pi += 1
   }
-  work_ref:push(0 - multi_id - 1)
-  dfa_accept:push(compute_accept(nfa, active))
-  dfa_slash:push(-1)
-  dfa_default:push(-1)
-  dfa_edge_start:push(0)
-  dfa_edge_count:push(0)
+  d:work_ref:push(0 - multi_id - 1)
+  d:dfa_accept:push(compute_accept(mut g, mut active))
+  d:dfa_slash:push(-1)
+  d:dfa_default:push(-1)
+  d:dfa_edge_start:push(0)
+  d:dfa_edge_count:push(0)
   return Result::Success(id)
 }
 
@@ -474,177 +473,77 @@ pub fn compile_matcher(specs []RouteSpec) Result[Matcher, string] {
     nfa:push(NfaState { kind: 1, ref_id: li, accept_ep: accept })
     lit_nfa:push(id)
   }
-  val dfa_est = if nfa:len > max_dfa_states() then max_dfa_states() else nfa:len
-  var single_to_dfa = []int
-  single_to_dfa:reserve(nfa:len)
-  for nfa:len { single_to_dfa:push(-1) }
-  var seen = map[string, int]
-  var work_ref = []int
-  var multi_start = []int
-  var multi_count = []int
-  var work_pool = []int
-  var dfa_slash = []int
-  var dfa_default = []int
-  var dfa_edge_start = []int
-  var dfa_edge_count = []int
+  var g = NfaGraph {
+    nfa: nfa,
+    entry_nfa: entry_nfa,
+    lit_nfa: lit_nfa,
+    param_nfa: param_nfa,
+    wild_nfa: wild_nfa
+  }
+  val dfa_est = if g:nfa:len > max_dfa_states() then max_dfa_states() else g:nfa:len
+  var d = DfaBuild {}
+  d:single_to_dfa:reserve(g:nfa:len)
+  for g:nfa:len { d:single_to_dfa:push(-1) }
   var dfa_edge_byte = []int
   var dfa_edge_next = []int
-  var dfa_accept = []int
-  work_ref:reserve(dfa_est)
-  dfa_slash:reserve(dfa_est)
-  dfa_default:reserve(dfa_est)
-  dfa_edge_start:reserve(dfa_est)
-  dfa_edge_count:reserve(dfa_est)
-  dfa_accept:reserve(dfa_est)
+  d:work_ref:reserve(dfa_est)
+  d:dfa_slash:reserve(dfa_est)
+  d:dfa_default:reserve(dfa_est)
+  d:dfa_edge_start:reserve(dfa_est)
+  d:dfa_edge_count:reserve(dfa_est)
+  d:dfa_accept:reserve(dfa_est)
   dfa_edge_byte:reserve(b:edge_byte:len)
   dfa_edge_next:reserve(b:edge_byte:len)
   var key_buf = string_builder(64)
   var active = [0]
   var step_buf = []int
   var exc_bytes = []int
-  val _ = intern_dfa_state(
-    active,
-    nfa,
-    mut single_to_dfa,
-    mut seen,
-    mut work_ref,
-    mut multi_start,
-    mut multi_count,
-    mut work_pool,
-    mut dfa_accept,
-    mut dfa_slash,
-    mut dfa_default,
-    mut dfa_edge_start,
-    mut dfa_edge_count,
-    mut key_buf
-  ) or { return Result::Failure(err) }
+  val _ = intern_dfa_state(mut d, mut g, mut active, mut key_buf) or { return Result::Failure(err) }
   var cursor = 0
-  for cursor < work_ref:len {
-    val ref_val = work_ref[cursor]
+  for cursor < d:work_ref:len {
+    val ref_val = d:work_ref[cursor]
     active:clear()
     if ref_val >= 0 {
       active:push(ref_val)
     } else {
       val mid = 0 - ref_val - 1
-      val mstart = multi_start[mid]
-      val mcount = multi_count[mid]
+      val mstart = d:multi_start[mid]
+      val mcount = d:multi_count[mid]
       var k = 0
       for k < mcount {
-        active:push(work_pool[mstart + k])
+        active:push(d:work_pool[mstart + k])
         k += 1
       }
     }
     step_buf:clear()
-    for sid in active {
-      step_nfa_state(
-        nfa,
-        b:trie,
-        b:lit_first_edge,
-        b:edge_byte,
-        b:edge_child,
-        b:edge_next,
-        b:lit_trie_node,
-        entry_nfa,
-        lit_nfa,
-        param_nfa,
-        wild_nfa,
-        sid,
-        47,
-        mut step_buf
-      )
+    var ai = 0
+    for ai < active:len {
+      step_nfa_state(mut b, mut g, active[ai], 47, mut step_buf)
+      ai += 1
     }
-    val slash_id = intern_dfa_state(
-      step_buf,
-      nfa,
-      mut single_to_dfa,
-      mut seen,
-      mut work_ref,
-      mut multi_start,
-      mut multi_count,
-      mut work_pool,
-      mut dfa_accept,
-      mut dfa_slash,
-      mut dfa_default,
-      mut dfa_edge_start,
-      mut dfa_edge_count,
-      mut key_buf
-    ) or { return Result::Failure(err) }
-    dfa_slash[cursor] = slash_id
+    val slash_id = intern_dfa_state(mut d, mut g, mut step_buf, mut key_buf) or { return Result::Failure(err) }
+    d:dfa_slash[cursor] = slash_id
     step_buf:clear()
-    for sid in active {
-      step_nfa_state(
-        nfa,
-        b:trie,
-        b:lit_first_edge,
-        b:edge_byte,
-        b:edge_child,
-        b:edge_next,
-        b:lit_trie_node,
-        entry_nfa,
-        lit_nfa,
-        param_nfa,
-        wild_nfa,
-        sid,
-        -1,
-        mut step_buf
-      )
+    ai = 0
+    for ai < active:len {
+      step_nfa_state(mut b, mut g, active[ai], -1, mut step_buf)
+      ai += 1
     }
-    val def_id = intern_dfa_state(
-      step_buf,
-      nfa,
-      mut single_to_dfa,
-      mut seen,
-      mut work_ref,
-      mut multi_start,
-      mut multi_count,
-      mut work_pool,
-      mut dfa_accept,
-      mut dfa_slash,
-      mut dfa_default,
-      mut dfa_edge_start,
-      mut dfa_edge_count,
-      mut key_buf
-    ) or { return Result::Failure(err) }
-    dfa_default[cursor] = def_id
-    collect_exceptional_bytes(nfa, b:trie, b:lit_first_edge, b:edge_byte, b:edge_next, active, mut exc_bytes)
+    val def_id = intern_dfa_state(mut d, mut g, mut step_buf, mut key_buf) or { return Result::Failure(err) }
+    d:dfa_default[cursor] = def_id
+    collect_exceptional_bytes(mut b, mut g, mut active, mut exc_bytes)
     val start_edge = dfa_edge_byte:len
     var added = 0
-    for byte_val in exc_bytes {
+    var bi = 0
+    for bi < exc_bytes:len {
+      val byte_val = exc_bytes[bi]
       step_buf:clear()
-      for sid in active {
-        step_nfa_state(
-          nfa,
-          b:trie,
-          b:lit_first_edge,
-          b:edge_byte,
-          b:edge_child,
-          b:edge_next,
-          b:lit_trie_node,
-          entry_nfa,
-          lit_nfa,
-          param_nfa,
-          wild_nfa,
-          sid,
-          byte_val,
-          mut step_buf
-        )
+      ai = 0
+      for ai < active:len {
+        step_nfa_state(mut b, mut g, active[ai], byte_val, mut step_buf)
+        ai += 1
       }
-      val next_id = intern_dfa_state(
-        step_buf,
-        nfa,
-        mut single_to_dfa,
-        mut seen,
-        mut work_ref,
-        mut multi_start,
-        mut multi_count,
-        mut work_pool,
-        mut dfa_accept,
-        mut dfa_slash,
-        mut dfa_default,
-        mut dfa_edge_start,
-        mut dfa_edge_count,
-        mut key_buf
-      ) or { return Result::Failure(err) }
+      val next_id = intern_dfa_state(mut d, mut g, mut step_buf, mut key_buf) or { return Result::Failure(err) }
       if next_id != def_id {
         if dfa_edge_byte:len >= max_dfa_edges() {
           return Result::Failure("The route table is too large.")
@@ -653,19 +552,20 @@ pub fn compile_matcher(specs []RouteSpec) Result[Matcher, string] {
         dfa_edge_next:push(next_id)
         added += 1
       }
+      bi += 1
     }
-    dfa_edge_start[cursor] = start_edge
-    dfa_edge_count[cursor] = added
+    d:dfa_edge_start[cursor] = start_edge
+    d:dfa_edge_count[cursor] = added
     cursor += 1
   }
   return Result::Success(Matcher {
-    dfa_slash: dfa_slash,
-    dfa_default: dfa_default,
-    dfa_edge_start: dfa_edge_start,
-    dfa_edge_count: dfa_edge_count,
+    dfa_slash: d:dfa_slash,
+    dfa_default: d:dfa_default,
+    dfa_edge_start: d:dfa_edge_start,
+    dfa_edge_count: d:dfa_edge_count,
     dfa_edge_byte: dfa_edge_byte,
     dfa_edge_next: dfa_edge_next,
-    dfa_accept: dfa_accept,
+    dfa_accept: d:dfa_accept,
     ep_slots: b:ep_slots,
     ep_allow: ep_allow,
     ep_pattern: b:ep_pattern,

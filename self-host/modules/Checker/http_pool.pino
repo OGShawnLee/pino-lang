@@ -32,12 +32,19 @@ struct FileReturnIndex {
   buckets [][]int
 }
 
+struct FnSpan {
+  first int
+  end int
+  sym int
+}
+
 struct HttpPoolIndex {
   indirect_refs set[int]
   calls_by_callee map[int, []HttpSite]
   structs_by_owner map[int, []HttpSite]
   fn_by_scope map[int, int]
   owner_by_scope map[int, int]
+  fn_spans_by_file map[int, []FnSpan]
   returns_by_file map[int, FileReturnIndex]
   file_exprs map[int, FileExprIndex]
 }
@@ -62,12 +69,18 @@ fn build_http_pool_index(c State, unit CompiledUnit) HttpPoolIndex {
   var structs_by_owner = map[int, []HttpSite]
   var fn_by_scope = map[int, int]
   var owner_by_scope = map[int, int]
+  var fn_spans_by_file = map[int, []FnSpan]
   var returns_by_file = map[int, FileReturnIndex]
   var file_exprs = map[int, FileExprIndex]
   for id, s in c:symbols {
-    if s:members < 0 { continue }
-    if s:kind == Binding::Function and s:file >= 0 and s:decl >= 0 { fn_by_scope[s:members] = id }
-    if s:kind == Binding::Type { owner_by_scope[s:members] = id }
+    if s:kind == Binding::Function and s:file >= 0 and s:decl >= 0 {
+      if s:members >= 0 { fn_by_scope[s:members] = id }
+      val d = unit:files[s:file]:tree:arena:decls[s:decl]
+      if s:file not in fn_spans_by_file { fn_spans_by_file[s:file] = []FnSpan }
+      fn_spans_by_file[s:file]:push(FnSpan { first: d:first, end: d:end, sym: id })
+    } else if s:members >= 0 and s:kind == Binding::Type {
+      owner_by_scope[s:members] = id
+    }
   }
   for file, src in unit:files {
     val a = src:tree:arena
@@ -109,6 +122,7 @@ fn build_http_pool_index(c State, unit CompiledUnit) HttpPoolIndex {
     indirect_refs: indirect_refs,
     calls_by_callee: calls_by_callee, structs_by_owner: structs_by_owner,
     fn_by_scope: fn_by_scope, owner_by_scope: owner_by_scope,
+    fn_spans_by_file: fn_spans_by_file,
     returns_by_file: returns_by_file, file_exprs: file_exprs
   }
 }
@@ -137,17 +151,15 @@ fn is_uncalled_fn(c State, idx HttpPoolIndex, sym int) bool {
   return s:name != "main" and s:scope == c:files[s:file]:module_scope
 }
 
-fn enclosing_fn_of_token(c State, unit CompiledUnit, file int, token int) int {
-  val a = unit:files[file]:tree:arena
+fn enclosing_fn_of_token(idx HttpPoolIndex, file int, token int) int {
+  if file not in idx:fn_spans_by_file { return -1 }
   var best = -1
   var best_span = 0
-  for id, s in c:symbols {
-    if s:kind != Binding::Function or s:file != file or s:decl < 0 { continue }
-    val d = a:decls[s:decl]
-    if token >= d:first and token <= d:end {
-      val span = d:end - d:first
+  for fn_span in idx:fn_spans_by_file[file] {
+    if token >= fn_span:first and token <= fn_span:end {
+      val span = fn_span:end - fn_span:first
       if best < 0 or span < best_span {
-        best = id
+        best = fn_span:sym
         best_span = span
       }
     }
@@ -623,7 +635,7 @@ fn validate_http_pools(mut c State, unit CompiledUnit) {
   for use in c:http_pools {
     c:file = use:file
     c:a = unit:files[use:file]:tree:arena
-    val skip_uncalled = is_uncalled_fn(c, idx, enclosing_fn_of_token(c, unit, use:file, use:token))
+    val skip_uncalled = is_uncalled_fn(c, idx, enclosing_fn_of_token(idx, use:file, use:token))
     var factories = []int
     var visiting = set[string]
     val ok = trace_factory(c, unit, idx, use:file, use:make, mut factories, mut visiting, skip_uncalled)
