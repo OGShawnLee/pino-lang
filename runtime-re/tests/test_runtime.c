@@ -828,6 +828,35 @@ static void test_strings(void) {
   pino_str_release(long_mix_up);
   pino_str_release(long_mix_lo);
   pino_str_release(long_mix);
+  /* SWAR map_case_ascii across lengths 0..40 with boundary ASCII bytes. */
+  {
+    static const unsigned char k_bounds[] = {'@', 'A', 'Z', '[', '`', 'a', 'z', '{', 0x00, 0x7F};
+    const size_t nb = sizeof(k_bounds) / sizeof(k_bounds[0]);
+    for (size_t shift = 0; shift < nb; shift++) {
+      char raw[40];
+      char exp_lo[40];
+      char exp_up[40];
+      for (size_t i = 0; i < 40; i++) {
+        unsigned char c = k_bounds[(i + shift) % nb];
+        raw[i] = (char)c;
+        exp_lo[i] = (char)((c >= 'A' && c <= 'Z') ? (c + 32u) : c);
+        exp_up[i] = (char)((c >= 'a' && c <= 'z') ? (c - 32u) : c);
+      }
+      for (int64_t len = 0; len <= 40; len++) {
+        PinoString src = pino_str_from_bytes(raw, len);
+        CHECK(pino_str_is_ascii(&src));
+        PinoString l = pino_str_lower(src);
+        PinoString u = pino_str_upper(src);
+        CHECK(pino_str_is_ascii(&l) && pino_str_len(&l) == len);
+        CHECK(pino_str_is_ascii(&u) && pino_str_len(&u) == len);
+        CHECK(len == 0 || memcmp(pino_str_data(&l), exp_lo, (size_t)len) == 0);
+        CHECK(len == 0 || memcmp(pino_str_data(&u), exp_up, (size_t)len) == 0);
+        pino_str_release(u);
+        pino_str_release(l);
+        pino_str_release(src);
+      }
+    }
+  }
 
   /* trim: short result -> inline SSO (0 allocs, 0 RC), long result -> zero-copy shared owner */
   PinoString padded = pino_str_concat(LIT("  \t padded text that exceeds twenty-two bytes \r\n"), LIT("."));
@@ -1993,6 +2022,50 @@ static void test_regex(void) {
     CHECK(str_is(u_all->data[1], "th\xC3\xA9"));
     pino_vec_string_release(u_all);
     pino_regex_release(rx_u);
+
+    /* ReOutBuf or_all ASCII tag sealing parity (pure ASCII, scrubbed non-ASCII, retained non-ASCII, 22B boundary). */
+    PinoRegex* rx_nonascii = pino_regex_compile(LIT("\xC3\xA9+"), PINO_HERE);
+    PinoString scrubbed = pino_regex_replace(rx_nonascii, LIT("caf\xC3\xA9!"), LIT("e"));
+    CHECK(pino_str_is_inline(&scrubbed) && pino_str_is_ascii(&scrubbed) && str_is(scrubbed, "cafe!"));
+    pino_str_release(scrubbed);
+    PinoString scrubbed_22 = pino_regex_replace(rx_nonascii, LIT("01234567890123456789\xC3\xA9!"), LIT("e"));
+    CHECK(pino_str_is_inline(&scrubbed_22) && pino_str_is_ascii(&scrubbed_22));
+    CHECK(str_is(scrubbed_22, "01234567890123456789e!"));
+    pino_str_release(scrubbed_22);
+    PinoString kept_nonascii = pino_regex_replace(rx_nonascii, LIT("\xC3\xA9" "x\xC3\xB1"), LIT("e"));
+    CHECK(pino_str_is_inline(&kept_nonascii) && !pino_str_is_ascii(&kept_nonascii));
+    CHECK(str_is(kept_nonascii, "ex\xC3\xB1"));
+    pino_str_release(kept_nonascii);
+    pino_regex_release(rx_nonascii);
+
+    PinoRegex* rx_e = pino_regex_compile(LIT("e"), PINO_HERE);
+    PinoString ascii_to_ascii = pino_regex_replace(rx_e, LIT("hello"), LIT("a"));
+    CHECK(pino_str_is_inline(&ascii_to_ascii) && pino_str_is_ascii(&ascii_to_ascii) && str_is(ascii_to_ascii, "hallo"));
+    pino_str_release(ascii_to_ascii);
+    PinoString ascii_to_utf8 = pino_regex_replace(rx_e, LIT("hello"), LIT("\xC3\xA9"));
+    CHECK(pino_str_is_inline(&ascii_to_utf8) && !pino_str_is_ascii(&ascii_to_utf8));
+    CHECK(str_is(ascii_to_utf8, "h\xC3\xA9llo"));
+    pino_str_release(ascii_to_utf8);
+    PinoString utf8_22 = pino_regex_replace(rx_e, LIT("01234567890123456789e"), LIT("\xC3\xA9"));
+    CHECK(pino_str_is_inline(&utf8_22) && !pino_str_is_ascii(&utf8_22));
+    CHECK(str_is(utf8_22, "01234567890123456789\xC3\xA9"));
+    pino_str_release(utf8_22);
+    pino_regex_release(rx_e);
+
+    /* ReDfa pc_slab growth well past initial 128-entry slab capacity (zero leaks under PINO_FAIL_ON_LEAK=1). */
+    PinoRegex* rx_slab = pino_regex_compile(LIT("a[ab]{10}c"), PINO_HERE);
+    char slab_in[512];
+    uint32_t lfsr = 0xACE1u;
+    for (size_t i = 0; i < sizeof(slab_in) - 1; i++) {
+      lfsr = lfsr * 1664525u + 1013904223u;
+      slab_in[i] = ((lfsr >> 16) & 1u) ? 'a' : 'b';
+    }
+    slab_in[sizeof(slab_in) - 1] = 'd';
+    CHECK(!pino_regex_has_match(rx_slab, PINO_STR_STATIC(slab_in, (int64_t)sizeof(slab_in))));
+    slab_in[sizeof(slab_in) - 1] = 'c';
+    slab_in[sizeof(slab_in) - 12] = 'a';
+    CHECK(pino_regex_has_match(rx_slab, PINO_STR_STATIC(slab_in, (int64_t)sizeof(slab_in))));
+    pino_regex_release(rx_slab);
   }
 }
 
@@ -3614,8 +3687,31 @@ static void test_json(void) {
     CHECK(str_is(utf8_out, "\"\\\"\\\\<>&'/\x7F\xE2\x80\xA8\xE2\x80\xA9\xF0\x9F\x98\x80\""));
     pino_str_release(utf8_out);
 
-    /* Number spellings match pino_f64_to_str including -0.0, exponents, subnormals. */
-    const double nums[] = {0.0, -0.0, 42.0, -3.5, 1e20, 1.5e-7, 5e-324, 1.7976931348623157e308};
+    /* Number spellings match pino_f64_to_str including -0.0, exponents, DBL_MAX/MIN, subnormals,
+     * and pino_json_write_number performs zero extra PinoString heap allocations even for 23-24B floats. */
+    const double nums[] = {
+        0.0,
+        -0.0,
+        1.5,
+        -1.0,
+        -42.0,
+        42.0,
+        -3.5,
+        1e20,
+        1e-10,
+        1.5e-7,
+        0.0001,
+        0.00001,
+        1e16,
+        1e17,
+        5e-324,
+        -5e-324,
+        f64_from_bits(0x000FFFFFFFFFFFFFULL), /* largest subnormal */
+        2.2250738585072014e-308,             /* DBL_MIN */
+        -2.2250738585072014e-308,            /* -DBL_MIN */
+        1.7976931348623157e308,              /* DBL_MAX */
+        -1.7976931348623157e308,             /* -DBL_MAX */
+    };
     for (size_t i = 0; i < sizeof(nums) / sizeof(nums[0]); i++) {
       pino_json_writer_init(&w);
       CHECK(pino_json_write_number(&w, nums[i]));
@@ -3625,6 +3721,30 @@ static void test_json(void) {
       pino_str_release(got);
       pino_str_release(exp);
     }
+    /* Zero extra PinoString allocs (or reallocs) when appending >22B floats into a pre-sized writer buffer. */
+    static const char k_pad_160[] =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        "0123456789abcdef0123456789abcdef";
+    pino_json_writer_init(&w);
+    CHECK(pino_json_write_string(&w, k_pad_160, 160u)); /* reserves 256B capacity */
+    uint64_t num_a0 = pino_stat_alloc_count;
+#ifdef PINO_STATS
+    uint64_t num_r0 = pino_stat_realloc_count;
+#endif
+    CHECK(pino_json_write_comma(&w));
+    CHECK(pino_json_write_number(&w, -1.7976931348623157e308));
+    CHECK(pino_json_write_comma(&w));
+    CHECK(pino_json_write_number(&w, -2.2250738585072014e-308));
+    CHECK(pino_json_write_comma(&w));
+    CHECK(pino_json_write_number(&w, 1.7976931348623157e308));
+    CHECK(pino_json_write_comma(&w));
+    CHECK(pino_json_write_number(&w, -5e-324));
+    CHECK(pino_stat_alloc_count == num_a0);
+#ifdef PINO_STATS
+    CHECK(pino_stat_realloc_count == num_r0);
+#endif
+    pino_json_writer_free(&w);
 
     /* Non-finite NaN / +Inf / -Inf return false cleanly without leaking (inline & heap). */
     const double bad_nums[3] = {

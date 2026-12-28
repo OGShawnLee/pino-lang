@@ -489,14 +489,35 @@ static int32_t rune_upper(int32_t r) {
 }
 
 static void map_case_ascii(const char* src, int64_t slen, char* dst, bool to_lower) {
+  int64_t i = 0;
   if (to_lower) {
-    for (int64_t i = 0; i < slen; i++) {
+    if (slen >= 16) {
+      for (; i + 8 <= slen; i += 8) {
+        uint64_t w;
+        memcpy(&w, src + i, 8);
+        uint64_t lo = w + 0x3F3F3F3F3F3F3F3Full;
+        uint64_t hi = w + 0x2525252525252525ull;
+        w ^= ((lo ^ hi) & 0x8080808080808080ull) >> 2;
+        memcpy(dst + i, &w, 8);
+      }
+    }
+    for (; i < slen; i++) {
       unsigned char c = (unsigned char)src[i];
       if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32u);
       dst[i] = (char)c;
     }
   } else {
-    for (int64_t i = 0; i < slen; i++) {
+    if (slen >= 16) {
+      for (; i + 8 <= slen; i += 8) {
+        uint64_t w;
+        memcpy(&w, src + i, 8);
+        uint64_t lo = w + 0x1F1F1F1F1F1F1F1Full;
+        uint64_t hi = w + 0x0505050505050505ull;
+        w ^= ((lo ^ hi) & 0x8080808080808080ull) >> 2;
+        memcpy(dst + i, &w, 8);
+      }
+    }
+    for (; i < slen; i++) {
       unsigned char c = (unsigned char)src[i];
       if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32u);
       dst[i] = (char)c;
