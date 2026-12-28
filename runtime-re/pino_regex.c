@@ -86,7 +86,13 @@ typedef struct ReDfaState {
   uint32_t hash;
 } ReDfaState;
 
+/* Scratch belongs to each invocation, including concurrent matches. */
+enum { RE_STACK_INST = 256 };
+
 typedef struct ReDfa {
+#ifdef PINO_THREADS
+  const PinoThreadState* owner;
+#endif
   bool anchored;
   int32_t num_classes;
   int32_t state_count;
@@ -1844,8 +1850,13 @@ static int int32_cmp(const void* a, const void* b) {
 static int32_t dfa_epsilon_closure(const PinoReProg* prog, const int32_t* seeds, int32_t seed_count,
                                    int32_t* out_pcs, bool* is_match_out) {
   size_t ninst = prog->inst_len;
-  uint8_t* seen = (uint8_t*)PINO_ALLOC(pino_cur_alloc, ninst, "re dfa seen");
-  int32_t* stack = (int32_t*)PINO_ALLOC(pino_cur_alloc, ninst * sizeof(int32_t), "re dfa stack");
+  bool small = prog->inst_len <= RE_STACK_INST;
+  uint8_t local_seen[RE_STACK_INST];
+  uint8_t* seen = small ? local_seen :
+      PINO_ALLOC(pino_cur_alloc, ninst, "re dfa seen");
+  int32_t local_stack[RE_STACK_INST];
+  int32_t* stack = small ? local_stack :
+      PINO_ALLOC(pino_cur_alloc, ninst * sizeof(int32_t), "re dfa stack");
   memset(seen, 0, ninst);
 
   int32_t sp = 0;
@@ -1872,8 +1883,10 @@ static int32_t dfa_epsilon_closure(const PinoReProg* prog, const int32_t* seeds,
       out_pcs[count++] = pc;
     }
   }
-  pino_dealloc(pino_cur_alloc, stack, ninst * sizeof(int32_t));
-  pino_dealloc(pino_cur_alloc, seen, ninst);
+  if (!small) {
+    pino_dealloc(pino_cur_alloc, stack, ninst * sizeof(int32_t));
+    pino_dealloc(pino_cur_alloc, seen, ninst);
+  }
 
   if (count > 1) {
     qsort(out_pcs, (size_t)count, sizeof(int32_t), int32_cmp);
@@ -1936,6 +1949,9 @@ static int32_t dfa_get_or_add_state(ReDfa* dfa, const int32_t* sorted_pcs, int32
 
 static ReDfa* dfa_create(const PinoReProg* prog, bool anchored) {
   ReDfa* dfa = (ReDfa*)PINO_ALLOC(pino_cur_alloc, sizeof(ReDfa), "re dfa");
+#ifdef PINO_THREADS
+  dfa->owner = pino_thread_state();
+#endif
   dfa->anchored = anchored;
   dfa->num_classes = prog->num_ascii_classes;
   dfa->state_count = 0;
@@ -1952,11 +1968,14 @@ static ReDfa* dfa_create(const PinoReProg* prog, bool anchored) {
   }
 
   int32_t seed = 0;
-  int32_t* pcs = (int32_t*)PINO_ALLOC(pino_cur_alloc, prog->inst_len * sizeof(int32_t), "re dfa init pcs");
+  bool small = prog->inst_len <= RE_STACK_INST;
+  int32_t local_pcs[RE_STACK_INST];
+  int32_t* pcs = small ? local_pcs :
+      PINO_ALLOC(pino_cur_alloc, prog->inst_len * sizeof(int32_t), "re dfa init pcs");
   bool is_match = false;
   int32_t n = dfa_epsilon_closure(prog, &seed, 1, pcs, &is_match);
   (void)dfa_get_or_add_state(dfa, pcs, n, is_match);
-  pino_dealloc(pino_cur_alloc, pcs, prog->inst_len * sizeof(int32_t));
+  if (!small) pino_dealloc(pino_cur_alloc, pcs, prog->inst_len * sizeof(int32_t));
   return dfa;
 }
 
@@ -1984,7 +2003,10 @@ static int32_t dfa_compute_trans(const PinoReProg* prog, ReDfa* dfa, int32_t sta
   int32_t rep_fold = (rep >= 'A' && rep <= 'Z') ? (rep + 32) : rep;
 
   size_t max_seeds = (size_t)st->nfa_count + 1;
-  int32_t* seeds = (int32_t*)PINO_ALLOC(pino_cur_alloc, max_seeds * sizeof(int32_t), "re dfa seeds");
+  bool small = prog->inst_len <= RE_STACK_INST;
+  int32_t local_seeds[RE_STACK_INST + 1];
+  int32_t* seeds = small ? local_seeds :
+      PINO_ALLOC(pino_cur_alloc, max_seeds * sizeof(int32_t), "re dfa seeds");
   int32_t sc = 0;
 
   for (int32_t i = 0; i < st->nfa_count; i++) {
@@ -2017,7 +2039,7 @@ static int32_t dfa_compute_trans(const PinoReProg* prog, ReDfa* dfa, int32_t sta
 
   size_t t_idx = (size_t)state_id * (size_t)dfa->num_classes + (size_t)byte_cls;
   if (sc == 0) {
-    pino_dealloc(pino_cur_alloc, seeds, max_seeds * sizeof(int32_t));
+    if (!small) pino_dealloc(pino_cur_alloc, seeds, max_seeds * sizeof(int32_t));
     int32_t res = dfa->anchored ? PINO_DFA_DEAD : PINO_DFA_RESET_BIT;
     dfa->trans[t_idx] = res;
     return res;
@@ -2026,13 +2048,15 @@ static int32_t dfa_compute_trans(const PinoReProg* prog, ReDfa* dfa, int32_t sta
     seeds[sc++] = 0;
   }
 
-  int32_t* pcs = (int32_t*)PINO_ALLOC(pino_cur_alloc, prog->inst_len * sizeof(int32_t), "re dfa next pcs");
+  int32_t local_pcs[RE_STACK_INST];
+  int32_t* pcs = small ? local_pcs :
+      PINO_ALLOC(pino_cur_alloc, prog->inst_len * sizeof(int32_t), "re dfa next pcs");
   bool is_match = false;
   int32_t n = dfa_epsilon_closure(prog, seeds, sc, pcs, &is_match);
-  pino_dealloc(pino_cur_alloc, seeds, max_seeds * sizeof(int32_t));
+  if (!small) pino_dealloc(pino_cur_alloc, seeds, max_seeds * sizeof(int32_t));
 
   int32_t next_id = dfa_get_or_add_state(dfa, pcs, n, is_match);
-  pino_dealloc(pino_cur_alloc, pcs, prog->inst_len * sizeof(int32_t));
+  if (!small) pino_dealloc(pino_cur_alloc, pcs, prog->inst_len * sizeof(int32_t));
   if (next_id < 0) {
     return PINO_DFA_UNKNOWN;
   }
@@ -2114,6 +2138,16 @@ static bool find_inner_start(const PinoReProg* prog, const char* text, size_t le
   return false;
 }
 
+/* Lazy transitions can resize the cache and retain allocations. Only the
+ * compiling thread may use its local heap for these. Other callers use Pike. */
+static bool dfa_available(const ReDfa* dfa) {
+#ifdef PINO_THREADS
+  return dfa != NULL && dfa->owner == pino_thread_state();
+#else
+  return dfa != NULL;
+#endif
+}
+
 static int dfa_scan_for_match_ascii(const PinoReProg* prog, ReDfa* dfa, const char* text, size_t text_len,
                                     size_t from_pos, size_t* window_start, size_t* first_match_end) {
   *window_start = from_pos;
@@ -2165,6 +2199,7 @@ static int dfa_scan_for_match_ascii(const PinoReProg* prog, ReDfa* dfa, const ch
   }
   return 0;
 }
+
 
 /* Returns 1 on match (*end_out set), 0 on definitive no match, -1 to fall back to Pike VM. */
 static int dfa_anchored_longest_ascii(const PinoReProg* prog, ReDfa* dfa, const char* text, size_t text_len,
@@ -2290,10 +2325,19 @@ static void pike_add_thread(const PinoReProg* prog, PikeThread* list, size_t* co
 static bool run_pike_vm(const PinoReProg* prog, const char* text, size_t text_len, size_t from_pos, bool anchored,
                         size_t* start_out, size_t* end_out) {
   size_t ninst = prog->inst_len;
-  PikeThread* clist = (PikeThread*)PINO_ALLOC(pino_cur_alloc, ninst * sizeof(PikeThread), "re clist");
-  PikeThread* nlist = (PikeThread*)PINO_ALLOC(pino_cur_alloc, ninst * sizeof(PikeThread), "re nlist");
-  uint32_t* visited = (uint32_t*)PINO_ALLOC(pino_cur_alloc, ninst * sizeof(uint32_t), "re visited");
-  int32_t* stack = (int32_t*)PINO_ALLOC(pino_cur_alloc, ninst * sizeof(int32_t), "re stack");
+  bool small = prog->inst_len <= RE_STACK_INST;
+  PikeThread local_clist[RE_STACK_INST];
+  PikeThread* clist = small ? local_clist :
+      PINO_ALLOC(pino_cur_alloc, ninst * sizeof(PikeThread), "re clist");
+  PikeThread local_nlist[RE_STACK_INST];
+  PikeThread* nlist = small ? local_nlist :
+      PINO_ALLOC(pino_cur_alloc, ninst * sizeof(PikeThread), "re nlist");
+  uint32_t local_visited[RE_STACK_INST];
+  uint32_t* visited = small ? local_visited :
+      PINO_ALLOC(pino_cur_alloc, ninst * sizeof(uint32_t), "re visited");
+  int32_t local_stack[RE_STACK_INST];
+  int32_t* stack = small ? local_stack :
+      PINO_ALLOC(pino_cur_alloc, ninst * sizeof(int32_t), "re stack");
   memset(visited, 0, ninst * sizeof(uint32_t));
 
   size_t ccount = 0;
@@ -2375,10 +2419,12 @@ static bool run_pike_vm(const PinoReProg* prog, const char* text, size_t text_le
     byte_pos = next_byte_pos;
   }
 
-  pino_dealloc(pino_cur_alloc, stack, ninst * sizeof(int32_t));
-  pino_dealloc(pino_cur_alloc, visited, ninst * sizeof(uint32_t));
-  pino_dealloc(pino_cur_alloc, nlist, ninst * sizeof(PikeThread));
-  pino_dealloc(pino_cur_alloc, clist, ninst * sizeof(PikeThread));
+  if (!small) {
+    pino_dealloc(pino_cur_alloc, stack, ninst * sizeof(int32_t));
+    pino_dealloc(pino_cur_alloc, visited, ninst * sizeof(uint32_t));
+    pino_dealloc(pino_cur_alloc, nlist, ninst * sizeof(PikeThread));
+    pino_dealloc(pino_cur_alloc, clist, ninst * sizeof(PikeThread));
+  }
 
   if (matched) {
     if (start_out != NULL) {
@@ -2509,7 +2555,7 @@ bool pino_re_has_match(PinoReProg* prog, const char* text, size_t text_len) {
   if (prog->is_anchored_start) {
     return run_pike_vm(prog, text, text_len, 0, true, NULL, NULL);
   }
-  if (prog->unanchored_dfa != NULL) {
+  if (dfa_available(prog->unanchored_dfa)) {
     size_t from = 0, window, end;
     if (prog->inner_byte >= 0 && !find_inner_start(prog, text, text_len, &from)) {
       return false;
@@ -2538,7 +2584,7 @@ bool pino_re_match_prefix(PinoReProg* prog, const char* text, size_t text_len, s
       (text_len < prog->literal_prefix_len || memcmp(text, prog->literal_prefix, prog->literal_prefix_len) != 0)) {
     return false;
   }
-  if (prog->anchored_dfa != NULL) {
+  if (dfa_available(prog->anchored_dfa)) {
     size_t end = 0;
     int r = dfa_anchored_longest_ascii(prog, prog->anchored_dfa, text, text_len, 0, &end);
     if (r >= 0) {
@@ -2588,7 +2634,7 @@ bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size
     }
     /* Try at most one anchored scan. On failure keep all overlapping
      * candidates in one unanchored search, even for an unbounded suffix. */
-    if (prog->anchored_dfa != NULL) {
+    if (dfa_available(prog->anchored_dfa)) {
       size_t end;
       int r = dfa_anchored_longest_ascii(prog, prog->anchored_dfa, text, text_len, from_pos, &end);
       if (r == 1) {
@@ -2604,7 +2650,7 @@ bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size
     return run_pike_vm(prog, text, text_len, from_pos, false, start_out, end_out);
   }
 
-  if (prog->unanchored_dfa != NULL) {
+  if (dfa_available(prog->unanchored_dfa)) {
     size_t window_start = from_pos;
     size_t first_match_end = from_pos;
     int status = dfa_scan_for_match_ascii(prog, prog->unanchored_dfa, text, text_len, from_pos,
@@ -2613,7 +2659,7 @@ bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size
       return false;
     }
     if (status == 1) {
-      if (prog->anchored_dfa != NULL && first_match_end > 0 && window_start == first_match_end - 1) {
+      if (dfa_available(prog->anchored_dfa) && first_match_end > 0 && window_start == first_match_end - 1) {
         size_t end = 0;
         int r = dfa_anchored_longest_ascii(prog, prog->anchored_dfa, text, text_len, window_start, &end);
         if (r == 1) {

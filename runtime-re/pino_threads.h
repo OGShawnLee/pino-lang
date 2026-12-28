@@ -31,6 +31,8 @@ PinoChannel* pino_chan_new(int64_t capacity, size_t elem_size, PinoPacketDrop dr
 void pino_chan_retain(PinoChannel* ch);
 void pino_chan_release(PinoChannel* ch);
 bool pino_chan_send(PinoChannel* ch, const void* elem);
+/* Internal enqueue snapshot. A rejected send reports false. */
+bool pino_chan_send_ex(PinoChannel* ch, const void* elem, bool* now_full);
 bool pino_chan_recv(PinoChannel* ch, void* out_elem);
 void pino_chan_close(PinoChannel* ch);
 #ifdef PINO_TEST_THREADS

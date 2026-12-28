@@ -881,6 +881,26 @@ static void test_strings(void) {
   PinoString all_del = pino_str_replace(LIT("xxxxxx"), LIT("xx"), PINO_STR_EMPTY);
   CHECK(pino_str_len(&all_del) == 0 && !pino_str_is_inline(&all_del));
   pino_str_release(all_del);
+  PinoString utf8_literal = LIT("hello\xc3\xa9");
+  CHECK(!pino_str_is_ascii(&utf8_literal) && pino_str_rune_len(utf8_literal) == 6);
+  for (int n = 0; n < 40; n++) {
+    char bytes[40];
+    memset(bytes, 'a', sizeof bytes);
+    PinoString hay = PINO_STR_STATIC(bytes, n);
+    CHECK(pino_str_last_index_of(hay, LIT("")) == n);
+    CHECK(pino_str_last_index_of(hay, LIT("aaa")) == (n < 3 ? -1 : n - 3));
+    CHECK(pino_str_last_index_of(hay, LIT("aab")) == -1);
+    for (int pos = 0; pos < n; pos++) {
+      const unsigned char markers[] = {0, 0x80, 0xff};
+      for (size_t k = 0; k < sizeof markers; k++) {
+        bytes[pos] = (char)markers[k];
+        CHECK(pino_str_last_index_of(hay, PINO_STR_STATIC(bytes + pos, 1)) == pos);
+        if (pos >= 2) CHECK(pino_str_last_index_of(hay, PINO_STR_STATIC(bytes + pos - 2, 3)) == pos - 2);
+      }
+      bytes[pos] = 'a';
+    }
+  }
+
   /* last_index_of single-byte and multi-byte fast paths */
   CHECK(pino_str_last_index_of(LIT("ababa"), LIT("a")) == 4);
   CHECK(pino_str_last_index_of(LIT("ababa"), LIT("b")) == 3);
@@ -1736,6 +1756,21 @@ static void test_regex_prefilters(void) {
 }
 
 static void test_regex(void) {
+  /* Assertions force Pike. The unanchored class patterns exercise lazy DFA
+   * transitions on both sides of the 256-instruction scratch threshold. */
+  char input[300];
+  memset(input, 'a', sizeof input);
+  const char* patterns[] = {"^[ab]{3}$", "[ab]{3}", "^[ab]{300}$", "[ab]{300}"};
+  for (int i = 0; i < 4; i++) {
+    int n = i < 2 ? 3 : 300;
+    PinoRegex* re = pino_regex_compile(PINO_STR_STATIC(patterns[i], strlen(patterns[i])), PINO_HERE);
+    uint64_t before = pino_stat_alloc_count;
+    CHECK(pino_regex_has_match(re, PINO_STR_STATIC(input, n)));
+    CHECK(!pino_regex_has_match(re, PINO_STR_STATIC(input, n - 1)));
+    if (i == 0) CHECK(pino_stat_alloc_count == before);
+    pino_regex_release(re);
+  }
+
   PinoRegex* r = pino_regex_compile(LIT("[0-9]+"), PINO_HERE);
   CHECK(r->hdr.rc == 1);
   PinoString pat = pino_regex_pattern(r);
@@ -3855,6 +3890,26 @@ static void test_http(void) {
 #undef HTTP_POST
 #undef HTTP_GET
 
+  /* No Content-Length. Force multiple growth steps, then validate at EOF. */
+  {
+    const char prefix[] = "HTTP/1.1 200 OK\r\n\r\n";
+    size_t limit = 1048576, header = sizeof prefix - 1;
+    char* frame = malloc(header + limit + 2);
+    CHECK(frame != NULL);
+    if (frame) {
+      memcpy(frame, prefix, header);
+      char* body = frame + header;
+      memset(body, 'x', limit);
+      body[limit] = '\0';
+      http_response(200, frame, header + limit, body, "");
+      body[limit] = 'x';
+      http_response(0, frame, header + limit + 1, "", "");
+      body[limit - 1] = (char)0xc3;
+      http_response(0, frame, header + limit, "", "");
+      free(frame);
+    }
+  }
+
   http_request_frame("GET / HTTP/1.1\r\n\r\n", 400);
   http_request_frame("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", 400);
   http_request_frame("GET / HTTP/1.1\r\nHost: user@host\r\n\r\n", 400);
@@ -4627,6 +4682,15 @@ static void test_task_inline_results(void) {
   CHECK(pino_stat_alloc_count - a0 == 2u && pino_stat_dealloc_count - f0 == 2u);
 }
 
+static void match_shared_regex(void* ctx, void* result, PinoString* panic) {
+  (void)panic;
+  bool ok = true;
+  for (int i = 0; i < 500 && ok; i++) {
+    ok = pino_regex_has_match(ctx, LIT("abc12345")) && !pino_regex_has_match(ctx, LIT("abc12"));
+  }
+  *(bool*)result = ok;
+}
+
 static void test_threads(void) {
   uint64_t allocs = pino_stat_alloc_count, frees = pino_stat_dealloc_count;
   test_task_lifetime();
@@ -4641,21 +4705,33 @@ static void test_threads(void) {
   test_channel_close(false);
   test_channel_stress();
 
+  /* Keep one owner alive across all workers, including cold DFA transitions. */
+  PinoRegex* shared = pino_regex_compile(LIT("[a-z]+[0-9]{3}"), PINO_HERE);
+  PinoTask* matches[4];
+  for (int i = 0; i < 4; i++) matches[i] = pino_task_spawn(match_shared_regex, shared, sizeof(bool), NULL);
+  for (int i = 0; i < 4; i++) {
+    bool ok = false;
+    CHECK(pino_task_join(matches[i], &ok, NULL) && ok);
+    pino_task_release(matches[i]);
+  }
+  pino_regex_release(shared);
+
   /* Wrap the ring, then leave two owned packets buffered on final drop. */
   PinoChannel* ch = pino_chan_new(2, sizeof(PinoStringPacket*), count_string_drop);
   PinoStringPacket* item = pino_pack_string(LIT("first"));
-  CHECK(pino_chan_send(ch, &item));
+  bool full = true;
+  CHECK(pino_chan_send_ex(ch, &item, &full) && !full);
   item = pino_pack_string(LIT("second"));
-  CHECK(pino_chan_send(ch, &item));
+  CHECK(pino_chan_send_ex(ch, &item, &full) && full);
   CHECK(pino_chan_recv(ch, &item));
   PinoString first = pino_unpack_string(item);
   CHECK(str_is(first, "first"));
   pino_str_release(first);
   item = pino_pack_string(LIT("third"));
-  CHECK(pino_chan_send(ch, &item));
+  CHECK(pino_chan_send_ex(ch, &item, &full) && full);
   pino_chan_close(ch);
   item = pino_pack_string(LIT("rejected"));
-  CHECK(!pino_chan_send(ch, &item));
+  CHECK(!pino_chan_send_ex(ch, &item, &full) && !full);
   pino_drop_string_packet(&item);
   pino_chan_release(ch);
   CHECK(thread_drops == 3);

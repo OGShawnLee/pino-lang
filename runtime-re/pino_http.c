@@ -365,11 +365,12 @@ static PinoNetResult read_body(HttpReader* in, int length, PinoHttpMessage* msg,
       return invalid;
     }
     if (used + n > cap) {
-      cap *= 2;
-      PinoStrBuf* next = pino_strbuf_alloc((int64_t)cap);
-      memcpy(next->data, buf->data, used);
-      pino_str_free_buf(buf);
-      buf = next;
+      size_t next = cap * 2;
+      if (next > BODY_LIMIT) next = BODY_LIMIT;
+      buf = PINO_REALLOC(pino_cur_alloc, buf, sizeof *buf + cap + 1,
+                         sizeof *buf + next + 1, "string buffer");
+      cap = next;
+      buf->cap = (int64_t)cap;
     }
     memcpy(buf->data + used, in->bytes + in->pos, n);
     used += n;
@@ -861,13 +862,14 @@ static PinoNetResult run_pool(HttpPool* pool, PinoTcpListener* listener, PinoTas
     PinoNetRaw raw;
     result = pino_net_accept_raw(listener, pino_net_now_ms() + HTTP_POLL_MS, &raw);
     if (result.err_kind || raw.handle == UINTPTR_MAX) continue;
-    if (pool_stopping(pool) || !pino_chan_send(pool->queue, &raw)) {
+    bool now_full;
+    if (pool_stopping(pool) || !pino_chan_send_ex(pool->queue, &raw, &now_full)) {
       pino_net_close_raw(&raw);
       break;
     }
     /* Only this producer can fill the initially empty FIFO. Reserve space
      * for the next accept and publish only transitions into/out of pressure. */
-    if (!pino_chan_wait_space(pool->queue, 0)) {
+    if (now_full) {
       pino_atomic_add_fetch(&pool->queue_full, 1);
       while (!pool_stopping(pool) && !pino_chan_wait_space(pool->queue, HTTP_POLL_MS)) {}
       pino_atomic_add_fetch(&pool->queue_full, -1);

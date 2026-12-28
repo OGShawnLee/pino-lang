@@ -625,19 +625,28 @@ int64_t pino_str_last_index_of(PinoString s, PinoString sub) {
   const char* sdata = pino_str_data(&s);
   const char* subdata = pino_str_data(&sub);
   char first = subdata[0];
-  if (sublen == 1) {
-    for (int64_t i = slen - 1; i >= 0; i--) {
-      if (sdata[i] == first) {
-        return pino_str_is_ascii(&s) ? i : count_runes(sdata, i);
+  int64_t end = slen - sublen + 1;
+  size_t tail = (size_t)(sublen - 1);
+  uint64_t repeated = (unsigned char)first * 0x0101010101010101ull;
+  while (end > 0) {
+    int64_t begin = 0;
+    if (slen >= 16 && end >= 8) {
+      /* Only scan legal start positions. Confirm candidates in byte order
+       * because subtraction can also flag a neighboring byte. */
+      begin = end - 8;
+      uint64_t word;
+      memcpy(&word, sdata + begin, 8);
+      uint64_t x = word ^ repeated;
+      if (!((x - 0x0101010101010101ull) & ~x & 0x8080808080808080ull)) {
+        end = begin;
+        continue;
       }
     }
-    return -1;
-  }
-  size_t tail_len = (size_t)(sublen - 1);
-  const char* sub_tail = subdata + 1;
-  for (int64_t i = slen - sublen; i >= 0; i--) {
-    if (sdata[i] == first && memcmp(sdata + i + 1, sub_tail, tail_len) == 0) {
-      return pino_str_is_ascii(&s) ? i : count_runes(sdata, i);
+    while (end > begin) {
+      int64_t i = --end;
+      if (sdata[i] == first && (!tail || memcmp(sdata + i + 1, subdata + 1, tail) == 0)) {
+        return pino_str_is_ascii(&s) ? i : count_runes(sdata, i);
+      }
     }
   }
   return -1;

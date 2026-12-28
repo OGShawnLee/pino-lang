@@ -371,6 +371,10 @@ void pino_chan_release(PinoChannel* ch) {
 }
 
 bool pino_chan_send(PinoChannel* ch, const void* elem) {
+  return pino_chan_send_ex(ch, elem, NULL);
+}
+
+bool pino_chan_send_ex(PinoChannel* ch, const void* elem, bool* now_full) {
   chan_lock(ch);
   while (!ch->closed && ch->count == ch->capacity) chan_wait(ch, true);
   bool sent = !ch->closed;
@@ -380,6 +384,7 @@ bool pino_chan_send(PinoChannel* ch, const void* elem) {
     ch->count++;
     chan_changed(ch, true);
   }
+  if (now_full) *now_full = sent && ch->count == ch->capacity;
   chan_unlock(ch);
   return sent;
 }
