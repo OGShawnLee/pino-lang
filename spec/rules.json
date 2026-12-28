@@ -1,5 +1,5 @@
 {
-  "ruleCount": 732,
+  "ruleCount": 746,
   "rules": [
     {
       "id": "IF-1",
@@ -4830,6 +4830,104 @@
       "line": 30,
       "section": "Rules",
       "summary": "`s:reserve(cap)` requires a mutable place and ensures capacity for at least `cap` total entries without shrinking or changing contents, order, length or other aliases. It returns `void`. A nonpositive `cap` does nothing. [src: spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md]"
+    },
+    {
+      "id": "SQL-1",
+      "file": "spec/stdlib/sql.md",
+      "line": 20,
+      "section": "Rules",
+      "summary": "`connect` uses the address, user, password and database in `Config` to open a thread-local `Conn` whose copies share one session. [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md, stdlib/MySQL/conn.pino] [no-case: native driver tested in stdlib/MySQL/mysql_test.pino]"
+    },
+    {
+      "id": "SQL-2",
+      "file": "spec/stdlib/sql.md",
+      "line": 21,
+      "section": "Rules",
+      "summary": "`query_params` binds each `?` value separately as a `Param` variant (`Null`, `Int`, `Float`, `Bool`, `Text` or `Bytes`). [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md, stdlib/MySQL/types.pino] [no-case: native driver tested in stdlib/MySQL/mysql_test.pino]"
+    },
+    {
+      "id": "SQL-3",
+      "file": "spec/stdlib/sql.md",
+      "line": 22,
+      "section": "Rules",
+      "summary": "`QueryResult` exposes `columns`, `rows`, `affected_rows` and `last_insert_id`, and each `Row` exposes its `Value` entries by zero-based index or first exact column label. [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md, stdlib/MySQL/types.pino] [no-case: native driver tested in stdlib/MySQL/mysql_test.pino]"
+    },
+    {
+      "id": "SQL-4",
+      "file": "spec/stdlib/sql.md",
+      "line": 23,
+      "section": "Rules",
+      "summary": "`transaction` uses server isolation and `transaction_with` selects an `IsolationLevel` (`ReadCommitted`, `RepeatableRead` or `Serializable`), with callback success committing the `Tx` and failure rolling it back. [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md, stdlib/MySQL/conn.pino] [no-case: native driver tested in stdlib/MySQL/mysql_test.pino]"
+    },
+    {
+      "id": "SQL-5",
+      "file": "spec/stdlib/sql.md",
+      "line": 24,
+      "section": "Rules",
+      "summary": "`PoolConfig` bounds open and idle connections for a single-owner `LocalPool` or a `SharedPool` whose workers own their sockets and execute each `exec_tx` batch on one worker. [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md, stdlib/MySQL/pool.pino] [no-case: native driver tested in stdlib/MySQL/mysql_test.pino]"
+    },
+    {
+      "id": "SQL-6",
+      "file": "spec/stdlib/sql.md",
+      "line": 25,
+      "section": "Rules",
+      "summary": "`pino sql gen` type-checks `db/queries/<domain>.sql` offline against `db/schema/*.sql` and generates typed, `@@JSON`-compatible records and `STD::MySQL` calls that bind values without interpolation. [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md] [no-case: native CLI requires a project filesystem outside the engine harness]"
+    },
+    {
+      "id": "SQL-7",
+      "file": "spec/stdlib/sql.md",
+      "line": 26,
+      "section": "Rules",
+      "summary": "A query annotation such as `-- name: GetReceipt :one` selects one row (`:one`), a row collection (`:many`), no payload (`:exec`) or execution metadata (`:execresult`). [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md] [no-case: native CLI requires a project filesystem outside the engine harness]"
+    },
+    {
+      "id": "SQL-8",
+      "file": "spec/stdlib/sql.md",
+      "line": 27,
+      "section": "Rules",
+      "summary": "Mode A deterministically emits one `modules/DB/<domain>.pino` per query file and shared table and enum types in `modules/DB/types.pino`, each declaring `module DB` and containing at most 750 lines. [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md] [no-case: native CLI requires a project filesystem outside the engine harness]"
+    },
+    {
+      "id": "SQL-9",
+      "file": "spec/stdlib/sql.md",
+      "line": 28,
+      "section": "Rules",
+      "summary": "`pino sql pull <url>` writes live MySQL metadata (or SQLite metadata once supported) to `db/schema/schema.sql` in table name and column ordinal order. [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md] [no-case: native CLI requires a project filesystem outside the engine harness]"
+    },
+    {
+      "id": "SQL-10",
+      "file": "spec/stdlib/sql.md",
+      "line": 29,
+      "section": "Rules",
+      "summary": "`pino sql migrate create <name>` writes `db/migrations/<timestamp>_<slug>.sql` with `-- +pino Up` and `-- +pino Down` sections for transactional application by `up` and reversal by `down`, while `status` compares files with `_pino_migrations`. [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md] [no-case: native CLI requires a project filesystem outside the engine harness]"
+    },
+    {
+      "id": "SQL-E1",
+      "file": "spec/stdlib/sql.md",
+      "line": 33,
+      "section": "Errors",
+      "summary": "An unknown column, invalid index or incompatible typed getter returns `MySQLError::TypeMismatch`. [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md, stdlib/MySQL/types.pino] [no-case: native driver tested in stdlib/MySQL/mysql_test.pino]"
+    },
+    {
+      "id": "SQL-E2",
+      "file": "spec/stdlib/sql.md",
+      "line": 34,
+      "section": "Errors",
+      "summary": "An exhausted `LocalPool` returns `MySQLError::PoolTimeout` immediately, while a `SharedPool` returns it if admission exceeds `acquire_timeout_ms`. [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md, stdlib/MySQL/pool.pino] [no-case: native driver tested in stdlib/MySQL/mysql_test.pino]"
+    },
+    {
+      "id": "SQL-E3",
+      "file": "spec/stdlib/sql.md",
+      "line": 35,
+      "section": "Errors",
+      "summary": "Migration commands reject changes to applied files whose SHA-256 checksums differ from those in `_pino_migrations`. [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md] [no-case: native CLI requires a project filesystem outside the engine harness]"
+    },
+    {
+      "id": "SQL-E4",
+      "file": "spec/stdlib/sql.md",
+      "line": 36,
+      "section": "Errors",
+      "summary": "`pino sql check` exits nonzero on query type errors, missing, extra or byte-different generated files, invalid migration filenames or checksum drift. [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md] [no-case: native CLI requires a project filesystem outside the engine harness]"
     },
     {
       "id": "STRLIB-1",

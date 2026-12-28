@@ -62,6 +62,7 @@ Stdlib files have a `## Signatures` table (`Member | Signature | Returns`) follo
 | `stdlib/map.md` | `MAPLIB` | 007 | migrated |
 | `stdlib/set.md` | `SETLIB` | 033 | migrated |
 | `stdlib/pool.md` | `POOLLIB` | 054 | migrated |
+| [`stdlib/sql.md`](stdlib/sql.md) | `SQL` | 200b, 203a | native stdlib |
 
 ## Memory
 

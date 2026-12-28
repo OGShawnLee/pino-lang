@@ -39,3 +39,4 @@ Allowed `Status:` values: `open`, `accepted`, `rejected`.
 | [`D-202`](D-202-http-rest-verbs-and-keepalive.md) | `accepted` | Native REST methods, HEAD framing, HTTP reason phrases and a separate opt-in pool for future persistent connections. |
 | [`D-203`](D-203-stdlib-modules.md) | `accepted` | Isolated `STD::` imports, standard library search order and package layout. |
 | [`D-204`](D-204-bitwise-and-binary-tcp.md) | `accepted` | Fixed-width bitwise operators, checked shifts and binary TCP stream methods. |
+| [`D-205`](D-205-native-sql-codegen-and-migrations.md) | `accepted` | Offline SQL code generation, schema introspection, migrations and drift checks. |
