@@ -1,0 +1,51 @@
+module Jobs
+
+pub struct RetryPolicy {
+  pub max_attempts int = 3
+  pub base_delay_ms int = 50
+  pub max_delay_ms int = 5000
+
+  # The first retry follows failed attempt 1. Cap before multiplying
+  # so even extreme user-provided delays cannot overflow.
+  pub fn delay_ms(attempt int) int {
+    if attempt < 1 or self:base_delay_ms <= 0 or self:max_delay_ms <= 0 { return 0 }
+    var delay = min(self:base_delay_ms, self:max_delay_ms)
+    var n = 1
+    for n < attempt and delay < self:max_delay_ms {
+      if delay > self:max_delay_ms // 2 { return self:max_delay_ms }
+      delay *= 2
+      n += 1
+    }
+    return delay
+  }
+}
+
+pub struct Job {
+  pub id string
+  pub name string
+  pub payload string
+  pub idempotency_key string
+}
+
+pub interface JobHandler {
+  fn handle(job Job, attempt int) Result[void, string]
+}
+
+pub struct DeadLetter {
+  pub job Job
+  pub attempts int
+  pub error string
+}
+
+pub struct JobStats {
+  pub mut enqueued int = 0
+  pub mut succeeded int = 0
+  pub mut retried int = 0
+  pub mut dead_lettered int = 0
+}
+
+struct Outcome {
+  job Job
+  attempts int
+  failure Option[string] = Option::None
+}

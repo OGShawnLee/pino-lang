@@ -1,0 +1,117 @@
+from STD::Jobs import parse_cron, matches_utc, next_run_ms, RetryPolicy, JobQueue, Job
+
+struct Handler {
+  repaired bool = false
+
+  pub fn handle(job Job, attempt int) Result[void, string] {
+    if job:name == "retry" and attempt == 1 { return Result::Failure("Temporary failure.") }
+    if job:name == "fail" and not self:repaired { return Result::Failure("Bad payload: $(job:payload)") }
+    return Result::Success
+  }
+}
+
+test "bounded exponential delays saturate before overflow" {
+  val policy = RetryPolicy {}
+  assert policy:max_attempts == 3 and policy:delay_ms(0) == 0
+  assert policy:delay_ms(1) == 50 and policy:delay_ms(2) == 100
+  assert policy:delay_ms(8) == 5000 and policy:delay_ms(100000000) == 5000
+  val big = RetryPolicy { base_delay_ms: 5000000000000000000, max_delay_ms: 9000000000000000000 }
+  assert big:delay_ms(2) == big:max_delay_ms
+}
+
+test "deduplication precedes backpressure, retries succeed and dead letters replay" {
+  var queue = JobQueue::new(2, RetryPolicy { base_delay_ms: 0 })
+  val id = queue:enqueue("retry", "one", "key"):unwrap()
+  val bad = queue:enqueue("fail", "two", "failed"):unwrap()
+  assert queue:enqueue("retry", "ignored", "key"):unwrap() == id
+  assert queue:enqueue("ok", "three", "other") is Result::Failure
+  assert queue:run_workers(0, Handler {}) is Result::Failure
+  assert queue:size() == 2
+  queue:run_workers(2, Handler {}):unwrap()
+  val stats = queue:stats()
+  assert stats:enqueued == 2 and stats:succeeded == 1 and stats:retried == 3 and stats:dead_lettered == 1
+  assert queue:size() == 0 and queue:dead_letters():len == 1
+  val letter = queue:dead_letters()[0]
+  assert letter:job:id == bad and letter:attempts == 3 and letter:error == "Bad payload: two"
+  assert queue:enqueue("retry", "later", "key"):unwrap() == id and queue:size() == 0
+  assert queue:replay_dead_letter("missing") is Result::Failure
+  queue:replay_dead_letter(bad):unwrap()
+  assert queue:dead_letters():len == 0 and queue:replay_dead_letter(bad) is Result::Failure
+  queue:run_workers(1, Handler { repaired: true }):unwrap()
+  assert queue:stats():succeeded == 2 and queue:stats():enqueued == 3
+}
+
+test "four workers drain distinct jobs and allow another batch" {
+  var queue = JobQueue::new(200, RetryPolicy { base_delay_ms: 1 })
+  for i in 100 {
+    queue:enqueue("retry", str(i), ""):unwrap()
+    queue:enqueue("ok", str(i), "key-$i"):unwrap()
+  }
+  queue:run_workers(4, Handler {}):unwrap()
+  assert queue:stats():succeeded == 200 and queue:stats():retried == 100
+  assert queue:dead_letters():len == 0 and queue:size() == 0
+  queue:run_workers(4, Handler {}):unwrap()
+  queue:enqueue("ok", "next", ""):unwrap()
+  queue:run_workers(4, Handler {}):unwrap()
+  assert queue:stats():succeeded == 201
+}
+
+test "each failure is attributed once and a full queue retains dead letters" {
+  var queue = JobQueue::new(32, RetryPolicy { max_attempts: 1 })
+  var expected = map[string, string]
+  for i in 32 {
+    val id = queue:enqueue("fail", str(i), "job-$i"):unwrap()
+    expected[id] = str(i)
+  }
+  queue:run_workers(4, Handler {}):unwrap()
+  assert queue:stats():retried == 0 and queue:stats():dead_lettered == 32
+  var seen = set[string]
+  for letter in queue:dead_letters() {
+    val id = letter:job:id
+    assert id in expected and id not in seen and expected[id] == letter:job:payload
+    seen:add(id)
+    queue:enqueue("ok", "next", ""):unwrap()
+  }
+  assert seen:len == 32
+  val first = queue:dead_letters()[0]:job
+  assert queue:enqueue("fail", "", first:idempotency_key):unwrap() == first:id
+  assert queue:replay_dead_letter(first:id) is Result::Failure
+  assert queue:dead_letters():len == 32
+  queue:run_workers(4, Handler {}):unwrap()
+  assert queue:stats():succeeded == 32
+}
+
+fn utc(s string) int { return parse_iso8601(s):unwrap() }
+
+test "cron lists, steps, weekdays, UTC and times before the epoch" {
+  val office = parse_cron("  1-30/5,45\t9-17 * 1,6,12 1-5  "):unwrap()
+  assert matches_utc(office, utc("2024-01-01T09:06:59Z"))
+  assert matches_utc(office, utc("2024-06-07T17:45:00Z"))
+  assert not matches_utc(office, utc("2024-06-08T17:45:00Z"))
+  assert not matches_utc(office, utc("2024-02-01T09:06:00Z"))
+  for sunday in ["7", "0", "6-7"] {
+    assert matches_utc(parse_cron("0 0 * * $sunday"):unwrap(), utc("2023-12-31T00:00:00Z"))
+  }
+  val either = parse_cron("0 0 1 * 5"):unwrap()
+  assert matches_utc(either, utc("2024-01-01T00:00:00Z"))
+  assert matches_utc(either, utc("2024-01-05T00:00:00Z"))
+  assert matches_utc(parse_cron("59 23 31 12 3"):unwrap(), -1)
+  assert next_run_ms(parse_cron("*/5 * * * *"):unwrap(), -1):unwrap() == 0
+}
+
+test "strictly later minutes, leap days and Gregorian century rules" {
+  val every = parse_cron("*/5 * * * *"):unwrap()
+  assert next_run_ms(every, 0):unwrap() == 300000
+  assert next_run_ms(every, 299999):unwrap() == 300000
+  val leap = parse_cron("0 0 29 2 *"):unwrap()
+  assert next_run_ms(leap, utc("2023-02-28T23:59:59Z")):unwrap() == utc("2024-02-29T00:00:00Z")
+  assert next_run_ms(leap, utc("2096-02-29T00:00:00Z")):unwrap() == utc("2104-02-29T00:00:00Z")
+  assert next_run_ms(parse_cron("0 0 31 2 *"):unwrap(), 0) is Result::Failure
+  assert next_run_ms(every, 9223372036854775807) is Result::Failure
+}
+
+test "invalid field counts, bounds, ranges, lists and steps" {
+  for expr in ["", "* * * *", "* * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "* * * * 8", "5-1 * * * *", "*/0 * * * *", "-1 * * * *", "2,,3 * * * *", "1, * * * *", "*/ * * * *", "x * * * *", "1/2 * * * *", "1-2/3/4 * * * *"] {
+    assert parse_cron(expr) is Result::Failure
+  }
+}

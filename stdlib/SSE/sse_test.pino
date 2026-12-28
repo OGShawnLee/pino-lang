@@ -1,0 +1,50 @@
+from STD::SSE import SSEParser, SSEEvent, format_event, format_stream, http_response
+
+test "split CRLF, bare CR and LF preserve data and the last event ID" {
+  var p = SSEParser {}
+  assert p:feed(str(rune(0xfeff)) + ": comment\r"):len == 0
+  assert p:feed("\nid: 7\rretry: 0250\n\neve"):len == 0
+  assert p:last_id == "7" and p:retry_ms == 250
+  assert p:feed("nt: update\r\ndata:  first:one\r"):len == 0
+  val events = p:feed("\ndata:second\r\rdata\n\n")
+  assert events:len == 2
+  assert events[0] == SSEEvent { event: "update", id: "7", data: " first:one\nsecond", retry_ms: 250 }
+  assert events[1] == SSEEvent { data: "", id: "7", retry_ms: 250 }
+  assert p:flush():len == 0
+}
+
+test "unknown fields, NUL ID, bad delays, control-only blocks and explicit flush" {
+  var p = SSEParser {}
+  assert p:feed("id: keep\nid: x$(str(rune(0)))y\nretry: 10\nevent: stale\n\n"):len == 0
+  for bad in ["-2", "+2", "1.5", "5 ", " 3", "", "9223372036854775808"] {
+    assert p:feed("retry: $bad\n"):len == 0 and p:retry_ms == 10
+  }
+  assert p:feed("unknown: foo\ndata: hel"):len == 0
+  assert p:feed("lo"):len == 0
+  assert p:flush() == [SSEEvent { data: "hello", id: "keep", retry_ms: 10 }]
+  assert p:flush():len == 0
+  val reset = p:feed("id\nretry:0\ndata: x\n\n")
+  assert reset[0]:id == "" and reset[0]:retry_ms == 0
+}
+
+test "format a REST response and round trip every chunk boundary" {
+  val ev = SSEEvent { id: "42", event: "tick", data: "one\n\ntwo\n", retry_ms: 5 }
+  val wire = format_event(ev)
+  assert wire == "event: tick\nid: 42\nretry: 5\ndata: one\ndata: \ndata: two\ndata: \n\n"
+  for cut in (wire:byte_len + 1) {
+    var p = SSEParser {}
+    var events = p:feed(wire:byte_slice(0, cut))
+    for item in p:feed(wire:byte_slice(cut, wire:byte_len)) { events:push(item) }
+    assert events == [ev]
+  }
+  val response = http_response([ev, SSEEvent {}])
+  assert response:status == 200 and response:body == format_stream([ev, SSEEvent {}])
+  assert response:headers[0]:name == "Content-Type" and response:headers[0]:value == "text/event-stream"
+  assert response:headers[1]:name == "Cache-Control" and response:headers[1]:value == "no-cache"
+}
+
+test "metadata cannot inject lines and Unicode payloads survive normalization" {
+  var p = SSEParser {}
+  val ev = SSEEvent { event: "bad\ndata: injected", id: "bad\r", data: "café\r\n東京\rend" }
+  assert p:feed(format_event(ev)) == [SSEEvent { data: "café\n東京\nend" }]
+}

@@ -1,0 +1,33 @@
+module AI
+
+struct Entry {
+  spec AIToolSpec
+  handler fn (string) -> Result[string, string]
+}
+
+pub struct ToolRouter {
+  mut entries map[string, Entry] = map[string, Entry]
+  mut order []string = []string
+
+  pub mut fn register(name string, description string, schema_json string, handler fn (string) -> Result[string, string]) Result[void, string] {
+    if name == "" or name in self:entries { return Result::Failure("Expected a unique nonempty tool name.") }
+    object(schema_json)?
+    val spec = AIToolSpec { name: name, description: description, parameters_json: schema_json }
+    self:entries[name] = Entry { spec: spec, handler: handler }
+    self:order:push(name)
+    return Result::Success
+  }
+
+  pub fn specs() []AIToolSpec {
+    var result = []AIToolSpec
+    for name in self:order { result:push(self:entries[name]:spec) }
+    return result
+  }
+
+  pub fn dispatch(call AIToolCall) Result[string, string] {
+    if call:name not in self:entries { return Result::Failure("Unknown tool '$(call:name)'.") }
+    check_call(call)?
+    val handler = self:entries[call:name]:handler
+    return handler(call:arguments_json)
+  }
+}

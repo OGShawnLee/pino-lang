@@ -1,0 +1,29 @@
+module SSE
+
+fn single_line(s string) bool { return not s:contains("\r") and not s:contains("\n") }
+
+pub fn format_event(ev SSEEvent) string {
+  val out = string_builder(ev:data:byte_len + 64)
+  if ev:event != "" and single_line(ev:event) { out:write_str("event: $(ev:event)\n") }
+  if ev:id != "" and single_line(ev:id) and not ev:id:contains(str(rune(0))) { out:write_str("id: $(ev:id)\n") }
+  if ev:retry_ms >= 0 { out:write_str("retry: $(ev:retry_ms)\n") }
+  val data = ev:data:replace("\r\n", "\n"):replace("\r", "\n")
+  out:write_str("data: ")
+  out:write_str(data:replace("\n", "\ndata: "))
+  out:write_str("\n\n")
+  return out:to_string()
+}
+
+pub fn format_stream(events []SSEEvent) string {
+  val out = string_builder(128)
+  for ev in events { out:write_str(format_event(ev)) }
+  return out:to_string()
+}
+
+pub fn http_response(events []SSEEvent) HTTPResponse {
+  val headers = [
+    HTTPHeader { name: "Content-Type", value: "text/event-stream" },
+    HTTPHeader { name: "Cache-Control", value: "no-cache" }
+  ]
+  return HTTPResponse { status: 200, headers: headers, body: format_stream(events) }
+}

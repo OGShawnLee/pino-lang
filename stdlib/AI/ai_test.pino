@@ -1,0 +1,269 @@
+from STD::AI import AIConfig, AIMessage, AIToolSpec, AIToolCall, ToolRouter, AIStream, openai_request, anthropic_request, parse_openai, parse_anthropic, parse_openai_sse, parse_anthropic_sse, openai, anthropic
+
+fn config(endpoint string) AIConfig {
+  return AIConfig { endpoint: endpoint, api_key: "mock", model: "demo" }
+}
+
+# The test runner selects a test by zero-based index. Keep this test first
+# so both children run only the loopback case, including their leak checks.
+test "loopback HTTP verifies both API paths, authorization, JSON, SSE and errors" {
+  val addr = env("PINO_AI_TEST_ADDR"):unwrap_or("")
+  if addr == "" {
+    val probe = tcp_listen("127.0.0.1:0"):unwrap()
+    val local = probe:local_addr():unwrap()
+    probe:close()
+    launch(local)
+  } else {
+    assert addr:starts_with("127.0.0.1:")
+    if env("PINO_AI_TEST_ROLE"):unwrap_or("") == "server" {
+      serve(addr)
+    } else {
+      val ready = spawn fn {
+        for i in 250 {
+          val stream = tcp_connect(addr) or { sleep_ms(20) continue }
+          stream:close()
+          return true
+        }
+        return false
+      }
+      assert ready:join()
+      assert round_trip(addr)
+    }
+  }
+}
+
+# Pino tasks cannot call tcp_listen or http_request. Run two copies of
+# this test binary and propagate both exit codes to the test runner.
+fn launch(addr string) {
+  val path = executable_path()
+  if env("OS"):unwrap_or("") == "Windows_NT" {
+    val script = "\$env:PINO_AI_TEST_ADDR='$addr'; \$exe='" + path:replace("'", "''") + "'; " +
+      "\$env:PINO_AI_TEST_ROLE='server'; \$server=Start-Process -WindowStyle Hidden -PassThru -FilePath \$exe -ArgumentList 0 -ErrorAction Stop; " +
+      "\$env:PINO_AI_TEST_ROLE='client'; & \$exe 0; \$code=\$LASTEXITCODE; " +
+      "if (!\$server.WaitForExit(5000)) { \$server.Kill(); exit 1 }; if (\$code) { exit \$code }; exit \$server.ExitCode"
+    val result = exec_process("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]):unwrap()
+    if result:exit_code != 0 { panic(result:stdout + result:stderr) }
+  } else {
+    val script = "export PINO_AI_TEST_ADDR=\$1; PINO_AI_TEST_ROLE=server \"\$2\" 0 & pid=\$!; " +
+      "PINO_AI_TEST_ROLE=client \"\$2\" 0 || { kill \"\$pid\"; exit 1; }; wait \"\$pid\""
+    val result = exec_process("sh", ["-c", script, "ai", addr, path]):unwrap()
+    if result:exit_code != 0 { panic(result:stdout + result:stderr) }
+  }
+}
+
+fn receive(stream TCPStream, chat bool, streaming bool) string {
+  var head = ""
+  for not head:ends_with("\r\n\r\n") {
+    val data = stream:read_bytes(1):unwrap()
+    assert data:len == 1 and head:len < 8192
+    head += str(rune(int(data[0])))
+  }
+  val lines = head:split("\r\n")
+  val path = if chat then "/v1/chat/completions" else "/v1/messages"
+  assert lines[0] == "POST $path HTTP/1.1"
+  var fields = map[string, string]
+  for line in lines {
+    val p = line:index_of(":")
+    if p > 0 { fields[line:byte_slice(0, p):lower()] = line:byte_slice(p + 1, line:byte_len):trim() }
+  }
+  val size = int(fields["content-length"]):unwrap()
+  val buf = string_builder(size)
+  var count = 0
+  for count < size {
+    val chunk = stream:read_bytes(size - count):unwrap()
+    assert chunk:len > 0
+    for b in chunk { buf:write_byte(b) }
+    count += chunk:len
+  }
+  val body = buf:to_string()
+  assert fields["content-type"] == "application/json"
+  val cfg = config("")
+  if chat {
+    assert fields["authorization"] == "Bearer mock" and "x-api-key" not in fields
+    assert body == openai_request(cfg, messages(), tools(), streaming):unwrap()
+  } else {
+    assert fields["x-api-key"] == "mock" and "authorization" not in fields
+    assert fields["anthropic-version"] == "2023-06-01"
+    assert body == anthropic_request(cfg, messages(), tools(), streaming):unwrap()
+  }
+  return body
+}
+
+fn serve(addr string) {
+  val listener = tcp_listen(addr):unwrap()
+  listener:accept():unwrap():close()
+  for i in 5 {
+    val stream = listener:accept():unwrap()
+    val chat = i % 2 == 0
+    val streaming = i == 2 or i == 3
+    receive(stream, chat, streaming)
+    var status = "200 OK"
+    var mime = "application/json"
+    var reply = if chat then chat_body() else message_body()
+    if streaming {
+      mime = "text/event-stream"
+      reply = if chat then chat_stream() else message_stream()
+    }
+    if i == 4 {
+      status = "429 Too Many Requests"
+      reply = "{\"error\":{\"message\":\"slow down\"}}"
+    }
+    val head = "HTTP/1.1 $status\r\nContent-Type: $mime\r\nConnection: close\r\nContent-Length: $(reply:byte_len)\r\n\r\n"
+    stream:write_bytes(head:bytes()):unwrap()
+    stream:write_bytes(reply:bytes()):unwrap()
+    stream:close()
+  }
+  listener:close()
+}
+
+fn round_trip(addr string) bool {
+  val cfg = config("http://$addr")
+  val other = config("http://$addr/v1/messages")
+  assert openai(cfg, messages(), tools(), false):unwrap() == parse_openai(chat_body()):unwrap()
+  assert anthropic(other, messages(), tools(), false):unwrap() == parse_anthropic(message_body()):unwrap()
+  assert openai(cfg, messages(), tools(), true):unwrap():content == "Hi there"
+  assert anthropic(other, messages(), tools(), true):unwrap():usage:total_tokens == 13
+  assert openai(cfg, messages(), tools(), false) == Result::Failure("Provider returned HTTP 429. slow down")
+  return true
+}
+
+fn chat_body() string {
+  return "{\"model\":\"demo\",\"choices\":[{\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"city\\\":\\\"London\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}}"
+}
+
+fn message_body() string {
+  return "{\"model\":\"demo\",\"content\":[{\"type\":\"text\",\"text\":\"Hello \"},{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"lookup\",\"input\":{\"city\":\"London\"}},{\"type\":\"text\",\"text\":\"world\"}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":10,\"output_tokens\":3}}"
+}
+
+fn chat_stream() string {
+  return "data: {\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi \",\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"function\":{\"name\":\"clock\",\"arguments\":\"{\"}},{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"look\",\"arguments\":\"{\\\"ci\"}}]}}]}\r\n\r\n" +
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"there\",\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"}\"}},{\"index\":0,\"function\":{\"name\":\"up\",\"arguments\":\"ty\\\":\\\"London\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\r\n\r\n" +
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}}\r\n\r\n" +
+    "data: [DONE]\r\n\r\n"
+}
+
+fn message_stream() string {
+  return "event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"demo\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\r\n\r\n" +
+    "event: ping\r\ndata: {\"type\":\"ping\"}\r\n\r\n" +
+    "event: content_block_start\r\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Hi \"}}\r\n\r\n" +
+    "event: content_block_delta\r\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"there\"}}\r\n\r\n" +
+    "event: content_block_stop\r\ndata: {\"type\":\"content_block_stop\",\"index\":0}\r\n\r\n" +
+    "event: content_block_start\r\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"lookup\",\"input\":{}}}\r\n\r\n" +
+    "event: content_block_delta\r\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\"}}\r\n\r\n" +
+    "event: content_block_delta\r\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"London\\\"}\"}}\r\n\r\n" +
+    "event: content_block_stop\r\ndata: {\"type\":\"content_block_stop\",\"index\":2}\r\n\r\n" +
+    "event: message_delta\r\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\r\n\r\n" +
+    "event: message_stop\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n"
+}
+
+struct Lookup {
+  city string
+}
+
+fn lookup(input string) Result[string, string] {
+  val args = json_decode[Lookup](input)?
+  return Result::Success(args:city)
+}
+
+fn tools() []AIToolSpec {
+  return [AIToolSpec { name: "lookup", description: "City lookup", parameters_json: "{\"type\":\"object\"}" }]
+}
+
+fn messages() []AIMessage {
+  return [AIMessage { role: "system", content: "Be concise." }, AIMessage { role: "user", content: "Weather?" }]
+}
+
+test "OpenAI and Anthropic response blocks and round-trip tool history" {
+  val cfg = config("http://localhost")
+  val chat = parse_openai(chat_body()):unwrap()
+  val msg = parse_anthropic(message_body()):unwrap()
+  assert chat:content == "" and chat:stop_reason == "tool_calls" and chat:model == "demo"
+  assert msg:content == "Hello world" and msg:stop_reason == "tool_use"
+  assert chat:tool_calls == msg:tool_calls and chat:tool_calls[0]:arguments_json == "{\"city\":\"London\"}"
+  assert chat:usage == msg:usage and msg:usage:total_tokens == 13
+  var history = messages()
+  history:push(chat:assistant())
+  history:push(AIMessage { role: "tool", tool_call_id: "a", content: "sunny" })
+  val a = openai_request(cfg, history, tools(), true):unwrap()
+  val b = anthropic_request(cfg, history, tools(), false):unwrap()
+  assert json_parse(a) is Result::Success and json_parse(b) is Result::Success
+  assert a:contains("\"max_completion_tokens\":1024") and a:contains("\"include_usage\":true")
+  assert a:contains("\"tool_call_id\":\"a\"") and a:contains("\"tool_calls\":[")
+  assert a:contains("\"parameters\":{\"type\":\"object\"}") and a:contains("\"role\":\"system\"")
+  assert b:contains("\"system\":\"Be concise.\"") and not b:contains("\"role\":\"system\"")
+  assert b:contains("\"max_tokens\":1024") and b:contains("\"input_schema\":{\"type\":\"object\"}")
+  assert b:contains("\"type\":\"tool_use\"") and b:contains("\"tool_use_id\":\"a\"")
+  assert b:contains("\"type\":\"tool_result\"") and b:contains("\"input\":{\"city\":\"London\"}")
+  assert not a:contains("mock") and not b:contains("mock")
+}
+
+test "arbitrary SSE splits reassemble text, usage and indexed tool arguments" {
+  for provider in ["openai", "anthropic"] {
+    val chat = provider == "openai"
+    val wire = if chat then chat_stream() else message_stream()
+    for width in [1, 7, 113, wire:byte_len] {
+      var stream = if chat then AIStream::openai() else AIStream::anthropic()
+      var pos = 0
+      var text = ""
+      for pos < wire:byte_len {
+        val end = min(pos + width, wire:byte_len)
+        text += stream:feed(wire:byte_slice(pos, end)):unwrap()
+        pos = end
+      }
+      val response = stream:finish():unwrap()
+      assert text == "Hi there" and response:content == text and response:model == "demo"
+      assert response:usage:input_tokens == 10 and response:usage:output_tokens == 3 and response:usage:total_tokens == 13
+      assert response:tool_calls[0]:id == "a" and response:tool_calls[0]:name == "lookup"
+      assert response:tool_calls[0]:arguments_json == "{\"city\":\"London\"}"
+      if chat {
+        assert response:stop_reason == "tool_calls" and response:tool_calls:len == 2
+        assert response:tool_calls[1]:arguments_json == "{}" and response:tool_calls[1]:name == "clock"
+      } else { assert response:stop_reason == "tool_use" and response:tool_calls:len == 1 }
+    }
+  }
+}
+
+test "typed dispatch checks tool registration and propagates handler failures" {
+  var router = ToolRouter {}
+  router:register("lookup", "City lookup", tools()[0]:parameters_json, lookup):unwrap()
+  assert router:specs() == tools()
+  assert router:register("lookup", "", "{}", lookup) is Result::Failure
+  assert router:register("broken", "", "[]", lookup) is Result::Failure
+  val call = parse_openai(chat_body()):unwrap():tool_calls[0]
+  assert router:dispatch(call):unwrap() == "London"
+  assert router:dispatch(AIToolCall { id: "x", name: "unknown", arguments_json: "{}" }) is Result::Failure
+  for invalid in ["[]", "{}", "{", "null"] {
+    assert router:dispatch(AIToolCall { id: "x", name: "lookup", arguments_json: invalid }) is Result::Failure
+  }
+}
+
+test "provider errors, malformed requests and truncated streams fail cleanly" {
+  val error_body = "{\"error\":{\"message\":\"overloaded\"}}"
+  assert parse_openai(error_body) == Result::Failure("overloaded")
+  assert parse_anthropic(error_body) == Result::Failure("overloaded")
+  assert parse_openai_sse("data: $error_body\n\n") is Result::Failure
+  assert parse_anthropic_sse("event: error\ndata: $error_body\n\n") is Result::Failure
+  assert parse_openai_sse("data: {\"choices\":[]}\n\n") is Result::Failure
+  assert parse_anthropic_sse("data: {\"type\":\"ping\"}\n\n") is Result::Failure
+  assert parse_openai("{\"choices\":[]}") is Result::Failure
+  assert parse_anthropic("not json") is Result::Failure
+  val cfg = config("http://localhost")
+  assert anthropic_request(cfg, [AIMessage { role: "tool" }], tools(), false) is Result::Failure
+  val bad = AIToolSpec { name: "x", description: "", parameters_json: "[]" }
+  assert openai_request(cfg, messages(), [bad], false) is Result::Failure
+}
+
+test "plain messages, final lines without a delimiter and sticky stream errors" {
+  val plain = "{\"choices\":[{\"message\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}"
+  assert parse_openai(plain):unwrap():content == "hello"
+  val cfg = config("http://localhost/v1")
+  val payload = openai_request(cfg, messages(), []AIToolSpec, false):unwrap()
+  assert not payload:contains("\"tools\"") and not payload:contains("\"stream_options\"")
+  val incomplete = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]"
+  assert parse_openai_sse(incomplete):unwrap():content == "hello"
+  assert parse_openai_sse("data: [DONE]\n\n") is Result::Failure
+  var stream = AIStream::anthropic()
+  assert stream:feed("data: {bad}\n\n") is Result::Failure
+  assert stream:feed(message_stream()) is Result::Failure
+  assert stream:finish() is Result::Failure
+}

@@ -1,0 +1,81 @@
+module AI
+
+struct ChatRequest {
+  model string
+  messages []JSON
+  max_completion_tokens int
+  temperature float
+  stream bool
+  @@JSON(omit_empty = true) tools []JSON
+  @@JSON(omit_empty = true) stream_options Option[JSON]
+}
+
+fn chat_message(m AIMessage) JSON {
+  var fields = map[string, JSON] { "role" -> JSON::String(m:role), "content" -> JSON::String(m:content) }
+  if m:role == "tool" { fields["tool_call_id"] = JSON::String(m:tool_call_id) }
+  if m:tool_calls:len > 0 {
+    var calls = []JSON
+    for call in m:tool_calls {
+      val f = JSON::Object(map[string, JSON] { "name" -> JSON::String(call:name), "arguments" -> JSON::String(call:arguments_json) })
+      calls:push(JSON::Object(map[string, JSON] { "id" -> JSON::String(call:id), "type" -> JSON::String("function"), "function" -> f }))
+    }
+    fields["tool_calls"] = JSON::Array(calls)
+  }
+  return JSON::Object(fields)
+}
+
+pub fn openai_request(cfg AIConfig, messages []AIMessage, tools []AIToolSpec, stream bool) Result[string, string] {
+  validate(cfg, messages)?
+  var chat = []JSON
+  for m in messages { chat:push(chat_message(m)) }
+  var functions = []JSON
+  for tool in tools {
+    val f = JSON::Object(map[string, JSON] {
+      "name" -> JSON::String(tool:name), "description" -> JSON::String(tool:description), "parameters" -> object(tool:parameters_json)?
+    })
+    functions:push(JSON::Object(map[string, JSON] { "type" -> JSON::String("function"), "function" -> f }))
+  }
+  var options Option[JSON] = Option::None
+  if stream { options = Option::Some(JSON::Object(map[string, JSON] { "include_usage" -> JSON::Bool(true) })) }
+  val request = ChatRequest {
+    model: cfg:model, messages: chat, max_completion_tokens: cfg:max_tokens, temperature: cfg:temperature,
+    stream: stream, tools: functions, stream_options: options
+  }
+  return Result::Success(json_encode(request))
+}
+
+fn chat_usage(v JSON) AIUsage {
+  val input = number_field(v, "prompt_tokens", 0)
+  val output = number_field(v, "completion_tokens", 0)
+  return AIUsage { input_tokens: input, output_tokens: output, total_tokens: number_field(v, "total_tokens", input + output) }
+}
+
+pub fn parse_openai(body string) Result[AIResponse, string] {
+  val root = response_json(body)?
+  val choices = items(root, "choices")?
+  if choices:len == 0 { return Result::Failure("Missing OpenAI choice.") }
+  val msg = get(choices[0], "message")
+  if not (msg is JSON::Object) { return Result::Failure("Missing OpenAI message.") }
+  var calls = []AIToolCall
+  if not (get(msg, "tool_calls") is JSON::Null) {
+    for item in items(msg, "tool_calls")? {
+      val f = get(item, "function")
+      val call = AIToolCall { id: string_field(item, "id"), name: string_field(f, "name"), arguments_json: string_field(f, "arguments") }
+      check_call(call)?
+      calls:push(call)
+    }
+  }
+  if calls:len == 0 and not (get(msg, "content") is JSON::String) { return Result::Failure("Missing OpenAI content.") }
+  return Result::Success(AIResponse {
+    content: string_field(msg, "content"), tool_calls: calls, stop_reason: string_field(choices[0], "finish_reason"),
+    model: string_field(root, "model"), usage: chat_usage(get(root, "usage"))
+  })
+}
+
+pub fn openai(cfg AIConfig, messages []AIMessage, tools []AIToolSpec, stream bool) Result[AIResponse, string] {
+  val payload = openai_request(cfg, messages, tools, stream)?
+  val auth = [HTTPHeader { name: "Authorization", value: "Bearer $(cfg:api_key)" }]
+  val body = post(cfg, "/chat/completions", auth, payload)?
+  if stream { return parse_openai_sse(body) }
+  return parse_openai(body)
+}

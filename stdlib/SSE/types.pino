@@ -1,0 +1,82 @@
+module SSE
+
+pub struct SSEEvent {
+  pub event string = ""
+  pub data string = ""
+  pub id string = ""
+  pub retry_ms int = -1
+}
+
+# Last-event ID and the reconnection delay belong to the stream.
+# A blank line only clears the current data and event name.
+pub struct SSEParser {
+  mut partial []byte = []byte
+  mut first bool = true
+  mut after_cr bool = false
+  mut name string = ""
+  mut lines []string = []string
+  pub mut last_id string = ""
+  pub mut retry_ms int = -1
+
+  mut fn dispatch(mut events []SSEEvent) {
+    if self:lines:len > 0 {
+      events:push(SSEEvent { event: self:name, data: self:lines:join("\n"), id: self:last_id, retry_ms: self:retry_ms })
+      self:lines = []string
+    }
+    self:name = ""
+  }
+
+  mut fn finish_line(mut events []SSEEvent) {
+    var line = bytes_to_string(self:partial):unwrap()
+    self:partial = []byte
+    if self:first {
+      self:first = false
+      if line:starts_with(str(rune(0xfeff))) { line = line:byte_slice(3, line:byte_len) }
+    }
+    if line == "" {
+      self:dispatch(mut events)
+      return
+    }
+    val colon = line:index_of(":")
+    if colon == 0 { return }
+    var field = line
+    var value = ""
+    if colon > 0 {
+      field = line:substring(0, colon)
+      value = line:substring(colon + 1, line:len - colon - 1)
+      if value:starts_with(" ") { value = value:byte_slice(1, value:byte_len) }
+    }
+    match field {
+      when "data" { self:lines:push(value) }
+      when "event" { self:name = value }
+      when "id" { if not value:contains(str(rune(0))) { self:last_id = value } }
+      when "retry" {
+        if value == "" { return }
+        for b in value:bytes() { if b < byte('0') or b > byte('9') { return } }
+        val ms = int(value) or { return }
+        self:retry_ms = ms
+      }
+      else {}
+    }
+  }
+
+  pub mut fn feed(chunk string) []SSEEvent {
+    var events = []SSEEvent
+    for b in chunk:bytes() {
+      val skip = self:after_cr and b == byte(10)
+      self:after_cr = b == byte(13)
+      if skip { continue }
+      if self:after_cr or b == byte(10) { self:finish_line(mut events) }
+      else { self:partial:push(b) }
+    }
+    return events
+  }
+
+  pub mut fn flush() []SSEEvent {
+    var events = []SSEEvent
+    if self:partial:len > 0 { self:finish_line(mut events) }
+    self:dispatch(mut events)
+    self:after_cr = false
+    return events
+  }
+}

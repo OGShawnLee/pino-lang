@@ -1,0 +1,174 @@
+module AI
+
+from STD::SSE import SSEParser, SSEEvent
+
+struct Fragment {
+  mut id string = ""
+  mut name string = ""
+  mut arguments []string = []string
+  mut initial string = "{}"
+}
+
+# Block indices can be sparse (Anthropic text and tool blocks share
+# the same index space). Never reserve memory based on a remote index.
+pub struct AIStream {
+  messages_api bool
+  mut parser SSEParser = SSEParser {}
+  mut model string = ""
+  mut usage AIUsage = AIUsage {}
+  mut reason string = ""
+  mut text []string = []string
+  mut fragments map[int, Fragment] = map[int, Fragment]
+  mut indices []int = []int
+  mut done bool = false
+  mut failure Option[string] = Option::None
+
+  pub static fn openai() AIStream { return AIStream { messages_api: false } }
+  pub static fn anthropic() AIStream { return AIStream { messages_api: true } }
+
+  # Most providers announce calls in order. Keep that order by index
+  # even if the first fragments of parallel tool calls arrive reversed.
+  mut fn remember(index int) {
+    var i = self:indices:len
+    self:indices:push(index)
+    for i > 0 and self:indices[i - 1] > index {
+      self:indices[i] = self:indices[i - 1]
+      i -= 1
+    }
+    self:indices[i] = index
+  }
+
+  mut fn chat_delta(root JSON) Result[void, string] {
+    if string_field(root, "model") != "" { self:model = string_field(root, "model") }
+    if get(root, "usage") is JSON::Object { self:usage = chat_usage(get(root, "usage")) }
+    for choice in items(root, "choices")? {
+      if number_field(choice, "index", 0) != 0 { continue }
+      val reason = string_field(choice, "finish_reason")
+      if reason != "" { self:reason = reason }
+      val delta = get(choice, "delta")
+      if get(delta, "content") is JSON::String(content) { self:text:push(content) }
+      if get(delta, "tool_calls") is JSON::Null { continue }
+      for call in items(delta, "tool_calls")? {
+        val index = number_field(call, "index", -1)
+        if index < 0 { return Result::Failure("Missing tool call index.") }
+        if index not in self:fragments {
+          self:fragments[index] = Fragment {}
+          self:remember(index)
+        }
+        val f = get(call, "function")
+        self:fragments[index]:id += string_field(call, "id")
+        self:fragments[index]:name += string_field(f, "name")
+        self:fragments[index]:arguments:push(string_field(f, "arguments"))
+      }
+    }
+    return Result::Success
+  }
+
+  mut fn message_delta(root JSON, event string) Result[void, string] {
+    var kind = string_field(root, "type")
+    if kind == "" { kind = event }
+    val index = number_field(root, "index", -1)
+    val delta = get(root, "delta")
+    match kind {
+      when "message_start" {
+        val msg = get(root, "message")
+        self:model = string_field(msg, "model")
+        self:usage = message_usage(get(msg, "usage"), self:usage)
+      }
+      when "content_block_start" {
+        val block = get(root, "content_block")
+        if string_field(block, "type") == "text" { self:text:push(string_field(block, "text")) }
+        if string_field(block, "type") == "tool_use" {
+          if index < 0 or index in self:fragments { return Result::Failure("Invalid tool block index.") }
+          var fragment = Fragment { id: string_field(block, "id"), name: string_field(block, "name") }
+          if get(block, "input") is JSON::Object { fragment:initial = json_stringify(get(block, "input")) }
+          self:fragments[index] = fragment
+          self:remember(index)
+        }
+      }
+      when "content_block_delta" {
+        match string_field(delta, "type") {
+          when "text_delta" { self:text:push(string_field(delta, "text")) }
+          when "input_json_delta" {
+            if index not in self:fragments { return Result::Failure("Unknown tool block index.") }
+            self:fragments[index]:arguments:push(string_field(delta, "partial_json"))
+          }
+          else {}
+        }
+      }
+      when "message_delta" {
+        val reason = string_field(delta, "stop_reason")
+        if reason != "" { self:reason = reason }
+        self:usage = message_usage(get(root, "usage"), self:usage)
+      }
+      when "message_stop" { self:done = true }
+      when "error" { return Result::Failure("Anthropic stream failed.") }
+      else {}
+    }
+    return Result::Success
+  }
+
+  mut fn consume(events []SSEEvent) Result[void, string] {
+    for ev in events {
+      if self:done { break }
+      if not self:messages_api and ev:data == "[DONE]" { self:done = true break }
+      val root = response_json(ev:data)?
+      if self:messages_api { self:message_delta(root, ev:event)? }
+      else { self:chat_delta(root)? }
+    }
+    return Result::Success
+  }
+
+  # Return only new text for incremental rendering. The complete response
+  # and validated tool arguments become available at finish().
+  pub mut fn feed(chunk string) Result[string, string] {
+    if self:failure is Option::Some(reason) { return Result::Failure(reason) }
+    if self:done { return Result::Success("") }
+    val start = self:text:len
+    val events = self:parser:feed(chunk)
+    self:consume(events) or {
+      self:failure = Option::Some(err)
+      return Result::Failure(err)
+    }
+    val out = string_builder(64)
+    for i in start .. self:text:len { out:write_str(self:text[i]) }
+    return Result::Success(out:to_string())
+  }
+
+  pub mut fn finish() Result[AIResponse, string] {
+    if self:failure is Option::Some(reason) { return Result::Failure(reason) }
+    val events = self:parser:flush()
+    self:consume(events) or {
+      self:failure = Option::Some(err)
+      return Result::Failure(err)
+    }
+    if not self:done { return Result::Failure("Incomplete AI event stream.") }
+    if self:text:len == 0 and self:indices:len == 0 and self:reason == "" {
+      return Result::Failure("Empty AI event stream.")
+    }
+    var calls = []AIToolCall
+    for index in self:indices {
+      val f = self:fragments[index]
+      var args = f:arguments:join("")
+      if args == "" and self:messages_api { args = f:initial }
+      val call = AIToolCall { id: f:id, name: f:name, arguments_json: args }
+      check_call(call)?
+      calls:push(call)
+    }
+    return Result::Success(AIResponse {
+      content: self:text:join(""), tool_calls: calls, stop_reason: self:reason, usage: self:usage, model: self:model
+    })
+  }
+}
+
+pub fn parse_openai_sse(body string) Result[AIResponse, string] {
+  var stream = AIStream::openai()
+  stream:feed(body)?
+  return stream:finish()
+}
+
+pub fn parse_anthropic_sse(body string) Result[AIResponse, string] {
+  var stream = AIStream::anthropic()
+  stream:feed(body)?
+  return stream:finish()
+}

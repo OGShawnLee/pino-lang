@@ -1,0 +1,107 @@
+module AI
+
+struct MessagesRequest {
+  model string
+  messages []JSON
+  max_tokens int
+  temperature float
+  stream bool
+  @@JSON(omit_empty = true) system string
+  @@JSON(omit_empty = true) tools []JSON
+}
+
+fn message(role string, content JSON) JSON {
+  return JSON::Object(map[string, JSON] { "role" -> JSON::String(role), "content" -> content })
+}
+
+pub fn anthropic_request(cfg AIConfig, messages []AIMessage, tools []AIToolSpec, stream bool) Result[string, string] {
+  validate(cfg, messages)?
+  if cfg:temperature > 1.0 { return Result::Failure("Expected temperature between zero and one.") }
+  var system = []string
+  var chat = []JSON
+  var results = []JSON
+  for m in messages {
+    if m:role == "system" { system:push(m:content) continue }
+    if m:role == "tool" {
+      results:push(JSON::Object(map[string, JSON] {
+        "type" -> JSON::String("tool_result"), "tool_use_id" -> JSON::String(m:tool_call_id), "content" -> JSON::String(m:content)
+      }))
+      continue
+    }
+    if results:len > 0 {
+      chat:push(message("user", JSON::Array(results)))
+      results = []JSON
+    }
+    if m:tool_calls:len == 0 {
+      chat:push(message(m:role, JSON::String(m:content)))
+      continue
+    }
+    var blocks = []JSON
+    if m:content != "" {
+      blocks:push(JSON::Object(map[string, JSON] { "type" -> JSON::String("text"), "text" -> JSON::String(m:content) }))
+    }
+    for call in m:tool_calls {
+      blocks:push(JSON::Object(map[string, JSON] {
+        "type" -> JSON::String("tool_use"), "id" -> JSON::String(call:id), "name" -> JSON::String(call:name), "input" -> object(call:arguments_json)?
+      }))
+    }
+    chat:push(message(m:role, JSON::Array(blocks)))
+  }
+  if results:len > 0 { chat:push(message("user", JSON::Array(results))) }
+  if chat:len == 0 { return Result::Failure("Expected a non-system message.") }
+  var specs = []JSON
+  for tool in tools {
+    specs:push(JSON::Object(map[string, JSON] {
+      "name" -> JSON::String(tool:name), "description" -> JSON::String(tool:description), "input_schema" -> object(tool:parameters_json)?
+    }))
+  }
+  val request = MessagesRequest {
+    model: cfg:model, system: system:join("\n"), messages: chat, max_tokens: cfg:max_tokens,
+    temperature: cfg:temperature, stream: stream, tools: specs
+  }
+  return Result::Success(json_encode(request))
+}
+
+fn message_usage(v JSON, previous AIUsage) AIUsage {
+  val input = number_field(v, "input_tokens", previous:input_tokens)
+  val output = number_field(v, "output_tokens", previous:output_tokens)
+  return AIUsage { input_tokens: input, output_tokens: output, total_tokens: input + output }
+}
+
+pub fn parse_anthropic(body string) Result[AIResponse, string] {
+  val root = response_json(body)?
+  var text = []string
+  var calls = []AIToolCall
+  for block in items(root, "content")? {
+    match string_field(block, "type") {
+      when "text" {
+        if not (get(block, "text") is JSON::String) { return Result::Failure("Invalid text block.") }
+        text:push(string_field(block, "text"))
+      }
+      when "tool_use" {
+        val call = AIToolCall {
+          id: string_field(block, "id"), name: string_field(block, "name"), arguments_json: json_stringify(get(block, "input"))
+        }
+        check_call(call)?
+        calls:push(call)
+      }
+      else {}
+    }
+  }
+  if text:len == 0 and calls:len == 0 { return Result::Failure("Missing Anthropic content.") }
+  return Result::Success(AIResponse {
+    content: text:join(""), tool_calls: calls, model: string_field(root, "model"),
+    stop_reason: string_field(root, "stop_reason"), usage: message_usage(get(root, "usage"), AIUsage {})
+  })
+}
+
+pub fn anthropic(cfg AIConfig, messages []AIMessage, tools []AIToolSpec, stream bool) Result[AIResponse, string] {
+  val payload = anthropic_request(cfg, messages, tools, stream)?
+  val auth = [
+    HTTPHeader { name: "x-api-key", value: cfg:api_key },
+    HTTPHeader { name: "anthropic-version", value: "2023-06-01" }
+  ]
+  val body = post(cfg, "/messages", auth, payload)?
+  if stream { return parse_anthropic_sse(body) }
+  return parse_anthropic(body)
+}

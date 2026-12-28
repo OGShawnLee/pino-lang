@@ -1,0 +1,107 @@
+module Jobs
+
+pub struct CronSchedule {
+  minutes []bool
+  hours []bool
+  days []bool
+  months []bool
+  weekdays []bool
+  either_day bool
+}
+
+fn number(s string) int {
+  if s == "" { return -1 }
+  for b in s:bytes() { if b < byte('0') or b > byte('9') { return -1 } }
+  return int(s) or { yield -1 }
+}
+
+fn field(s string, low int, high int, weekday bool) Result[[]bool, string] {
+  val message = "Invalid cron field '$s'."
+  var selected = []bool { len: high + 1, init: false }
+  for part in s:split(",") {
+    val split = part:split("/")
+    if split:len < 1 or split:len > 2 { return Result::Failure(message) }
+    var step = 1
+    if split:len == 2 {
+      step = number(split[1])
+      if step < 1 or step > high - low + 1 { return Result::Failure(message) }
+    }
+    var start = low
+    var end = high
+    if split[0] != "*" {
+      val bounds = split[0]:split("-")
+      if bounds:len < 1 or bounds:len > 2 or (bounds:len == 1 and split:len > 1) { return Result::Failure(message) }
+      start = number(bounds[0])
+      end = number(bounds[bounds:len - 1])
+      if start < low or end > high or start > end { return Result::Failure(message) }
+    }
+    var i = start
+    for i <= end {
+      if weekday and i == 7 { selected[0] = true } else { selected[i] = true }
+      i += step
+    }
+  }
+  return Result::Success(selected)
+}
+
+pub fn parse_cron(expr string) Result[CronSchedule, string] {
+  var parts = []string
+  for item in expr:replace("\t", " "):split(" ") {
+    if item != "" { parts:push(item) }
+  }
+  if parts:len != 5 { return Result::Failure("Expected five cron fields.") }
+  return Result::Success(CronSchedule {
+    minutes: field(parts[0], 0, 59, false)?,
+    hours: field(parts[1], 0, 23, false)?,
+    days: field(parts[2], 1, 31, false)?,
+    months: field(parts[3], 1, 12, false)?,
+    weekdays: field(parts[4], 0, 7, true)?,
+    either_day: not parts[2]:starts_with("*") and not parts[4]:starts_with("*")
+  })
+}
+
+# Howard Hinnant's civil_from_days with March as the start of a year.
+# Only the month and day within the Gregorian era are needed here.
+fn matches_date(s CronSchedule, days int) bool {
+  val shifted = days + 719468
+  val day_of_era = shifted - (shifted // 146097) * 146097
+  val year = (day_of_era - day_of_era // 1460 + day_of_era // 36524 - day_of_era // 146096) // 365
+  val day_of_year = day_of_era - (365 * year + year // 4 - year // 100)
+  val march_month = (5 * day_of_year + 2) // 153
+  val day = day_of_year - (153 * march_month + 2) // 5 + 1
+  val month = if march_month < 10 then march_month + 3 else march_month - 9
+  if not s:months[month] { return false }
+  val weekday = ((days + 4) % 7 + 7) % 7
+  if s:either_day { return s:days[day] or s:weekdays[weekday] }
+  return s:days[day] and s:weekdays[weekday]
+}
+
+pub fn matches_utc(sched CronSchedule, unix_ms int) bool {
+  val minutes = unix_ms // 60000
+  val days = minutes // 1440
+  val within = minutes - days * 1440
+  return sched:minutes[within % 60] and sched:hours[within // 60] and matches_date(sched, days)
+}
+
+# Search dates first, then allowed hours and minutes. An impossible
+# date such as February 31 cannot match after one full 400-year cycle.
+pub fn next_run_ms(sched CronSchedule, after_unix_ms int) Result[int, string] {
+  val first = after_unix_ms // 60000 + 1
+  val start = first // 1440
+  for offset in 146098 {
+    val days = start + offset
+    val base = days * 1440
+    if base > 153722867280912 { break }
+    if not matches_date(sched, days) { continue }
+    for hour in 24 {
+      if not sched:hours[hour] or base + 60 * hour + 59 < first { continue }
+      for minute in 60 {
+        val candidate = base + 60 * hour + minute
+        if candidate >= first and sched:minutes[minute] and candidate <= 153722867280912 {
+          return Result::Success(candidate * 60000)
+        }
+      }
+    }
+  }
+  return Result::Failure("No representable next run exists for this schedule.")
+}

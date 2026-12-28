@@ -1,0 +1,124 @@
+module Jobs
+
+@@Generic[H is JobHandler]
+fn execute(job Job, policy RetryPolicy, handler H) Outcome {
+  var attempt = 1
+  for {
+    handler:handle(job, attempt) or {
+      if attempt >= policy:max_attempts {
+        return Outcome { job: job, attempts: attempt, failure: Option::Some(err) }
+      }
+      val delay = policy:delay_ms(attempt)
+      if delay > 0 { sleep_ms(delay) }
+      attempt += 1
+      continue
+    }
+    return Outcome { job: job, attempts: attempt }
+  }
+}
+
+# Each worker owns its handler copy. Only the coordinator updates the
+# queue, deduplication map, statistics and dead letters.
+@@Generic[H is JobHandler]
+fn worker(input Channel[Job], output Channel[Outcome], policy RetryPolicy, handler H) bool {
+  for {
+    val job = input:recv() or { break }
+    output:send(execute(job, policy, handler))
+  }
+  return true
+}
+
+# Tasks must join in their lexical block. The output channel fits one
+# outcome per submitted job so workers never wait for a joining caller.
+@@Generic[H is JobHandler]
+fn drain(n int, input Channel[Job], output Channel[Outcome], policy RetryPolicy, handler H) {
+  if n == 0 { return }
+  val task = spawn fn { return worker(input, output, policy, handler) }
+  drain(n - 1, input, output, policy, handler)
+  task:join()
+}
+
+# The native checker visits generic spawn bodies even for cron-only
+# imports. Give it one concrete specialization when no caller supplies
+# a handler. This private function never runs or starts a worker.
+struct UnboundHandler {
+  pub fn handle(job Job, attempt int) Result[void, string] {
+    return Result::Failure("Missing job handler.")
+  }
+}
+
+fn check_worker_type(mut queue JobQueue) {
+  val _ = queue:run_workers(0, UnboundHandler {})
+}
+
+pub struct JobQueue {
+  capacity int
+  policy RetryPolicy
+  mut pending []Job = []Job
+  mut keys map[string, string] = map[string, string]
+  mut failed []DeadLetter = []DeadLetter
+  mut counts JobStats = JobStats {}
+
+  pub static fn new(capacity int, policy RetryPolicy) JobQueue {
+    return JobQueue { capacity: capacity, policy: policy }
+  }
+
+  pub fn size() int { return self:pending:len }
+  pub fn stats() JobStats { return self:counts }
+  pub fn dead_letters() []DeadLetter { return self:failed }
+
+  pub mut fn enqueue(name string, payload string, idempotency_key string) Result[string, string] {
+    if name == "" { return Result::Failure("Expected a job name.") }
+    if idempotency_key != "" and idempotency_key in self:keys {
+      return Result::Success(self:keys[idempotency_key])
+    }
+    if self:size() >= self:capacity { return Result::Failure("The job queue is full.") }
+    val id = uuid_v4()
+    self:pending:push(Job { id: id, name: name, payload: payload, idempotency_key: idempotency_key })
+    if idempotency_key != "" { self:keys[idempotency_key] = id }
+    self:counts:enqueued += 1
+    return Result::Success(id)
+  }
+
+  pub mut fn replay_dead_letter(id string) Result[void, string] {
+    if self:size() >= self:capacity { return Result::Failure("The job queue is full.") }
+    var kept = []DeadLetter
+    var found = false
+    for letter in self:failed {
+      if letter:job:id == id {
+        self:pending:push(letter:job)
+        found = true
+      } else { kept:push(letter) }
+    }
+    if not found { return Result::Failure("Unknown dead letter.") }
+    self:failed = kept
+    self:counts:enqueued += 1
+    return Result::Success
+  }
+
+  @@Generic[H is JobHandler]
+  pub mut fn run_workers(workers int, handler H) Result[void, string] {
+    if workers < 1 or workers > 128 { return Result::Failure("Expected 1 to 128 workers.") }
+    if self:policy:max_attempts < 1 or self:policy:base_delay_ms < 0 or self:policy:max_delay_ms < 0 {
+      return Result::Failure("Invalid retry policy.")
+    }
+    val count = self:size()
+    if count == 0 { return Result::Success }
+    val input = channel[Job](count)
+    val output = channel[Outcome](count)
+    for job in self:pending { input:send(job) }
+    input:close()
+    drain(min(workers, count), input, output, self:policy, handler)
+    output:close()
+    self:pending = []Job
+    for count {
+      val result = output:recv():unwrap()
+      self:counts:retried += result:attempts - 1
+      if result:failure is Option::Some(reason) {
+        self:failed:push(DeadLetter { job: result:job, attempts: result:attempts, error: reason })
+        self:counts:dead_lettered += 1
+      } else { self:counts:succeeded += 1 }
+    }
+    return Result::Success
+  }
+}

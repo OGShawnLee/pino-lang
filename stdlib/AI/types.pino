@@ -1,0 +1,124 @@
+module AI
+
+pub struct AIConfig {
+  pub endpoint string
+  pub api_key string
+  pub model string
+  pub max_tokens int = 1024
+  pub temperature float = 0.0
+}
+
+pub struct AIMessage {
+  pub role string
+  pub content string = ""
+  pub tool_call_id string = ""
+  pub tool_calls []AIToolCall = []AIToolCall
+}
+
+pub struct AIToolSpec {
+  pub name string
+  pub description string
+  pub parameters_json string
+}
+
+pub struct AIToolCall {
+  pub id string
+  pub name string
+  pub arguments_json string
+}
+
+pub struct AIUsage {
+  pub input_tokens int = 0
+  pub output_tokens int = 0
+  pub total_tokens int = 0
+}
+
+pub struct AIResponse {
+  pub content string = ""
+  pub tool_calls []AIToolCall = []AIToolCall
+  pub stop_reason string = ""
+  pub usage AIUsage = AIUsage {}
+  pub model string = ""
+
+  pub fn assistant() AIMessage {
+    return AIMessage { role: "assistant", content: self:content, tool_calls: self:tool_calls }
+  }
+}
+
+fn get(v JSON, key string) JSON {
+  if v is JSON::Object(fields) {
+    if key in fields { return fields[key] }
+  }
+  return JSON::Null
+}
+
+fn string_field(v JSON, key string) string {
+  if get(v, key) is JSON::String(value) { return value }
+  return ""
+}
+
+fn number_field(v JSON, key string, fallback int) int {
+  if get(v, key) is JSON::Number(n) {
+    if n >= 0.0 and n <= 9007199254740991.0 and n == floor(n) { return int(n) }
+  }
+  return fallback
+}
+
+fn items(v JSON, key string) Result[[]JSON, string] {
+  if get(v, key) is JSON::Array(values) { return Result::Success(values) }
+  return Result::Failure("Expected an array in '$key'.")
+}
+
+fn object(s string) Result[JSON, string] {
+  val v = json_parse(s)?
+  if v is JSON::Object { return Result::Success(v) }
+  return Result::Failure("Expected a JSON object.")
+}
+
+fn response_json(body string) Result[JSON, string] {
+  val root = object(body)?
+  val problem = get(root, "error")
+  if problem is JSON::Null { return Result::Success(root) }
+  if problem is JSON::String(message) { return Result::Failure(message) }
+  val message = string_field(problem, "message")
+  return Result::Failure(if message == "" then "Provider returned an error." else message)
+}
+
+fn validate(cfg AIConfig, messages []AIMessage) Result[void, string] {
+  if cfg:model == "" or cfg:max_tokens <= 0 or not (cfg:temperature >= 0.0 and cfg:temperature <= 2.0) {
+    return Result::Failure("Invalid model, token limit or temperature.")
+  }
+  if messages:len == 0 { return Result::Failure("Expected chat messages.") }
+  for m in messages {
+    if m:role not in ["system", "user", "assistant", "tool"] { return Result::Failure("Unexpected chat role.") }
+    if m:role == "tool" and m:tool_call_id == "" { return Result::Failure("Missing tool call ID.") }
+    if m:role != "assistant" and m:tool_calls:len > 0 { return Result::Failure("Expected an assistant tool call.") }
+    for call in m:tool_calls { check_call(call)? }
+  }
+  return Result::Success
+}
+
+fn check_call(call AIToolCall) Result[void, string] {
+  if call:id == "" or call:name == "" { return Result::Failure("Incomplete tool call.") }
+  object(call:arguments_json)?
+  return Result::Success
+}
+
+fn post(cfg AIConfig, path string, auth []HTTPHeader, body string) Result[string, string] {
+  var endpoint = cfg:endpoint
+  if endpoint:ends_with("/") { endpoint = endpoint:byte_slice(0, endpoint:byte_len - 1) }
+  if not endpoint:ends_with(path) {
+    if not endpoint:ends_with("/v1") { endpoint += "/v1" }
+    endpoint += path
+  }
+  var headers = auth
+  headers:push(HTTPHeader { name: "Content-Type", value: "application/json" })
+  val reply = http_request("POST", endpoint, headers, body) or { return Result::Failure(str(err)) }
+  if reply:status < 200 or reply:status >= 300 {
+    val msg = "Provider returned HTTP $(reply:status)."
+    val root = json_parse(reply:body) or { return Result::Failure(msg) }
+    val reason = string_field(get(root, "error"), "message")
+    return Result::Failure(if reason == "" then msg else "$msg $reason")
+  }
+  return Result::Success(reply:body)
+}
