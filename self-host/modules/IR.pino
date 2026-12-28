@@ -1,6 +1,6 @@
 module IR
 
-from Types import TypeTag, TypeTable, is_refcounted, boolean, unit_type, never, integer
+from Types import TypeTag, TypeTable, is_refcounted, boolean, unit_type, never, integer, octet
 
 # Types and functions are module-relative. All other IDs are relative to a
 # function, except Global and GlobalAddr. An instruction ID is also its SSA
@@ -277,9 +277,16 @@ fn shape(m IRModule, f IRFunc, x IRInst) string {
       if m:types:arg(base, 0) != x:typ or f:insts[x:args[1]]:typ != integer { return "Invalid vector index" }
     }
   }
+  if op == Op::Unary and x:text == "~" {
+    if (x:typ != integer and x:typ != octet) or x:typ != f:insts[x:args[0]]:typ { return "Invalid complement" }
+  }
   if op == Op::Binary {
     val left = f:insts[x:args[0]]:typ
     val right = f:insts[x:args[1]]:typ
+    val shift = x:text == "<<" or x:text == ">>"
+    if shift or x:text == "&" or x:text == "|" or x:text == "^" {
+      if (left != integer and left != octet) or x:typ != left or right != (if shift then integer else left) { return "Invalid bitwise operands" }
+    }
     if left == integer and right == integer {
       match x:text {
         when "+", "-", "*", "//", "%" { if x:typ != integer { return "Invalid integer result" } }

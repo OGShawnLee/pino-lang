@@ -2,7 +2,7 @@ module Checker
 
 from Tokens import TokenKind
 from AST import Slice, Decl, DeclKind, Stmt, StmtKind, ExprKind
-from Types import TypeTag, unknown, unit_type, never, integer, boolean, character, text_type
+from Types import TypeTag, unknown, unit_type, never, integer, octet, boolean, character, text_type
 
 fn finish_return(mut c State, token int, exits bool) int {
   var typ = c:ctx:target
@@ -150,7 +150,7 @@ fn check_binding(mut c State, d Decl, sym int) {
   }
   c:symbols[sym]:typ = expected
   c:symbols[sym]:ready = true
-  if d:kind == DeclKind::Val and expected == integer {
+  if d:kind == DeclKind::Val and (expected == integer or expected == octet) {
     val n = c:constants[d:value]
     c:symbols[sym]:constant = n
   }

@@ -1,7 +1,7 @@
 module AST
 
 from Source import SourceFile, Span
-from Tokens import Token
+from Tokens import Token, TokenKind, integer_value
 
 # Each file has one arena. Token IDs address the original UTF-8 spelling.
 # Node ranges are [first, end), and -1 means a missing child or token.
@@ -138,7 +138,7 @@ pub struct TypeExpr {
   pub items Slice
 }
 
-pub enum PatternKind { Missing Binding Label Literal Variant }
+pub enum PatternKind { Missing Binding Label Literal ByteLiteral Variant }
 
 pub struct Pattern {
   pub kind PatternKind
@@ -246,6 +246,18 @@ pub struct ASTArena {
     if id < 0 { return "_" }
     val t = tokens[id]
     return source:slice(t:start, t:len)
+  }
+
+  # Both spellings of byte patterns lower to the same numeric case.
+  pub fn byte_pattern(p Pattern) int {
+    val e = exprs[p:value]
+    if e:kind != ExprKind::Literal { return -1 }
+    val raw = self:spelling(e:token)
+    if tokens[e:token]:kind == TokenKind::IntLit { return integer_value(raw) }
+    if p:kind == PatternKind::ByteLiteral and tokens[e:token]:kind == TokenKind::RuneLit {
+      return literal_body(raw, false)[0] - rune(0)
+    }
+    return -1
   }
 
   pub mut fn add_expr(node Expr) int {
@@ -423,6 +435,7 @@ struct Printer {
     if id < 0 { return "_" }
     val p = a:patterns[id]
     if p:kind == PatternKind::Literal { return self:value(p:value) }
+    if p:kind == PatternKind::ByteLiteral { return "(byte " + self:value(p:value) + ")" }
     if p:kind == PatternKind::Label { return "(@" + a:spelling(p:label) + " " + a:spelling(p:name) + ")" }
     if p:kind == PatternKind::Variant { return "(" + self:typ(p:typ) + "::" + a:spelling(p:name) + self:patterns(p:children) + ")" }
     return a:spelling(p:name)

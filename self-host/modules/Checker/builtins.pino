@@ -219,10 +219,12 @@ fn check_method(mut c State, typ int, name string, arity int) int {
       val ret = result_type(mut c, if name == "accept" then tcp_stream else text_type, io)
       return builtin_signature(mut c, []int, ret)
     }
-    if typ == tcp_stream and (name == "read" or name == "write") {
+    if typ == tcp_stream {
+      val read = name == "read" or name == "read_bytes"
+      if not read and name != "write" and name != "write_bytes" { return unknown }
       val bytes = c:types:vector(octet)
-      val ret = result_type(mut c, if name == "read" then bytes else unit_type, io)
-      return builtin_signature(mut c, [if name == "read" then integer else bytes], ret)
+      val ret = result_type(mut c, if read then bytes else unit_type, io)
+      return builtin_signature(mut c, [if read then integer else bytes], ret)
     }
     if typ == file_type {
       val bytes = c:types:vector(octet)

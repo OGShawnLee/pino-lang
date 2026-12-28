@@ -202,6 +202,22 @@ $read_srv_resp_hdrs
 
 fn network_helpers() string {
   return """
+/* Result[[]byte, IOError] always uses a native uint8_t vector. */
+SV sh_tcp_read(int t,PinoTcpStream *stream,int64_t limit) {
+  PinoNetReadResult r=pino_tcp_stream_read(stream,limit);
+  if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+  SV bytes=sh_new(sh_types[t].first,0,r.len);
+  if (r.len>0) {
+    memcpy(bytes.u.o->a,r.data,(size_t)r.len);
+    bytes.u.o->len=r.len;
+    SH_FREE(r.data,(size_t)r.len);
+  }
+  return sh_wrap(t,0,bytes);
+}
+SV sh_tcp_write(int t,PinoTcpStream *stream,ShObj *bytes) {
+  PinoNetResult r=pino_tcp_stream_write(stream,(const uint8_t *)bytes->a,bytes->len);
+  return r.err_kind ? sh_error(t,r.err_kind,r.err_msg) : sh_wrap(t,0,SH_ZERO);
+}
 SV sh_network(const char *name,int t,int n,SV **a) {
   SV x=*a[0],v=SH_ZERO;
   (void)n;
@@ -222,23 +238,10 @@ SV sh_network(const char *name,int t,int n,SV **a) {
     PinoNetAddrResult r=pino_tcp_listener_local_addr(x.u.ptr);
     if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
     v=sh_str(r.value);
-  } else if (SH_IS("read")) {
-    PinoNetReadResult r=pino_tcp_stream_read(x.u.ptr,a[1]->u.i);
-    if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
-    v=sh_new(sh_types[t].first,0,r.len);
-    if (r.len>0) {
-      if (v.u.o->elem==6) {
-        memcpy(v.u.o->a,r.data,(size_t)r.len);
-        v.u.o->len=r.len;
-      } else {
-        for (int64_t i=0;i<r.len;i++) sh_push(v.u.o,sh_int(6,r.data[i]));
-      }
-    }
-    if (r.data) SH_FREE(r.data,(size_t)r.len);
+  } else if (SH_IS("read") || SH_IS("read_bytes")) {
+    return sh_tcp_read(t,x.u.ptr,a[1]->u.i);
   } else {
-    ShObj *o=a[1]->u.o;
-    PinoNetResult r=pino_tcp_stream_write(x.u.ptr,(const uint8_t *)o->a,o->len);
-    if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+    return sh_tcp_write(t,x.u.ptr,a[1]->u.o);
   }
   return sh_wrap(t,0,v);
 }

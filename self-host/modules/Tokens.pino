@@ -65,6 +65,12 @@ pub enum TokenKind {
   Slash
   SlashSlash
   Percent
+  BitAnd
+  BitOr
+  BitXor
+  BitNot
+  ShiftLeft
+  ShiftRight
   Assign
   EqualEqual
   BangEqual
@@ -84,6 +90,11 @@ pub enum TokenKind {
   SlashAssign
   SlashSlashAssign
   PercentAssign
+  BitAndAssign
+  BitOrAssign
+  BitXorAssign
+  ShiftLeftAssign
+  ShiftRightAssign
 }
 
 # Offsets and lengths are UTF-8 bytes. Lines and byte columns start at one.
@@ -93,4 +104,36 @@ pub struct Token {
   pub len int
   pub line int
   pub col int
+}
+
+# Decode a prefixed literal as a 64-bit bit pattern. Only the final
+# multiply may cross the sign bit. Pino integer arithmetic wraps.
+pub fn based_integer(text string) Option[int] {
+  val hex = text:starts_with("0x") or text:starts_with("0X")
+  val radix = if hex then 16 else 2
+  val limit = if hex then 1152921504606846975 else 9223372036854775807
+  var n = 0
+  var after_digit = false
+  for i in 2 .. text:byte_len {
+    val b = int(text:byte_at(i))
+    if b == 95 and after_digit {
+      after_digit = false
+      continue
+    }
+    var d = -1
+    if b >= 48 and b <= 57 { d = b - 48 }
+    else if b >= 65 and b <= 70 { d = b - 55 }
+    else if b >= 97 and b <= 102 { d = b - 87 }
+    if d < 0 or d >= radix or n < 0 or n > limit { return Option::None }
+    n = n * radix + d
+    after_digit = true
+  }
+  return if after_digit then Option::Some(n) else Option::None
+}
+
+pub fn integer_value(text string) int {
+  if text:starts_with("0x") or text:starts_with("0X") or text:starts_with("0b") or text:starts_with("0B") {
+    return based_integer(text) or { yield -1 }
+  }
+  return int(text:replace("_", "")) or { yield -1 }
 }

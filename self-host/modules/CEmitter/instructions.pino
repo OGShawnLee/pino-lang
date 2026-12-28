@@ -96,6 +96,9 @@ fn emit_instruction(mut w Writer, f IRFunc, id int) {
     }
     when Op::Unary {
       if x:text == "not" { rhs = "!$a" }
+      else if x:text == "~" {
+        rhs = if t == octet then "(uint8_t)(~(uint64_t)$a)" else "sh_signed_bits(~(uint64_t)$a)"
+      }
       else if x:text == "+" { rhs = a }
       else if t == decimal { rhs = "-$a" }
       else { rhs = "(int64_t)(0-(uint64_t)$a)" }

@@ -1,14 +1,14 @@
 module Lowerer
 
 from AST import Expr, ExprKind, Stmt, StmtKind, DeclKind, Slice, PatternKind
-from Types import TypeTag, unit_type, never, integer, boolean, text_type, character
+from Types import TypeTag, unit_type, never, integer, octet, boolean, text_type, character
 from IR import Op, Role
 
 # Pattern payloads are read only along the matching tag edge.
 fn lower_pattern(mut b Builder, id int, obj int, yes int, no int) {
   val p = b:a:patterns[id]
-  if p:kind == PatternKind::Literal {
-    val rhs = lower_value(mut b, p:value)
+  if p:kind == PatternKind::Literal or p:kind == PatternKind::ByteLiteral {
+    val rhs = if b:typ(p:value) == octet then b:emit(Op::Literal, octet, str(b:a:byte_pattern(p)), 0, []int) else lower_value(mut b, p:value)
     val check = b:emit(Op::Binary, boolean, "==", -1, [obj, rhs])
     b:branch(check, yes, no)
     return

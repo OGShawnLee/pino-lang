@@ -42,14 +42,15 @@ enum Parameters { Function Lambda Signature Tuple Generic Payload }
 
 fn power(k TokenKind) int {
   return match k {
-    when TokenKind::Assign, TokenKind::PlusAssign, TokenKind::MinusAssign, TokenKind::StarAssign, TokenKind::SlashAssign, TokenKind::SlashSlashAssign, TokenKind::PercentAssign -> 10
+    when TokenKind::Assign, TokenKind::PlusAssign, TokenKind::MinusAssign, TokenKind::StarAssign, TokenKind::SlashAssign, TokenKind::SlashSlashAssign, TokenKind::PercentAssign,
+    TokenKind::BitAndAssign, TokenKind::BitOrAssign, TokenKind::BitXorAssign, TokenKind::ShiftLeftAssign, TokenKind::ShiftRightAssign -> 10
     when TokenKind::Or -> 20
     when TokenKind::And -> 30
     when TokenKind::EqualEqual, TokenKind::BangEqual, TokenKind::IsKeyword -> 40
     when TokenKind::Less, TokenKind::LessEqual, TokenKind::Greater, TokenKind::GreaterEqual, TokenKind::InKeyword, TokenKind::Not -> 50
     when TokenKind::Range, TokenKind::RangeInclusive -> 55
-    when TokenKind::Plus, TokenKind::Minus -> 60
-    when TokenKind::Star, TokenKind::Slash, TokenKind::SlashSlash, TokenKind::Percent -> 70
+    when TokenKind::Plus, TokenKind::Minus, TokenKind::BitOr, TokenKind::BitXor -> 60
+    when TokenKind::Star, TokenKind::Slash, TokenKind::SlashSlash, TokenKind::Percent, TokenKind::ShiftLeft, TokenKind::ShiftRight, TokenKind::BitAnd -> 70
     else -> 0
   }
 }

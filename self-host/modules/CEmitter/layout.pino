@@ -163,7 +163,7 @@ fn layout(m IRModule, f IRFunc, a ABI) Layout {
 fn needs_location(f IRFunc, x IRInst) bool {
   match x:op {
     when Op::Literal { return x:typ == regex_type }
-    when Op::Binary { return x:text == "/" or x:text == "//" or x:text == "%" }
+    when Op::Binary { return x:text == "/" or x:text == "//" or x:text == "%" or x:text == "<<" or x:text == ">>" }
     when Op::Call {
       for arg in x:args { if address(f:insts[arg]:op) and f:insts[arg]:op != Op::Addr { return true } }
       return false
@@ -196,6 +196,14 @@ fn binary(op string, t int, left int, right int, a string, b string, types ABI) 
     }
     if t == integer or t == octet {
       val cast = scalar_type(t)
+      if op == "<<" or op == ">>" {
+        val width = if t == octet then 8 else 64
+        return "($cast)sh_shift((uint64_t)$a,$b,$width,$(op == ">>"),loc)"
+      }
+      if op == "&" or op == "|" or op == "^" {
+        val bits = "(uint64_t)$a$op(uint64_t)$b"
+        return if t == octet then "(uint8_t)($bits)" else "sh_signed_bits($bits)"
+      }
       if op == "+" or op == "-" or op == "*" { return "($cast)((uint64_t)$a$op(uint64_t)$b)" }
       if op == "//" { return "($cast)pino_floordiv_i64($a,$b,loc)" }
       if op == "%" { return "($cast)pino_floormod_i64($a,$b,loc)" }

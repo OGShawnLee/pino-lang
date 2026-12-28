@@ -93,6 +93,7 @@ fn intrinsic_names(c CheckResult, typ int) []string {
     return ["len", "length", "byte_len", "byte_at", "bytes", "lower", "upper", "trim", "trim_start", "trim_end",
       "contains", "starts_with", "ends_with", "split", "replace", "substring", "index_of", "last_index_of", "clone", "to_owned", "cstr", "to_cstring"]
   }
+  if t:name == "TCPStream" { return ["read", "read_bytes", "write", "write_bytes", "close"] }
   if t:name == "Option" { return ["is_some", "is_none", "unwrap", "unwrap_or"] }
   if t:name == "Result" { return ["is_success", "is_failure", "unwrap", "unwrap_or"] }
   if t:name == "Regex" { return ["pattern", "has_match", "match_prefix", "find", "find_all", "count", "replace"] }
@@ -117,6 +118,8 @@ fn intrinsic_params(c CheckResult, name string, sig int) []string {
     when "swap" -> ["i", "j"]
     when "reserve" -> ["capacity"]
     when "byte_at" -> ["i"]
+    when "read_bytes" -> ["max"]
+    when "write_bytes" -> ["data"]
     when "split", "join" -> ["sep"]
     when "starts_with" -> ["prefix"]
     when "ends_with" -> ["suffix"]

@@ -1,7 +1,7 @@
 module Lexer
 
 from Source import SourceFile, Diagnostic, Severity
-from Tokens import Token, TokenKind
+from Tokens import Token, TokenKind, based_integer
 
 pub struct LexResult {
   pub tokens []Token
@@ -154,6 +154,16 @@ struct Scanner {
 
   mut fn number() {
     val start = pos
+    val prefix = self:peek(1)
+    if self:peek(0) == 48 and (prefix == 120 or prefix == 88 or prefix == 98 or prefix == 66) {
+      self:word_end()
+      val raw = source:slice(start, pos - start)
+      if based_integer(raw) is Option::None {
+        self:report("PN1003", "Expected a binary or hexadecimal integer of at most 64 bits.", start, pos - start)
+        self:emit(TokenKind::Invalid, start)
+      } else { self:emit(TokenKind::IntLit, start) }
+      return
+    }
     var bad = -1
     var size = 0
     var kind = TokenKind::IntLit
@@ -463,6 +473,16 @@ struct Scanner {
       when 37 { # %
         if self:peek(1) == 61 { self:take(TokenKind::PercentAssign, 2) } else { self:take(TokenKind::Percent, 1) }
       }
+      when 38 { # &
+        if self:peek(1) == 61 { self:take(TokenKind::BitAndAssign, 2) } else { self:take(TokenKind::BitAnd, 1) }
+      }
+      when 124 { # |
+        if self:peek(1) == 61 { self:take(TokenKind::BitOrAssign, 2) } else { self:take(TokenKind::BitOr, 1) }
+      }
+      when 94 { # ^
+        if self:peek(1) == 61 { self:take(TokenKind::BitXorAssign, 2) } else { self:take(TokenKind::BitXor, 1) }
+      }
+      when 126 { self:take(TokenKind::BitNot, 1) }
       when 61 { # =
         if self:peek(1) == 61 { self:take(TokenKind::EqualEqual, 2) } else { self:take(TokenKind::Assign, 1) }
       }
@@ -470,10 +490,14 @@ struct Scanner {
         if self:peek(1) == 61 { self:take(TokenKind::BangEqual, 2) } else { self:unexpected() }
       }
       when 60 { # <
-        if self:peek(1) == 61 { self:take(TokenKind::LessEqual, 2) } else { self:take(TokenKind::Less, 1) }
+        if self:peek(1) == 60 {
+          if self:peek(2) == 61 { self:take(TokenKind::ShiftLeftAssign, 3) } else { self:take(TokenKind::ShiftLeft, 2) }
+        } else if self:peek(1) == 61 { self:take(TokenKind::LessEqual, 2) } else { self:take(TokenKind::Less, 1) }
       }
       when 62 { # >
-        if self:peek(1) == 61 { self:take(TokenKind::GreaterEqual, 2) } else { self:take(TokenKind::Greater, 1) }
+        if self:peek(1) == 62 {
+          if self:peek(2) == 61 { self:take(TokenKind::ShiftRightAssign, 3) } else { self:take(TokenKind::ShiftRight, 2) }
+        } else if self:peek(1) == 61 { self:take(TokenKind::GreaterEqual, 2) } else { self:take(TokenKind::Greater, 1) }
       }
       when 58 { # :
         if self:peek(1) == 58 { self:take(TokenKind::ColonColon, 2) } else { self:take(TokenKind::Colon, 1) }

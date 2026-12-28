@@ -76,7 +76,7 @@ fn space(prev TokenKind, cur TokenKind, before Role, after Role) bool {
   }
   if prev == TokenKind::ColonColon or prev == TokenKind::At or prev == TokenKind::AtAt { return false }
   if prev == TokenKind::Colon { return before == Role::Label }
-  if prev == TokenKind::Minus and before == Role::Unary { return false }
+  if (prev == TokenKind::Minus or prev == TokenKind::BitNot) and before == Role::Unary { return false }
   if before == Role::VectorClose { return false }
   if prev == TokenKind::CloseBrace { return true }
   if cur == TokenKind::OpenParen {
@@ -92,10 +92,12 @@ fn continues(k TokenKind, role Role, leading bool) bool {
   return match k {
     when TokenKind::ElseKeyword -> role == Role::ConditionalElse
     when TokenKind::Colon -> leading and role != Role::Label
-    when TokenKind::Minus -> not leading or role != Role::Unary
+    when TokenKind::Minus, TokenKind::BitNot -> not leading or role != Role::Unary
     when TokenKind::Assign, TokenKind::PlusAssign, TokenKind::MinusAssign, TokenKind::StarAssign,
-    TokenKind::SlashAssign, TokenKind::SlashSlashAssign, TokenKind::PercentAssign -> not leading
+    TokenKind::SlashAssign, TokenKind::SlashSlashAssign, TokenKind::PercentAssign,
+    TokenKind::BitAndAssign, TokenKind::BitOrAssign, TokenKind::BitXorAssign, TokenKind::ShiftLeftAssign, TokenKind::ShiftRightAssign -> not leading
     when TokenKind::Plus, TokenKind::Star, TokenKind::Slash, TokenKind::SlashSlash, TokenKind::Percent,
+    TokenKind::BitAnd, TokenKind::BitOr, TokenKind::BitXor, TokenKind::ShiftLeft, TokenKind::ShiftRight,
     TokenKind::And, TokenKind::Or, TokenKind::EqualEqual, TokenKind::BangEqual, TokenKind::Less,
     TokenKind::LessEqual, TokenKind::Greater, TokenKind::GreaterEqual, TokenKind::Arrow, TokenKind::ThenKeyword -> true
     else -> false

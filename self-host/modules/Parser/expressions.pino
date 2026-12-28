@@ -254,7 +254,7 @@ fn parse_primary(mut p Reader, context Context) int {
     return save_expr(mut p, expr(ExprKind::Literal, first))
   }
   if k == TokenKind::Ident { return parse_identifier(mut p, context) }
-  if k == TokenKind::Minus or k == TokenKind::Not {
+  if k == TokenKind::Minus or k == TokenKind::Not or k == TokenKind::BitNot {
     p:advance()
     var e = expr(ExprKind::Unary, first)
     e:left = parse_expression(mut p, 80, context)
@@ -368,6 +368,15 @@ fn parse_pattern(mut p Reader, labels bool, nested bool) int {
     label = p:name()
     name = label
     if p:take(TokenKind::Colon) { name = p:name() }
+  } else if p:word(first, "byte") and p:peek(1) == TokenKind::OpenParen {
+    p:advance()
+    p:advance()
+    kind = PatternKind::ByteLiteral
+    if not p:at(TokenKind::IntLit) and not p:at(TokenKind::RuneLit) and not (p:at(TokenKind::Minus) and p:peek(1) == TokenKind::IntLit) {
+      p:report("PN2005", "Expected an integer or rune literal in this byte pattern.")
+    }
+    value = parse_primary(mut p, Context::Header)
+    p:expect(TokenKind::CloseParen, ")")
   } else if p:at(TokenKind::Ident) {
     kind = PatternKind::Binding
     name = p:advance()

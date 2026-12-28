@@ -1,7 +1,7 @@
 module CEmitter
 
 from IR import IRFunc, IRInst
-from Types import integer, character, text_type, file_type, string_builder_type
+from Types import integer, character, text_type, tcp_stream, file_type, string_builder_type
 
 fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int, a string, b string) bool {
   val n = x:args:len
@@ -45,6 +45,13 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
       when "clear" { w:add("pino_sb_clear($a.u.ptr);") return true }
       when "len" { w:add("$dst=pino_sb_len($a.u.ptr);") return true }
       when "to_string" { w:add("$dst=pino_sb_to_string($a.u.ptr);") return true }
+      else {}
+    }
+  }
+  if left == tcp_stream {
+    match x:text {
+      when "read", "read_bytes" { w:add("$dst=sh_tcp_read($t,$a.u.ptr,$b);") return true }
+      when "write", "write_bytes" { w:add("$dst=sh_tcp_write($t,$a.u.ptr,$b);") return true }
       else {}
     }
   }

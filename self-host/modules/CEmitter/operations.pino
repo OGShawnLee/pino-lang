@@ -71,6 +71,20 @@ SV sh_convert(SV v,int t) {
   if (sh_kind(v.t)==sh_kind(t)) r.t=t;
   return r;
 }
+/* Map the high half without an out-of-range unsigned-to-signed cast. */
+static inline int64_t sh_signed_bits(uint64_t bits) {
+  return bits<=INT64_MAX ? (int64_t)bits : -1-(int64_t)(~bits);
+}
+static inline int64_t sh_shift(uint64_t bits,int64_t count,int width,bool right,PinoLoc loc) {
+  if (count<0 || count>=width) {
+    pino_panic_cstr_at("Shift count is outside the operand width.",loc);
+    return 0;
+  }
+  uint64_t result=right ? bits>>count : bits<<count;
+  if (width==8) return (uint8_t)result;
+  if (right && count!=0 && bits>INT64_MAX) result|=UINT64_MAX<<(64-count);
+  return sh_signed_bits(result);
+}
 SV sh_binary(const char *name,int t,SV a,SV b,PinoLoc loc) {
   if (SH_IS("==")) return sh_bool(sh_eq(a,b));
   if (SH_IS("!=")) return sh_bool(!sh_eq(a,b));

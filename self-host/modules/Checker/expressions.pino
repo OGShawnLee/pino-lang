@@ -1,6 +1,6 @@
 module Checker
 
-from Tokens import TokenKind
+from Tokens import TokenKind, integer_value
 from AST import Expr, ExprKind
 from Types import TypeTag, type_name, substitute_type_params, unknown, never, integer, decimal, boolean, octet, character, text_type, regex_type
 
@@ -15,7 +15,7 @@ fn eval(mut c State, id int, hint int) int {
   val typ = check_expr(mut c, id, e, hint)
   c:level -= 1
   c:expr_types[id] = typ
-  if typ == integer or typ == decimal { c:constants[id] = fold(c, id) }
+  if typ == integer or typ == decimal or typ == octet { c:constants[id] = fold(c, id) }
   return typ
 }
 
@@ -42,6 +42,10 @@ fn check_expr(mut c State, id int, e Expr, hint int) int {
       if c:a:tokens[e:token]:kind == TokenKind::Not {
         expect(mut c, e:token, boolean, value, "PN3203")
         return boolean
+      }
+      if c:a:tokens[e:token]:kind == TokenKind::BitNot {
+        if value != unknown and value != integer and value != octet { c:error(e:token, "PN3203", "Expected an int or byte after '~'.") }
+        return value
       }
       if value != unknown and not numeric(value) { c:error(e:first, "PN3203", "Expected a number.") }
       return value
@@ -100,6 +104,36 @@ fn join_types(mut c State, token int, left int, right int, code string) int {
   return left
 }
 
+# Stage 0 has no bitwise operators. Evaluate known operands arithmetically
+# and leave invalid shift counts to the runtime panic path.
+fn fold_bits(op TokenKind, x int, y int, narrow bool) int {
+  var a = x
+  if op == TokenKind::ShiftLeft or op == TokenKind::ShiftRight {
+    val width = if narrow then 8 else 64
+    if y >= width { return -1 }
+    for i in y {
+      if op == TokenKind::ShiftRight { a //= 2 }
+      else if narrow { a = a * 2 % 256 }
+      else { a *= 2 }
+    }
+    return a
+  }
+  var b = y
+  var place = 1
+  var result = 0
+  for a > 0 or b > 0 {
+    val l = a % 2 == 1
+    val r = b % 2 == 1
+    if (op == TokenKind::BitAnd and l and r) or (op == TokenKind::BitOr and (l or r)) or (op == TokenKind::BitXor and l != r) {
+      result += place
+    }
+    place *= 2
+    a //= 2
+    b //= 2
+  }
+  return result
+}
+
 # Only fold small integer constants used in static safety checks.
 fn fold(c State, id int) int {
   if id < 0 or c:expr_types[id] == unknown { return -1 }
@@ -111,15 +145,33 @@ fn fold(c State, id int) int {
     if n == 0.0 { return 0 }
   }
   if e:kind == ExprKind::Literal and c:a:tokens[e:first]:kind == TokenKind::IntLit {
-    val n = int(c:words[e:first]:replace("_", "")) or { yield -1 }
+    val n = integer_value(c:words[e:first])
     if n >= 0 and n <= 1000000000 { return n }
+  }
+  val narrow = c:expr_types[id] == octet
+  if narrow and e:kind == ExprKind::Call and e:items:count == 1 {
+    val sym = c:resolved[e:left]
+    if sym >= 0 and c:symbols[sym]:kind == Binding::Builtin and c:symbols[sym]:name == "byte" {
+      val n = c:constants[c:a:args[e:items:start]:value]
+      if n >= 0 { return n % 256 }
+    }
+  }
+  if narrow and e:kind == ExprKind::Unary and c:a:tokens[e:token]:kind == TokenKind::BitNot {
+    val n = c:constants[e:left]
+    if n >= 0 { return 255 - n }
   }
   if e:kind == ExprKind::Binary {
     val x = c:constants[e:left]
     val y = c:constants[e:right]
     if x >= 0 and y >= 0 {
-      if c:a:tokens[e:token]:kind == TokenKind::Minus and x >= y { return x - y }
-      if c:a:tokens[e:token]:kind == TokenKind::Plus and x + y <= 1000000000 { return x + y }
+      val op = c:a:tokens[e:token]:kind
+      if op == TokenKind::Minus and x >= y { return x - y }
+      if op == TokenKind::Plus and narrow { return (x + y) % 256 }
+      if op == TokenKind::Plus and x + y <= 1000000000 { return x + y }
+      if op == TokenKind::ShiftLeft or op == TokenKind::ShiftRight or op == TokenKind::BitAnd or op == TokenKind::BitOr or op == TokenKind::BitXor {
+        val n = fold_bits(op, x, y, narrow)
+        if n >= 0 and n <= 1000000000 { return n }
+      }
     }
   }
   return -1
@@ -160,7 +212,26 @@ fn check_combine(mut c State, e Expr, left int, right int) int {
     when TokenKind::SlashAssign -> TokenKind::Slash
     when TokenKind::SlashSlashAssign -> TokenKind::SlashSlash
     when TokenKind::PercentAssign -> TokenKind::Percent
+    when TokenKind::BitAndAssign -> TokenKind::BitAnd
+    when TokenKind::BitOrAssign -> TokenKind::BitOr
+    when TokenKind::BitXorAssign -> TokenKind::BitXor
+    when TokenKind::ShiftLeftAssign -> TokenKind::ShiftLeft
+    when TokenKind::ShiftRightAssign -> TokenKind::ShiftRight
     else -> c:a:tokens[e:token]:kind
+  }
+  val shift = op == TokenKind::ShiftLeft or op == TokenKind::ShiftRight
+  if shift or op == TokenKind::BitAnd or op == TokenKind::BitOr or op == TokenKind::BitXor {
+    if left == unknown or right == unknown { return unknown }
+    if left != integer and left != octet {
+      c:error(e:token, "PN3203", "A bitwise operator requires an int or byte.")
+      return unknown
+    }
+    if shift and right != integer {
+      c:error(e:token, "PN3203", "A shift count must be an int.")
+    } else if not shift and left != right {
+      c:error(e:token, "PN3203", "Use two ints or two bytes with this operator.")
+    }
+    return left
   }
   if op == TokenKind::And or op == TokenKind::Or {
     expect(mut c, e:token, boolean, left, "PN3203")
@@ -301,7 +372,7 @@ fn check_collection(mut c State, e Expr, hint int) int {
       if name != "init" {
         val capacity = name == "cap" or name == "capacity"
         val value = c:a:exprs[f:value]
-        if value:kind == ExprKind::Unary and c:constants[value:left] > 0 {
+        if value:kind == ExprKind::Unary and c:a:tokens[value:token]:kind == TokenKind::Minus and c:constants[value:left] > 0 {
           c:error(f:name, if capacity then "PN3503" else "PN3502", "Vector sizes cannot be negative.")
         }
         if capacity { cap = c:constants[f:value] } else { length = c:constants[f:value] }

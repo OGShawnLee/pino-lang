@@ -2,7 +2,7 @@ module Checker
 
 from Tokens import TokenKind
 from AST import Expr, ExprKind, PatternKind
-from Types import TypeTag, type_name, unknown, unit_type, never, boolean, text_type
+from Types import TypeTag, type_name, unknown, unit_type, never, boolean, octet, text_type
 
 fn check_recover(mut c State, e Expr) int {
   var success = unknown
@@ -42,6 +42,16 @@ fn check_pattern(mut c State, id int, subject int, nested bool) string {
   if p:kind == PatternKind::Binding or p:kind == PatternKind::Label {
     if not nested { c:error(p:first, "PN3314", "Use a literal or a qualified variant pattern.") }
     else { c:define(c:words[p:name], Binding::Variable, p:name, subject) }
+    return ""
+  }
+  if p:kind == PatternKind::ByteLiteral or (p:kind == PatternKind::Literal and subject == octet) {
+    val n = c:a:byte_pattern(p)
+    if subject != octet and subject != unknown {
+      c:error(p:first, "PN3307", "A byte pattern requires a byte value.")
+    } else if n < 0 or n > 255 {
+      c:error(p:first, "PN3307", "Expected a byte literal between 0 and 255.")
+    }
+    c:expr_types[p:value] = octet
     return ""
   }
   if p:kind == PatternKind::Literal {
