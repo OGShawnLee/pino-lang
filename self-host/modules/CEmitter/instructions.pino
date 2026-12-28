@@ -1,0 +1,270 @@
+module CEmitter
+
+from IR import IRFunc, IRInst, Op, address
+from Types import TypeTag, integer, decimal, octet, character, text_type, regex_type
+
+fn emit_instruction(mut w Writer, f IRFunc, id int) {
+  val x = f:insts[id]
+  val op = x:op
+  if address(op) or op == Op::Keep { return }
+  if w:plan:borrowed[id] and (op == Op::Literal or op == Op::Variant) { return }
+  val dst = w:plan:values[id]
+  val n = x:args:len
+  val t = x:typ
+  val k = x:aux
+  val a = if n > 0 then w:plan:values[x:args[0]] else ""
+  val b = if n > 1 then w:plan:values[x:args[1]] else ""
+  val left = if n > 0 then f:insts[x:args[0]]:typ else 0
+  val right = if n > 1 then f:insts[x:args[1]]:typ else 0
+  if op == Op::Method and emit_method(mut w, f, x, dst, left, right, a, b) { return }
+  if op == Op::Intrinsic and emit_intrinsic(mut w, x, dst, left, a, b) { return }
+  var rhs = ""
+  var dynamic = ""
+  match op {
+    when Op::Literal { emit_literal(mut w, x, dst) }
+    when Op::Load, Op::Borrow, Op::Move, Op::Store, Op::Global, Op::SetGlobal, Op::DropSlot {
+      emit_slot(mut w, f, id, x, dst, left, a)
+    }
+    when Op::Inc { w:assign(t, dst, a, true) }
+    when Op::Box {
+      rhs = w:types:box(left, a)
+      if not w:types:records[left] { rhs = "sh_copy($rhs)" }
+    }
+    when Op::Dec { if not w:plan:borrowed[x:args[0]] { w:add(w:types:ref(left, a, false)) } }
+    when Op::Read { emit_read(mut w, f, id, x, dst) }
+    when Op::Write { emit_write(mut w, f, x, right, b) }
+    when Op::Field {
+      if w:types:records[left] {
+        val src = "$a.f$(offset(w:m, left, x:text))"
+        if dst != src { w:assign(t, dst, src, not w:plan:borrowed[id]) }
+      } else if w:types:vector(left) { rhs = if x:text == "len" then "$a->len" else "$a->cap" }
+      else if left == text_type { rhs = if x:text == "byte_len" then "pino_str_len(&$a)" else "pino_str_rune_len($a)" }
+      else { dynamic = "sh_field($a,$(quote(x:text)))" }
+    }
+    when Op::Index {
+      if w:types:vector(left) {
+        val index = if x:unchecked then b else "sh_check($a,$b,loc)"
+        val item = "(($(w:types:names[t]) *)$a->a)[$index]"
+        if w:types:records[t] and w:plan:borrowed[id] { w:add("const $(w:types:names[t]) *r$id=&$item;(void)r$id;") }
+        else { w:assign(t, dst, item, not w:plan:borrowed[id]) }
+      } else if left == text_type { rhs = "pino_str_get_rune($a,$b,loc)" }
+      else {
+        val key = w:boxed(right, b)
+        dynamic = "sh_index($a,$key,$(quote(x:text)),loc)"
+      }
+    }
+    when Op::Unary {
+      if x:text == "not" { rhs = "!$a" }
+      else if x:text == "+" { rhs = a }
+      else if t == decimal { rhs = "-$a" }
+      else { rhs = "(int64_t)(0-(uint64_t)$a)" }
+    }
+    when Op::Binary { rhs = emit_binary(mut w, id, x, left, right, a, b) }
+    when Op::Convert {
+      if (t == decimal or t == octet) and left >= integer and left <= character { rhs = "($(w:types:names[t]))$a" }
+      else {
+        val value = w:boxed(left, a)
+        dynamic = "sh_convert($value,$t)"
+      }
+    }
+    when Op::Tag {
+      val tag = offset(w:m, left, x:text)
+      rhs = if w:m:types:types[left]:kind == TypeTag::Enum then "$a==$tag" else "sh_tag($a)==$tag"
+    }
+    when Op::Payload {
+      val src = w:types:unbox(t, "$a.u.o->a[$k]", false)
+      w:assign(t, dst, src, true)
+    }
+    when Op::HasNext {
+      if left == integer { rhs = "$b<$a" }
+      else if w:types:vector(left) { rhs = "$b<$a->len" }
+      else if left == text_type { rhs = "$b<pino_str_rune_len($a)" }
+      else { rhs = "$b<sh_len($a)" }
+    }
+    when Op::IterKey, Op::IterValue { dynamic = "sh_iter($a,$b,$(op == Op::IterKey))" }
+    when Op::Assert { emit_assert(mut w, f, x) }
+    when Op::Interpolate { emit_interpolation(mut w, f, x, dst) }
+    when Op::Vector, Op::VectorInit { w:vector(x, dst) }
+    when Op::Struct {
+      if not w:types:records[t] { w:call(f, x, dst) return }
+      for i, label in x:labels {
+        val arg = x:args[i]
+        val pos = offset(w:m, t, label)
+        w:assign(f:insts[arg]:typ, "$dst.f$pos", w:plan:values[arg], true)
+      }
+    }
+    when Op::Variant {
+      if w:m:types:types[t]:kind == TypeTag::Enum { rhs = str(offset(w:m, t, x:text)) }
+      else { w:call(f, x, dst) }
+    }
+    else { w:call(f, x, dst) }
+  }
+  if dynamic != "" { rhs = w:types:unbox(t, dynamic, true) }
+  if rhs != "" { w:add("$dst=$rhs;") }
+}
+
+fn emit_literal(mut w Writer, x IRInst, dst string) {
+  val t = x:typ
+  # Adjacent C string literals are concatenated before GCC checks
+  # the 4095-byte translation limit. Join large literals at run time.
+  if (t == text_type or t == regex_type) and x:text:byte_len > 4000 {
+    val text = spelling(x)
+    w:add("{ PinoString chunk=PINO_STR_EMPTY;")
+    var part = ""
+    for ch in text {
+      part += ch
+      if part:byte_len >= 3000 {
+        w:add("sh_append(&chunk,SH_S($(quote(part))));")
+        part = ""
+      }
+    }
+    if part != "" { w:add("sh_append(&chunk,SH_S($(quote(part))));") }
+    if t == text_type { w:add("$dst=chunk; }") }
+    else { w:add("$dst=sh_regex(chunk,loc); pino_str_release(chunk); }") }
+  } else { w:add("$dst=$(literal(x));") }
+}
+
+fn emit_slot(mut w Writer, f IRFunc, id int, x IRInst, dst string, left int, a string) {
+  val op = x:op
+  val k = x:aux
+  val t = x:typ
+  match op {
+    when Op::Load, Op::Borrow, Op::Move {
+      if w:plan:borrowed[id] { return }
+      val src = local(f, k, w:types, w:plan:heap)
+      if f:slots[k]:cell {
+        val field = "$src.u.o->a[0]"
+        w:assign(t, dst, w:types:unbox(t, field, false), op != Op::Borrow)
+      } else {
+        w:assign(t, dst, src, op == Op::Load)
+        if op == Op::Move and w:types:managed[t] { w:add("memset(&$src,0,sizeof $src);") }
+      }
+    }
+    when Op::Store {
+      val target = local(f, k, w:types, w:plan:heap)
+      if f:slots[k]:cell {
+        val typ = w:m:types:types[f:slots[k]:typ]:display:replace("fn(", "fn (")
+        val label = quote("captured variable ($typ)")
+        w:add("sh_store(&$target,sh_cell($(w:types:box(left, a)),$label));")
+        if w:types:records[left] { w:add(w:types:ref(left, a, false)) }
+      } else {
+        w:add(w:types:ref(left, target, false))
+        w:add("$target=$a;")
+      }
+    }
+    when Op::Global { w:assign(t, dst, "g$k", true) }
+    when Op::SetGlobal {
+      w:add(w:types:ref(left, "g$k", false))
+      w:add("g$k=$a;")
+    }
+    when Op::DropSlot {
+      val value = local(f, k, w:types, w:plan:heap)
+      if f:slots[k]:cell { w:add("sh_drop($value);") }
+      else { w:add(w:types:ref(f:slots[k]:typ, value, false)) }
+    }
+    else {}
+  }
+}
+
+fn emit_read(mut w Writer, f IRFunc, id int, x IRInst, dst string) {
+  val t = x:typ
+  val ptr_id = x:args[0]
+  if id in w:compound_reads {
+    var p = Place { value: "", boxed: false }
+    if ptr_id in w:map_hits {
+      val base = local(f, f:insts[f:insts[ptr_id]:args[0]]:aux, w:types, w:plan:heap)
+      w:add("rp$ptr_id=&sh_unique(&$base)->a[$(w:map_hits[ptr_id])+1];")
+      p = Place { value: "(*rp$ptr_id)", boxed: true }
+    } else {
+      val p0 = w:place(f, ptr_id, false, false)
+      w:add("rp$ptr_id=&($(p0:value));")
+      p = Place { value: "(*rp$ptr_id)", boxed: p0:boxed }
+    }
+    w:cached_places[ptr_id] = p
+    val src = if p:boxed then w:types:unbox(t, p:value, false) else p:value
+    w:assign(t, dst, src, true)
+  } else if ptr_id in w:map_hits {
+    val base = local(f, f:insts[f:insts[ptr_id]:args[0]]:aux, w:types, w:plan:heap)
+    val src = w:types:unbox(t, "$base.u.o->a[$(w:map_hits[ptr_id])+1]", false)
+    w:assign(t, dst, src, true)
+  } else {
+    val p = w:place(f, ptr_id, false, false)
+    val src = if p:boxed then w:types:unbox(t, p:value, false) else p:value
+    w:assign(t, dst, src, true)
+  }
+}
+
+fn emit_write(mut w Writer, f IRFunc, x IRInst, right int, b string) {
+  val ptr_id = x:args[0]
+  if ptr_id in w:cached_places {
+    val p = w:cached_places[ptr_id]
+    w:cached_places:remove(ptr_id)
+    w:store(right, p, b)
+  } else if ptr_id in w:map_hits {
+    val base = local(f, f:insts[f:insts[ptr_id]:args[0]]:aux, w:types, w:plan:heap)
+    val p = Place { value: "sh_unique(&$base)->a[$(w:map_hits[ptr_id])+1]", boxed: true }
+    w:store(right, p, b)
+  } else if ptr_id in w:map_misses {
+    val idx = f:insts[ptr_id]
+    val base = local(f, f:insts[idx:args[0]]:aux, w:types, w:plan:heap)
+    val key_id = idx:args[1]
+    val key_box = w:boxed(f:insts[key_id]:typ, w:plan:values[key_id])
+    w:add("{ShObj *mo=sh_unique(&$base);int64_t mp=mo->len;SV mk=$key_box;sh_push(mo,sh_copy(mk));sh_push(mo,SH_ZERO);sh_store(&mo->a[mp+1],$(w:types:box(right, b)));")
+    if w:types:records[right] { w:add(w:types:ref(right, b, false)) }
+    w:add("}")
+  } else {
+    val p = w:place(f, ptr_id, false, true)
+    w:store(right, p, b)
+  }
+}
+
+fn emit_binary(mut w Writer, id int, x IRInst, left int, right int, a string, b string) string {
+  val t = x:typ
+  val rhs = binary(x:text, t, left, right, a, b, w:types)
+  if rhs != "" { return rhs }
+  val first = w:boxed(left, a)
+  val second = w:boxed(right, b)
+  if x:text == "in" or x:text == "not in" {
+    if id in w:map_pos {
+      val pos_var = w:map_pos[id]
+      w:add("$pos_var=sh_find($second,$first);")
+      return if x:text == "in" then "($pos_var>=0)" else "($pos_var<0)"
+    } else {
+      val found = if right == text_type then "pino_str_contains($b,$a)" else "(sh_find($second,$first)>=0)"
+      return if x:text == "in" then found else "!$found"
+    }
+  }
+  return w:types:unbox(t, "sh_binary($(quote(x:text)),$t,$first,$second,loc)", true)
+}
+
+fn emit_assert(mut w Writer, f IRFunc, x IRInst) {
+  val n = x:args:len
+  w:add("{ PinoString message=PINO_STR_EMPTY;")
+  if n > x:labels:len {
+    w:add("sh_append(&message,$(w:plan:values[x:args[n - 1]]));")
+    w:add("sh_append(&message,SH_S(\"\\n\"));")
+  }
+  val condition = quote("`$(x:text)` was false.")
+  w:add("sh_append(&message,SH_S($condition));")
+  for i, label in x:labels {
+    val prefix = quote("\n$label is ")
+    val arg = x:args[i]
+    val box = w:boxed(f:insts[arg]:typ, w:plan:values[arg])
+    w:add("sh_append(&message,SH_S($prefix)); sh_render(&message,$box,true);")
+  }
+  w:finish()
+  w:add("pino_assert_fail_at(message,loc); }")
+}
+
+fn emit_interpolation(mut w Writer, f IRFunc, x IRInst, dst string) {
+  w:add("$dst=PINO_STR_EMPTY;")
+  for arg in x:args {
+    val src = w:plan:values[arg]
+    val typ = f:insts[arg]:typ
+    if typ == text_type { w:add("sh_append(&$dst,$src);") }
+    else {
+      val value = w:boxed(typ, src)
+      w:add("sh_render(&$dst,$value,false);")
+    }
+  }
+}

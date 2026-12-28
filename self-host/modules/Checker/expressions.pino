@@ -1,0 +1,330 @@
+module Checker
+
+from Tokens import TokenKind
+from AST import Expr, ExprKind
+from Types import TypeTag, type_name, substitute_type_params, unknown, never, integer, decimal, boolean, octet, character, text_type, regex_type
+
+fn eval(mut c State, id int, hint int) int {
+  if id < 0 { return unknown }
+  val e = c:a:exprs[id]
+  if c:level >= 32 {
+    c:error(e:first, "PN2020", "This expression is too deeply nested to check.")
+    return unknown
+  }
+  c:level += 1
+  val typ = check_expr(mut c, id, e, hint)
+  c:level -= 1
+  c:expr_types[id] = typ
+  if typ == integer or typ == decimal { c:constants[id] = fold(c, id) }
+  return typ
+}
+
+fn check_expr(mut c State, id int, e Expr, hint int) int {
+  match e:kind {
+    when ExprKind::Name { return check_identifier(mut c, id) }
+    when ExprKind::Literal {
+      return match c:a:tokens[e:first]:kind {
+        when TokenKind::IntLit -> integer
+        when TokenKind::FloatLit -> decimal
+        when TokenKind::RuneLit -> character
+        when TokenKind::BoolTrue, TokenKind::BoolFalse -> boolean
+        when TokenKind::RegexLit -> regex_type
+        else -> text_type
+      }
+    }
+    when ExprKind::StringParts {
+      for i in e:items:count { eval(mut c, c:a:int_lists[e:items:start + i], unknown) }
+      return text_type
+    }
+    when ExprKind::Group { return eval(mut c, e:left, hint) }
+    when ExprKind::Unary {
+      val value = eval(mut c, e:left, hint)
+      if c:a:tokens[e:token]:kind == TokenKind::Not {
+        expect(mut c, e:token, boolean, value, "PN3203")
+        return boolean
+      }
+      if value != unknown and not numeric(value) { c:error(e:first, "PN3203", "Expected a number.") }
+      return value
+    }
+    when ExprKind::Assign, ExprKind::Binary { return check_binary(mut c, e) }
+    when ExprKind::Member, ExprKind::StaticMember { return check_access(mut c, id, false, 1, hint) }
+    when ExprKind::Generic {
+      val base = eval(mut c, e:left, unknown)
+      val args = check_type_args(mut c, e:items)
+      c:resolved[id] = c:resolved[e:left]
+      return instantiate(mut c, base, args, e:first)
+    }
+    when ExprKind::Call { return check_call(mut c, e, hint) }
+    when ExprKind::Index { return check_index(mut c, e) }
+    when ExprKind::Struct { return check_structure(mut c, e, hint) }
+    when ExprKind::Tuple { return check_tuple(mut c, id, e) }
+    when ExprKind::Vector, ExprKind::VectorInit, ExprKind::Map, ExprKind::Set, ExprKind::Pool, ExprKind::Handle { return check_collection(mut c, e, hint) }
+    when ExprKind::Is, ExprKind::IsNot {
+      val subject = eval(mut c, e:left, unknown)
+      check_pattern(mut c, e:right, subject, false)
+      return boolean
+    }
+    when ExprKind::If {
+      val cond = eval(mut c, e:left, unknown)
+      val yes = eval(mut c, e:right, hint)
+      val no = eval(mut c, e:third, hint)
+      return join_types(mut c, e:first, yes, no, "PN3103")
+    }
+    when ExprKind::Lambda { return check_lambda(mut c, e, hint) }
+    when ExprKind::Bubble, ExprKind::Recover, ExprKind::Do { return check_recover(mut c, e) }
+    when ExprKind::Match { return check_match_body(mut c, e, hint, false) }
+    else { return unknown }
+  }
+}
+
+fn join_types(mut c State, token int, left int, right int, code string) int {
+  if left == unknown or left == never { return right }
+  if right == unknown or right == never or left == right { return left }
+  if numeric(left) and numeric(right) { return decimal }
+  if c:types:types[left]:kind == TypeTag::Union and type_owner(c, left) == type_owner(c, right) and compatible(mut c, left, right) {
+    var items = []int
+    for i in c:types:types[left]:count {
+      val x = c:types:arg(left, i)
+      items:push(if x == unknown then c:types:arg(right, i) else x)
+    }
+    return c:types:apply(left, items)
+  }
+  c:error(token, code, "These branches produce different types, $(type_name(c:types, left)) and $(type_name(c:types, right)).")
+  return left
+}
+
+# Only fold small integer constants used in static safety checks.
+fn fold(c State, id int) int {
+  if id < 0 or c:expr_types[id] == unknown { return -1 }
+  val e = c:a:exprs[id]
+  if e:kind == ExprKind::Group { return c:constants[e:left] }
+  if e:kind == ExprKind::Name and c:resolved[id] >= 0 { return c:symbols[c:resolved[id]]:constant }
+  if e:kind == ExprKind::Literal and c:a:tokens[e:first]:kind == TokenKind::FloatLit {
+    val n = float(c:words[e:first]:replace("_", "")) or { yield -1.0 }
+    if n == 0.0 { return 0 }
+  }
+  if e:kind == ExprKind::Literal and c:a:tokens[e:first]:kind == TokenKind::IntLit {
+    val n = int(c:words[e:first]:replace("_", "")) or { yield -1 }
+    if n >= 0 and n <= 1000000000 { return n }
+  }
+  if e:kind == ExprKind::Binary {
+    val x = c:constants[e:left]
+    val y = c:constants[e:right]
+    if x >= 0 and y >= 0 {
+      if c:a:tokens[e:token]:kind == TokenKind::Minus and x >= y { return x - y }
+      if c:a:tokens[e:token]:kind == TokenKind::Plus and x + y <= 1000000000 { return x + y }
+    }
+  }
+  return -1
+}
+
+# A left-associative expression can contain thousands of operands
+# without any source nesting. Walk the left spine in evaluation order.
+fn check_binary(mut c State, e Expr) int {
+  var next = e:left
+  var spine = []int
+  for c:a:exprs[next]:kind == ExprKind::Binary {
+    spine:push(next)
+    next = c:a:exprs[next]:left
+  }
+  var left = eval(mut c, next, unknown)
+  for i in spine:len {
+    val id = spine[spine:len - 1 - i]
+    val node = c:a:exprs[id]
+    val right = eval(mut c, node:right, left)
+    left = check_combine(mut c, node, left, right)
+    c:expr_types[id] = left
+    c:constants[id] = fold(c, id)
+  }
+  val right = eval(mut c, e:right, left)
+  if e:kind != ExprKind::Assign { return check_combine(mut c, e, left, right) }
+  check_place(mut c, e:left, true)
+  var value = right
+  if c:a:tokens[e:token]:kind != TokenKind::Assign { value = check_combine(mut c, e, left, right) }
+  expect(mut c, e:token, left, value, "PN3102")
+  return left
+}
+
+fn check_combine(mut c State, e Expr, left int, right int) int {
+  val op = match c:a:tokens[e:token]:kind {
+    when TokenKind::PlusAssign -> TokenKind::Plus
+    when TokenKind::MinusAssign -> TokenKind::Minus
+    when TokenKind::StarAssign -> TokenKind::Star
+    when TokenKind::SlashAssign -> TokenKind::Slash
+    when TokenKind::SlashSlashAssign -> TokenKind::SlashSlash
+    when TokenKind::PercentAssign -> TokenKind::Percent
+    else -> c:a:tokens[e:token]:kind
+  }
+  if op == TokenKind::And or op == TokenKind::Or {
+    expect(mut c, e:token, boolean, left, "PN3203")
+    expect(mut c, e:token, boolean, right, "PN3203")
+    return boolean
+  }
+  if op == TokenKind::InKeyword or op == TokenKind::Not {
+    check_comparison(mut c, left, if op == TokenKind::Not then "not in" else "in", e:first, e:end)
+    val container = c:types:types[right]:kind
+    var expected = c:types:arg(right, 0)
+    if container == TypeTag::Pool { expected = c:types:intern(TypeTag::Handle, "Handle", -1, [expected], []string) }
+    if right == text_type { expected = text_type }
+    else if container != TypeTag::Pool and container != TypeTag::Map and container != TypeTag::Vector and container != TypeTag::Set and right != unknown {
+      c:error(e:token, "PN3203", "Membership requires a collection or string.")
+    }
+    expect(mut c, e:token, expected, left, "PN3203")
+    return boolean
+  }
+  if op == TokenKind::EqualEqual or op == TokenKind::BangEqual or op == TokenKind::Less or op == TokenKind::Greater or op == TokenKind::LessEqual or op == TokenKind::GreaterEqual {
+    if op == TokenKind::EqualEqual or op == TokenKind::BangEqual {
+      check_comparison(mut c, left, if op == TokenKind::EqualEqual then "==" else "!=", e:first, e:end)
+    }
+    if not (numeric(left) and numeric(right)) {
+      expect(mut c, e:token, left, right, "PN3203")
+      if op != TokenKind::EqualEqual and op != TokenKind::BangEqual and left != unknown and left != text_type and left != octet and left != character {
+        c:error(e:token, "PN3203", "These values have no ordering.")
+      }
+    }
+    return boolean
+  }
+  if op == TokenKind::Range or op == TokenKind::RangeInclusive { return c:types:vector(integer) }
+  if op == TokenKind::Slash or op == TokenKind::SlashSlash or op == TokenKind::Percent {
+    if c:constants[e:right] == 0 { c:error(e:token, "PN3501", "Division by zero.") }
+  }
+  if left == unknown or right == unknown { return unknown }
+  if op == TokenKind::Plus and ((left == text_type and (right == text_type or right == character)) or (left == character and right == text_type)) { return text_type }
+  if left == octet and right == octet and op != TokenKind::Slash { return octet }
+  if left == character {
+    if op == TokenKind::Minus and right == character { return integer }
+    if (op == TokenKind::Minus or op == TokenKind::Plus) and right == integer { return character }
+  }
+  if not numeric(left) or not numeric(right) {
+    c:error(e:token, "PN3203", "This operator cannot combine $(type_name(c:types, left)) and $(type_name(c:types, right)).")
+    return unknown
+  }
+  return if op == TokenKind::Slash or left == decimal or right == decimal then decimal else integer
+}
+
+fn check_index(mut c State, e Expr) int {
+  val base = eval(mut c, e:left, unknown)
+  val key = eval(mut c, e:right, unknown)
+  val tag = c:types:types[base]:kind
+  val item = c:types:arg(base, 0)
+  var expected = integer
+  var ret = item
+  if base == text_type { ret = character }
+  else if tag == TypeTag::Map {
+    expected = item
+    ret = c:types:arg(base, 1)
+  } else if tag == TypeTag::Pool { expected = c:types:intern(TypeTag::Handle, "Handle", -1, [item], []string) }
+  else if tag != TypeTag::Vector and base != unknown { c:error(e:first, "PN3211", "Cannot index this value.") }
+  expect(mut c, e:first, expected, key, "PN3211")
+  return ret
+}
+
+fn check_structure(mut c State, e Expr, hint int) int {
+  val base = eval(mut c, e:left, unknown)
+  val owner = type_owner(c, base)
+  if owner < 0 or c:types:types[base]:kind != TypeTag::Struct {
+    if c:types:types[base]:kind == TypeTag::Resource {
+      c:error(e:first, "PN3102", "'$(type_name(c:types, base))' is not a struct type.")
+    } else if base != unknown { c:error(e:first, "PN3003", "Expected a struct type.") }
+    return unknown
+  }
+  val template = c:symbols[owner]:template
+  var replacements = substitutions(c, base)
+  if base == template and type_owner(c, hint) == owner { replacements = substitutions(c, hint) }
+  var seen = set[string]
+  for i in e:items:count {
+    val f = c:a:struct_fields[e:items:start + i]
+    val name = c:words[f:name]
+    val member = find_member(c, base, name)
+    if member < 0 or c:symbols[member]:kind != Binding::Field {
+      c:error(f:name, "PN3208", "Unknown field '$name'.")
+      continue
+    }
+    if name in seen { c:error(f:name, "PN3002", "Duplicate field '$name'.") }
+    seen:add(name)
+    if not c:visible(member) { c:error(f:name, "PN3009", "Field '$name' is private.") }
+    val formal = c:symbols[member]:typ
+    val expected = substitute_type_params(mut c:types, formal, replacements)
+    val actual = eval(mut c, f:value, expected)
+    if base == template and c:types:types[template]:count > 0 { infer(mut c, formal, actual, mut replacements, f:name) }
+    val want = substitute_type_params(mut c:types, formal, replacements)
+    expect(mut c, f:name, want, actual, "PN3102")
+  }
+  val fields = c:scopes[c:symbols[owner]:members]:names
+  for name, sym in fields {
+    if c:symbols[sym]:kind == Binding::Field and c:symbols[sym]:ready and name not in seen { c:error(e:first, "PN3207", "Missing field '$name'.") }
+  }
+  return substitute_type_params(mut c:types, template, replacements)
+}
+
+fn check_tuple(mut c State, id int, e Expr) int {
+  if c:ctx:tuple != id { c:error(e:first, "PN3309", "A tuple literal must be returned directly.") }
+  var labels = []string
+  var parts = []int
+  for i in e:items:count {
+    val f = c:a:struct_fields[e:items:start + i]
+    val name = c:words[f:name]
+    if name in labels { c:error(f:name, "PN3310", "Duplicate tuple label '$name'.") }
+    labels:push(name)
+    val typ = eval(mut c, f:value, unknown)
+    parts:push(typ)
+  }
+  return c:types:intern(TypeTag::Tuple, "@", -1, parts, labels)
+}
+
+fn check_collection(mut c State, e Expr, hint int) int {
+  val typ = check_annotation(mut c, e:typ)
+  var item = c:types:arg(typ, 0)
+  if e:kind == ExprKind::Handle { c:error(e:first, "PN3231", "Create handles with a pool.") }
+  if e:kind == ExprKind::VectorInit {
+    var length = -1
+    var cap = -1
+    for i in e:items:count {
+      val f = c:a:struct_fields[e:items:start + i]
+      val name = c:words[f:name]
+      val expected = if name == "init" then item else integer
+      val outer = c:scope
+      if name == "init" {
+        c:open(outer)
+        c:define("it", Binding::Variable, f:name, integer)
+      }
+      val actual = eval(mut c, f:value, expected)
+      c:scope = outer
+      expect(mut c, f:name, expected, actual, "PN3102")
+      if name != "init" {
+        val capacity = name == "cap" or name == "capacity"
+        val value = c:a:exprs[f:value]
+        if value:kind == ExprKind::Unary and c:constants[value:left] > 0 {
+          c:error(f:name, if capacity then "PN3503" else "PN3502", "Vector sizes cannot be negative.")
+        }
+        if capacity { cap = c:constants[f:value] } else { length = c:constants[f:value] }
+      }
+    }
+    if cap >= 0 and cap < length { c:error(e:first, "PN3504", "Capacity cannot be less than length.") }
+  } else if e:kind == ExprKind::Map {
+    var value = c:types:arg(typ, 1)
+    for i in e:items:count {
+      val entry = c:a:map_entries[e:items:start + i]
+      val key = eval(mut c, entry:key, item)
+      val actual = eval(mut c, entry:value, value)
+      if item == unknown { item = key }
+      if value == unknown { value = actual }
+      expect(mut c, c:a:exprs[entry:key]:first, item, key, "PN3102")
+      expect(mut c, c:a:exprs[entry:value]:first, value, actual, "PN3102")
+    }
+    if typ == unknown {
+      check_comparison(mut c, item, "map", e:first, e:end)
+      return c:types:intern(TypeTag::Map, "map", -1, [item, value], []string)
+    }
+  } else if e:kind == ExprKind::Set or e:kind == ExprKind::Vector {
+    if e:kind == ExprKind::Vector and c:types:types[hint]:kind == TypeTag::Vector { item = c:types:arg(hint, 0) }
+    for i in e:items:count {
+      val id = c:a:int_lists[e:items:start + i]
+      val actual = eval(mut c, id, item)
+      if item == unknown or (e:kind == ExprKind::Vector and item == integer and actual == decimal) { item = actual }
+      expect(mut c, c:a:exprs[id]:first, item, actual, "PN3102")
+    }
+    if e:kind == ExprKind::Vector { return c:types:vector(item) }
+  }
+  return typ
+}

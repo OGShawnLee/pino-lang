@@ -1,0 +1,214 @@
+module CEmitter
+
+from IR import IRModule, IRFunc, Op, End, Role
+from Types import TypeTag, unit_type
+
+fn emit_body(mut w Writer, id int, f IRFunc) {
+  w:plan = layout(w:m, f, w:types)
+  emit_frame(mut w, id, f)
+  var preds = []int { len: f:blocks:len, init: 0 }
+  for block in f:blocks {
+    if block:exit:yes >= 0 { preds[block:exit:yes] += 1 }
+    if block:exit:no >= 0 { preds[block:exit:no] += 1 }
+  }
+  w:map_pos = map[int, string]
+  w:map_hits = map[int, string]
+  w:map_misses = map[int, string]
+  w:compound_reads = map[int, int]
+  w:cached_places = map[int, Place]
+  var ptr_uses = []int { len: f:insts:len, init: 0 }
+  for block in f:blocks {
+    for n in block:code {
+      for arg in f:insts[n]:args { ptr_uses[arg] += 1 }
+    }
+  }
+  plan_map_lookups(mut w, f, preds, ptr_uses)
+  plan_compound_reads(mut w, f, ptr_uses)
+  val str_chains = plan_string_chains(w:m, f, mut preds)
+  emit_blocks(mut w, f, preds, str_chains)
+  w:add("}")
+}
+
+fn emit_frame(mut w Writer, id int, f IRFunc) {
+  val width = w:plan:width
+  w:add(signature(id, f, w:types) + "{")
+  w:add("PINO_FRAME_PUSH($(quote(f:name)));")
+  # Separate automatic variables let the C compiler keep scalar values
+  # in registers. Spill bulky records together to bound recursive frames.
+  var fields = []string
+  for i, t in w:plan:temps {
+    val typ = w:types:names[t]
+    if w:plan:heap and not w:types:scalar(t) { fields:push("$typ x$i;") }
+    else { w:add("$typ x$i={0};(void)x$i;") }
+  }
+  for i, slot in f:slots {
+    if slot:role != Role::Local { continue }
+    val typ = if slot:cell then "SV" else w:types:names[slot:typ]
+    if w:plan:heap and (slot:cell or not w:types:scalar(slot:typ)) { fields:push("$typ s$i;") }
+    else { w:add("$typ s$i={0};(void)s$i;") }
+  }
+  if fields:len == 0 { w:plan:heap = false }
+  if w:plan:heap { w:add("struct Frame{$(fields:join(" "))}*v=SH_ALLOC(sizeof *v);memset(v,0,sizeof *v);") }
+  w:add("SV buf[$width],*av[$width];(void)buf;(void)av;")
+  w:add("PinoLoc loc=PINO_LOC($(quote(w:m:paths[f:file])),1,1);(void)loc;")
+  for i, s in f:slots {
+    if s:role == Role::Local { continue }
+    w:add("(void)p$i;")
+    if not s:borrowed { w:add(w:types:ref(s:typ, "p$i", true)) }
+  }
+}
+
+# After a membership test, reuse its position only until the key or map
+# changes. On a miss only a single-use write can insert the missing key.
+fn scan_map_branch(f IRFunc, block int, map_slot int, key_slot int, ptr_uses []int, hit bool, pos string, mut positions map[int, string]) bool {
+  var key_dead = false
+  var moved = set[int]
+  var candidates = set[int]
+  var used = false
+  for n in f:blocks[block]:code {
+    val x = f:insts[n]
+    if x:op == Op::IndexAddr and (hit or ptr_uses[n] == 1) and f:insts[x:args[0]]:op == Op::Addr and
+      f:insts[x:args[0]]:aux == map_slot and (x:args[1] in moved or (not key_dead and key_slot_of(f, x:args[1]) == key_slot)) {
+        candidates:add(n)
+        continue
+      }
+    if (x:op == Op::Write or (hit and x:op == Op::Read)) and x:args[0] in candidates {
+      positions[x:args[0]] = pos
+      used = true
+      if x:op == Op::Write { break }
+      continue
+    }
+    if (x:op == Op::Store or x:op == Op::DropSlot) and x:aux == key_slot { key_dead = true }
+    if x:op == Op::Move and x:aux == key_slot and not key_dead { moved:add(n) key_dead = true }
+    if not safe_map_scan_op(x, map_slot) { break }
+  }
+  return used
+}
+
+fn plan_map_lookups(mut w Writer, f IRFunc, preds []int, ptr_uses []int) {
+  for b, block in f:blocks {
+    val exit = block:exit
+    if exit:kind != End::Branch { continue }
+    val cid = exit:value
+    val cond = f:insts[cid]
+    if cond:op != Op::Binary or (cond:text != "in" and cond:text != "not in") { continue }
+    val swapped = cond:text == "not in"
+    val hit = if swapped then exit:no else exit:yes
+    val miss = if swapped then exit:yes else exit:no
+    if hit == b or miss == b or preds[hit] != 1 or preds[miss] != 1 { continue }
+    val map_inst = f:insts[cond:args[1]]
+    if w:m:types:types[map_inst:typ]:kind != TypeTag::Map { continue }
+    if map_inst:op != Op::Borrow and map_inst:op != Op::Load { continue }
+    val map_slot = map_inst:aux
+    val key_slot = key_slot_of(f, cond:args[0])
+    if f:slots[map_slot]:cell or key_slot < 0 or key_slot == map_slot or f:insts[cond:args[0]]:op == Op::Move { continue }
+    var safe = false
+    for n in block:code {
+      if n == cid { safe = true continue }
+      if safe and not safe_map_scan_op(f:insts[n], map_slot) { safe = false break }
+    }
+    if not safe { continue }
+    val pos = "mp$cid"
+    val hit_used = scan_map_branch(f, hit, map_slot, key_slot, ptr_uses, true, pos, mut w:map_hits)
+    val miss_used = scan_map_branch(f, miss, map_slot, key_slot, ptr_uses, false, pos, mut w:map_misses)
+    if hit_used or miss_used {
+      w:map_pos[cid] = pos
+      w:add("int64_t $pos=0;(void)$pos;")
+    }
+  }
+}
+
+fn plan_compound_reads(mut w Writer, f IRFunc, ptr_uses []int) {
+  var declared_rp = set[int]
+  for block in f:blocks {
+    val code = block:code
+    for ri, n in code {
+      val x = f:insts[n]
+      if x:op != Op::Read { continue }
+      val ptr_id = x:args[0]
+      if ptr_uses[ptr_id] != 2 or ptr_id in declared_rp { continue }
+      val root = place_root(w:m, f, ptr_id, w:types, true)
+      if not root:ok { continue }
+      var wi = ri + 1
+      var valid = false
+      for wi < code:len {
+        val next = f:insts[code[wi]]
+        if next:op == Op::Write and next:args[0] == ptr_id { valid = true break }
+        if not safe_compound_op(f, next, root:root_op, root:root_aux) { break }
+        wi += 1
+      }
+      if valid {
+        w:compound_reads[n] = ptr_id
+        declared_rp:add(ptr_id)
+        val ptr_typ = if ptr_id in w:map_hits or place_is_boxed(f, ptr_id, w:types) then "SV" else w:types:names[f:insts[ptr_id]:typ]
+        w:add("$ptr_typ *rp$ptr_id=NULL;(void)rp$ptr_id;")
+      }
+    }
+  }
+}
+
+fn plan_string_chains(m IRModule, f IRFunc, mut preds []int) map[int, StrChain] {
+  var str_chains = map[int, StrChain]
+  var pre_skip = set[int]
+  for i, block in f:blocks {
+    if i in pre_skip or block:exit:kind != End::Branch { continue }
+    val cases = chain(m, f, i, preds)
+    if cases:blocks:len >= 3 {
+      for b in cases:blocks { pre_skip:add(b) }
+      continue
+    }
+    val sc = str_chain(f, i, preds)
+    if sc:blocks:len >= 3 {
+      str_chains[i] = sc
+      for b in sc:blocks { pre_skip:add(b) }
+      for target in sc:dup_targets { preds[target] -= 1 }
+    }
+  }
+  return str_chains
+}
+
+fn emit_blocks(mut w Writer, f IRFunc, preds []int, str_chains map[int, StrChain]) {
+  var skip = set[int]
+  for i, block in f:blocks {
+    if i in skip { continue }
+    if preds[i] > 0 { w:add("b$i:;") }
+    val exit = block:exit
+    var limit = block:code:len
+    var dispatch = ""
+    if i in str_chains {
+      val sc = str_chains[i]
+      limit -= sc:skip
+      for b in sc:blocks { skip:add(b) }
+      dispatch = emit_str_chain(f, sc, w:plan)
+    } else if exit:kind == End::Branch {
+      val cases = chain(w:m, f, i, preds)
+      if cases:blocks:len >= 3 {
+        limit -= cases:skip
+        for b in cases:blocks { skip:add(b) }
+        dispatch = "switch($(w:plan:values[cases:subject])){\n$(cases:cases:join("\n"))\ndefault:goto b$(cases:fallback);}"
+      }
+    }
+    var line = -1
+    for j in limit {
+      val n = block:code[j]
+      val next = f:insts[n]:line
+      if next != line and next > 0 and needs_location(f, f:insts[n]) {
+        w:add("loc.line=$next;")
+        line = next
+      }
+      emit_instruction(mut w, f, n)
+      w:finish()
+    }
+    if dispatch != "" { w:add(dispatch) continue }
+    match exit:kind {
+      when End::Return {
+        if f:result != unit_type { w:add("{$(w:types:names[f:result]) result=$(w:plan:values[exit:value]);") }
+        if w:plan:heap { w:add("SH_FREE(v,sizeof *v);") }
+        w:add(if f:result == unit_type then "PINO_FRAME_POP();return;" else "PINO_FRAME_POP();return result;}")
+      }
+      when End::Branch { w:add("if($(w:plan:values[exit:value])){goto b$(exit:yes);}goto b$(exit:no);") }
+      when End::Jump { w:add("goto b$(exit:yes);") }
+      else { w:add("pino_panic_cstr_at(\"Unreachable block.\",loc);") }
+    }
+  }
+}

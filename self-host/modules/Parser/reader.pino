@@ -1,0 +1,322 @@
+module Parser
+
+from Source import SourceFile, Diagnostic, Severity
+from Tokens import TokenKind, Token
+from Lexer import lex
+from AST import ASTArena, Program, Slice, empty, TypeExpr, TypeKind, Param, FieldDecl, VariantDecl, MatchArm, CallArg, MapEntry, StructInitField
+
+pub struct ParseResult {
+  pub arena ASTArena
+  pub program Program
+  pub diagnostics []Diagnostic
+}
+
+pub fn parse(source SourceFile) ParseResult {
+  val scanned = lex(source)
+  var tokens = []Token
+  tokens:reserve(scanned:tokens:len)
+  var braces = 0
+  for t in scanned:tokens {
+    if t:kind == TokenKind::OpenBrace { braces += 1 }
+    if t:kind == TokenKind::CloseBrace { braces -= 1 }
+    if t:kind != TokenKind::Newline { tokens:push(t) }
+  }
+  var p = Reader {
+    tokens: tokens, text: source:text, pos: 0, depth: 0, previous_error: -1, unclosed: braces > 0,
+    arena: ASTArena::new(source, tokens), diagnostics: scanned:diagnostics,
+    pending_int_lists: []int,
+    pending_params: []Param,
+    pending_fields: []FieldDecl,
+    pending_variants: []VariantDecl,
+    pending_arms: []MatchArm,
+    pending_args: []CallArg,
+    pending_map_entries: []MapEntry,
+    pending_struct_fields: []StructInitField
+  }
+  val items = parse_statements(mut p, false)
+  return ParseResult { arena: p:arena, program: Program { items: items }, diagnostics: p:diagnostics }
+}
+
+enum Context { Normal Header List Key }
+enum Parameters { Function Lambda Signature Tuple Generic Payload }
+
+fn power(k TokenKind) int {
+  return match k {
+    when TokenKind::Assign, TokenKind::PlusAssign, TokenKind::MinusAssign, TokenKind::StarAssign, TokenKind::SlashAssign, TokenKind::SlashSlashAssign, TokenKind::PercentAssign -> 10
+    when TokenKind::Or -> 20
+    when TokenKind::And -> 30
+    when TokenKind::EqualEqual, TokenKind::BangEqual, TokenKind::IsKeyword -> 40
+    when TokenKind::Less, TokenKind::LessEqual, TokenKind::Greater, TokenKind::GreaterEqual, TokenKind::InKeyword, TokenKind::Not -> 50
+    when TokenKind::Range, TokenKind::RangeInclusive -> 55
+    when TokenKind::Plus, TokenKind::Minus -> 60
+    when TokenKind::Star, TokenKind::Slash, TokenKind::SlashSlash, TokenKind::Percent -> 70
+    else -> 0
+  }
+}
+
+fn literal(k TokenKind) bool {
+  return match k {
+    when TokenKind::IntLit, TokenKind::FloatLit, TokenKind::RuneLit, TokenKind::StringLit, TokenKind::RawStringLit, TokenKind::RegexLit, TokenKind::BoolTrue, TokenKind::BoolFalse -> true
+    else -> false
+  }
+}
+
+@@Generic[T]
+fn finish(mut pending []T, mut output []T, mark int) Slice {
+  val count = pending:len - mark
+  val start = output:len
+  for i in count { output:push(pending[mark + i]) }
+  for count { pending:pop() }
+  return Slice { start: start, count: count }
+}
+
+struct Reader {
+  tokens []Token
+  text string
+  mut pos int
+  mut depth int
+  unclosed bool
+  mut previous_error int
+  mut diagnostics []Diagnostic
+  mut arena ASTArena
+
+  # A nested list temporarily grows the same stack, then flushes its
+  # suffix to the arena. No per-node vectors and no interleaved siblings.
+  mut pending_int_lists []int
+  mut pending_params []Param
+  mut pending_fields []FieldDecl
+  mut pending_variants []VariantDecl
+  mut pending_arms []MatchArm
+  mut pending_args []CallArg
+  mut pending_map_entries []MapEntry
+  mut pending_struct_fields []StructInitField
+
+  fn peek(delta int) TokenKind {
+    if pos + delta >= tokens:len { return TokenKind::EOF }
+    return tokens[pos + delta]:kind
+  }
+
+  fn at(k TokenKind) bool { return tokens[pos]:kind == k }
+
+  fn adjacent(i int) bool {
+    return i > 0 and i < tokens:len and tokens[i - 1]:start + tokens[i - 1]:len == tokens[i]:start
+  }
+
+  fn same_line(i int) bool {
+    if i <= 0 or i >= tokens:len { return false }
+    val previous = tokens[i - 1]
+    if previous:line == tokens[i]:line { return true }
+    # Triple-quoted literals can end on a later line than they start.
+    if previous:kind != TokenKind::StringLit { return false }
+    var offset = previous:start + previous:len
+    for offset < tokens[i]:start {
+      val b = int(text:byte_at(offset))
+      if b == 10 or b == 13 { return false }
+      offset += 1
+    }
+    return true
+  }
+
+  fn word(i int, value string) bool {
+    if i < 0 or i >= tokens:len { return false }
+    val t = tokens[i]
+    if t:kind != TokenKind::Ident or t:len != value:byte_len { return false }
+    for j in t:len {
+      if text:byte_at(t:start + j) != value:byte_at(j) { return false }
+    }
+    return true
+  }
+
+  mut fn advance() int {
+    val id = pos
+    if pos < tokens:len - 1 { pos += 1 }
+    return id
+  }
+
+  mut fn take(k TokenKind) bool {
+    if not self:at(k) { return false }
+    self:advance()
+    return true
+  }
+
+  mut fn report_at(i int, width int, code string, message string) {
+    if i == previous_error or tokens[i]:kind == TokenKind::Invalid { return }
+    previous_error = i
+    val s = arena:span(i, i + width)
+    diagnostics:push(Diagnostic { code: code, severity: Severity::Error, message: message, span: s })
+  }
+
+  mut fn report(code string, message string) {
+    self:report_at(pos, 1, code, message)
+  }
+
+  mut fn expect(k TokenKind, spelling string) bool {
+    if self:take(k) { return true }
+    self:report("PN2001", "Expected '$spelling'.")
+    return false
+  }
+
+  mut fn name() int {
+    if self:at(TokenKind::Ident) { return self:advance() }
+    self:report("PN2006", "Expected an identifier.")
+    return -1
+  }
+
+  # TCC's debug-RC frames are large. Count active statements, types,
+  # patterns and expressions together and stop before exhausting the stack.
+  mut fn enter() bool {
+    if depth >= 24 {
+      self:report("PN2020", "Maximum nesting depth exceeded.")
+      pos = tokens:len - 1
+      return false
+    }
+    depth += 1
+    return true
+  }
+
+  mut fn progress(before int) {
+    if before == pos and not self:at(TokenKind::EOF) {
+      self:report("PN2003", "Expected a statement.")
+      self:advance()
+    }
+  }
+
+  fn boundary() bool {
+    return match tokens[pos]:kind {
+      when TokenKind::CloseParen, TokenKind::CloseBracket, TokenKind::CloseBrace, TokenKind::InterpExprEnd, TokenKind::InterpEnd, TokenKind::EOF -> true
+      else -> false
+    }
+  }
+
+  mut fn more() bool {
+    for self:at(TokenKind::Comma) {
+      self:report("PN2008", "Unexpected ','.")
+      self:advance()
+    }
+    return not self:boundary()
+  }
+
+  mut fn separator(close TokenKind) bool {
+    if not self:at(TokenKind::Comma) { return false }
+    if self:peek(1) == close { self:report("PN2007", "Trailing comma is not allowed.") }
+    self:advance()
+    return true
+  }
+
+  fn fat_arrow() bool {
+    return self:at(TokenKind::Assign) and self:peek(1) == TokenKind::Greater and self:adjacent(pos + 1)
+  }
+
+  mut fn arrow() bool {
+    if self:take(TokenKind::Arrow) { return true }
+    if not self:fat_arrow() { return false }
+    self:report_at(pos, 2, "PN2010", "Use '->' instead of '=>'.")
+    pos += 2
+    return true
+  }
+
+  fn type_start(delta int) bool {
+    val k = self:peek(delta)
+    return k == TokenKind::Ident or k == TokenKind::FnKeyword or (k == TokenKind::OpenBracket and self:peek(delta + 1) == TokenKind::CloseBracket) or (k == TokenKind::At and self:peek(delta + 1) == TokenKind::OpenParen)
+  }
+
+  mut fn type_args(base int) Slice {
+    self:expect(TokenKind::OpenBracket, "[")
+    val mark = pending_int_lists:len
+    val is_map = self:word(base, "map")
+    val is_set = self:word(base, "set")
+    for self:more() {
+      val before = pos
+      val id = self:read_type()
+      pending_int_lists:push(id)
+      if pos == before { break }
+      val comma = self:separator(TokenKind::CloseBracket)
+      if is_map and pending_int_lists:len == mark + 1 and not comma {
+        self:report("PN2001", "Expected ',' between the map key and value types.")
+      }
+    }
+    val items = finish(mut pending_int_lists, mut arena:int_lists, mark)
+    if items:count == 0 { self:report("PN2004", "Expected at least one type argument.") }
+    if is_map and items:count != 2 { self:report("PN2004", "A map needs a key and a value type.") }
+    if is_set and items:count != 1 { self:report("PN2004", "A set needs one element type.") }
+    self:expect(TokenKind::CloseBracket, "]")
+    return items
+  }
+
+  mut fn read_type() int {
+    if not self:enter() { return -1 }
+    val first = pos
+    var kind = TypeKind::Missing
+    var name = -1
+    var qualifier = -1
+    var child = -1
+    var items = empty()
+    if self:take(TokenKind::OpenBracket) {
+      kind = TypeKind::Vector
+      self:expect(TokenKind::CloseBracket, "]")
+      child = self:read_type()
+    } else if self:take(TokenKind::FnKeyword) {
+      kind = TypeKind::Function
+      if self:at(TokenKind::OpenParen) { items = self:parameters(Parameters::Signature) }
+      if self:arrow() { child = self:read_type() }
+    } else if self:take(TokenKind::At) {
+      kind = TypeKind::Tuple
+      items = self:parameters(Parameters::Tuple)
+    } else if self:at(TokenKind::Ident) {
+      kind = TypeKind::Named
+      name = self:advance()
+      if self:take(TokenKind::ColonColon) {
+        qualifier = name
+        name = self:name()
+      }
+      if self:at(TokenKind::OpenBracket) and self:same_line(pos) { items = self:type_args(name) }
+    } else {
+      self:report("PN2004", "Expected a type.")
+    }
+    depth -= 1
+    return arena:add_type(TypeExpr { kind: kind, first: first, end: pos, name: name, qualifier: qualifier, child: child, items: items })
+  }
+
+  mut fn parameters(mode Parameters) Slice {
+    val generic = mode == Parameters::Generic
+    val close = if generic then TokenKind::CloseBracket else TokenKind::CloseParen
+    if generic { self:expect(TokenKind::OpenBracket, "[") } else { self:expect(TokenKind::OpenParen, "(") }
+    val mark = pending_params:len
+    for self:more() {
+      val before = pos
+      val mutable = (mode == Parameters::Function or mode == Parameters::Lambda or mode == Parameters::Signature) and self:take(TokenKind::MutKeyword)
+      var name = -1
+      var typ = -1
+      var initial = -1
+      if mode == Parameters::Signature {
+        typ = self:read_type()
+      } else if mode == Parameters::Payload {
+        if self:at(TokenKind::Ident) and self:type_start(1) { name = self:advance() }
+        typ = self:read_type()
+      } else {
+        name = self:name()
+        if name < 0 { break }
+        if generic {
+          if self:take(TokenKind::IsKeyword) { typ = self:read_type() }
+        } else {
+          if self:type_start(0) { typ = self:read_type() }
+          if mode == Parameters::Function and self:take(TokenKind::Assign) {
+            initial = parse_value(mut self)
+          } else if typ < 0 and mode != Parameters::Lambda {
+            self:report("PN2004", "Expected a parameter type.")
+          }
+        }
+      }
+      if before == pos { break }
+      pending_params:push(Param { name: name, typ: typ, mutable: mutable, default_value: initial })
+      val comma = self:separator(close)
+      if mode == Parameters::Payload and name < 0 and not comma and self:type_start(0) {
+        self:report("PN2001", "Expected ',' between positional union payload types.")
+      }
+    }
+    val items = finish(mut pending_params, mut arena:params, mark)
+    if generic and items:count == 0 { self:report("PN2016", "Expected a generic parameter.") }
+    self:expect(close, if generic then "]" else ")")
+    return items
+  }
+}

@@ -1,0 +1,278 @@
+module Checker
+
+from AST import Expr, ExprKind
+from Types import TypeTag, type_name, substitute_type_params, unknown, unit_type, never, integer, octet, character, text_type
+
+fn check_identifier(mut c State, id int) int {
+  val token = c:a:exprs[id]:token
+  val name = c:words[token]
+  val sym = c:lookup(name)
+  if sym < 0 {
+    if c:ctx:static_context and (name == "self" or find_member(c, c:ctx:receiver, name) >= 0) {
+      c:error(token, "PN3209", "A static method cannot access '$name' on an instance.")
+    } else { c:error(token, "PN3001", "Unknown name '$name'.") }
+    return unknown
+  }
+  c:resolved[id] = sym
+  val s = c:symbols[sym]
+  if s:kind == Binding::Variable and not s:ready { c:error(token, "PN3001", "'$name' has not been initialized yet.") }
+  if s:kind == Binding::Argument and s:mods:mutable and c:ctx:boundary > s:scope {
+    c:error(token, "PN3228", "A closure cannot capture a mutable parameter.")
+  }
+  if s:kind == Binding::Function and not s:ready and not s:checking and c:same_module(s:file) and c:types:result(s:typ) == unknown {
+    ensure_body(mut c, sym)
+  }
+  return c:symbols[sym]:typ
+}
+
+fn check_access(mut c State, id int, calling bool, arity int, hint int) int {
+  val e = c:a:exprs[id]
+  val name = c:words[e:token]
+  val base = eval(mut c, e:left, unknown)
+  val root = c:resolved[e:left]
+  val static_access = e:kind == ExprKind::StaticMember
+  if static_access and root >= 0 and c:symbols[root]:kind == Binding::Module {
+    val sym = c:exported(c:symbols[root]:members, e:token)
+    c:resolved[id] = sym
+    return if sym >= 0 then c:symbols[sym]:typ else unknown
+  }
+  if base == unknown { return unknown }
+  val sym = find_member(c, base, name)
+  if sym < 0 {
+    val method = check_method(mut c, base, name, arity)
+    if method == unknown {
+      val code = if c:types:types[base]:kind == TypeTag::Enum then "PN3308" else "PN3208"
+      c:error(e:token, code, "Type '$(type_name(c:types, base))' does not have member '$name'.")
+    } else if c:types:types[base]:kind == TypeTag::Resource and (static_access or (root >= 0 and c:symbols[root]:kind == Binding::Type)) {
+      c:error(e:token, "PN3209", "Use an instance to call '$name'.")
+    } else if c:types:types[base]:kind != TypeTag::Resource and (name == "push" or name == "pop" or name == "add" or name == "remove" or name == "reserve" or name == "clear" or name == "swap") {
+      if calling { check_place(mut c, e:left, false) }
+      else { c:error(e:token, "PN3227", "Call this mutating method directly.") }
+    }
+    return method
+  }
+  c:resolved[id] = sym
+  val member = c:symbols[sym]
+  if member:kind == Binding::Field and not c:visible(sym) { c:error(e:token, "PN3009", "Field '$name' is private.") }
+  if static_access != (member:kind == Binding::Variant or member:mods:shared) {
+    c:error(e:token, "PN3209", "Use the correct receiver for '$name'.")
+  }
+  if member:kind == Binding::Function and member:mods:mutable {
+    if calling { check_place(mut c, e:left, false) }
+    else { c:error(e:token, "PN3227", "Call this mutating method directly.") }
+  }
+  val typ = check_specialized(mut c, base, sym)
+  if member:kind == Binding::Variant and not calling {
+    val result = check_contextual(mut c, base, hint)
+    if c:types:types[typ]:count > 1 and not (name == "Success" and c:types:arg(result, 0) == unit_type) {
+      c:error(e:token, "PN3313", "Variant '$name' requires a payload.")
+    }
+    return result
+  }
+  return typ
+}
+
+fn check_contextual(mut c State, base int, hint int) int {
+  val owner = type_owner(c, base)
+  if owner < 0 or c:symbols[owner]:template != base or c:types:types[base]:count == 0 { return base }
+  if type_owner(c, hint) == owner { return hint }
+  val args = side(c:types:types[base]:count, unknown)
+  return c:types:apply(base, args)
+}
+
+# Follow the entire place, including explicit and implicit self fields.
+# A val mut permits writes below its root, but never root replacement.
+fn check_place(mut c State, id int, replace bool) {
+  var node = id
+  var direct = replace
+  for node >= 0 {
+    val e = c:a:exprs[node]
+    val sym = c:resolved[node]
+    if e:kind == ExprKind::Group { node = e:left continue }
+    if e:kind == ExprKind::Index {
+      if c:expr_types[e:left] == text_type { c:error(e:first, "PN3202", "Strings are immutable.") return }
+      node = e:left
+      direct = false
+      continue
+    }
+    if e:kind == ExprKind::Member {
+      if sym < 0 or not c:symbols[sym]:mods:mutable {
+        c:error(e:token, "PN3221", "This field is read-only.")
+        return
+      }
+      node = e:left
+      direct = false
+      continue
+    }
+    if e:kind == ExprKind::StaticMember and sym >= 0 and c:symbols[sym]:kind == Binding::Variable {
+      c:error(e:first, "PN3220", "Imported values are immutable.")
+      return
+    }
+    if e:kind != ExprKind::Name or sym < 0 {
+      c:error(e:first, if replace then "PN3202" else "PN3225", "A write requires a mutable storage location.")
+      return
+    }
+    val root = c:symbols[sym]
+    if root:kind == Binding::Field or root:kind == Binding::Self {
+      if not c:ctx:writable { c:error(e:first, "PN3222", "Only a mutable method can change self.") }
+      else if root:kind == Binding::Self and direct { c:error(e:first, "PN3201", "Cannot replace self.") }
+      else if root:kind == Binding::Field and not root:mods:mutable { c:error(e:first, "PN3221", "This field is read-only.") }
+    } else if not root:assignable {
+      if direct and root:mods:mutable { c:error(e:first, "PN3229", "Cannot reassign a 'val mut' binding.") }
+      else if not root:mods:mutable { c:error(e:first, if direct then "PN3201" else "PN3220", "'$(root:name)' is immutable.") }
+    }
+    return
+  }
+}
+
+fn overlaps(c State, left int, right int) bool {
+  var x = left
+  var y = right
+  for x >= 0 and y >= 0 {
+    val l = c:a:exprs[x]
+    val r = c:a:exprs[y]
+    if l:kind == ExprKind::Name and r:kind == ExprKind::Name { return c:resolved[x] == c:resolved[y] }
+    if l:kind == ExprKind::Name { y = r:left continue }
+    if r:kind == ExprKind::Name { x = l:left continue }
+    if l:kind != r:kind { return false }
+    if l:kind == ExprKind::Member and c:words[l:token] != c:words[r:token] { return false }
+    if l:kind == ExprKind::Index {
+      val p = c:a:exprs[l:right]
+      val q = c:a:exprs[r:right]
+      if p:kind != ExprKind::Literal or q:kind != ExprKind::Literal or c:a:spelling(p:first) != c:a:spelling(q:first) { return false }
+    }
+    x = l:left
+    y = r:left
+  }
+  return false
+}
+
+fn check_call(mut c State, e Expr, hint int) int {
+  var callee = e:left
+  var explicit = []int
+  if c:a:exprs[callee]:kind == ExprKind::Generic {
+    explicit = check_type_args(mut c, c:a:exprs[callee]:items)
+    callee = c:a:exprs[callee]:left
+  }
+  val target = c:a:exprs[callee]
+  val count = e:items:count
+  var sig = unknown
+  var builtin = ""
+  var mapping = false
+  if target:kind == ExprKind::Member or target:kind == ExprKind::StaticMember {
+    var arity = 1
+    if count > 0 {
+      val arg = c:a:exprs[c:a:args[e:items:start]:value]
+      if arg:kind == ExprKind::Lambda { arity = arg:items:count }
+    }
+    sig = check_access(mut c, callee, true, arity, hint)
+    mapping = c:words[target:token] == "map" and c:types:types[c:expr_types[target:left]]:kind == TypeTag::Vector
+  } else if target:kind == ExprKind::Name {
+    val name = c:words[target:token]
+    val sym = c:lookup(name)
+    if sym >= 0 and c:symbols[sym]:kind == Binding::Builtin {
+      c:resolved[callee] = sym
+      sig = check_builtin(mut c, name, count, unknown, unknown)
+      builtin = name
+    }
+    if sig == unknown { sig = check_identifier(mut c, callee) }
+  } else { sig = eval(mut c, callee, unknown) }
+  val sym = c:resolved[callee]
+  var replacements = map[int, int]
+  var template = unknown
+  if sym >= 0 and (c:symbols[sym]:kind == Binding::Function or c:symbols[sym]:kind == Binding::Variant) {
+    template = c:symbols[sym]:template
+    if explicit:len > 0 {
+      val applied = instantiate(mut c, template, explicit, e:first)
+      replacements = substitutions(c, applied)
+    }
+  }
+  if c:types:types[sig]:kind != TypeTag::Function {
+    if sig != unknown { c:error(e:first, if target:kind == ExprKind::Member then "PN3208" else "PN3204", "This value is not callable.") }
+    for i in count { eval(mut c, c:a:args[e:items:start + i]:value, unknown) }
+    return unknown
+  }
+  val required = c:types:types[sig]:count - 1
+  if required != count {
+    val code = if sym >= 0 and c:symbols[sym]:kind == Binding::Variant then "PN3313" else "PN3205"
+    c:error(e:first, code, "Expected $required arguments, found $count.")
+  }
+  var first = unknown
+  var second = unknown
+  for i in count {
+    val arg = c:a:args[e:items:start + i]
+    val token = c:a:exprs[arg:value]:first
+    val formal = if i < required then c:types:arg(sig, i) else unknown
+    val expected = substitute_type_params(mut c:types, formal, replacements)
+    val actual = check_argument(mut c, arg:value, expected)
+    if i == 0 { first = actual }
+    if i == 1 { second = actual }
+    if template != unknown and c:types:types[template]:count > 0 and explicit:len == 0 {
+      infer(mut c, formal, actual, mut replacements, token)
+    }
+    val want = substitute_type_params(mut c:types, formal, replacements)
+    val mutable = c:types:label(sig, i) == "mut"
+    if mutable != arg:mutable {
+      c:error(token, if mutable then "PN3223" else "PN3224", if mutable then "Pass this argument with 'mut'." else "Remove 'mut' from this argument.")
+    }
+    if arg:mutable {
+      check_place(mut c, arg:value, false)
+      if want != actual { c:error(token, "PN3102", "Mutable arguments require an exact type match.") }
+      for j in i {
+        val other = c:a:args[e:items:start + j]
+        if other:mutable and overlaps(c, arg:value, other:value) { c:error(token, "PN3226", "Mutable arguments overlap.") }
+      }
+    }
+    expect(mut c, token, want, actual, if sym >= 0 and c:symbols[sym]:kind == Binding::Variant then "PN3313" else "PN3102")
+  }
+  if builtin != "" {
+    sig = check_builtin(mut c, builtin, count, first, second)
+    if first != unknown {
+      var valid = true
+      match builtin {
+        when "byte" { valid = first == integer or first == character }
+        when "rune" { valid = first == integer or first == octet or first == text_type }
+        when "int" { valid = numeric(first) or first == octet or first == text_type }
+        when "float" { valid = numeric(first) or first == text_type }
+        else {}
+      }
+      if not valid { c:error(e:first, "PN3102", "Cannot convert $(type_name(c:types, first)) to $builtin.") }
+    }
+  }
+  if sym >= 0 and c:symbols[sym]:kind == Binding::Variant {
+    for i in c:types:types[template]:count {
+      val param = c:types:arg(template, i)
+      if param not in replacements {
+        replacements[param] = if type_owner(c, hint) == type_owner(c, template) then c:types:arg(hint, i) else unknown
+      }
+    }
+  }
+  sig = substitute_type_params(mut c:types, sig, replacements)
+  c:expr_types[callee] = sig
+  c:expr_types[e:left] = sig
+  c:resolved[e:left] = sym
+  if mapping and c:types:types[first]:kind == TypeTag::Function {
+    val item = c:types:result(first)
+    return c:types:vector(item)
+  }
+  return c:types:result(sig)
+}
+
+fn check_argument(mut c State, id int, expected int) int {
+  val e = c:a:exprs[id]
+  if c:types:types[expected]:kind == TypeTag::Function and e:kind != ExprKind::Lambda and c:lookup("it") < 0 {
+    for i in e:end - e:first {
+      if c:words[e:first + i] == "it" {
+        val outer = c:scope
+        c:open(outer)
+        val item = c:types:arg(expected, 0)
+        c:define("it", Binding::Argument, e:first, item)
+        val target = c:types:result(expected)
+        val ret = eval(mut c, id, target)
+        c:scope = outer
+        return builtin_signature(mut c, [item], ret)
+      }
+    }
+  }
+  return eval(mut c, id, expected)
+}

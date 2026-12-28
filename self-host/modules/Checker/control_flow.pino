@@ -1,0 +1,180 @@
+module Checker
+
+from Tokens import TokenKind
+from AST import Expr, ExprKind, PatternKind
+from Types import TypeTag, type_name, unknown, unit_type, never, boolean, text_type
+
+fn check_recover(mut c State, e Expr) int {
+  var success = unknown
+  var failure = text_type
+  if e:kind != ExprKind::Do {
+    val typ = eval(mut c, e:left, unknown)
+    val name = c:types:types[typ]:name
+    if name != "Result" and name != "Option" {
+      c:error(e:first, "PN3409", "Expected a Result or Option.")
+    }
+    success = c:types:arg(typ, 0)
+    if name == "Result" { failure = c:types:arg(typ, 1) }
+    if e:kind == ExprKind::Bubble {
+      if not c:ctx:function or c:types:types[c:ctx:target]:name != name {
+        c:error(e:first, "PN3407", "The enclosing function cannot propagate this value.")
+      } else if name == "Result" {
+        val expected = c:types:arg(c:ctx:target, 1)
+        expect(mut c, e:first, expected, failure, "PN3408")
+      }
+      return success
+    }
+  }
+  val outer = c:scope
+  c:open(outer)
+  if e:kind == ExprKind::Recover { c:define("err", Binding::Variable, e:first, failure) }
+  val previous = c:ctx:yield_type
+  c:ctx:yield_type = success
+  val exits = check_statements(mut c, c:a:stmts[e:body]:items)
+  val actual = c:ctx:yield_type
+  c:ctx:yield_type = previous
+  c:scope = outer
+  return actual
+}
+
+fn check_pattern(mut c State, id int, subject int, nested bool) string {
+  val p = c:a:patterns[id]
+  if p:kind == PatternKind::Binding or p:kind == PatternKind::Label {
+    if not nested { c:error(p:first, "PN3314", "Use a literal or a qualified variant pattern.") }
+    else { c:define(c:words[p:name], Binding::Variable, p:name, subject) }
+    return ""
+  }
+  if p:kind == PatternKind::Literal {
+    val typ = eval(mut c, p:value, subject)
+    expect(mut c, p:first, subject, typ, "PN3307")
+    if typ == boolean { return if c:a:tokens[p:first]:kind == TokenKind::BoolTrue then "true" else "false" }
+    return ""
+  }
+  if p:kind != PatternKind::Variant { return "" }
+  val base = check_annotation(mut c, p:typ)
+  val name = c:words[p:name]
+  val variant = find_member(c, base, name)
+  val typ = if subject == unknown then base else subject
+  if type_owner(c, base) != type_owner(c, typ) or (c:a:types[p:typ]:items:count > 0 and base != typ) {
+    c:error(p:first, "PN3307", "This pattern does not match $(type_name(c:types, typ)).")
+  }
+  if variant < 0 or c:symbols[variant]:kind != Binding::Variant {
+    c:error(p:name, if c:types:types[base]:kind == TypeTag::Enum then "PN3308" else "PN3307", "Unknown variant '$name'.")
+    return name
+  }
+  val sig = check_specialized(mut c, typ, variant)
+  val size = c:types:types[sig]:count - 1
+  var labels = set[string]
+  var positional = false
+  for i in p:children:count {
+    val child = c:a:int_lists[p:children:start + i]
+    val pat = c:a:patterns[child]
+    var slot = i
+    if pat:kind == PatternKind::Label {
+      val key = c:words[pat:label]
+      if c:types:label(sig, 0) == "" { c:error(pat:first, "PN3303", "This variant has positional fields.") }
+      if key in labels { c:error(pat:first, "PN3305", "Duplicate pattern label '$key'.") }
+      labels:add(key)
+      slot = -1
+      for j in size { if c:types:label(sig, j) == key { slot = j } }
+      if slot < 0 { c:error(pat:first, "PN3304", "Unknown pattern field '$key'.") }
+    } else {
+      positional = true
+      if slot >= size { c:error(pat:first, "PN3302", "Too many bindings for '$name'.") }
+    }
+    if positional and labels:len > 0 { c:error(pat:first, "PN3301", "Do not mix label and positional bindings.") }
+    val item = c:types:arg(sig, slot)
+    check_pattern(mut c, child, item, true)
+  }
+  return name
+}
+
+fn check_match_body(mut c State, e Expr, hint int, statement bool) int {
+  val subject = eval(mut c, e:left, unknown)
+  var covered = set[string]
+  var complete = false
+  var exits = true
+  var result = unknown
+  for i in e:items:count {
+    val arm = c:a:arms[e:items:start + i]
+    val outer = c:scope
+    c:open(outer)
+    if arm:fallback { complete = true }
+    for j in arm:patterns:count {
+      val pattern = c:a:int_lists[arm:patterns:start + j]
+      val key = check_pattern(mut c, pattern, subject, false)
+      if arm:guard < 0 { covered:add(key) }
+    }
+    if arm:guard >= 0 {
+      val guard = eval(mut c, arm:guard, boolean)
+      expect(mut c, e:first, boolean, guard, "PN3112")
+    }
+    var typ = unknown
+    if arm:body >= 0 {
+      val saved = c:ctx:yield_type
+      if not statement { c:ctx:yield_type = unknown }
+      val done = check_statements(mut c, c:a:stmts[arm:body]:items)
+      if not done { exits = false }
+      if not statement {
+        typ = c:ctx:yield_type
+        if done and typ == unknown { typ = never }
+      }
+      c:ctx:yield_type = saved
+    } else { typ = eval(mut c, arm:value, hint) }
+    if not statement { result = join_types(mut c, e:first, result, typ, "PN3103") }
+    c:scope = outer
+  }
+  if subject == boolean and "true" in covered and "false" in covered { complete = true }
+  val info = c:types:types[subject]
+  if not complete and (info:kind == TypeTag::Enum or info:kind == TypeTag::Union) {
+    complete = true
+    val members = c:scopes[c:symbols[info:owner]:members]:names
+    for name, id in members {
+      if c:symbols[id]:kind == Binding::Variant and name not in covered { complete = false }
+    }
+  }
+  if not complete { c:error(e:first, "PN3306", "The match does not cover all cases. Add an 'else' arm.") }
+  if statement { return if exits and complete then never else unit_type }
+  return result
+}
+
+fn check_lambda(mut c State, e Expr, hint int) int {
+  val saved = c:ctx
+  val outer = c:scope
+  c:open(outer)
+  c:ctx = frame()
+  c:ctx:function = true
+  c:ctx:boundary = c:scope
+  c:ctx:writable = saved:writable
+  val contextual = c:types:types[hint]:kind == TypeTag::Function
+  var parts = []int
+  var labels = []string
+  for i in e:items:count {
+    val p = c:a:params[e:items:start + i]
+    var typ = required_type(mut c, p:typ)
+    if typ == unknown and contextual { typ = c:types:arg(hint, i) }
+    if typ == unknown { c:error(p:name, "PN3109", "Cannot infer this lambda parameter's type.") }
+    val param = c:define(c:words[p:name], Binding::Argument, p:name, typ)
+    c:symbols[param]:assignable = p:mutable
+    c:symbols[param]:mods:mutable = p:mutable
+    parts:push(typ)
+    labels:push(if p:mutable then "mut" else "")
+  }
+  c:ctx:target = check_annotation(mut c, e:typ)
+  if c:ctx:target == unknown and contextual {
+    val expected = c:types:result(hint)
+    if c:types:types[expected]:kind != TypeTag::Parameter { c:ctx:target = expected }
+  }
+  var ret = unknown
+  if e:body >= 0 {
+    val exits = check_statements(mut c, c:a:stmts[e:body]:items)
+    ret = finish_return(mut c, e:first, exits)
+  } else {
+    val expected = c:ctx:target
+    ret = eval(mut c, e:left, expected)
+    expect(mut c, e:first, expected, ret, "PN3411")
+  }
+  c:ctx = saved
+  c:scope = outer
+  return c:types:function(parts, labels, ret)
+}

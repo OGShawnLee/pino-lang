@@ -1,0 +1,97 @@
+module CEmitter
+
+from IR import IRFunc, IRInst
+from Types import integer, character, text_type, file_type, string_builder_type
+
+fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int, a string, b string) bool {
+  val n = x:args:len
+  val t = x:typ
+  if x:text == "byte_at" and n == 2 and left == text_type {
+    w:add("$dst=sh_byte($a,$b,loc);")
+    return true
+  }
+  if x:text == "substring" and n == 3 and left == text_type {
+    w:add("$dst=pino_str_substring($a,$b,$(w:plan:values[x:args[2]]),loc);")
+    return true
+  }
+  if x:text == "byte_slice" and n == 3 and left == text_type {
+    w:add("$dst=pino_str_byte_slice($a,$b,$(w:plan:values[x:args[2]]));")
+    return true
+  }
+  if left == string_builder_type {
+    match x:text {
+      when "write_str" { w:add("pino_sb_write_str($a.u.ptr,$b);") return true }
+      when "write_line" { w:add("pino_sb_write_line($a.u.ptr,$b);") return true }
+      when "write_byte" { w:add("pino_sb_write_byte($a.u.ptr,(uint8_t)$b);") return true }
+      when "write_int" { w:add("pino_sb_write_int($a.u.ptr,$b);") return true }
+      when "reserve" { w:add("pino_sb_reserve($a.u.ptr,$b);") return true }
+      when "clear" { w:add("pino_sb_clear($a.u.ptr);") return true }
+      when "len" { w:add("$dst=pino_sb_len($a.u.ptr);") return true }
+      when "to_string" { w:add("$dst=pino_sb_to_string($a.u.ptr);") return true }
+      else {}
+    }
+  }
+  if left == file_type {
+    match x:text {
+      when "close" { w:add("pino_file_close($a.u.ptr);") return true }
+      when "read" { w:add("$dst=sh_bytes($t,pino_file_read($a.u.ptr,$b));") return true }
+      when "read_line" {
+        w:add("{PinoFileLineResult sh_lr=pino_file_read_line($a.u.ptr);if(!sh_lr.ok)$dst=sh_error($t,sh_lr.err_tag,sh_lr.value);else{SV sh_opt=sh_lr.has_line?sh_wrap(sh_types[$t].first,0,sh_str(sh_lr.value)):sh_new(sh_types[$t].first,1,0);$dst=sh_wrap($t,0,sh_opt);}}")
+        return true
+      }
+      when "write" { w:add("$dst=sh_file_void($t,pino_file_write($a.u.ptr,(const uint8_t *)$b->a,$b->len));") return true }
+      when "write_str" { w:add("$dst=sh_file_void($t,pino_file_write_str($a.u.ptr,$b));") return true }
+      when "flush" { w:add("$dst=sh_file_void($t,pino_file_flush($a.u.ptr));") return true }
+      else {}
+    }
+  }
+  if x:text == "swap" and n == 3 and w:types:vector(left) {
+    val place = w:place(f, x:args[0], false, false)
+    val seq = if place:boxed then "$(place:value).u.o" else place:value
+    val typ = w:types:names[w:m:types:arg(left, 0)]
+    w:add("{ShObj *o=sh_mut($left,&$seq);$typ *data=($typ *)o->a;")
+    w:add("int64_t i=sh_check(o,$b,loc),j=sh_check(o,$(w:plan:values[x:args[2]]),loc);")
+    w:add("$typ tmp=data[i];data[i]=data[j];data[j]=tmp;}")
+    return true
+  }
+  if x:text == "push" and w:types:vector(left) {
+    val place = w:place(f, x:args[0], false, false)
+    val seq = if place:boxed then "$(place:value).u.o" else place:value
+    val typ = w:types:names[right]
+    w:add("{ShObj *o=sh_mut($left,&$seq);int64_t i=sh_grow(o);")
+    w:assign(right, "(($typ *)o->a)[i]", b, true)
+    w:add("}")
+    return true
+  }
+  return false
+}
+
+fn emit_intrinsic(mut w Writer, x IRInst, dst string, left int, a string, b string) bool {
+  val n = x:args:len
+  val t = x:typ
+  match x:text {
+    when "string_builder" { if n == 1 { w:add("$dst=SH_ZERO;$dst.t=13;$dst.u.ptr=pino_sb_new($a);") return true } }
+    when "file_open" {
+      if n == 2 {
+        w:add("{PinoFileHandleResult sh_fr=pino_file_open($a,$b);if(!sh_fr.ok)$dst=sh_error($t,sh_fr.err_tag,sh_fr.err_msg);else{SV sh_fv=SH_ZERO;sh_fv.t=12;sh_fv.u.ptr=sh_fr.value;$dst=sh_wrap($t,0,sh_fv);}}")
+        return true
+      }
+    }
+    when "path_join" { if n == 2 { w:add("$dst=pino_path_join($a,$b);") return true } }
+    when "path_dir" { if n == 1 { w:add("$dst=pino_path_dir($a);") return true } }
+    when "path_base" { if n == 1 { w:add("$dst=pino_path_base($a);") return true } }
+    when "path_ext" { if n == 1 { w:add("$dst=pino_path_ext($a);") return true } }
+    when "now_unix_ms" { if n == 0 { w:add("$dst=pino_now_unix_ms();") return true } }
+    when "monotonic_ms" { if n == 0 { w:add("$dst=pino_monotonic_ms();") return true } }
+    when "sleep_ms" { if n == 1 { w:add("pino_sleep_ms($a);") return true } }
+    else {}
+  }
+  if n == 1 and left >= integer and left <= character {
+    if x:text == "int" or x:text == "float" or x:text == "byte" or x:text == "rune" {
+      w:add("$dst=($(w:types:names[t]))$a;")
+      return true
+    }
+    if x:text == "sqrt" { w:add("$dst=sqrt($a);") return true }
+  }
+  return false
+}

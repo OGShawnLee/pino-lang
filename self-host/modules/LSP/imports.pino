@@ -1,0 +1,222 @@
+module LSP
+
+from Source import SourceFile
+from Tokens import TokenKind
+from AST import ASTArena, DeclKind, StmtKind
+from Checker import Symbol
+from Types import TypeTag
+from Parser import parse
+
+struct Export {
+  name string
+  kind int
+  detail string
+}
+
+struct ExportIndex {
+  text string
+  entries []Export
+}
+
+fn less_utf8(a string, b string) bool {
+  val n = if a:byte_len < b:byte_len then a:byte_len else b:byte_len
+  for i in n {
+    val x = int(a:byte_at(i))
+    val y = int(b:byte_at(i))
+    if x != y { return x < y }
+  }
+  return a:byte_len < b:byte_len
+}
+
+fn dir_module_files(dir_path string, sources map[string, SourceFile]) []string {
+  val prefix = "$dir_path/"
+  var seen = set[string]
+  var names = []string
+  if is_dir(dir_path) {
+    val entries = list_dir(dir_path) or { yield []string }
+    for entry in entries {
+      if not entry:ends_with(".pino") or entry:len <= 5 or entry:ends_with("_test.pino") { continue }
+      val full = "$prefix$entry"
+      if full not in sources and is_dir(full) { continue }
+      if entry not in seen {
+        seen:add(entry)
+        names:push(entry)
+      }
+    }
+  }
+  for key in sources:keys() {
+    if not key:starts_with(prefix) { continue }
+    val tail = key:substring(prefix:len, key:len - prefix:len)
+    if tail:contains("/") or not tail:ends_with(".pino") or tail:len <= 5 or tail:ends_with("_test.pino") { continue }
+    if tail not in seen {
+      seen:add(tail)
+      names:push(tail)
+    }
+  }
+  var i = 1
+  for i < names:len {
+    val current = names[i]
+    var j = i
+    for j > 0 and less_utf8(current, names[j - 1]) {
+      names[j] = names[j - 1]
+      j -= 1
+    }
+    names[j] = current
+    i += 1
+  }
+  var paths = []string
+  for entry in names { paths:push("$prefix$entry") }
+  return paths
+}
+
+# Search nearest directories first, like Modules.locate. Overlay-only files
+# and directory modules are candidates even when their containing directory
+# does not exist on disk yet.
+fn nearby(path string, sources map[string, SourceFile]) map[string, string] {
+  var paths = map[string, string]
+  var parent = path
+  for {
+    val slash = parent:last_index_of("/")
+    val dir = parent:substring(0, slash + 1) + "modules"
+    if is_dir(dir) {
+      val entries = list_dir(dir) or { yield []string }
+      for entry in entries {
+        val full = "$dir/$entry"
+        if entry:ends_with(".pino") and entry:len > 5 and not is_dir(full) {
+          val name = entry:substring(0, entry:len - 5)
+          if full != path and name not in paths { paths[name] = full }
+        } else if is_dir(full) and not path:starts_with("$full/") {
+          if entry not in paths and dir_module_files(full, sources):len > 0 { paths[entry] = full }
+        }
+      }
+    }
+    val prefix = "$dir/"
+    for key in sources:keys() {
+      if not key:starts_with(prefix) { continue }
+      val tail = key:substring(prefix:len, key:len - prefix:len)
+      val sub = tail:index_of("/")
+      if sub < 0 {
+        if not tail:ends_with(".pino") or tail:len <= 5 { continue }
+        val name = tail:substring(0, tail:len - 5)
+        if key != path and name not in paths { paths[name] = key }
+      } else {
+        val mod_name = tail:substring(0, sub)
+        val file = tail:substring(sub + 1, tail:len - sub - 1)
+        if file:contains("/") or not file:ends_with(".pino") or file:len <= 5 or file:ends_with("_test.pino") { continue }
+        val full = "$dir/$mod_name"
+        if mod_name != "" and not path:starts_with("$full/") and mod_name not in paths { paths[mod_name] = full }
+      }
+    }
+    if slash <= 0 { break }
+    parent = parent:substring(0, slash)
+  }
+  return paths
+}
+
+fn exports_of(path string, sources map[string, SourceFile], mut workspace map[string, ExportIndex]) []Export {
+  if path:ends_with(".pino") and (path in sources or not is_dir(path)) {
+    return exports(path, sources, mut workspace)
+  }
+  var merged = []Export
+  var seen = set[string]
+  for child in dir_module_files(path, sources) {
+    for item in exports(child, sources, mut workspace) {
+      if item:name in seen { continue }
+      seen:add(item:name)
+      merged:push(item)
+    }
+  }
+  return merged
+}
+
+fn exports(path string, sources map[string, SourceFile], mut workspace map[string, ExportIndex]) []Export {
+  var text = ""
+  if path in sources { text = sources[path]:text }
+  else { text = read_file(path) or { return []Export } }
+  if path in workspace and workspace[path]:text == text { return workspace[path]:entries }
+  val tree = parse(SourceFile::new(path, text))
+  val a = tree:arena
+  var entries = []Export
+  for i in tree:program:items:count {
+    val stmt = a:stmts[a:int_lists[tree:program:items:start + i]]
+    if stmt:kind != StmtKind::Decl or stmt:decl < 0 { continue }
+    val d = a:decls[stmt:decl]
+    if not d:mods:exported or d:name < 0 { continue }
+    val name = a:spelling(d:name)
+    val kind = match d:kind {
+      when DeclKind::Fn -> 3
+      when DeclKind::Struct -> 22
+      when DeclKind::Enum, DeclKind::Union -> 13
+      when DeclKind::Interface -> 8
+      when DeclKind::Val, DeclKind::Var -> 6
+      else -> 0
+    }
+    if kind == 0 { continue }
+    val first = a:tokens[d:first]:start
+    val last = a:tokens[d:name]
+    val detail = a:source:slice(first, last:start + last:len - first)
+    entries:push(Export { name: name, kind: kind, detail: detail })
+  }
+  workspace[path] = ExportIndex { text: text, entries: entries }
+  return entries
+}
+
+# Use the actual line's tokens, including names to the right of the cursor.
+# A trailing comma or missing name can leave the import AST incomplete.
+fn import_items(a ASTArena, first int, before int, paths map[string, string], sources map[string, SourceFile], mut workspace map[string, ExportIndex], mut list Suggestions) {
+  if first == before {
+    for name in paths:keys() { list:add(name, 9, "module " + name) }
+    return
+  }
+  if a:tokens[first]:kind != TokenKind::FromKeyword or before < first + 2 or a:tokens[first + 2]:kind != TokenKind::ImportKeyword or a:tokens[before]:kind == TokenKind::AsKeyword { return }
+  val name = a:spelling(first + 1)
+  val key = if name in paths then name else name:lower()
+  if key not in paths { return }
+  var i = first + 3
+  for i < a:tokens:len and a:tokens[i]:line == a:tokens[first]:line {
+    if a:tokens[i]:kind == TokenKind::Ident and (i != before + 1 or list:prefix == "") {
+      list:seen:add(a:spelling(i))
+    }
+    i += 1
+  }
+  for item in exports_of(paths[key], sources, mut workspace) { list:add(item:name, item:kind, item:detail) }
+}
+
+fn import_edit(a ASTArena, name string, symbol string) JSON {
+  var offset = 0
+  var text = "from $name import $symbol\n"
+  for d in a:decls {
+    if d:kind != DeclKind::Module and d:kind != DeclKind::Import and d:kind != DeclKind::From { continue }
+    val last = a:tokens[d:end - 1]
+    if d:kind == DeclKind::From and a:spelling(d:name) == name {
+      offset = last:start + last:len
+      text = ", " + symbol
+      break
+    }
+    if last:line < a:source:line_starts:len { offset = a:source:line_starts[last:line] }
+    else {
+      offset = a:source:text:byte_len
+      text = "\n" + text
+    }
+  }
+  return JSON::Object(map[string, JSON] { "range" -> extent(a:source, offset, offset), "newText" -> JSON::String(text) })
+}
+
+fn literal(view Snapshot, label string, s Symbol, snippets bool) string {
+  if s:file < 0 or s:decl < 0 or view:c:types:types[s:typ]:kind != TypeTag::Struct { return "" }
+  val a = view:unit:files[s:file]:tree:arena
+  val d = a:decls[s:decl]
+  var fields = []string
+  for i in d:fields:count {
+    val f = a:fields[d:fields:start + i]
+    val same_module = s:file >= 0 and view:unit:files[s:file]:module_id == view:unit:files[0]:module_id
+    if s:file > 0 and not same_module and not f:mods:exported { return "" }
+    if f:default_value >= 0 { continue }
+    val name = a:spelling(f:name)
+    var value = name
+    if snippets { value = "$" + "{$(fields:len + 1):$name}" }
+    fields:push("$name: $value")
+  }
+  val body = if fields:len == 0 then "" else " " + fields:join(", ") + " "
+  return label + " {" + body + "}" + (if snippets then "$0" else "")
+}

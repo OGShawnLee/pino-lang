@@ -1,0 +1,299 @@
+module Lowerer
+
+from Checker import Binding
+from AST import Expr, ExprKind
+from Tokens import TokenKind
+from Types import TypeTag, unit_type, integer
+from IR import Op
+
+fn lower_environment(mut b Builder, ids []int) []int {
+  var args = []int
+  for id in ids {
+    val s = b:checked:symbols[id]
+    val cell = s:assignable or s:mods:mutable
+    if cell { b:f:slots[b:locals[id]]:cell = true }
+    val v = b:reference(id, cell)
+    args:push(v)
+  }
+  return args
+}
+
+fn lower_lambda(mut b Builder, id int, sig int, implicit int) int {
+  val e = b:a:exprs[id]
+  var j = job(b:file, "__lambda$(b:jobs:len)")
+  j:subst = b:subst
+  j:captures = find_captures(b, e:first, e:end)
+  j:sig = sig
+  if implicit >= 0 {
+    j:value = id
+    j:params:push(implicit)
+  } else {
+    j:body = e:body
+    j:value = e:left
+    for i in e:items:count { j:params:push(b:files[b:file]:symbols[b:a:params[e:items:start + i]:name]) }
+  }
+  val target = b:enqueue(j)
+  val args = lower_environment(mut b, j:captures)
+  return b:emit(Op::Closure, sig, "", target, args)
+}
+
+fn lower_argument(mut b Builder, id int, want int) int {
+  val e = b:a:exprs[id]
+  if b:m:types:types[want]:kind == TypeTag::Function and e:kind != ExprKind::Lambda {
+    val key = "$(e:first)/it"
+    if key in b:files[b:file]:implicit {
+      val sym = b:files[b:file]:implicit[key]
+      if b:checked:symbols[sym]:kind == Binding::Argument and sym not in b:locals {
+        val ret = b:typ(id)
+        val sig = b:m:types:function([b:checked:symbols[sym]:typ], []string, ret)
+        return lower_lambda(mut b, id, sig, sym)
+      }
+    }
+  }
+  val v = lower_value(mut b, id)
+  if b:m:types:types[want]:kind == TypeTag::Function and b:m:types:result(want) == 0 { return v }
+  return b:convert(v, want)
+}
+
+fn lower_call(mut b Builder, e Expr, typ int) int {
+  var id = e:left
+  if b:a:exprs[id]:kind == ExprKind::Generic { id = b:a:exprs[id]:left }
+  val target = b:a:exprs[id]
+  var sig = b:typ(e:left)
+  var sym = b:syms[id]
+  var args = []int
+  var name = b:names[target:token]
+  var op = Op::Invoke
+  var aux = -1
+  var base = 0
+  if target:kind == ExprKind::Member {
+    base = b:typ(target:left)
+    if sym >= 0 and b:checked:symbols[sym]:kind == Binding::Function {
+      val actual = b:member(base, name)
+      if actual >= 0 { sym = actual }
+    }
+  }
+  if sym >= 0 and b:checked:symbols[sym]:kind == Binding::Variant { op = Op::Variant }
+  else if sym >= 0 and b:checked:symbols[sym]:kind == Binding::Builtin { op = Op::Intrinsic }
+  else if sym >= 0 and b:checked:symbols[sym]:kind == Binding::Function {
+    val s = b:checked:symbols[sym]
+    name = s:name
+    # Earlier recursive calls can precede inference of the return type.
+    if b:m:types:result(sig) == 0 { sig = b:specialize(s:typ) }
+    if s:scope in b:owners and not s:mods:shared {
+      var obj = -1
+      if target:kind == ExprKind::Member {
+        obj = if s:mods:mutable then b:place(target:left) else lower_value(mut b, target:left)
+      } else {
+        obj = b:reference(b:receiver, s:mods:mutable)
+        base = b:f:insts[obj]:typ
+      }
+      args:push(obj)
+    }
+    if b:m:types:types[base]:kind == TypeTag::Interface { op = Op::Dispatch }
+    else {
+      op = Op::Call
+      aux = lower_instance(mut b, sym, sig, base, if id != e:left then e:left else -1)
+      if b:jobs[aux]:captures:len > 0 {
+        val env = lower_environment(mut b, b:jobs[aux]:captures)
+        for v in env { args:push(v) }
+      }
+    }
+  } else if target:kind == ExprKind::Member and sym < 0 {
+    op = Op::Method
+    val obj = if mutator(name) and b:m:types:types[base]:kind != TypeTag::Resource then b:place(target:left) else lower_value(mut b, target:left)
+    args:push(obj)
+  } else {
+    name = ""
+    val callee = lower_value(mut b, id)
+    args:push(callee)
+  }
+  var labels = []string
+  for i in e:items:count {
+    val arg = b:a:args[e:items:start + i]
+    val want = b:m:types:arg(sig, i)
+    var v = -1
+    if arg:mutable { v = b:place(arg:value) }
+    else if op == Op::Intrinsic { v = lower_value(mut b, arg:value) }
+    else { v = lower_argument(mut b, arg:value, want) }
+    args:push(v)
+    labels:push(if arg:name < 0 then "" else b:names[arg:name])
+  }
+  val ret = if op == Op::Call then b:m:types:result(sig) else typ
+  val result = b:emit(op, ret, name, aux, args)
+  if result >= 0 and op == Op::Variant { b:f:insts[result]:labels = labels }
+  return result
+}
+
+fn lower_access(mut b Builder, id int, e Expr, typ int) int {
+  val sym = b:syms[id]
+  val name = b:names[e:token]
+  if sym >= 0 {
+    val s = b:checked:symbols[sym]
+    if s:kind == Binding::Variant { return b:emit(Op::Variant, typ, name, -1, []int) }
+    if s:kind == Binding::Builtin { return b:emit(Op::Closure, typ, name, -1, []int) }
+    if s:kind == Binding::Function {
+      var args = []int
+      var base = 0
+      if s:scope in b:owners and not s:mods:shared {
+        val obj = if e:left >= 0 then lower_value(mut b, e:left) else b:reference(b:receiver, false)
+        args:push(obj)
+        base = b:f:insts[obj]:typ
+      }
+      if b:m:types:types[base]:kind == TypeTag::Interface { return b:emit(Op::Closure, typ, name, -1, args) }
+      val index = lower_named(mut b, sym, typ, base)
+      val env = lower_environment(mut b, b:jobs[index]:captures)
+      for v in env { args:push(v) }
+      return b:emit(Op::Closure, typ, s:name, index, args)
+    }
+    if e:kind != ExprKind::Member { return b:reference(sym, false) }
+  }
+  val obj = lower_value(mut b, e:left)
+  val op = if sym < 0 and b:m:types:types[typ]:kind == TypeTag::Function then Op::Closure else Op::Field
+  return b:emit(op, typ, name, -1, [obj])
+}
+
+fn lower_defaults(mut b Builder, typ int, mut args []int, mut labels []string) {
+  val owner = b:checked:symbols[b:m:types:types[typ]:owner]
+  if owner:file < 0 { return }
+  val saved = b:file
+  val sub = b:subst
+  b:file = owner:file
+  b:a = b:unit:files[b:file]:tree:arena
+  b:names = b:files[b:file]:names
+  b:syms = b:checked:files[b:file]:resolved_syms
+  unify(b:m:types, owner:typ, typ, mut b:subst)
+  val fields = b:a:decls[owner:decl]:fields
+  for i in fields:count {
+    val field = b:a:fields[fields:start + i]
+    val name = b:names[field:name]
+    if field:default_value < 0 or name in labels { continue }
+    val v = lower_value(mut b, field:default_value)
+    args:push(v)
+    labels:push(name)
+  }
+  b:subst = sub
+  b:file = saved
+  b:a = b:unit:files[b:file]:tree:arena
+  b:names = b:files[b:file]:names
+  b:syms = b:checked:files[b:file]:resolved_syms
+}
+
+fn lower_construct(mut b Builder, e Expr, typ int) int {
+  val op = match e:kind {
+    when ExprKind::Vector -> Op::Vector
+    when ExprKind::VectorInit -> Op::VectorInit
+    when ExprKind::Map -> Op::Map
+    when ExprKind::Set -> Op::Set
+    when ExprKind::Pool -> Op::Pool
+    when ExprKind::Handle -> Op::Handle
+    when ExprKind::Tuple -> Op::Tuple
+    when ExprKind::Struct -> Op::Struct
+    else -> Op::Interpolate
+  }
+  var args = []int
+  var labels = []string
+  for i in e:items:count {
+    val pos = e:items:start + i
+    if op == Op::Map {
+      val entry = b:a:map_entries[pos]
+      val key = lower_argument(mut b, entry:key, b:m:types:arg(typ, 0))
+      val value = lower_argument(mut b, entry:value, b:m:types:arg(typ, 1))
+      args:push(key)
+      args:push(value)
+    } else if op == Op::Struct or op == Op::Tuple or op == Op::VectorInit {
+      val field = b:a:struct_fields[pos]
+      val name = b:names[field:name]
+      labels:push(name)
+      var value = -1
+      if op == Op::VectorInit and name == "init" {
+        val it_id = b:files[b:file]:implicit["$(field:name)/it"]
+        val item = b:m:types:arg(typ, 0)
+        val sig = b:m:types:function([integer], []string, item)
+        value = lower_lambda(mut b, field:value, sig, it_id)
+      } else if op == Op::Struct {
+        val member = b:member(typ, name)
+        val want = b:member_type(typ, member)
+        value = lower_argument(mut b, field:value, want)
+      } else { value = lower_value(mut b, field:value) }
+      args:push(value)
+    } else {
+      val id = b:a:int_lists[pos]
+      val v = if op == Op::Interpolate then lower_value(mut b, id) else lower_argument(mut b, id, b:m:types:arg(typ, 0))
+      args:push(v)
+    }
+  }
+  if op == Op::Struct { lower_defaults(mut b, typ, mut args, mut labels) }
+  val id = b:emit(op, typ, "", -1, args)
+  if id >= 0 { b:f:insts[id]:labels = labels }
+  return id
+}
+
+fn lower_binary(mut b Builder, id int) int {
+  var chain = []int
+  var cursor = id
+  for b:a:exprs[cursor]:kind == ExprKind::Binary {
+    val e = b:a:exprs[cursor]
+    if b:names[e:token] == "and" or b:names[e:token] == "or" { break }
+    chain:push(cursor)
+    cursor = e:left
+  }
+  var left = lower_value(mut b, cursor)
+  for i in chain:len {
+    val node = chain[chain:len - i - 1]
+    val e = b:a:exprs[node]
+    val right = lower_value(mut b, e:right)
+    var typ = b:typ(node)
+    if typ == 0 and left >= 0 and right >= 0 {
+      typ = if b:f:insts[left]:typ == 0 then b:f:insts[right]:typ else b:f:insts[left]:typ
+    }
+    val op = if b:names[e:token] == "not" then "not in" else b:names[e:token]
+    left = b:emit(Op::Binary, typ, op, -1, [left, right])
+  }
+  return left
+}
+
+fn lower_value(mut b Builder, id int) int {
+  if id < 0 or b:current < 0 { return -1 }
+  val e = b:a:exprs[id]
+  val typ = b:typ(id)
+  val text = b:names[e:token]
+  b:line = b:a:tokens[e:first]:line
+  match e:kind {
+    when ExprKind::Literal {
+      val tag = if b:a:tokens[e:token]:kind == TokenKind::InterpText then 1 else 0
+      return b:emit(Op::Literal, typ, text, tag, []int)
+    }
+    when ExprKind::Name, ExprKind::Member, ExprKind::StaticMember { return lower_access(mut b, id, e, typ) }
+    when ExprKind::Group, ExprKind::Generic { return lower_value(mut b, e:left) }
+    when ExprKind::Lambda { return lower_lambda(mut b, id, typ, -1) }
+    when ExprKind::Call { return lower_call(mut b, e, typ) }
+    when ExprKind::Match { return lower_match_expr(mut b, e, typ) }
+    when ExprKind::If, ExprKind::Is, ExprKind::IsNot { return lower_choice(mut b, id, typ) }
+    when ExprKind::Recover, ExprKind::Bubble, ExprKind::Do { return lower_recover(mut b, e, typ) }
+    when ExprKind::Unary {
+      val v = lower_value(mut b, e:left)
+      return b:emit(Op::Unary, typ, text, -1, [v])
+    }
+    when ExprKind::Binary {
+      if text == "and" or text == "or" { return lower_choice(mut b, id, typ) }
+      return lower_binary(mut b, id)
+    }
+    when ExprKind::Index {
+      val base = lower_value(mut b, e:left)
+      val key = lower_value(mut b, e:right)
+      return b:emit(Op::Index, typ, b:collection_name(e:left), -1, [base, key])
+    }
+    when ExprKind::Assign {
+      val ptr = b:place(e:left)
+      var prior = -1
+      if text != "=" { prior = b:emit(Op::Read, typ, "", -1, [ptr]) }
+      var v = lower_value(mut b, e:right)
+      if prior >= 0 { v = b:emit(Op::Binary, typ, text:substring(0, text:len - 1), -1, [prior, v]) }
+      v = b:convert(v, typ)
+      b:emit(Op::Write, unit_type, "", -1, [ptr, v])
+      return v
+    }
+    else { return lower_construct(mut b, e, typ) }
+  }
+}

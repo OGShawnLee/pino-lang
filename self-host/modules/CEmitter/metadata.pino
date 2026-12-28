@@ -1,0 +1,195 @@
+module CEmitter
+
+from IR import IRModule, IRInst, Op, MemberKind
+from Types import TypeTag, decimal, character, boolean, text_type, regex_type, unit_type
+
+# C99 trigraphs are processed even inside literals. Escape question marks
+# and keep each token below the portable translation limit.
+fn quote(value string) string {
+  var result = "\""
+  var pieces = []string
+  for ch in value {
+    match ch {
+      when '"' { result += "\\\"" }
+      when '\\' { result += "\\\\" }
+      when '\n' { result += "\\n" }
+      when '\r' { result += "\\r" }
+      when '\t' { result += "\\t" }
+      when '?' { result += "\\?" }
+      else { result += ch }
+    }
+    if result:byte_len >= 2000 {
+      pieces:push(result + "\"")
+      result = "\""
+    }
+  }
+  pieces:push(result + "\"")
+  return pieces:join("\n")
+}
+
+fn spelling(x IRInst) string {
+  val s = x:text
+  if s:starts_with("re\"") and x:aux != 1 { return s:substring(3, s:len - 4) }
+  if s:starts_with("r\"") and x:aux != 1 { return s:substring(2, s:len - 3) }
+  var width = 1
+  if s:starts_with("\"\"\"") { width = 3 }
+  if x:aux == 1 { width = 0 }
+  var result = ""
+  var escape = false
+  for ch in s:substring(width, s:len - width * 2) {
+    if escape {
+      result += match ch {
+        when 'n' -> '\n'
+        when 'r' -> '\r'
+        when 't' -> '\t'
+        else -> ch
+      }
+      escape = false
+    } else if ch == '\\' { escape = true }
+    else { result += ch }
+  }
+  return result
+}
+
+fn literal(x IRInst) string {
+  val typ = x:typ
+  if typ == unit_type { return "SH_ZERO" }
+  if typ == text_type or typ == character or typ == regex_type {
+    if typ == character {
+      val rune_text = spelling(x)
+      var code = int(rune_text:byte_at(0))
+      if code >= 240 { code %= 8 }
+      else if code >= 224 { code %= 16 }
+      else if code >= 192 { code %= 32 }
+      for i in rune_text:byte_len {
+        if i > 0 { code = code * 64 + int(rune_text:byte_at(i)) % 64 }
+      }
+      return str(code)
+    }
+    val value = quote(spelling(x))
+    if typ == regex_type { return "sh_regex(SH_S($value),loc)" }
+    return "SH_S($value)"
+  }
+  var number = x:text:replace("_", "")
+  if typ == boolean or typ == decimal { return number }
+  for number:len > 1 and number:starts_with("0") { number = number:substring(1, number:len - 1) }
+  return "((int64_t)$(number)ULL)"
+}
+
+fn kind(tag TypeTag) string {
+  return match tag {
+    when TypeTag::Struct -> "SH_STRUCT"
+    when TypeTag::Tuple -> "SH_TUPLE"
+    when TypeTag::Enum -> "SH_ENUM"
+    when TypeTag::Union -> "SH_UNION"
+    when TypeTag::Interface -> "SH_INTERFACE"
+    when TypeTag::Vector -> "SH_VECTOR"
+    when TypeTag::Set -> "SH_SET"
+    when TypeTag::Map -> "SH_MAP"
+    when TypeTag::Pool -> "SH_POOL"
+    when TypeTag::Handle -> "SH_HANDLE"
+    when TypeTag::Function -> "SH_FUNCTION"
+    else -> "SH_SCALAR"
+  }
+}
+
+pub struct Features {
+  pub mut json bool
+  pub mut net bool
+  pub mut http bool
+  pub mut encoding bool
+}
+
+pub fn features(m IRModule) Features {
+  var result = Features { json: false, net: false, http: false, encoding: false }
+  for f in m:funcs {
+    for x in f:insts {
+      if x:op != Op::Intrinsic and x:op != Op::Closure { continue }
+      if x:text == "json_parse" or x:text == "json_stringify" { result:json = true }
+      if x:text == "tcp_listen" or x:text == "tcp_connect" { result:net = true }
+      if x:text == "http_get" or x:text == "http_request" or x:text == "http_serve" {
+        result:http = true
+        result:net = true
+      }
+      if x:text == "base64_encode" or x:text == "base64_decode" or x:text == "hex_encode" or x:text == "hex_decode" or x:text == "sha256" or x:text == "sha256_str" {
+        result:encoding = true
+      }
+    }
+  }
+  return result
+}
+
+pub fn runtime_files(options Features) []string {
+  var files = ["pino_alloc.c", "pino_str.c", "pino_io.c", "pino_regex.c"]
+  if options:json { files:push("pino_json.c") }
+  if options:encoding { files:push("pino_encoding.c") }
+  if options:net { files:push("pino_net.c") }
+  if options:http { files:push("pino_http.c") }
+  return files
+}
+
+fn offset(m IRModule, typ int, name string) int {
+  if m:types:types[typ]:kind == TypeTag::Tuple {
+    for i in m:types:types[typ]:count { if m:types:label(typ, i) == name { return i } }
+  }
+  var i = 0
+  for member in m:defs[typ]:members {
+    if member:kind == MemberKind::Method { continue }
+    if member:name == name { return i }
+    i += 1
+  }
+  panic("No field '$name' in $(m:types:types[typ]:display)")
+}
+
+fn metadata(m IRModule, options Features) string {
+  var lines = []string
+  var descriptors = ["const ShType sh_types[]={"]
+  var methods = ["int sh_method_id(int t,const char *name){", "(void)name; switch(t){"]
+  for id, info in m:types:types {
+    var fields = []string
+    var opened = false
+    for member in m:defs[id]:members {
+      val name = quote(member:name)
+      if member:kind == MemberKind::Method {
+        if member:target < 0 { continue }
+        if not opened { methods:push("case $id:") opened = true }
+        methods:push("if(SH_IS($name)) return $(member:target);")
+      } else {
+        fields:push(name)
+        if options:http and info:name == "HTTPResponse" and member:name == "headers" {
+          lines:push("#define SH_HTTP_HEADERS $(member:typ)")
+        }
+        if options:json and info:name == "JSON" {
+          if member:name == "Array" { lines:push("#define SH_ARRAY $(m:types:arg(member:typ, 0))") }
+          if member:name == "Object" { lines:push("#define SH_OBJECT $(m:types:arg(member:typ, 0))") }
+        }
+      }
+    }
+    if opened { methods:push("break;") }
+    var tuple_types = "NULL"
+    if info:kind == TypeTag::Tuple and info:count > 0 {
+      var types = []string
+      for i in info:count {
+        fields:push(quote(m:types:label(id, i)))
+        types:push(str(m:types:arg(id, i)))
+      }
+      tuple_types = "sh_tuple_$id"
+      val data = types:join(",")
+      lines:push("static const int $tuple_types" + "[]={$data};")
+    }
+    if options:json and info:name == "JSON" and info:kind == TypeTag::Union { lines:push("#define SH_JSON $id") }
+    var names = "NULL"
+    if fields:len > 0 {
+      names = "sh_names_$id"
+      val data = fields:join(",")
+      lines:push("static const char *const $names" + "[]={$data};")
+    }
+    val first = m:types:arg(id, 0)
+    val second = if info:kind == TypeTag::Function then m:types:result(id) else m:types:arg(id, 1)
+    val tag = kind(info:kind)
+    descriptors:push("{$tag,$first,$second,$(info:count - 1),$(fields:len),$(quote(info:name)),$(quote(info:display)),$names,$tuple_types},")
+  }
+  descriptors:push("};")
+  methods:push("default: break;} return -1; }")
+  return lines:join("\n") + "\n" + descriptors:join("\n") + "\n" + methods:join("\n")
+}

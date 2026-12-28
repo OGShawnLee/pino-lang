@@ -1,0 +1,341 @@
+module LSP
+
+from Source import SourceFile, Severity
+from AST import ASTArena, DeclKind
+from Modules import CompiledUnit, load_with
+from Checker import CheckResult, check_unit
+import Formatter
+
+struct Snapshot {
+  unit CompiledUnit
+  a ASTArena
+  c CheckResult
+}
+
+fn analyze(source SourceFile, overlays []SourceFile) Snapshot {
+  # Modules searches "modules/" when the importer's parent is the POSIX
+  # root. Also index root-level overlays under that lookup spelling.
+  var inputs = overlays
+  if source:path:starts_with("/") {
+    for file in overlays {
+      if file:path:starts_with("/modules/") {
+        inputs:push(SourceFile::new(file:path:substring(1, file:path:len - 1), file:text))
+      }
+    }
+  }
+  val unit = load_with(source, inputs)
+  return Snapshot { unit: unit, a: unit:files[0]:tree:arena, c: check_unit(unit) }
+}
+
+fn diagnostics(view Snapshot) []JSON {
+  var result = []JSON
+  var seen = set[string]
+  for i, d in view:c:diagnostics {
+    if view:c:diagnostic_files[i] != 0 { continue }
+    val key = "$(d:code)/$(d:span:start)/$(d:span:len)/$(d:message)"
+    if key in seen { continue }
+    seen:add(key)
+    result:push(JSON::Object(map[string, JSON] {
+      "range" -> span_range(view:a:source, d:span), "source" -> JSON::String("pino"),
+      "severity" -> number(if d:severity == Severity::Error then 1 else 4),
+      "code" -> JSON::String(d:code), "message" -> JSON::String(d:message)
+    }))
+  }
+  return result
+}
+
+fn publish(uri string, items []JSON) string {
+  val params = JSON::Object(map[string, JSON] { "uri" -> JSON::String(uri), "diagnostics" -> JSON::Array(items) })
+  return frame_message(encode(JSON::Object(map[string, JSON] {
+    "jsonrpc" -> JSON::String("2.0"), "method" -> JSON::String("textDocument/publishDiagnostics"), "params" -> params
+  })))
+}
+
+fn normalize_dep(dep string, sources map[string, SourceFile]) string {
+  val clean = dep:replace("\\", "/")
+  if clean not in sources and clean:starts_with("modules/") and ("/" + clean) in sources {
+    return "/" + clean
+  }
+  return clean
+}
+
+fn module_name_of(path string) string {
+  val slash = path:last_index_of("/")
+  if slash < 0 { return "" }
+  val dir = path:substring(0, slash)
+  val file = path:substring(slash + 1, path:len - slash - 1)
+  if not file:ends_with(".pino") or file:len <= 5 { return "" }
+  if dir == "modules" or dir:ends_with("/modules") {
+    return file:substring(0, file:len - 5):lower()
+  }
+  if file:ends_with("_test.pino") { return "" }
+  val parent_slash = dir:last_index_of("/")
+  if parent_slash < 0 { return "" }
+  val parent = dir:substring(0, parent_slash)
+  if parent == "modules" or parent:ends_with("/modules") {
+    val mod_name = dir:substring(parent_slash + 1, dir:len - parent_slash - 1)
+    if mod_name == "modules" { return "" }
+    return mod_name:lower()
+  }
+  return ""
+}
+
+pub struct LSPServer {
+  pub mut initialized bool
+  pub mut shutdown_requested bool
+  pub mut should_exit bool
+  pub mut exit_code int
+  mut pending string
+  mut sources map[string, SourceFile]
+  mut uris map[string, string]
+  mut snippets bool
+  mut workspace map[string, ExportIndex]
+  mut views map[string, Snapshot]
+  mut view_deps map[string, []string]
+  mut view_imports map[string, []string]
+  mut rev_deps map[string, set[string]]
+  mut rev_imports map[string, set[string]]
+
+  pub static fn new() LSPServer {
+    return LSPServer {
+      initialized: false, shutdown_requested: false, should_exit: false, exit_code: 0,
+      snippets: true, workspace: map[string, ExportIndex],
+      pending: "", sources: map[string, SourceFile], uris: map[string, string], views: map[string, Snapshot],
+      view_deps: map[string, []string], view_imports: map[string, []string],
+      rev_deps: map[string, set[string]], rev_imports: map[string, set[string]]
+    }
+  }
+
+  mut fn unlink_view(owner string) {
+    if owner in view_deps {
+      for dep in view_deps[owner] {
+        if dep in rev_deps {
+          rev_deps[dep]:remove(owner)
+          if rev_deps[dep]:len == 0 { rev_deps:remove(dep) }
+        }
+      }
+      view_deps:remove(owner)
+    }
+    if owner in view_imports {
+      for name in view_imports[owner] {
+        if name in rev_imports {
+          rev_imports[name]:remove(owner)
+          if rev_imports[name]:len == 0 { rev_imports:remove(name) }
+        }
+      }
+      view_imports:remove(owner)
+    }
+  }
+
+  mut fn record_view(owner string, view Snapshot) {
+    self:unlink_view(owner)
+    var deps = []string
+    var seen_deps = set[string]
+    var imports = []string
+    var seen_imports = set[string]
+    for i, mf in view:unit:files {
+      if i > 0 {
+        val dep = normalize_dep(mf:tree:arena:source:path, sources)
+        if dep not in seen_deps {
+          seen_deps:add(dep)
+          deps:push(dep)
+          if dep not in rev_deps { rev_deps[dep] = set[string] }
+          rev_deps[dep]:add(owner)
+        }
+      }
+      val a = mf:tree:arena
+      for d in a:decls {
+        if d:name < 0 or (d:kind != DeclKind::Import and d:kind != DeclKind::From) { continue }
+        val name = a:spelling(d:name):lower()
+        if name not in seen_imports {
+          seen_imports:add(name)
+          imports:push(name)
+          if name not in rev_imports { rev_imports[name] = set[string] }
+          rev_imports[name]:add(owner)
+        }
+      }
+    }
+    val owner_mod = module_name_of(owner)
+    if owner_mod != "" and owner_mod not in seen_imports {
+      seen_imports:add(owner_mod)
+      imports:push(owner_mod)
+      if owner_mod not in rev_imports { rev_imports[owner_mod] = set[string] }
+      rev_imports[owner_mod]:add(owner)
+    }
+    view_deps[owner] = deps
+    view_imports[owner] = imports
+  }
+
+  mut fn notify(method string, params JSON, mut out []string) {
+    if method == "exit" {
+      should_exit = true
+      exit_code = if shutdown_requested then 0 else 1
+      return
+    }
+    if shutdown_requested { return }
+    if method == "initialized" { initialized = true return }
+    val doc = field(params, "textDocument")
+    val uri = string_field(doc, "uri")
+    if uri == "" { return }
+    val path = uri_to_path(uri)
+    match method {
+      when "textDocument/didOpen" {
+        if field(doc, "text") is not JSON::String { return }
+        sources[path] = SourceFile::new(path, string_field(doc, "text"))
+        uris[path] = uri
+      }
+      when "textDocument/didChange" {
+        if path not in sources { return }
+        if field(params, "contentChanges") is JSON::Array(changes) {
+          var source = sources[path]
+          for change in changes { source = edit(source, change) }
+          sources[path] = source
+        } else { return }
+      }
+      when "textDocument/didSave" {
+        if path not in sources { return }
+        if field(params, "text") is JSON::String(text) { sources[path] = SourceFile::new(path, text) }
+      }
+      when "textDocument/didClose" {
+        out:push(publish(uri, []JSON))
+        workspace:remove(path)
+        sources:remove(path)
+        uris:remove(path)
+      }
+      else { return }
+    }
+    # Re-analyze only the changed buffer and open views that transitively depend on it.
+    var dirty = set[string]
+    var queue = []string
+    if path in sources {
+      dirty:add(path)
+      queue:push(path)
+    }
+    if path in rev_deps {
+      for viewer in rev_deps[path] {
+        if viewer in sources and viewer not in dirty {
+          dirty:add(viewer)
+          queue:push(viewer)
+        }
+      }
+    }
+    if method == "textDocument/didOpen" or method == "textDocument/didClose" {
+      val mod_name = module_name_of(path)
+      if mod_name != "" and mod_name in rev_imports {
+        for viewer in rev_imports[mod_name] {
+          if viewer in sources and viewer not in dirty {
+            dirty:add(viewer)
+            queue:push(viewer)
+          }
+        }
+      }
+    }
+    var head = 0
+    for head < queue:len {
+      val dep = queue[head]
+      head += 1
+      if dep in rev_deps {
+        for viewer in rev_deps[dep] {
+          if viewer in sources and viewer not in dirty {
+            dirty:add(viewer)
+            queue:push(viewer)
+          }
+        }
+      }
+    }
+    if path not in sources {
+      self:unlink_view(path)
+      views:remove(path)
+    }
+    val overlays = sources:values()
+    if path in sources {
+      val snap = analyze(sources[path], overlays)
+      views[path] = snap
+      self:record_view(path, snap)
+      out:push(publish(uris[path], diagnostics(snap)))
+    }
+    for source in overlays {
+      val other = source:path
+      if other == path or other not in dirty { continue }
+      val snap = analyze(source, overlays)
+      views[other] = snap
+      self:record_view(other, snap)
+      out:push(publish(uris[other], diagnostics(snap)))
+    }
+  }
+
+  mut fn request(id JSON, method string, params JSON) string {
+    val uri = string_field(field(params, "textDocument"), "uri")
+    val path = uri_to_path(uri)
+    val pos = field(params, "position")
+    val range = field(params, "range")
+    var empty = JSON::Null
+    match method {
+      when "textDocument/documentSymbol", "textDocument/formatting" { empty = JSON::Array([]JSON) }
+      when "textDocument/inlayHint" {
+        if not valid_position(field(range, "start")) or not valid_position(field(range, "end")) {
+          return failure(id, -32602, "Invalid params")
+        }
+        empty = JSON::Array([]JSON)
+      }
+      when "textDocument/hover", "textDocument/definition", "textDocument/completion", "textDocument/signatureHelp" {
+        if not valid_position(pos) { return failure(id, -32602, "Invalid params") }
+        if method == "textDocument/completion" { empty = JSON::Array([]JSON) }
+      }
+      else { return failure(id, -32601, "Method not found: " + method) }
+    }
+    if uri == "" { return failure(id, -32602, "Invalid params") }
+    if path not in views { return envelope(id, "result", empty) }
+    val view = views[path]
+    val src = view:a:source
+    val offset = offset_at(src, pos)
+    var result = empty
+    match method {
+      when "textDocument/documentSymbol" { result = outline(view) }
+      when "textDocument/formatting" {
+        val formatted = Formatter::format_source(path, src:text)
+        if formatted:changed and not formatted:skipped {
+          result = JSON::Array([JSON::Object(map[string, JSON] {
+            "range" -> extent(src, 0, src:text:byte_len), "newText" -> JSON::String(formatted:formatted)
+          })])
+        }
+      }
+      when "textDocument/inlayHint" { result = hints(view, offset_at(src, field(range, "start")), offset_at(src, field(range, "end"))) }
+      when "textDocument/hover", "textDocument/definition" { result = inspect(view, offset, method == "textDocument/definition", uris) }
+      else {
+        if not suppressed(view:a, offset) {
+          if method == "textDocument/completion" { result = completions(view, offset, snippets, sources, mut workspace) }
+          else { result = signature(recover_input(view, offset, sources:values()), offset) }
+        }
+      }
+    }
+    return envelope(id, "result", result)
+  }
+
+  mut fn handle(body string, mut out []string) {
+    val msg = json_parse(body) or { out:push(parse_error()) return }
+    var request_id = false
+    if msg is JSON::Object(obj) { request_id = "id" in obj }
+    else { out:push(failure(JSON::Null, -32600, "Invalid Request")) return }
+    val id = field(msg, "id")
+    val method = string_field(msg, "method")
+    val params = field(msg, "params")
+    if id is not JSON::Null and id is not JSON::String and id is not JSON::Number {
+      out:push(failure(JSON::Null, -32600, "Invalid Request"))
+    } else if string_field(msg, "jsonrpc") != "2.0" or field(msg, "method") is not JSON::String {
+      if request_id { out:push(failure(id, -32600, "Invalid Request")) }
+    } else if not request_id { self:notify(method, params, mut out) }
+    else if shutdown_requested { out:push(failure(id, -32600, "Invalid Request: server is shutting down")) }
+    else if method == "initialize" {
+      val doc = field(field(params, "capabilities"), "textDocument")
+      val item = field(field(doc, "completion"), "completionItem")
+      snippets = true
+      if field(item, "snippetSupport") is JSON::Bool(enabled) { snippets = enabled }
+      initialized = true
+      out:push(envelope(id, "result", initialize()))
+    } else if method == "shutdown" {
+      shutdown_requested = true
+      out:push(envelope(id, "result", JSON::Null))
+    } else { out:push(self:request(id, method, params)) }
+  }
+}

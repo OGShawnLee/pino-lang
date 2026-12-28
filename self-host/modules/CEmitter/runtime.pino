@@ -1,0 +1,352 @@
+module CEmitter
+
+# Direct calls and storage use the PIR type. SV is the interchange format
+# for dynamic operations, closures, interfaces and heterogeneous containers.
+
+fn prelude() string {
+  return """
+#include "pino_rt.h"
+#include "pino_regex.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#ifdef SH_NET
+#include "pino_net.h"
+#endif
+#ifdef SH_HTTP
+#include "pino_http.h"
+#endif
+#ifdef SH_ENCODING
+#include "pino_encoding.h"
+#endif
+enum { SH_SCALAR, SH_ENUM, SH_HANDLE, SH_VECTOR, SH_MAP, SH_SET, SH_POOL,
+       SH_STRUCT, SH_TUPLE, SH_UNION, SH_FUNCTION, SH_INTERFACE, SH_CELL };
+typedef struct ShObj ShObj;
+typedef struct {
+  int t;
+  union { int64_t i; double d; PinoString s; PinoHandle h; PinoRegex *re; ShObj *o; void *ptr; } u;
+} ShValue;
+typedef ShValue SV;
+typedef struct { size_t size; int64_t indexed; int64_t slots[]; } ShIndex;
+struct ShObj {
+  PinoRcHeader hdr; /* RC allocations require the header at offset zero. */
+  int tag, elem;
+  union { ShIndex *index; int64_t free_head; const char *name; } extra;
+  int64_t len, cap;
+  SV *a;
+  SV fields[];
+};
+/* Empty literals share this header until the first write. Preserve the
+ * observable minimum capacity, allocating typed storage in sh_unique. */
+ShObj sh_empty={PINO_RC_IMMORTAL_HDR,0,0,{NULL},0,4,NULL};
+typedef struct {
+  int kind, first, second, arity, count;
+  const char *name, *display;
+  const char *const *fields;
+  const int *types;
+} ShType;
+extern const ShType sh_types[];
+size_t sh_width(int elem);
+int sh_element(int t);
+SV sh_get(ShObj *o,int64_t i);
+void sh_put(ShObj *o,int64_t i,SV value);
+void sh_items(ShObj *o,int64_t start,bool retain);
+SV sh_call(int id, SV **args);
+SV sh_invoke(SV fn, int t, int n, SV **args, PinoLoc loc);
+int sh_method_id(int t, const char *name);
+SV sh_native(const char *name, int t, int n, SV **args, PinoLoc loc);
+SV sh_method(const char *name, int t, int n, SV **args, PinoLoc loc);
+#define SH_S(x) PINO_STR_LIT(x)
+#define SH_ALLOC(n) PINO_ALLOC(pino_cur_alloc,(n),"PIR storage")
+#define SH_FREE(p,n) pino_dealloc(pino_cur_alloc,(p),(n))
+#define SH_IS(x) (strcmp(name,(x))==0)
+#define SH_ZERO ((SV){0})
+int sh_kind(int t) { return t < 0 ? SH_CELL : sh_types[t].kind; }
+SV sh_int(int t, int64_t i) { SV v = {0}; v.t=t; v.u.i=i; return v; }
+SV sh_float(double d) { SV v = {0}; v.t=4; v.u.d=d; return v; }
+SV sh_str(PinoString s) { SV v = {0}; v.t=8; v.u.s=s; return v; }
+SV sh_bool(bool b) { return sh_int(5,b); }
+SV sh_handle(int t, uint32_t index, uint32_t gen) {
+  SV v = {0}; v.t=t; v.u.h.index=index; v.u.h.gen=gen; return v;
+}
+SV sh_regex(PinoString s, PinoLoc loc) {
+  SV v = {0}; v.t=9; v.u.re=pino_regex_compile(s,loc); return v;
+}
+double sh_num(SV v) { return v.t==4 ? v.u.d : (double)v.u.i; }
+PinoString sh_text(const char *s) { return PINO_STR_STATIC(s,strlen(s)); }
+SV sh_named_new(int t, int tag, int64_t cap, const char *label) {
+  (void)label;
+  SV v = {0};
+  int elem=sh_element(t);
+  if (cap<0 || (uint64_t)cap>(SIZE_MAX-sizeof(ShObj))/sh_width(elem)) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
+  int kind=sh_kind(t);
+  size_t bytes=(size_t)cap*sh_width(elem);
+  /* Fixed-layout records and closure environments cannot grow. */
+  bool fixed=kind>=SH_STRUCT;
+  ShObj *o=PINO_RC_ALLOC(pino_cur_alloc,sizeof *o+(fixed ? bytes : 0),0,0,label);
+  o->extra.index=NULL;
+  if (kind==SH_POOL) o->extra.free_head=-1;
+  o->elem=elem; o->tag=tag; o->len=0; o->cap=cap;
+  o->a=fixed ? o->fields : (cap ? SH_ALLOC(bytes) : NULL);
+  v.t=t; v.u.o=o; return v;
+}
+SV sh_new(int t, int tag, int64_t cap) {
+  return sh_named_new(t,tag,cap,sh_kind(t)==SH_FUNCTION ? "closure" : sh_types[t].display);
+}
+SV sh_cell(SV item,const char *label) {
+  SV v=sh_named_new(-1,0,1,label);
+  v.u.o->a[v.u.o->len++]=item;
+  return v;
+}
+SV sh_copy(SV v) {
+  if (v.t==8) v.u.s=pino_str_retain(v.u.s);
+  else if (v.t==9) pino_rc_inc(&v.u.re->hdr);
+#ifdef SH_NET
+  else if (v.t==10) pino_tcp_listener_retain(v.u.ptr);
+  else if (v.t==11) pino_tcp_stream_retain(v.u.ptr);
+#endif
+  else if (v.t==12) pino_file_retain(v.u.ptr);
+  else if (v.t==13) pino_sb_retain(v.u.ptr);
+  else if (sh_kind(v.t)>=SH_VECTOR) pino_rc_inc(&v.u.o->hdr);
+  return v;
+}
+void sh_forget(ShObj *o);
+void sh_drop(SV v) {
+  if (v.t==8) pino_str_release(v.u.s);
+  else if (v.t==9) pino_regex_release(v.u.re);
+#ifdef SH_NET
+  else if (v.t==10) pino_tcp_listener_release(v.u.ptr);
+  else if (v.t==11) pino_tcp_stream_release(v.u.ptr);
+#endif
+  else if (v.t==12) pino_file_release(v.u.ptr);
+  else if (v.t==13) pino_sb_release(v.u.ptr);
+  else if (sh_kind(v.t)>=SH_VECTOR && pino_rc_dec(&v.u.o->hdr)) {
+    ShObj *o=v.u.o;
+    sh_items(o,0,false);
+    int kind=sh_kind(v.t);
+    if (kind==SH_MAP || kind==SH_SET) sh_forget(o);
+    size_t bytes=(size_t)o->cap*sh_width(o->elem);
+    if (kind<SH_STRUCT && o->a) SH_FREE(o->a,bytes);
+    SH_FREE(o,sizeof *o+(kind>=SH_STRUCT ? bytes : 0));
+  }
+}
+SV sh_take(SV *p) { SV v=*p; *p=SH_ZERO; return v; }
+void sh_store(SV *p, SV v) { sh_drop(*p); *p=v; }
+ShObj *sh_unique(SV *p) {
+  ShObj *old=p->u.o;
+  if (old->hdr.rc==1) return old;
+  SV v=sh_new(p->t,old->tag,old->cap);
+  ShObj *o=v.u.o;
+  o->len=old->len;
+  if (sh_kind(p->t)==SH_POOL || sh_kind(p->t)==SH_FUNCTION) o->extra=old->extra;
+  if (o->len) memcpy(o->a,old->a,(size_t)o->len*sh_width(o->elem));
+  sh_items(o,0,true);
+  sh_store(p,v);
+  return o;
+}
+void sh_reserve(ShObj *o,int64_t cap) {
+  if (cap<=o->cap) return;
+  size_t width=sh_width(o->elem);
+  if ((uint64_t)cap>SIZE_MAX/width) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
+  size_t bytes=(size_t)cap*width;
+  o->a=o->a ? PINO_REALLOC(pino_cur_alloc,o->a,(size_t)o->cap*width,bytes,"PIR items") : SH_ALLOC(bytes);
+  o->cap=cap;
+}
+int64_t sh_grow(ShObj *o) {
+  if (o->len==o->cap) sh_reserve(o,o->cap ? 2*o->cap : 4);
+  return o->len++;
+}
+void sh_push(ShObj *o, SV v) { sh_put(o,sh_grow(o),v); }
+SV sh_obj(int t,ShObj *o) { SV v={0}; v.t=t; v.u.o=o; return v; }
+void sh_retain_vec(ShObj *o) { if (o && o!=&sh_empty) pino_rc_inc(&o->hdr); }
+void sh_release_vec(int t,ShObj *o) { if (o && o!=&sh_empty) sh_drop(sh_obj(t,o)); }
+static inline ShObj *sh_mut(int t,ShObj **p) {
+  if ((*p)->hdr.rc!=1) {
+    SV v=sh_obj(t,*p);
+    *p=sh_unique(&v);
+  }
+  return *p;
+}
+static inline int64_t sh_check(ShObj *o,int64_t i,PinoLoc loc) {
+  if (i<0 || i>=o->len) pino_panic_vec_index(i,o->len,loc);
+  return i;
+}
+static inline void *sh_slot(int t,ShObj **p,int64_t i,PinoLoc loc,size_t width) {
+  ShObj *o=sh_mut(t,p);
+  return (char *)o->a+(size_t)sh_check(o,i,loc)*width;
+}
+SV sh_wrap(int t,int tag,SV value) {
+  SV v=sh_new(t,tag,1);
+  if (value.t!=0) sh_push(v.u.o,value);
+  return v;
+}
+int sh_tag(SV v) { return sh_kind(v.t)==SH_ENUM ? (int)v.u.i : v.u.o->tag; }
+int sh_field_id(int t,const char *name) {
+  for (int i=0;i<sh_types[t].count;i++) if (SH_IS(sh_types[t].fields[i])) return i;
+  pino_panic_cstr_at("Missing field.",PINO_HERE); return 0;
+}
+SV *sh_field_ptr(SV *v,const char *name) { return &sh_unique(v)->a[sh_field_id(v->t,name)]; }
+int64_t sh_len(SV v) {
+  if (v.t==8) return pino_str_rune_len(v.u.s);
+  if (v.t==3) return v.u.i;
+  ShObj *o=v.u.o;
+  if (sh_kind(v.t)==SH_MAP) return o->len/2;
+  if (sh_kind(v.t)!=SH_POOL) return o->len;
+  int64_t n=0;
+  for (int64_t i=1;i<o->len;i+=2) n+=o->a[i].t!=0;
+  return n;
+}
+SV sh_field(SV v,const char *name) {
+  if (sh_kind(v.t)==SH_STRUCT || sh_kind(v.t)==SH_TUPLE) return sh_copy(v.u.o->a[sh_field_id(v.t,name)]);
+  if (SH_IS("pattern")) return sh_str(pino_regex_pattern(v.u.re));
+  if (SH_IS("byte_len")) return sh_int(3,pino_str_len(&v.u.s));
+  if (SH_IS("cap") || SH_IS("capacity")) return sh_int(3,v.u.o->cap);
+  return sh_int(3,sh_len(v));
+}
+bool sh_eq(SV a,SV b);
+/* The entries vector owns keys and fixes iteration order. Buckets contain
+ * offsets plus one. Appends (including JSON) are indexed on the next lookup.
+ * Copies start cold and compaction invalidates all offsets. */
+uint64_t sh_mix(uint64_t x) {
+  x=(x^(x>>30))*UINT64_C(0xbf58476d1ce4e5b9);
+  x=(x^(x>>27))*UINT64_C(0x94d049bb133111eb);
+  return x^(x>>31);
+}
+uint64_t sh_hash(SV v) {
+  if (v.t==8) return pino_str_hash(v.u.s);
+  if (v.t==9) return pino_str_hash(v.u.re->pattern);
+  if (v.t==3 && v.u.i>=-9007199254740992LL && v.u.i<=9007199254740992LL)
+    return sh_mix((uint64_t)v.u.i);
+  if (v.t==3 || v.t==4) {
+    /* Match mixed numeric equality, including signed zero and integers
+     * that round to the same double above the exact-integer range. */
+    double d=sh_num(v);
+    if (d>=-9007199254740992.0 && d<=9007199254740992.0 && d==(double)(int64_t)d)
+      return sh_mix((uint64_t)(int64_t)d);
+    uint64_t bits;
+    memcpy(&bits,&d,sizeof bits);
+    return sh_mix(bits);
+  }
+  int k=sh_kind(v.t);
+  if (k==SH_HANDLE) return sh_mix(((uint64_t)v.u.h.gen<<32)|v.u.h.index);
+  if (k<SH_VECTOR) return sh_mix((uint64_t)v.u.i);
+  if (k==SH_FUNCTION) return sh_mix((uintptr_t)v.u.o);
+  ShObj *o=v.u.o;
+  uint64_t hash=(uint64_t)o->tag;
+  for (int64_t i=0;i<o->len;i++) {
+    SV item=sh_get(o,i);
+    uint64_t h=sh_hash(item);
+    sh_drop(item);
+    if (k==SH_MAP) h=sh_mix(h)^sh_hash(o->a[++i]);
+    if (k==SH_MAP || k==SH_SET) hash+=sh_mix(h);
+    else hash=sh_mix(hash+h);
+  }
+  return hash;
+}
+void sh_forget(ShObj *o) {
+  if (o->extra.index) {
+    SH_FREE(o->extra.index,sizeof(ShIndex)+o->extra.index->size*sizeof(int64_t));
+    o->extra.index=NULL;
+  }
+}
+int64_t sh_lookup(ShObj *o,SV key,int stride) {
+  size_t count=(size_t)o->len/stride;
+  if (!o->extra.index || count>o->extra.index->size*3/4) {
+    size_t size=16;
+    while (count>size*3/4) size*=2;
+    sh_forget(o);
+    o->extra.index=SH_ALLOC(sizeof(ShIndex)+size*sizeof(int64_t));
+    o->extra.index->size=size;
+    o->extra.index->indexed=0;
+    memset(o->extra.index->slots,0,size*sizeof(int64_t));
+  }
+  ShIndex *idx=o->extra.index;
+  size_t mask=idx->size-1;
+  for (;idx->indexed<o->len;idx->indexed+=stride) {
+    size_t slot=sh_hash(o->a[idx->indexed])&mask;
+    while (idx->slots[slot]) slot=(slot+1)&mask;
+    idx->slots[slot]=idx->indexed+1;
+  }
+  size_t slot=sh_hash(key)&mask;
+  while (idx->slots[slot]) {
+    int64_t i=idx->slots[slot]-1;
+    if (sh_eq(o->a[i],key)) return i;
+    slot=(slot+1)&mask;
+  }
+  return -1;
+}
+int64_t sh_find(SV v,SV key) {
+  ShObj *o=v.u.o;
+  int kind=sh_kind(v.t);
+  if (kind==SH_POOL) {
+    int64_t i=2*(int64_t)key.u.h.index;
+    return i<o->len && o->a[i+1].t && o->a[i].u.h.gen==key.u.h.gen ? i : -1;
+  }
+  if (o->elem) {
+    for (int64_t i=0;i<o->len;i++) {
+      SV x=sh_get(o,i);
+      bool match=sh_eq(x,key);
+      sh_drop(x);
+      if (match) return i;
+    }
+    return -1;
+  }
+  if ((kind==SH_MAP && o->len>=16) || (kind==SH_SET && o->len>=8))
+    return sh_lookup(o,key,kind==SH_MAP ? 2 : 1);
+  for (int64_t i=0;i<o->len;i+=kind==SH_MAP ? 2 : 1) if (sh_eq(o->a[i],key)) return i;
+  return -1;
+}
+bool sh_eq(SV a,SV b) {
+  if (a.t!=b.t) return (a.t==3 || a.t==4) && (b.t==3 || b.t==4) && sh_num(a)==sh_num(b);
+  if (a.t==8) return pino_str_eq(a.u.s,b.u.s);
+  if (a.t==9) return pino_str_eq(a.u.re->pattern,b.u.re->pattern);
+  if (a.t==4) return a.u.d==b.u.d;
+  int k=sh_kind(a.t);
+  if (k==SH_HANDLE) return a.u.h.index==b.u.h.index && a.u.h.gen==b.u.h.gen;
+  if (k<SH_VECTOR) return a.u.i==b.u.i;
+  ShObj *x=a.u.o,*y=b.u.o;
+  if (x==y) return true;
+  if (x->len!=y->len || x->tag!=y->tag || k==SH_FUNCTION) return false;
+  for (int64_t i=0;i<x->len;i++) {
+    if (k==SH_SET || k==SH_MAP) {
+      int64_t j=sh_find(b,x->a[i]);
+      if (j<0) return false;
+      if (k==SH_MAP && !sh_eq(x->a[++i],y->a[j+1])) return false;
+    } else if (x->elem) {
+      SV u=sh_get(x,i),v=sh_get(y,i);
+      bool same=sh_eq(u,v);
+      sh_drop(u); sh_drop(v);
+      if (!same) return false;
+    } else if (!sh_eq(x->a[i],y->a[i])) return false;
+  }
+  return true;
+}
+SV sh_show(SV v,bool nested);
+SV *sh_at(SV *v,SV key,bool write,bool add,const char *collection,PinoLoc loc) {
+  ShObj *o=write ? sh_unique(v) : v->u.o;
+  int k=sh_kind(v->t);
+  int64_t pos=sh_find(*v,key);
+  if (pos<0) {
+    if (k==SH_POOL) pino_panic_stale_handle(collection,loc);
+    if (!add) pino_panic_map_key(sh_show(key,true).u.s,loc);
+    pos=o->len;
+    sh_push(o,sh_copy(key)); sh_push(o,SH_ZERO);
+  }
+  return &o->a[pos+1];
+}
+SV sh_index(SV v,SV key,const char *collection,PinoLoc loc) {
+  if (v.t==8) return sh_int(7,pino_str_get_rune(v.u.s,key.u.i,loc));
+  return sh_copy(*sh_at(&v,key,false,false,collection,loc));
+}
+SV sh_iter(SV v,int64_t i,bool key) {
+  ShObj *o=v.u.o;
+  if (sh_kind(v.t)==SH_SET) return sh_copy(o->a[i]);
+  if (sh_kind(v.t)==SH_MAP) return sh_copy(o->a[i*2+!key]);
+  for (int64_t j=0;j<o->len;j+=2) {
+    if (o->a[j+1].t && i--==0) return sh_copy(o->a[j+!key]);
+  }
+  pino_panic_cstr_at("Invalid iteration.",PINO_HERE); return SH_ZERO;
+}
+"""
+}

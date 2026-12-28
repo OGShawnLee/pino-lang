@@ -1,0 +1,297 @@
+module Checker
+
+from Source import Diagnostic, Severity
+from AST import Slice, TypeKind
+from Types import TypeTag, type_name, substitute_type_params, unknown, unit_type, never, integer, decimal, regex_type
+
+fn required_type(mut c State, index int) int {
+  val typ = check_annotation(mut c, index)
+  if typ == unit_type { c:error(c:a:types[index]:first, "PN3101", "A value cannot have type void.") }
+  return typ
+}
+
+fn check_type_args(mut c State, items Slice) []int {
+  var args = []int
+  for i in items:count {
+    val typ = check_annotation(mut c, c:a:int_lists[items:start + i])
+    args:push(typ)
+  }
+  return args
+}
+
+fn check_annotation(mut c State, index int) int {
+  if index < 0 { return unknown }
+  val t = c:a:types[index]
+  if t:kind == TypeKind::Vector {
+    val item = required_type(mut c, t:child)
+    return c:types:vector(item)
+  }
+  if t:kind == TypeKind::Function or t:kind == TypeKind::Tuple {
+    var args = []int
+    var labels = []string
+    for i in t:items:count {
+      val p = c:a:params[t:items:start + i]
+      val typ = required_type(mut c, p:typ)
+      args:push(typ)
+      if p:name >= 0 { labels:push(c:words[p:name]) }
+      else { labels:push(if p:mutable then "mut" else "") }
+    }
+    if t:kind == TypeKind::Tuple { return c:types:intern(TypeTag::Tuple, "@", -1, args, labels) }
+    val ret = if t:child < 0 then unit_type else check_annotation(mut c, t:child)
+    return c:types:function(args, labels, ret)
+  }
+  if t:name < 0 { return unknown }
+  val name = c:words[t:name]
+  val args = check_type_args(mut c, t:items)
+  for i, typ in args {
+    if typ == unit_type and (name != "Result" or i != 0) {
+      c:error(t:name, "PN3101", "This type argument cannot be void.")
+    }
+  }
+  val tag = match name {
+    when "map" -> TypeTag::Map
+    when "set" -> TypeTag::Set
+    when "Pool" -> TypeTag::Pool
+    when "Handle" -> TypeTag::Handle
+    else -> TypeTag::Unknown
+  }
+  if tag != TypeTag::Unknown {
+    if args:len != (if name == "map" then 2 else 1) { c:error(t:name, "PN3110", "Wrong number of type arguments for '$name'.") }
+    if args:len > 0 and (tag == TypeTag::Map or tag == TypeTag::Set) {
+      val key = c:a:types[c:a:int_lists[t:items:start]]
+      check_comparison(mut c, args[0], name, key:first, key:end)
+    }
+    return c:types:intern(tag, name, -1, args, []string)
+  }
+  if primitive(name) != unknown { return primitive(name) }
+  var sym = c:lookup(name)
+  if t:qualifier >= 0 {
+    val mod = c:lookup(c:words[t:qualifier])
+    if mod < 0 { c:error(t:qualifier, "PN3004", "Unknown module.") return unknown }
+    sym = c:exported(c:symbols[mod]:members, t:name)
+  }
+  if sym < 0 or (c:symbols[sym]:kind != Binding::Type and c:symbols[sym]:kind != Binding::Parameter) {
+    val hidden = c:local(c:hidden_scope, name)
+    if hidden >= 0 and c:symbols[hidden]:kind == Binding::Parameter {
+      c:error(t:name, "PN3111", "Static methods cannot use the instance type parameter '$name'.")
+    } else { c:error(t:name, "PN3003", "Unknown type '$name'.") }
+    return unknown
+  }
+  val base = c:symbols[sym]:typ
+  if args:len == 0 { return base }
+  return instantiate(mut c, base, args, t:name)
+}
+
+fn type_owner(c State, typ int) int { return c:types:types[typ]:owner }
+
+fn check_constrained(c State, typ int) int {
+  if c:types:types[typ]:kind == TypeTag::Parameter { return c:symbols[type_owner(c, typ)]:template }
+  return typ
+}
+
+fn find_member(c State, typ int, name string) int {
+  val owner = type_owner(c, check_constrained(c, typ))
+  if owner < 0 { return -1 }
+  return c:local(c:symbols[owner]:members, name)
+}
+
+fn substitutions(c State, typ int) map[int, int] {
+  var replacements = map[int, int]
+  val owner = type_owner(c, typ)
+  if owner < 0 { return replacements }
+  val template = c:symbols[owner]:template
+  for i in c:types:types[template]:count {
+    val param = c:types:arg(template, i)
+    val actual = c:types:arg(typ, i)
+    if param != actual { replacements[param] = actual }
+  }
+  return replacements
+}
+
+fn check_specialized(mut c State, typ int, member int) int {
+  val replacements = substitutions(c, check_constrained(c, typ))
+  val base = c:symbols[member]:typ
+  return substitute_type_params(mut c:types, base, replacements)
+}
+
+# D-195 applies to structural equality and hashing. Check after binding
+# every module so forward fields and inferred type arguments are known.
+fn check_comparison(mut c State, typ int, operation string, first int, end int) {
+  val kind = c:types:types[typ]:kind
+  if typ <= regex_type or kind == TypeTag::Enum or kind == TypeTag::Handle { return }
+  c:comparisons:push(Comparison { typ: typ, operation: operation, file: c:file, span: c:a:span(first, end) })
+}
+
+fn record_instance(mut c State, param int, actual int) {
+  if actual <= regex_type or actual == param { return }
+  if param not in c:instances { c:instances[param] = []int }
+  c:instances[param]:push(actual)
+}
+
+fn contains_resource(c State, typ int) bool {
+  var pending = [typ]
+  var seen = set[int]
+  var arguments = map[int, []int]
+  for pending:len > 0 {
+    val id = pending[pending:len - 1]
+    pending:pop()
+    if id in seen { continue }
+    seen:add(id)
+    val info = c:types:types[id]
+    match info:kind {
+      when TypeTag::Resource { return true }
+      when TypeTag::Parameter {
+        if id in arguments { for actual in arguments[id] { pending:push(actual) } }
+        else if id in c:instances { for actual in c:instances[id] { pending:push(actual) } }
+      }
+      when TypeTag::Struct, TypeTag::Union {
+        # Walk declaration types and link parameters to arguments only
+        # when a stored field reaches them. Materializing substitutions
+        # here could expand Node[[]T] indefinitely inside Node[T].
+        val template = c:symbols[info:owner]:template
+        for i in info:count {
+          val param = c:types:arg(template, i)
+          val actual = c:types:arg(id, i)
+          if actual == param { continue }
+          if param in seen { pending:push(actual) }
+          else {
+            if param not in arguments { arguments[param] = []int }
+            arguments[param]:push(actual)
+          }
+        }
+        val members = c:scopes[c:symbols[info:owner]:members]:names
+        for _, member in members {
+          val kind = c:symbols[member]:kind
+          if kind == Binding::Field { pending:push(c:symbols[member]:typ) }
+          if kind == Binding::Variant {
+            val sig = c:symbols[member]:typ
+            for i in (c:types:types[sig]:count - 1) { pending:push(c:types:arg(sig, i)) }
+          }
+        }
+      }
+      when TypeTag::Tuple, TypeTag::Vector, TypeTag::Map, TypeTag::Set, TypeTag::Pool {
+        for i in info:count { pending:push(c:types:arg(id, i)) }
+      }
+      # A function compares by identity. Neither its signature nor an
+      # interface method describes stored data.
+      else {}
+    }
+  }
+  return false
+}
+
+fn validate_comparisons(mut c State) {
+  var blocked = map[int, bool]
+  for use in c:comparisons {
+    val typ = use:typ
+    if typ not in blocked { blocked[typ] = contains_resource(c, typ) }
+    if not blocked[typ] { continue }
+    val name = type_name(c:types, typ)
+    val op = use:operation
+    val message = match op {
+      when "map" -> "A '$name' cannot be used as a map key."
+      when "set" -> "A '$name' cannot be used as a set element."
+      else -> "Values of type '$name' cannot be compared with '$op'."
+    }
+    val code = if op == "map" or op == "set" then "PN3102" else "PN3203"
+    c:diagnostics:push(Diagnostic { code: code, severity: Severity::Error, message: message, span: use:span })
+    c:diagnostic_files:push(use:file)
+  }
+}
+
+fn compatible(mut c State, expected int, actual int) bool {
+  if expected == actual or expected == unknown or actual == unknown or actual == never { return true }
+  if expected == decimal and actual == integer { return true }
+  val lhs = c:types:types[expected]
+  val rhs = c:types:types[actual]
+  if lhs:kind == TypeTag::Interface {
+    val members = c:scopes[c:symbols[lhs:owner]:members]:names
+    for name, id in members {
+      val s = c:symbols[id]
+      if s:kind != Binding::Function and s:kind != Binding::Field { continue }
+      val other = find_member(c, actual, name)
+      if other < 0 or c:symbols[other]:kind != s:kind { return false }
+      if s:kind == Binding::Field and s:mods:mutable and not c:symbols[other]:mods:mutable { return false }
+      if s:kind == Binding::Function and not s:mods:mutable and c:symbols[other]:mods:mutable { return false }
+      val want = check_specialized(mut c, expected, id)
+      val got = check_specialized(mut c, actual, other)
+      if want != got { return false }
+    }
+    return true
+  }
+  if lhs:kind != rhs:kind or lhs:owner != rhs:owner or lhs:count != rhs:count or lhs:count == 0 { return false }
+  if lhs:kind == TypeTag::Tuple {
+    for i in lhs:count {
+      val name = c:types:label(expected, i)
+      var found = false
+      for j in rhs:count {
+        if name == c:types:label(actual, j) {
+          val x = c:types:arg(expected, i)
+          val y = c:types:arg(actual, j)
+          if not compatible(mut c, x, y) { return false }
+          found = true
+        }
+      }
+      if not found { return false }
+    }
+    return true
+  }
+  for i in lhs:count {
+    val x = c:types:arg(expected, i)
+    val y = c:types:arg(actual, i)
+    if x != y and x != unknown and y != unknown {
+      val element = c:types:types[x]:kind
+      if element != TypeTag::Tuple and element != TypeTag::Interface { return false }
+      if not compatible(mut c, x, y) { return false }
+    }
+    if c:types:label(expected, i) != c:types:label(actual, i) { return false }
+  }
+  return true
+}
+
+fn expect(mut c State, token int, expected int, actual int, code string) {
+  if not compatible(mut c, expected, actual) {
+    val diagnostic = if c:types:types[expected]:kind == TypeTag::Interface then "PN3108" else code
+    c:error(token, diagnostic, "Expected $(type_name(c:types, expected)), found $(type_name(c:types, actual)).")
+  }
+}
+
+fn instantiate(mut c State, base int, args []int, token int) int {
+  val info = c:types:types[base]
+  if info:count != args:len {
+    c:error(token, "PN3110", "Wrong number of type arguments for '$(info:name)'.")
+    return unknown
+  }
+  for i, arg in args {
+    val param = c:types:arg(base, i)
+    if c:types:types[param]:kind == TypeTag::Parameter {
+      record_instance(mut c, param, arg)
+      val bound = c:symbols[type_owner(c, param)]:template
+      if bound != unknown and not compatible(mut c, bound, arg) {
+        c:error(token, "PN3107", "$(type_name(c:types, arg)) does not satisfy $(type_name(c:types, bound)).")
+      }
+    }
+  }
+  return c:types:apply(base, args)
+}
+
+fn infer(mut c State, formal int, actual int, mut replacements map[int, int], token int) {
+  if actual == unknown or actual == never or actual == formal { return }
+  val expected = c:types:types[formal]
+  if expected:kind == TypeTag::Parameter {
+    if formal in replacements and replacements[formal] != actual {
+      c:error(token, "PN3106", "Inconsistent types for '$(expected:name)'.")
+    } else {
+      val bound = c:symbols[expected:owner]:template
+      if not compatible(mut c, bound, actual) { c:error(token, "PN3107", "Type argument does not satisfy its constraint.") }
+      replacements[formal] = actual
+      record_instance(mut c, formal, actual)
+    }
+  } else if expected:kind == c:types:types[actual]:kind and expected:owner == type_owner(c, actual) {
+    for i in expected:count {
+      val x = c:types:arg(formal, i)
+      val y = c:types:arg(actual, i)
+      infer(mut c, x, y, mut replacements, token)
+    }
+  }
+}

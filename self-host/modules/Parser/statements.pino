@@ -1,0 +1,139 @@
+module Parser
+
+from Tokens import TokenKind
+from AST import Slice, Stmt, StmtKind, stmt
+
+fn declaration_start(p Reader) bool {
+  return match p:tokens[p:pos]:kind {
+    when TokenKind::FnKeyword -> p:peek(1) != TokenKind::OpenParen
+    when TokenKind::At -> p:peek(1) == TokenKind::Ident
+    when TokenKind::ValKeyword, TokenKind::VarKeyword, TokenKind::MutKeyword, TokenKind::PubKeyword, TokenKind::StaticKeyword, TokenKind::AtAt, TokenKind::StructKeyword, TokenKind::EnumKeyword, TokenKind::InterfaceKeyword, TokenKind::UnionKeyword, TokenKind::TestKeyword, TokenKind::ImportKeyword, TokenKind::FromKeyword, TokenKind::ModuleKeyword -> true
+    else -> false
+  }
+}
+
+# With unbalanced braces, recover at an unindented declaration so a
+# missing '}' does not absorb the remaining functions into this block.
+fn restart(p Reader) bool {
+  if not p:unclosed or p:tokens[p:pos]:col != 1 { return false }
+  return match p:tokens[p:pos]:kind {
+    when TokenKind::FnKeyword -> p:peek(1) == TokenKind::Ident
+    when TokenKind::StructKeyword, TokenKind::UnionKeyword, TokenKind::InterfaceKeyword, TokenKind::EnumKeyword,
+    TokenKind::ModuleKeyword, TokenKind::ImportKeyword, TokenKind::FromKeyword, TokenKind::AtAt, TokenKind::PubKeyword, TokenKind::TestKeyword -> true
+    else -> false
+  }
+}
+
+fn parse_statements(mut p Reader, nested bool) Slice {
+  val mark = p:pending_int_lists:len
+  for not p:at(TokenKind::EOF) and not (nested and p:at(TokenKind::CloseBrace)) {
+    if nested and restart(p) { break }
+    val before = p:pos
+    val id = parse_statement(mut p)
+    if id >= 0 { p:pending_int_lists:push(id) }
+    p:progress(before)
+  }
+  return finish(mut p:pending_int_lists, mut p:arena:int_lists, mark)
+}
+
+fn parse_block(mut p Reader) int {
+  var s = stmt(StmtKind::Block, p:pos)
+  if p:expect(TokenKind::OpenBrace, "{") {
+    s:items = parse_statements(mut p, true)
+    p:expect(TokenKind::CloseBrace, "}")
+  }
+  s:end = p:pos
+  return p:arena:add_stmt(s)
+}
+
+fn parse_loop_header(mut p Reader, mut s Stmt) {
+  if p:at(TokenKind::OpenBrace) { return }
+  if p:at(TokenKind::Ident) {
+    if p:peek(1) == TokenKind::InKeyword {
+      s:binding = p:advance()
+      p:advance()
+    } else if p:peek(1) == TokenKind::Comma or (p:peek(1) == TokenKind::Ident and p:peek(2) == TokenKind::InKeyword) {
+      s:binding = p:advance()
+      p:separator(TokenKind::InKeyword)
+      s:second = p:name()
+      p:expect(TokenKind::InKeyword, "in")
+    }
+  }
+  s:value = parse_expression(mut p, 0, Context::Header)
+}
+
+fn is_assert_call(p Reader) bool {
+  if not p:at(TokenKind::OpenParen) { return false }
+  var level = 0
+  var i = p:pos
+  for i < p:tokens:len {
+    val k = p:tokens[i]:kind
+    if k == TokenKind::OpenParen { level += 1 }
+    if k == TokenKind::Comma and level == 1 { return true }
+    if k == TokenKind::CloseParen {
+      level -= 1
+      if level == 0 { return false }
+    }
+    i += 1
+  }
+  return false
+}
+
+fn parse_statement(mut p Reader) int {
+  if not p:enter() { return -1 }
+  val first = p:pos
+  var s = stmt(StmtKind::Expr, first)
+  if declaration_start(p) {
+    s:kind = StmtKind::Decl
+    s:decl = parse_declaration(mut p)
+  } else if p:at(TokenKind::OpenBrace) {
+    val id = parse_block(mut p)
+    p:depth -= 1
+    return id
+  } else if p:take(TokenKind::IfKeyword) {
+    val condition = parse_expression(mut p, 0, Context::Header)
+    if p:at(TokenKind::ThenKeyword) { s:value = parse_conditional(mut p, first, condition, Context::Normal) }
+    else {
+      s:kind = StmtKind::If
+      s:value = condition
+      if not p:at(TokenKind::OpenBrace) { p:report("PN2011", "Expected '{' to begin the 'if' branch.") }
+      s:body = parse_block(mut p)
+      if p:take(TokenKind::ElseKeyword) {
+        if p:at(TokenKind::IfKeyword) { s:alternate = parse_statement(mut p) }
+        else {
+          if p:at(TokenKind::Arrow) or p:fat_arrow() {
+            p:report("PN2012", "Unexpected '->' after 'else'.")
+            p:arrow()
+          } else if not p:at(TokenKind::OpenBrace) { p:report("PN2011", "Expected '{' to begin the 'else' branch.") }
+          s:alternate = parse_block(mut p)
+        }
+      }
+    }
+  } else if p:take(TokenKind::ForKeyword) {
+    s:kind = StmtKind::For
+    parse_loop_header(mut p, mut s)
+    s:body = parse_block(mut p)
+  } else if p:take(TokenKind::ReturnKeyword) {
+    s:kind = StmtKind::Return
+    if not p:boundary() { s:value = parse_value(mut p) }
+  } else if p:take(TokenKind::YieldKeyword) {
+    s:kind = StmtKind::Yield
+    s:value = parse_value(mut p)
+  } else if p:take(TokenKind::BreakKeyword) { s:kind = StmtKind::Break }
+  else if p:take(TokenKind::ContinueKeyword) { s:kind = StmtKind::Continue }
+  else if p:take(TokenKind::AssertKeyword) {
+    s:kind = StmtKind::Assert
+    if is_assert_call(p) {
+      p:advance()
+      s:value = parse_value(mut p)
+      p:expect(TokenKind::Comma, ",")
+      s:message = parse_value(mut p)
+      p:expect(TokenKind::CloseParen, ")")
+    } else { s:value = parse_value(mut p) }
+  } else if p:at(TokenKind::MatchKeyword) {
+    s:value = parse_match_expr(mut p, true)
+  } else { s:value = parse_value(mut p) }
+  s:end = p:pos
+  p:depth -= 1
+  return p:arena:add_stmt(s)
+}

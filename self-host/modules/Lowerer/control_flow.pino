@@ -1,0 +1,351 @@
+module Lowerer
+
+from AST import Expr, ExprKind, Stmt, StmtKind, DeclKind, Slice, PatternKind
+from Types import TypeTag, unit_type, never, integer, boolean, text_type, character
+from IR import Op, Role
+
+# Pattern payloads are read only along the matching tag edge.
+fn lower_pattern(mut b Builder, id int, obj int, yes int, no int) {
+  val p = b:a:patterns[id]
+  if p:kind == PatternKind::Literal {
+    val rhs = lower_value(mut b, p:value)
+    val check = b:emit(Op::Binary, boolean, "==", -1, [obj, rhs])
+    b:branch(check, yes, no)
+    return
+  }
+  if p:kind == PatternKind::Binding or p:kind == PatternKind::Label {
+    b:bind(b:files[b:file]:symbols[p:name], obj)
+    b:jump(yes)
+    return
+  }
+  val name = b:names[p:name]
+  val check = b:emit(Op::Tag, boolean, name, -1, [obj])
+  if p:children:count == 0 { b:branch(check, yes, no) return }
+  val body = b:f:block()
+  b:branch(check, body, no)
+  b:current = body
+  val typ = b:f:insts[obj]:typ
+  val sym = b:member(typ, name)
+  val sig = b:member_type(typ, sym)
+  for i in p:children:count {
+    val child = b:a:int_lists[p:children:start + i]
+    val nested = b:a:patterns[child]
+    var pos = i
+    if nested:kind == PatternKind::Label {
+      for k in b:m:types:types[sig]:count {
+        if b:m:types:label(sig, k) == b:names[nested:label] { pos = k }
+      }
+    }
+    val part = b:emit(Op::Payload, b:m:types:arg(sig, pos), name, pos, [obj])
+    val next = b:f:block()
+    lower_pattern(mut b, child, part, next, no)
+    b:current = next
+  }
+  b:jump(yes)
+}
+
+fn lower_condition(mut b Builder, id int, yes int, no int) {
+  val e = b:a:exprs[id]
+  if e:kind == ExprKind::Group { lower_condition(mut b, e:left, yes, no) return }
+  if e:kind == ExprKind::Is or e:kind == ExprKind::IsNot {
+    val obj = lower_value(mut b, e:left)
+    if e:kind == ExprKind::Is { lower_pattern(mut b, e:right, obj, yes, no) }
+    else { lower_pattern(mut b, e:right, obj, no, yes) }
+    return
+  }
+  if e:kind == ExprKind::Binary and (b:names[e:token] == "and" or b:names[e:token] == "or") {
+    var chain = []int
+    var cursor = id
+    for b:a:exprs[cursor]:kind == ExprKind::Binary and b:names[b:a:exprs[cursor]:token] == b:names[e:token] {
+      chain:push(b:a:exprs[cursor]:right)
+      cursor = b:a:exprs[cursor]:left
+    }
+    for i in chain:len {
+      val next = b:f:block()
+      if b:names[e:token] == "and" { lower_condition(mut b, cursor, next, no) }
+      else { lower_condition(mut b, cursor, yes, next) }
+      b:current = next
+      cursor = chain[chain:len - i - 1]
+    }
+    lower_condition(mut b, cursor, yes, no)
+    return
+  }
+  val v = lower_value(mut b, id)
+  b:branch(v, yes, no)
+}
+
+fn lower_choice(mut b Builder, id int, typ int) int {
+  val e = b:a:exprs[id]
+  val yes = b:f:block()
+  val no = b:f:block()
+  val done = b:f:block()
+  val idx = b:local(-1, typ, "choice", Role::Local)
+  val conditional = e:kind == ExprKind::If
+  lower_condition(mut b, if conditional then e:left else id, yes, no)
+  b:current = yes
+  val left = if conditional then lower_value(mut b, e:right) else b:emit(Op::Literal, boolean, "true", -1, []int)
+  b:store(idx, left)
+  b:jump(done)
+  b:current = no
+  val right = if conditional then lower_value(mut b, e:third) else b:emit(Op::Literal, boolean, "false", -1, []int)
+  b:store(idx, right)
+  b:jump(done)
+  b:current = done
+  return b:load(idx)
+}
+
+fn lower_match_expr(mut b Builder, e Expr, typ int) int {
+  val obj = lower_value(mut b, e:left)
+  val done = b:f:block()
+  val idx = if typ <= never then -1 else b:local(-1, typ, "match", Role::Local)
+  val saved = b:output
+  val outer = b:join
+  if typ != unit_type {
+    b:output = idx
+    b:join = done
+  }
+  for i in e:items:count {
+    val arm = b:a:arms[e:items:start + i]
+    val body = b:f:block()
+    val next = b:f:block()
+    if arm:fallback { b:jump(body) }
+    else {
+      for j in arm:patterns:count {
+        val fail = if j + 1 == arm:patterns:count then next else b:f:block()
+        lower_pattern(mut b, b:a:int_lists[arm:patterns:start + j], obj, body, fail)
+        b:current = fail
+      }
+    }
+    b:current = body
+    if arm:guard >= 0 {
+      val ok = b:f:block()
+      lower_condition(mut b, arm:guard, ok, next)
+      b:current = ok
+    }
+    if arm:body >= 0 {
+      lower_statement(mut b, arm:body)
+      # Yield already stored the result and jumped to done. Only a
+      # statement match can fall through without producing a value.
+      if idx >= 0 { b:trap() }
+      else { b:jump(done) }
+    } else {
+      val v = lower_value(mut b, arm:value)
+      b:store(idx, v)
+      b:jump(done)
+    }
+    b:current = next
+  }
+  b:trap()
+  b:output = saved
+  b:join = outer
+  b:current = done
+  if typ == never { b:trap() return -1 }
+  return b:load(idx)
+}
+
+fn lower_recover(mut b Builder, e Expr, typ int) int {
+  val done = b:f:block()
+  val idx = if typ <= never then -1 else b:local(-1, typ, "yield", Role::Local)
+  if e:kind != ExprKind::Do {
+    val obj = lower_value(mut b, e:left)
+    val base = b:f:insts[obj]:typ
+    val option = b:m:types:types[base]:name == "Option"
+    val tag = if option then "Some" else "Success"
+    val ok = b:f:block()
+    val bad = b:f:block()
+    val test_id = b:emit(Op::Tag, boolean, tag, -1, [obj])
+    b:branch(test_id, ok, bad)
+    b:current = ok
+    if idx >= 0 {
+      val good = b:emit(Op::Payload, typ, tag, 0, [obj])
+      b:store(idx, good)
+    }
+    b:jump(done)
+    b:current = bad
+    var args = []int
+    if not option {
+      # A bare Success without contextual E cannot take this branch.
+      val error_type = b:m:types:arg(base, 1)
+      val err_value = if error_type == 0 then b:emit(Op::Literal, unit_type, "", -1, []int) else b:emit(Op::Payload, error_type, "Failure", 0, [obj])
+      args:push(err_value)
+    }
+    if e:kind == ExprKind::Bubble {
+      val failed = b:emit(Op::Variant, b:f:result, if option then "None" else "Failure", -1, args)
+      b:finish(failed)
+    } else {
+      val err_id = b:files[b:file]:implicit["$(e:first)/err"]
+      val failed = if option then b:emit(Op::Literal, text_type, "\"None\"", -1, []int) else args[0]
+      b:bind(err_id, failed)
+    }
+  }
+  if e:body >= 0 {
+    val saved = b:output
+    val outer = b:join
+    b:output = idx
+    b:join = done
+    lower_statement(mut b, e:body)
+    if idx < 0 { b:jump(done) }
+    else { b:trap() }
+    b:output = saved
+    b:join = outer
+  }
+  b:current = done
+  return b:load(idx)
+}
+
+fn lower_loop(mut b Builder, s Stmt) {
+  val saved_stop = b:stop
+  val saved_advance = b:advance
+  val head = b:f:block()
+  val body = b:f:block()
+  val done = b:f:block()
+  val typ = b:typ(s:value)
+  val counted = s:value >= 0 and typ != boolean
+  var idx = -1
+  var source = -1
+  if counted {
+    source = lower_value(mut b, s:value)
+    idx = b:local(-1, integer, "cursor", Role::Local)
+    val zero = b:emit(Op::Literal, integer, "0", -1, []int)
+    b:store(idx, zero)
+  }
+  b:stop = done
+  b:advance = if counted then b:f:block() else head
+  b:jump(head)
+  b:current = head
+  if counted {
+    val index = b:load(idx)
+    val cond = b:emit(Op::HasNext, boolean, "", -1, [source, index])
+    b:branch(cond, body, done)
+    b:current = body
+    if s:binding < 0 {
+      if typ == integer { b:bind(b:files[b:file]:implicit["$(s:first)/it"], index) }
+    } else {
+      val kind = b:m:types:types[typ]:kind
+      if s:second >= 0 {
+        var key = index
+        if kind == TypeTag::Map or kind == TypeTag::Pool {
+          var key_type = b:m:types:arg(typ, 0)
+          if kind == TypeTag::Pool { key_type = b:m:types:intern(TypeTag::Handle, "Handle", -1, [key_type], []string) }
+          key = b:emit(Op::IterKey, key_type, "", -1, [source, index])
+        }
+        b:bind(b:files[b:file]:symbols[s:binding], key)
+      }
+      val token = if s:second >= 0 then s:second else s:binding
+      var item = index
+      if typ != integer {
+        var item_type = b:m:types:arg(typ, if kind == TypeTag::Map then 1 else 0)
+        if typ == text_type { item_type = character }
+        val op = if kind == TypeTag::Vector or typ == text_type then Op::Index else Op::IterValue
+        item = b:emit(op, item_type, "", -1, [source, index])
+      }
+      b:bind(b:files[b:file]:symbols[token], item)
+    }
+  } else {
+    if s:value < 0 { b:jump(body) }
+    else { lower_condition(mut b, s:value, body, done) }
+    b:current = body
+  }
+  lower_statement(mut b, s:body)
+  b:jump(b:advance)
+  if counted {
+    b:current = b:advance
+    val old = b:load(idx)
+    val one = b:emit(Op::Literal, integer, "1", -1, []int)
+    val next = b:emit(Op::Binary, integer, "+", -1, [old, one])
+    b:store(idx, next)
+    b:jump(head)
+  }
+  b:current = done
+  b:stop = saved_stop
+  b:advance = saved_advance
+}
+
+fn lower_statements(mut b Builder, items Slice) {
+  for i in items:count {
+    if b:current < 0 { break }
+    lower_statement(mut b, b:a:int_lists[items:start + i])
+  }
+}
+
+fn lower_statement(mut b Builder, id int) {
+  if id < 0 or b:current < 0 { return }
+  val s = b:a:stmts[id]
+  b:line = b:a:tokens[s:first]:line
+  match s:kind {
+    when StmtKind::Block { lower_statements(mut b, s:items) }
+    when StmtKind::Decl {
+      val d = b:a:decls[s:decl]
+      if d:kind != DeclKind::Val and d:kind != DeclKind::Var { return }
+      val v = lower_value(mut b, d:value)
+      if d:name >= 0 { b:bind(b:files[b:file]:symbols[d:name], v) }
+      else {
+        for i in d:bindings:count {
+          val p = b:a:patterns[b:a:int_lists[d:bindings:start + i]]
+          val sym = b:files[b:file]:symbols[p:name]
+          val typ = b:specialize(b:checked:symbols[sym]:typ)
+          val field = b:emit(Op::Field, typ, b:names[p:label], -1, [v])
+          b:bind(sym, field)
+        }
+      }
+    }
+    when StmtKind::Expr { lower_value(mut b, s:value) }
+    when StmtKind::Break { b:jump(b:stop) }
+    when StmtKind::Continue { b:jump(b:advance) }
+    when StmtKind::For { lower_loop(mut b, s) }
+    when StmtKind::If {
+      val yes = b:f:block()
+      val no = b:f:block()
+      val done = b:f:block()
+      lower_condition(mut b, s:value, yes, no)
+      b:current = yes
+      lower_statement(mut b, s:body)
+      b:jump(done)
+      b:current = no
+      lower_statement(mut b, s:alternate)
+      b:jump(done)
+      b:current = done
+    }
+    when StmtKind::Return {
+      val v = lower_value(mut b, s:value)
+      b:finish(v)
+    }
+    when StmtKind::Yield {
+      val v = lower_value(mut b, s:value)
+      b:store(b:output, v)
+      b:jump(b:join)
+    }
+    when StmtKind::Assert {
+      val ok = b:f:block()
+      val fail = b:f:block()
+      # Preserve the comparison's SSA operands for failure reporting.
+      # Calling value() again here would repeat side effects.
+      var args = []int
+      var labels = []string
+      var condition_id = s:value
+      for b:a:exprs[condition_id]:kind == ExprKind::Group { condition_id = b:a:exprs[condition_id]:left }
+      val expr = b:a:exprs[condition_id]
+      if expr:kind == ExprKind::Binary and b:names[expr:token] in ["==", "!=", "<", ">", "<=", ">="] {
+        val test_id = lower_value(mut b, s:value)
+        if test_id < 0 { return }
+        val comparison = b:f:insts[test_id]
+        for i, id in [expr:left, expr:right] {
+          if b:a:exprs[id]:kind == ExprKind::Literal { continue }
+          labels:push(b:expression_text(id))
+          args:push(comparison:args[i])
+        }
+        b:branch(test_id, ok, fail)
+      } else { lower_condition(mut b, s:value, ok, fail) }
+      b:current = fail
+      if s:message >= 0 {
+        val message = lower_value(mut b, s:message)
+        args:push(message)
+      }
+      b:line = b:a:tokens[s:first]:line
+      val failure = b:emit(Op::Assert, unit_type, b:expression_text(condition_id), -1, args)
+      if failure >= 0 { b:f:insts[failure]:labels = labels }
+      b:trap()
+      b:current = ok
+    }
+  }
+}

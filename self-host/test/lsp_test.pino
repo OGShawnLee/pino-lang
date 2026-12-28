@@ -419,8 +419,9 @@ test "disk imports resolve again after closing an unsaved overlay" {
 
 test "self-host LSP analysis" {
   var server = LSPServer::new()
-  val path = path_to_uri("self-host/modules/LSP.pino")
-  val src = read_file("self-host/modules/LSP.pino") or { panic("Missing module") }
+  val file = "self-host/modules/LSP/server.pino"
+  val path = path_to_uri(file)
+  val src = read_file(file) or { panic("Missing module") }
   val issues = diagnostics(send(mut server, opened(path, src)), path)
   for d in issues { println(json_stringify(d)) }
   assert issues:len == 0

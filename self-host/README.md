@@ -2,6 +2,20 @@
 
 Run from the repository root with Pino 0.5.0 on PATH.
 
+## Compiler module map
+
+The compiler imports each [directory module](../spec/decisions/D-200-directory-modules.md) by name. Siblings declare the same module and share private declarations. Imports are local to each file. The loader reads sibling files in UTF-8 filename order, which also determines top-level initializer order.
+
+| Module | Where to start |
+| --- | --- |
+| [Parser](modules/Parser/) | [reader.pino](modules/Parser/reader.pino) owns the token cursor and arena. Declarations, statements and expressions each have a parser file. |
+| [Checker](modules/Checker/) | [state.pino](modules/Checker/state.pino) owns scopes and symbols. [modules.pino](modules/Checker/modules.pino) coordinates per-file imports, signatures, initializers and bodies. |
+| [Lowerer](modules/Lowerer/) | [functions.pino](modules/Lowerer/functions.pino) schedules functions. [builder.pino](modules/Lowerer/builder.pino) constructs PIR for expressions and control flow. |
+| [CEmitter](modules/CEmitter/) | [emitter.pino](modules/CEmitter/emitter.pino) assembles the translation unit. [body.pino](modules/CEmitter/body.pino) plans blocks and [instructions.pino](modules/CEmitter/instructions.pino) dispatches individual instructions. |
+| [LSP](modules/LSP/) | [protocol.pino](modules/LSP/protocol.pino) handles framing and positions. [server.pino](modules/LSP/server.pino) tracks documents and routes requests to symbol, completion and import helpers. |
+
+The remaining modules are single files. Source, Tokens, Lexer and AST represent source text and syntax. Modules resolves imports, Types interns types, and IR and RCPasses implement PIR and ownership. Driver, Formatter and MCP provide CLI and tooling support.
+
 ## Stage 6 bootstrap gate
 
 Use Windows PowerShell 5.1 with TCC and GCC available. The native code generation tests exercise both compilers even when the gate uses a different compiler for the bootstrap.
@@ -12,7 +26,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap-selfhost.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap-selfhost.ps1 -RunConformance
 ```
 
-The installed compiler (Stage 0) builds Stage 1 with low optimization. Stage 1 builds Stage 2 and Stage 2 builds Stage 3 from the same entry point. The gate hashes the actual unity C inputs saved by `build --emit-c <path>` and fails on a SHA-256 mismatch. It checks the Stage 3 version and exercises Stage 2 with a sample program, help, formatting, both IR modes, diagnostic explanations, JSON checking and an MCP ping. Stage 2 runs eight strict suites covering the lexer, parser, checker, IR, code generation, formatter, MCP and LSP. All stages use debug RC and inherit `PINO_FAIL_ON_LEAK=1`. The script restores the previous setting, removes its private temporary directory on success or failure, and reports elapsed milliseconds and binary sizes.
+The installed compiler (Stage 0) builds Stage 1 with low optimization. Stage 1 builds Stage 2 and Stage 2 builds Stage 3 from the same entry point. The gate hashes the actual unity C inputs saved by `build --emit-c <path>` and fails on a SHA-256 mismatch. It checks the Stage 3 version and exercises Stage 2 with a sample program, help, formatting, both IR modes, diagnostic explanations, JSON checking and an MCP ping. Stage 2 runs ten strict suites covering the lexer, parser, checker, IR, code generation, directory modules, formatter, MCP, LSP and standard library. It also exercises live LSP stdio and `http_serve` requests. All stages use debug RC and inherit `PINO_FAIL_ON_LEAK=1`. The script restores the previous setting, removes its private temporary directory unless `-KeepTemp` is set, and reports elapsed milliseconds and binary sizes.
 
 The default is `-Cc tcc`. Select `-Cc gcc` or `-Cc ftlc` for optimized Stages 2 and 3. This choice also selects the compiler for the smoke test, suites and optional conformance run.
 
@@ -42,9 +56,11 @@ pino test --vm --strict self-host/test/ir_test.pino
 pino test --c --strict self-host/test/ir_test.pino
 pino run --c --check-memory self-host/test/ir_test.pino
 pino test --c --strict self-host/test/codegen_test.pino
+pino test --c --strict self-host/test/dirmod_test.pino
 pino test --c --strict self-host/test/formatter_test.pino
 pino test --c --strict self-host/test/mcp_test.pino
 pino test --c --strict self-host/test/lsp_test.pino
+pino test --c --strict self-host/test/stdlib06_test.pino
 pino build --opt medium self-host/test/lexer_test.pino -o self-host/lexer-bench.exe
 self-host/lexer-bench.exe
 pino build --opt medium self-host/test/parser_test.pino -o self-host/parser-bench.exe
@@ -156,7 +172,7 @@ pino build --opt medium self-host/main.pino -o $stage
 
 `ir <file>` prints verified PIR after ownership passes. Use `--pass pre-rc` to inspect the initial lowering or `--pass all` for the default result.
 
-`mcp` reads one JSON-RPC message per line until EOF. It serves `pino_check`, `pino_fmt`, `pino_ir`, `pino_explain` and `pino_spec_lookup`. The LSP engine remains available through the [LSP module](modules/LSP.pino) and its framed API.
+`mcp` reads one JSON-RPC message per line until EOF. It serves `pino_check`, `pino_fmt`, `pino_ir`, `pino_explain` and `pino_spec_lookup`. The LSP engine remains available through the [LSP module](modules/LSP/) and its framed API.
 
 `compile` is an alias for `emit-c`. Both write C to stdout unless given `-o`. A build without `-o` writes the executable alongside the source. Only `run` forwards arguments after `--`. It captures the program's stdout and stderr through `exec_process`, which supplies closed stdin. Use `build` and launch the executable directly for interactive input.
 

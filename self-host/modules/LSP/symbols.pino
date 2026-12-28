@@ -1,0 +1,353 @@
+module LSP
+
+from Tokens import TokenKind
+from AST import ASTArena, DeclKind, StmtKind, ExprKind
+from Checker import CheckResult, Binding, Symbol
+from Types import TypeTag, type_name, unknown, never, unit_type
+
+fn symbol_node(a ASTArena, name string, kind int, first int, end int, token int, children []JSON) JSON {
+  return JSON::Object(map[string, JSON] {
+    "name" -> JSON::String(name), "kind" -> number(kind),
+    "range" -> span_range(a:source, a:span(first, end)),
+    "selectionRange" -> span_range(a:source, a:span(token, token + 1)),
+    "children" -> JSON::Array(children)
+  })
+}
+
+fn outline(view Snapshot) JSON {
+  val a = view:a
+  val items = view:unit:files[0]:tree:program:items
+  var result = []JSON
+  for i in items:count {
+    val s = a:stmts[a:int_lists[items:start + i]]
+    if s:kind != StmtKind::Decl or s:decl < 0 { continue }
+    val d = a:decls[s:decl]
+    val kind = match d:kind {
+      when DeclKind::Module -> 2
+      when DeclKind::Fn, DeclKind::Test -> 12
+      when DeclKind::Struct -> 23
+      when DeclKind::Interface -> 11
+      when DeclKind::Enum, DeclKind::Union -> 10
+      when DeclKind::Val -> if d:mods:mutable then 13 else 14
+      when DeclKind::Var -> 13
+      else -> 0
+    }
+    var token = d:name
+    if d:kind == DeclKind::Test and d:value >= 0 { token = a:exprs[d:value]:first }
+    if kind == 0 or token < 0 or token >= d:end { continue }
+    var name = a:spelling(token)
+    if d:kind == DeclKind::Test { name = "test " + name }
+    var children = []JSON
+    for j in d:fields:count {
+      val f = a:fields[d:fields:start + j]
+      val last = if f:typ >= 0 then a:types[f:typ]:end else f:name + 1
+      val k = if d:kind == DeclKind::Interface then 7 else 8
+      children:push(symbol_node(a, a:spelling(f:name), k, f:name, last, f:name, []JSON))
+    }
+    for j in d:variants:count {
+      val v = a:variants[d:variants:start + j]
+      children:push(symbol_node(a, a:spelling(v:name), 22, v:name, v:name + 1, v:name, []JSON))
+    }
+    for j in d:methods:count {
+      val m = a:decls[a:int_lists[d:methods:start + j]]
+      if m:name >= 0 { children:push(symbol_node(a, a:spelling(m:name), 6, m:first, m:end, m:name, []JSON)) }
+    }
+    result:push(symbol_node(a, name, kind, d:first, d:end, token, children))
+  }
+  return JSON::Array(result)
+}
+
+fn hints(view Snapshot, start int, end int) JSON {
+  var result = []JSON
+  for s in view:c:symbols {
+    if s:file != 0 or s:kind != Binding::Variable or s:decl < 0 or s:typ == unknown or s:typ == never or s:typ == unit_type { continue }
+    val d = view:a:decls[s:decl]
+    if d:typ >= 0 or d:name < 0 { continue }
+    val t = view:a:tokens[d:name]
+    val at = t:start + t:len
+    if at < start or at > end { continue }
+    result:push(JSON::Object(map[string, JSON] {
+      "position" -> position(view:a:source, at), "kind" -> number(1),
+      "label" -> JSON::String(": " + type_name(view:c:types, s:typ)),
+      "paddingLeft" -> JSON::Bool(false), "paddingRight" -> JSON::Bool(false)
+    }))
+  }
+  return JSON::Array(result)
+}
+
+fn lookup(c CheckResult, scope int, name string) int {
+  if scope < 0 or name not in c:scopes[scope]:names { return -1 }
+  return c:scopes[scope]:names[name]
+}
+
+fn owner_of(c CheckResult, scope int) int {
+  for id, s in c:symbols {
+    if s:kind == Binding::Type and s:members == scope { return id }
+  }
+  return -1
+}
+
+fn member_scope(c CheckResult, typ int) int {
+  val owner = c:types:types[typ]:owner
+  if owner < 0 { return -1 }
+  return c:symbols[owner]:members
+}
+
+fn global_symbol(c CheckResult, name string) int {
+  val id = lookup(c, c:files[0]:scope, name)
+  if id >= 0 { return id }
+  val mod_id = lookup(c, c:files[0]:module_scope, name)
+  if mod_id >= 0 { return mod_id }
+  return lookup(c, 0, name)
+}
+
+# Prefer the checker's binding of a use over spelling-based lookup. Import
+# selections, type annotations and initializer labels have no expression ID.
+fn resolve(view Snapshot, token int) int {
+  val c = view:c
+  val a = view:a
+  val name = a:spelling(token)
+  for i, e in a:exprs {
+    if e:token == token and c:resolved_syms[i] >= 0 { return c:resolved_syms[i] }
+    if e:token == token and e:kind == ExprKind::Member { return -1 }
+    if e:kind == ExprKind::Struct {
+      for j in e:items:count {
+        if a:struct_fields[e:items:start + j]:name == token {
+          return lookup(c, member_scope(c, c:expr_types[i]), name)
+        }
+      }
+    }
+  }
+  for id, s in c:symbols {
+    if s:file == 0 and s:token == token and s:kind != Binding::Self { return id }
+  }
+  for d in a:decls {
+    if d:kind != DeclKind::From or d:name < 0 { continue }
+    val module_name = a:spelling(d:name)
+    if module_name not in view:unit:files[0]:links { continue }
+    for j in d:spec:items:count {
+      val item = a:imports[d:spec:items:start + j]
+      if token == item:name or token == item:alias {
+        val file = view:unit:files[0]:links[module_name]
+        return lookup(c, c:files[file]:module_scope, a:spelling(item:name))
+      }
+    }
+  }
+  if token >= 2 and a:tokens[token - 1]:kind == TokenKind::ColonColon {
+    val owner = global_symbol(c, a:spelling(token - 2))
+    if owner >= 0 { return lookup(c, c:symbols[owner]:members, name) }
+    return -1
+  }
+  return global_symbol(c, name)
+}
+
+fn modifiers(s Symbol) string {
+  var prefix = if s:mods:exported then "pub " else ""
+  if s:mods:shared { prefix += "static " }
+  if s:mods:mutable { prefix += "mut " }
+  return prefix
+}
+
+fn builtin_params(name string) []string {
+  return match name {
+    when "print", "println", "eprintln" -> ["...args any"]
+    when "max", "min" -> ["a number", "b number"]
+    when "pow" -> ["base float", "exponent float"]
+    when "read_file", "file_exists", "make_dir", "remove_file", "list_dir", "is_dir" -> ["path string"]
+    when "write_file", "append_file" -> ["path string", "text string"]
+    when "json_parse" -> ["text string"]
+    when "json_stringify" -> ["value JSON"]
+    when "panic" -> ["message string"]
+    when "env" -> ["name string"]
+    when "len", "type", "str", "int", "float", "bool", "byte", "rune" -> ["value any"]
+    else -> []string
+  }
+}
+
+fn parameters(view Snapshot, s Symbol, typ int) []string {
+  val types = view:c:types
+  var parts = []string
+  if s:kind == Binding::Builtin {
+    parts = builtin_params(s:name)
+    if parts:len > 0 { return parts }
+  }
+  if types:types[typ]:kind != TypeTag::Function { return parts }
+  for i in (types:types[typ]:count - 1) {
+    var label = types:label(typ, i)
+    if s:kind == Binding::Function and s:file >= 0 and s:decl >= 0 {
+      val a = view:unit:files[s:file]:tree:arena
+      val params = a:decls[s:decl]:parameters
+      if i < params:count {
+        val p = a:params[params:start + i]
+        label = (if p:mutable then "mut " else "") + a:spelling(p:name)
+      }
+    }
+    if label != "" { label += " " }
+    parts:push(label + type_name(types, types:arg(typ, i)))
+  }
+  return parts
+}
+
+fn callable(view Snapshot, s Symbol, typ int, params []string) string {
+  val args = "(" + params:join(", ") + ")"
+  if s:kind == Binding::Variant {
+    val name = view:c:types:types[s:template]:name + "::" + s:name
+    return if params:len == 0 then name else name + args
+  }
+  val ret = type_name(view:c:types, view:c:types:result(typ))
+  return modifiers(s) + "fn " + s:name + args + " " + ret
+}
+
+fn describe(view Snapshot, s Symbol) string {
+  val c = view:c
+  val typ = type_name(c:types, s:typ)
+  var generic = ""
+  if s:mods:generics:count > 0 and s:file >= 0 {
+    val a = view:unit:files[s:file]:tree:arena
+    var names = []string
+    for i in s:mods:generics:count { names:push(a:spelling(a:params[s:mods:generics:start + i]:name)) }
+    generic = "@@Generic[" + names:join(", ") + "]\n"
+  }
+  match s:kind {
+    when Binding::Module { return "module " + s:name }
+    when Binding::Function, Binding::Builtin, Binding::Variant {
+      return generic + callable(view, s, s:typ, parameters(view, s, s:typ))
+    }
+    when Binding::Variable {
+      val prefix = if s:assignable then "var " else if s:mods:mutable then "val mut " else "val "
+      return (if s:mods:exported then "pub " else "") + prefix + s:name + " " + typ
+    }
+    when Binding::Type {
+      val kind = match c:types:types[s:typ]:kind {
+        when TypeTag::Struct -> "struct"
+        when TypeTag::Interface -> "interface"
+        when TypeTag::Union -> "union"
+        when TypeTag::Enum -> "enum"
+        else -> ""
+      }
+      if kind == "" { return typ }
+      var text = generic + modifiers(s) + kind + " " + s:name + " {"
+      for m in c:symbols {
+        if m:scope != s:members { continue }
+        if m:kind == Binding::Field { text += "\n  " + modifiers(m) + m:name + " " + type_name(c:types, m:typ) }
+        if m:kind == Binding::Variant {
+          text += "\n  " + m:name
+          val params = parameters(view, m, m:typ)
+          if params:len > 0 { text += "(" + params:join(", ") + ")" }
+        }
+      }
+      return text + "\n}"
+    }
+    else { return modifiers(s) + s:name + " " + typ }
+  }
+}
+
+fn location(a ASTArena, token int, uris map[string, string]) JSON {
+  var path = a:source:path
+  if path:starts_with("modules/") and ("/" + path) in uris { path = "/" + path }
+  val uri = if path in uris then uris[path] else path_to_uri(path)
+  val range = if token < 0 then extent(a:source, 0, 0) else span_range(a:source, a:span(token, token + 1))
+  return JSON::Object(map[string, JSON] { "uri" -> JSON::String(uri), "range" -> range })
+}
+
+fn inspect(view Snapshot, offset int, definition bool, uris map[string, string]) JSON {
+  val a = view:a
+  var token = -1
+  for i, t in a:tokens {
+    if t:start > offset { break }
+    if offset < t:start + t:len { token = i break }
+  }
+  if token < 0 { return JSON::Null }
+  val name = a:spelling(token)
+  val id = if a:tokens[token]:kind == TokenKind::Ident then resolve(view, token) else -1
+  var text = ""
+  var note = ""
+  if name in view:unit:files[0]:links and (id < 0 or view:c:symbols[id]:kind == Binding::Module) {
+    val target = view:unit:files[view:unit:files[0]:links[name]]:tree:arena
+    if definition {
+      for d in target:decls { if d:kind == DeclKind::Module { return location(target, d:name, uris) } }
+      return location(target, -1, uris)
+    }
+    text = "module " + name
+  } else if id >= 0 {
+    val s = view:c:symbols[id]
+    if definition {
+      if s:file < 0 or s:token < 0 { return JSON::Null }
+      return location(view:unit:files[s:file]:tree:arena, s:token, uris)
+    }
+    text = describe(view, s)
+    if s:kind == Binding::Field {
+      val owner = owner_of(view:c, s:scope)
+      if owner >= 0 {
+        val parent = view:c:symbols[owner]
+        val label = if view:c:types:types[parent:typ]:kind == TypeTag::Interface then "Property of interface" else "Field of struct"
+        note = "\n\n$label `$(parent:name)`"
+      }
+    }
+  } else if not definition {
+    for i, e in a:exprs {
+      if e:token != token { continue }
+      if e:kind == ExprKind::Literal and view:c:expr_types[i] != unknown { text = type_name(view:c:types, view:c:expr_types[i]) }
+      if e:kind == ExprKind::Member { text = intrinsic(view:c, view:c:expr_types[e:left], name, view:c:expr_types[i]) }
+    }
+  }
+  if text == "" { return JSON::Null }
+  val contents = JSON::Object(map[string, JSON] {
+    "kind" -> JSON::String("markdown"), "value" -> JSON::String("```pino\n" + text + "\n```" + note)
+  })
+  return JSON::Object(map[string, JSON] {
+    "contents" -> contents, "range" -> span_range(a:source, a:span(token, token + 1))
+  })
+}
+
+fn signature(view Snapshot, offset int) JSON {
+  val a = view:a
+  val c = view:c
+  var opening = -1
+  var callee = -1
+  for e in a:exprs {
+    if e:kind != ExprKind::Call or e:left < 0 { continue }
+    val paren = a:exprs[e:left]:end
+    if paren <= opening or paren >= e:end or a:tokens[paren]:start >= offset { continue }
+    if a:tokens[e:end - 1]:start < offset { continue }
+    opening = paren
+    callee = e:left
+  }
+  if callee < 0 { return JSON::Null }
+  var depth = 0
+  var active = 0
+  var i = opening + 1
+  for i < a:tokens:len and a:tokens[i]:start < offset {
+    match a:tokens[i]:kind {
+      when TokenKind::OpenParen, TokenKind::OpenBrace, TokenKind::OpenBracket, TokenKind::InterpExprStart { depth += 1 }
+      when TokenKind::CloseParen, TokenKind::CloseBrace, TokenKind::CloseBracket, TokenKind::InterpExprEnd { depth -= 1 }
+      when TokenKind::Comma { if depth == 0 { active += 1 } }
+      else {}
+    }
+    i += 1
+  }
+  val id = c:resolved_syms[callee]
+  val typ = c:expr_types[callee]
+  if c:types:types[typ]:kind != TypeTag::Function { return JSON::Null }
+  var label = ""
+  var params = []string
+  if id >= 0 {
+    val s = c:symbols[id]
+    params = parameters(view, s, typ)
+    label = callable(view, s, typ, params)
+  } else {
+    val target = a:exprs[callee]
+    if target:kind != ExprKind::Member { return JSON::Null }
+    val name = a:spelling(target:token)
+    label = intrinsic(c, c:expr_types[target:left], name, typ)
+    params = intrinsic_params(c, name, typ)
+    if label == "" { return JSON::Null }
+  }
+  var entries = []JSON
+  for p in params { entries:push(JSON::Object(map[string, JSON] { "label" -> JSON::String(p) })) }
+  val info = JSON::Object(map[string, JSON] { "label" -> JSON::String(label), "parameters" -> JSON::Array(entries) })
+  if active >= params:len { active = if params:len == 0 then 0 else params:len - 1 }
+  return JSON::Object(map[string, JSON] {
+    "signatures" -> JSON::Array([info]), "activeSignature" -> number(0), "activeParameter" -> number(active)
+  })
+}

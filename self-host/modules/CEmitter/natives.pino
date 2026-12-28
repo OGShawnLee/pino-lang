@@ -1,0 +1,307 @@
+module CEmitter
+
+fn natives() string {
+  return """
+SV sh_error(int t,int tag,PinoString msg) {
+  return sh_wrap(t,1,sh_wrap(sh_types[t].second,tag,sh_str(msg)));
+}
+SV sh_file(int t,PinoFileResult r) {
+  return r.ok ? sh_wrap(t,0,sh_str(r.value)) : sh_error(t,r.err_tag,r.value);
+}
+SV sh_file_void(int t,PinoFileResult r) {
+  return r.ok ? sh_wrap(t,0,SH_ZERO) : sh_error(t,r.err_tag,r.value);
+}
+SV sh_bytes(int t,PinoBytesResult r) {
+  if (!r.ok) return sh_error(t,r.err_tag,r.err_msg);
+  SV v=sh_new(sh_types[t].first,0,r.len);
+  if (r.len>0) {
+    if (v.u.o->elem==6) {
+      memcpy(v.u.o->a,r.data,(size_t)r.len);
+      v.u.o->len=r.len;
+    } else {
+      for (int64_t i=0;i<r.len;i++) sh_push(v.u.o,sh_int(6,r.data[i]));
+    }
+  }
+  if (r.data) SH_FREE(r.data,(size_t)r.len);
+  return sh_wrap(t,0,v);
+}
+#if defined(SH_FTLC_WINDOWS) && !defined(_WIN32)
+#include <spawn.h>
+extern char **environ;
+/* FTLC on Windows provides POSIX spawn but not fork. Reuse the unity
+ * runtime's pipe capture, error mapping and string ownership conventions. */
+static PinoFileResult sh_exec_process(PinoString cmd,const PinoVec_string *args,PinoProcessResult *out) {
+  size_t count=(size_t)args->len+1;
+  char **argv=calloc(count+1,sizeof *argv);
+  int pipes[2][2]={{-1,-1},{-1,-1}};
+  int err=argv ? 0 : ENOMEM;
+  out->out_text=PINO_STR_EMPTY;
+  out->err_text=PINO_STR_EMPTY;
+  for (size_t i=0;!err && i<count;i++) {
+    const PinoString *s=i ? &args->data[i-1] : &cmd;
+    if (contains_nul(*s)) { err=EINVAL; break; }
+    size_t len=(size_t)pino_str_len(s);
+    argv[i]=malloc(len+1);
+    if (!argv[i]) { err=ENOMEM; break; }
+    memcpy(argv[i],pino_str_data(s),len);
+    argv[i][len]=0;
+  }
+  posix_spawn_file_actions_t actions;
+  pid_t pid;
+  if (!err) err=posix_spawn_file_actions_init(&actions);
+  if (!err) {
+    err=posix_spawn_file_actions_addopen(&actions,0,"/dev/null",O_RDONLY,0);
+    for (int i=0;!err && i<2;i++) {
+      err=process_pipe(pipes[i]);
+      if (!err) err=posix_spawn_file_actions_adddup2(&actions,pipes[i][1],i+1);
+    }
+    static const int retry_ms[9]={25,50,75,100,150,200,250,300,350};
+    for (int attempt=0;!err && attempt<10;attempt++) {
+      err=posix_spawnp(&pid,argv[0],&actions,NULL,argv,environ);
+      if ((err==EIO || err==EACCES || err==EBUSY) && attempt<9) {
+        pino_sleep_ms(retry_ms[attempt]);
+        err=0;
+      } else break;
+    }
+    posix_spawn_file_actions_destroy(&actions);
+  }
+  if (argv) for (size_t i=0;i<count;i++) free(argv[i]);
+  free(argv);
+  for (int i=0;i<2;i++) close_fd(&pipes[i][1]);
+  if (!err) {
+    int status;
+    err=capture_pipes(pipes[0][0],pipes[1][0],out);
+    while (waitpid(pid,&status,0)<0) {
+      if (errno==EINTR) continue;
+      err=errno; break;
+    }
+    if (!err) out->exit_code=WIFEXITED(status) ? WEXITSTATUS(status) : 128+WTERMSIG(status);
+  }
+  for (int i=0;i<2;i++) close_fd(&pipes[i][0]);
+  if (err) {
+    pino_str_release(out->out_text);
+    pino_str_release(out->err_text);
+    return file_failure(err,cmd);
+  }
+  return (PinoFileResult){true,0,PINO_STR_EMPTY};
+}
+#else
+#define sh_exec_process pino_exec_process
+#endif
+SV sh_process(int t,PinoString cmd,SV argv) {
+  ShObj *o=argv.u.o;
+  PinoVec_string *args=pino_vec_string_new(o->len);
+  for (int64_t i=0;i<o->len;i++) pino_vec_string_push(&args,pino_str_retain(((PinoString *)o->a)[i]));
+  PinoProcessResult out={0};
+  PinoFileResult result=sh_exec_process(cmd,args,&out);
+  pino_vec_string_release(args);
+  if (!result.ok) return sh_file(t,result);
+  SV p=sh_new(sh_types[t].first,0,3);
+  sh_push(p.u.o,sh_int(3,out.exit_code)); sh_push(p.u.o,sh_str(out.out_text)); sh_push(p.u.o,sh_str(out.err_text));
+  return sh_wrap(t,0,p);
+}
+SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
+  SV x=n ? *a[0] : SH_ZERO,y=n>1 ? *a[1] : SH_ZERO;
+  if (SH_IS("println") || SH_IS("eprintln") || SH_IS("print")) {
+    size_t size=((size_t)n+1)*sizeof(PinoString);
+    PinoString *parts=SH_ALLOC(size);
+    for (int i=0;i<n;i++) parts[i]=sh_show(*a[i],false).u.s;
+    if (SH_IS("eprintln")) pino_eprintln(parts,n);
+    else if (SH_IS("println")) pino_println_n(parts,n);
+    else for (int i=0;i<n;i++) fwrite(pino_str_data(parts+i),1,(size_t)pino_str_len(parts+i),stdout);
+    for (int i=0;i<n;i++) pino_str_release(parts[i]);
+    SH_FREE(parts,size); return SH_ZERO;
+  }
+  if (SH_IS("str")) return sh_show(x,false);
+  if (SH_IS("type")) {
+    const char *s=x.t==9 ? "regex" : sh_types[x.t].name;
+    switch (sh_kind(x.t)) {
+      case SH_VECTOR: s="vector"; break;
+      case SH_ENUM: s="enum"; break;
+      case SH_STRUCT: s="struct"; break;
+      case SH_UNION: s="union"; break;
+      case SH_FUNCTION: s="function"; break;
+      case SH_TUPLE: s="tuple"; break;
+      default: break;
+    }
+    return sh_str(sh_text(s));
+  }
+  if (SH_IS("len")) return sh_int(3,sh_len(x));
+  if (SH_IS("panic")) pino_panic_at(x.u.s,loc);
+  if (SH_IS("exit")) pino_exit(x.u.i);
+  if (SH_IS("time")) return sh_float(pino_time());
+  if (SH_IS("sleep")) { pino_sleep(x.u.i); return SH_ZERO; }
+  if (SH_IS("now_unix_ms")) return sh_int(3,pino_now_unix_ms());
+  if (SH_IS("monotonic_ms")) return sh_int(3,pino_monotonic_ms());
+  if (SH_IS("sleep_ms")) { pino_sleep_ms(x.u.i); return SH_ZERO; }
+  if (SH_IS("read_stdin_bytes")) return sh_str(pino_read_stdin_bytes(x.u.i));
+  if (SH_IS("write_stdout_raw")) { pino_write_stdout_raw(x.u.s); return SH_ZERO; }
+  if (SH_IS("path_join")) return sh_str(pino_path_join(x.u.s,y.u.s));
+  if (SH_IS("path_dir")) return sh_str(pino_path_dir(x.u.s));
+  if (SH_IS("path_base")) return sh_str(pino_path_base(x.u.s));
+  if (SH_IS("path_ext")) return sh_str(pino_path_ext(x.u.s));
+  if (SH_IS("string_builder")) { SV v=SH_ZERO; v.t=13; v.u.ptr=pino_sb_new(x.u.i); return v; }
+  if (SH_IS("file_open")) {
+    PinoFileHandleResult r=pino_file_open(x.u.s,y.u.s);
+    if (!r.ok) return sh_error(t,r.err_tag,r.err_msg);
+    SV v=SH_ZERO; v.t=12; v.u.ptr=r.value;
+    return sh_wrap(t,0,v);
+  }
+  if (SH_IS("clear")) { pino_clear(); return SH_ZERO; }
+  if (SH_IS("regex")) return sh_regex(x.u.s,loc);
+  if (SH_IS("rand_seed")) { pino_rand_seed((uint64_t)x.u.i); return SH_ZERO; }
+  if (SH_IS("rand") || SH_IS("rand_int")) return n ? sh_int(3,pino_rand_int(x.u.i)) : sh_float(pino_rand_float());
+  if (SH_IS("int")) {
+    if (x.t!=8) return sh_int(3,x.t==4 ? (int64_t)x.u.d : x.u.i);
+    int64_t i=0;
+    if (pino_parse_int(x.u.s,&i)) return sh_wrap(t,0,sh_int(3,i));
+    return sh_wrap(t,1,sh_str(pino_parse_int_error(x.u.s)));
+  }
+  if (SH_IS("float")) {
+    if (x.t!=8) return sh_float(sh_num(x));
+    double d=0;
+    if (pino_parse_float(x.u.s,&d)) return sh_wrap(t,0,sh_float(d));
+    return sh_wrap(t,1,sh_str(pino_parse_float_error(x.u.s)));
+  }
+  if (SH_IS("bool")) return sh_bool(x.t==8 ? pino_str_len(&x.u.s)!=0 : sh_num(x)!=0);
+  if (SH_IS("byte")) return sh_int(6,(uint8_t)x.u.i);
+  if (SH_IS("rune")) return sh_int(7,x.t==8 ? (int64_t)pino_str_first_rune(x.u.s) : x.u.i);
+  if (SH_IS("abs")) return t==4 ? sh_float(fabs(sh_num(x))) : sh_int(3,x.u.i<0 ? (int64_t)(0-(uint64_t)x.u.i) : x.u.i);
+  if (SH_IS("floor")) return sh_float(floor(sh_num(x)));
+  if (SH_IS("ceil")) return sh_float(ceil(sh_num(x)));
+  if (SH_IS("round")) return sh_float(sh_num(x)<0 ? ceil(sh_num(x)-0.5) : floor(sh_num(x)+0.5));
+  if (SH_IS("sqrt")) return sh_float(sqrt(sh_num(x)));
+  if (SH_IS("pow")) return sh_float(pow(sh_num(x),sh_num(y)));
+  if (SH_IS("sin")) return sh_float(sin(sh_num(x)));
+  if (SH_IS("cos")) return sh_float(cos(sh_num(x)));
+  if (SH_IS("log")) return sh_float(log(sh_num(x)));
+  if (SH_IS("min") || SH_IS("max")) {
+    if (t==3) return (x.u.i<y.u.i)==SH_IS("min") ? x : y;
+    return sh_float((sh_num(x)<sh_num(y))==SH_IS("min") ? sh_num(x) : sh_num(y));
+  }
+  if (SH_IS("args")) return sh_strings(t,pino_args());
+  if (SH_IS("temp_dir")) return sh_str(pino_temp_dir());
+  if (SH_IS("env") || SH_IS("readline")) {
+    PinoString out=PINO_STR_EMPTY;
+    if (SH_IS("env")) return pino_env(x.u.s,&out) ? sh_wrap(t,0,sh_str(out)) : sh_new(t,1,0);
+    bool ok=pino_readline(n ? x.u.s : PINO_STR_EMPTY,&out);
+    return sh_wrap(t,!ok,sh_str(out));
+  }
+  if (SH_IS("exec_process")) return sh_process(t,x.u.s,y);
+  if (SH_IS("cwd")) return sh_file(t,pino_cwd());
+  if (SH_IS("is_dir")) return sh_bool(pino_is_dir(x.u.s));
+  if (SH_IS("file_exists")) return sh_bool(pino_file_exists(x.u.s));
+  if (SH_IS("make_dir")) return sh_file(t,pino_make_dir(x.u.s));
+  if (SH_IS("remove_file")) return sh_file(t,pino_remove_file(x.u.s));
+  if (SH_IS("read_file")) return sh_file(t,pino_read_file(x.u.s));
+  if (SH_IS("write_file")) return sh_file(t,pino_write_file(x.u.s,y.u.s));
+  if (SH_IS("append_file")) return sh_file(t,pino_append_file(x.u.s,y.u.s));
+  if (SH_IS("list_dir")) {
+    PinoVec_string *list=NULL;
+    PinoFileResult r=pino_list_dir(x.u.s,&list);
+    if (!r.ok) return sh_file(t,r);
+    return sh_wrap(t,0,sh_strings(sh_types[t].first,list));
+  }
+#ifdef SH_JSON
+  if (SH_IS("json_parse")) return sh_parse(t,x.u.s);
+  if (SH_IS("json_stringify")) return sh_stringify(x,loc);
+#endif
+#ifdef SH_ENCODING
+  if (SH_IS("base64_encode")) return sh_str(pino_base64_encode((const uint8_t *)x.u.o->a,x.u.o->len));
+  if (SH_IS("base64_decode")) return sh_bytes(t,pino_base64_decode(x.u.s));
+  if (SH_IS("hex_encode")) return sh_str(pino_hex_encode((const uint8_t *)x.u.o->a,x.u.o->len));
+  if (SH_IS("hex_decode")) return sh_bytes(t,pino_hex_decode(x.u.s));
+  if (SH_IS("sha256")) return sh_str(pino_sha256_bytes((const uint8_t *)x.u.o->a,x.u.o->len));
+  if (SH_IS("sha256_str")) return sh_str(pino_sha256_str(x.u.s));
+#endif
+#ifdef SH_NET
+  if (SH_IS("tcp_connect") || SH_IS("tcp_listen")) return sh_network(name,t,n,a);
+#endif
+#ifdef SH_HTTP
+  if (SH_IS("http_get") || SH_IS("http_request")) return sh_http(t,n,a);
+  if (SH_IS("http_serve")) return sh_http_serve(t,x,y,loc);
+#endif
+  pino_panic_cstr_at("Unknown built-in.",loc); return SH_ZERO;
+}
+static inline uint8_t sh_byte(PinoString s,int64_t i,PinoLoc loc) {
+  int64_t len=pino_str_len(&s);
+  if (i<0 || i>=len) {
+    char msg[128];
+    snprintf(msg,sizeof msg,"Byte index %lld is out of range for a string of byte length %lld.",
+             (long long)i,(long long)len);
+    pino_panic_cstr_at(msg,loc);
+  }
+  return (uint8_t)(pino_str_is_inline(&s) ? s.u.inl.buf[i] : s.u.heap.ptr[i]);
+}
+SV sh_method(const char *name,int t,int n,SV **a,PinoLoc loc) {
+  SV x=*a[0],y=n>1 ? *a[1] : SH_ZERO,z=n>2 ? *a[2] : SH_ZERO;
+  if (x.t==8) {
+    PinoString s=x.u.s;
+    if (SH_IS("upper")) return sh_str(pino_str_upper(s));
+    if (SH_IS("lower")) return sh_str(pino_str_lower(s));
+    if (SH_IS("trim")) return sh_str(pino_str_trim(s));
+    if (SH_IS("trim_start")) return sh_str(pino_str_trim_start(s));
+    if (SH_IS("trim_end")) return sh_str(pino_str_trim_end(s));
+    if (SH_IS("to_owned")) return sh_str(pino_str_to_owned(s));
+    if (SH_IS("clone")) return sh_str(pino_str_clone(s));
+    if (SH_IS("cstr") || SH_IS("to_cstring")) return sh_str(pino_str_to_cstring(s));
+    if (SH_IS("starts_with")) return sh_bool(pino_str_starts_with(s,y.u.s));
+    if (SH_IS("ends_with")) return sh_bool(pino_str_ends_with(s,y.u.s));
+    if (SH_IS("contains")) return sh_bool(pino_str_contains(s,y.u.s));
+    if (SH_IS("index_of")) return sh_int(3,pino_str_index_of(s,y.u.s));
+    if (SH_IS("last_index_of")) return sh_int(3,pino_str_last_index_of(s,y.u.s));
+    if (SH_IS("substring")) return sh_str(pino_str_substring(s,y.u.i,z.u.i,loc));
+    if (SH_IS("byte_slice")) return sh_str(pino_str_byte_slice(s,y.u.i,z.u.i));
+    if (SH_IS("replace")) return sh_str(pino_str_replace(s,y.u.s,z.u.s));
+    if (SH_IS("split")) return sh_strings(t,pino_str_split(s,y.u.s));
+    if (SH_IS("byte_at")) return sh_int(6,sh_byte(s,y.u.i,loc));
+    SV v=sh_new(t,0,pino_str_len(&s));
+    for (int64_t i=0;i<pino_str_len(&s);i++) sh_push(v.u.o,sh_int(6,(uint8_t)pino_str_data(&s)[i]));
+    return v;
+  }
+  if (x.t==9) {
+    if (SH_IS("find_all")) return sh_strings(t,pino_regex_find_all(x.u.re,y.u.s));
+    if (SH_IS("find")) return sh_str(pino_regex_find(x.u.re,y.u.s));
+    if (SH_IS("count")) return sh_int(3,pino_regex_count(x.u.re,y.u.s));
+    if (SH_IS("replace")) return sh_str(pino_regex_replace(x.u.re,y.u.s,z.u.s));
+    if (SH_IS("match_prefix")) return sh_str(pino_regex_match_prefix(x.u.re,y.u.s));
+    return sh_bool(pino_regex_has_match(x.u.re,y.u.s));
+  }
+  if (sh_kind(x.t)==SH_UNION) {
+    bool ok=sh_tag(x)==0;
+    if (SH_IS("is_some") || SH_IS("is_success")) return sh_bool(ok);
+    if (SH_IS("is_none") || SH_IS("is_failure")) return sh_bool(!ok);
+    if (ok) return x.u.o->len ? sh_copy(x.u.o->a[0]) : SH_ZERO;
+    if (SH_IS("unwrap_or")) return sh_copy(y);
+    pino_panic_cstr_at("Cannot unwrap a failed result or empty option.",loc);
+  }
+#ifdef SH_NET
+  if (x.t==10 || x.t==11) return sh_network(name,t,n,a);
+#endif
+  if (x.t==12) {
+    if (SH_IS("close")) { pino_file_close(x.u.ptr); return SH_ZERO; }
+    if (SH_IS("read")) return sh_bytes(t,pino_file_read(x.u.ptr,y.u.i));
+    if (SH_IS("read_line")) {
+      PinoFileLineResult r=pino_file_read_line(x.u.ptr);
+      if (!r.ok) return sh_error(t,r.err_tag,r.value);
+      SV opt=r.has_line ? sh_wrap(sh_types[t].first,0,sh_str(r.value)) : sh_new(sh_types[t].first,1,0);
+      return sh_wrap(t,0,opt);
+    }
+    if (SH_IS("write")) return sh_file_void(t,pino_file_write(x.u.ptr,(const uint8_t *)y.u.o->a,y.u.o->len));
+    if (SH_IS("write_str")) return sh_file_void(t,pino_file_write_str(x.u.ptr,y.u.s));
+    return sh_file_void(t,pino_file_flush(x.u.ptr));
+  }
+  if (x.t==13) {
+    if (SH_IS("write_str")) { pino_sb_write_str(x.u.ptr,y.u.s); return SH_ZERO; }
+    if (SH_IS("write_line")) { pino_sb_write_line(x.u.ptr,y.u.s); return SH_ZERO; }
+    if (SH_IS("write_byte")) { pino_sb_write_byte(x.u.ptr,(uint8_t)y.u.i); return SH_ZERO; }
+    if (SH_IS("write_int")) { pino_sb_write_int(x.u.ptr,y.u.i); return SH_ZERO; }
+    if (SH_IS("reserve")) { pino_sb_reserve(x.u.ptr,y.u.i); return SH_ZERO; }
+    if (SH_IS("clear")) { pino_sb_clear(x.u.ptr); return SH_ZERO; }
+    if (SH_IS("len")) return sh_int(3,pino_sb_len(x.u.ptr));
+    return sh_str(pino_sb_to_string(x.u.ptr));
+  }
+  return sh_collection(name,t,a,loc);
+}
+"""
+}

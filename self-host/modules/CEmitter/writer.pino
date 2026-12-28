@@ -1,0 +1,354 @@
+module CEmitter
+
+from IR import IRModule, IRFunc, IRInst, Op, Role, address
+from Types import TypeTag, unit_type
+
+struct Place {
+  value string
+  boxed bool
+}
+
+struct PlaceRoot {
+  ok bool
+  root_op Op
+  root_aux int
+}
+
+fn place_root(m IRModule, f IRFunc, id int, types ABI, allow_map bool) PlaceRoot {
+  val x = f:insts[id]
+  if x:op == Op::Addr {
+    if f:slots[x:aux]:cell { return PlaceRoot { ok: false, root_op: Op::Addr, root_aux: -1 } }
+    return PlaceRoot { ok: true, root_op: Op::Addr, root_aux: x:aux }
+  }
+  if x:op == Op::GlobalAddr {
+    return PlaceRoot { ok: true, root_op: Op::GlobalAddr, root_aux: x:aux }
+  }
+  if x:op == Op::FieldAddr {
+    if not types:records[f:insts[x:args[0]]:typ] { return PlaceRoot { ok: false, root_op: Op::Addr, root_aux: -1 } }
+    return place_root(m, f, x:args[0], types, allow_map)
+  }
+  if x:op == Op::IndexAddr {
+    val base = f:insts[x:args[0]]:typ
+    if types:vector(base) { return place_root(m, f, x:args[0], types, allow_map) }
+    if allow_map and m:types:types[base]:kind == TypeTag::Map {
+      return place_root(m, f, x:args[0], types, false)
+    }
+  }
+  return PlaceRoot { ok: false, root_op: Op::Addr, root_aux: -1 }
+}
+
+fn place_is_boxed(f IRFunc, id int, types ABI) bool {
+  val x = f:insts[id]
+  if x:op == Op::Addr { return f:slots[x:aux]:cell }
+  if x:op == Op::GlobalAddr { return false }
+  if x:op == Op::FieldAddr {
+    if types:records[f:insts[x:args[0]]:typ] { return place_is_boxed(f, x:args[0], types) }
+    return true
+  }
+  if x:op == Op::IndexAddr { return not types:vector(f:insts[x:args[0]]:typ) }
+  return false
+}
+
+fn safe_compound_op(f IRFunc, x IRInst, root_op Op, root_aux int) bool {
+  match x:op {
+    when Op::Call, Op::Invoke, Op::Dispatch, Op::Method, Op::Write, Op::Closure, Op::VectorInit, Op::Read, Op::Assert, Op::SetGlobal { return false }
+    when Op::Intrinsic { if not pure_scalar_intrinsic(f, x) { return false } }
+    else {}
+  }
+  if root_op == Op::Addr {
+    if (x:op == Op::Load or x:op == Op::Move or x:op == Op::DropSlot or x:op == Op::Store or x:op == Op::Addr) and x:aux == root_aux {
+      return false
+    }
+  } else if (x:op == Op::Global or x:op == Op::GlobalAddr) and x:aux == root_aux {
+    return false
+  }
+  return true
+}
+
+fn safe_map_scan_op(x IRInst, map_slot int) bool {
+  match x:op {
+    when Op::Call, Op::Invoke, Op::Dispatch, Op::Method, Op::Write, Op::Closure, Op::VectorInit, Op::Read, Op::Assert, Op::SetGlobal, Op::Intrinsic { return false }
+    when Op::Load, Op::Move, Op::DropSlot, Op::Store { if x:aux == map_slot { return false } }
+    else {}
+  }
+  return true
+}
+
+fn key_slot_of(f IRFunc, id int) int {
+  val x = f:insts[id]
+  if (x:op == Op::Borrow or x:op == Op::Load or x:op == Op::Move) and not f:slots[x:aux]:cell {
+    return x:aux
+  }
+  return -1
+}
+
+struct Writer {
+  m IRModule
+  types ABI
+  mut plan Layout
+  mut lines []string
+  mut after []string
+  mut serial int
+  mut map_pos map[int, string]
+  mut map_hits map[int, string]
+  mut map_misses map[int, string]
+  mut compound_reads map[int, int]
+  mut cached_places map[int, Place]
+
+  mut fn add(line string) { if line != "" { lines:push(line) } }
+
+  mut fn fresh() string {
+    serial += 1
+    return "u$serial"
+  }
+
+  # Box a borrowed argument for one dynamic operation. Record boxes own
+  # their fields, so dispose of the temporary after the consuming call.
+  mut fn boxed(t int, value string) string {
+    val box = types:box(t, value)
+    if not types:records[t] { return box }
+    val name = self:fresh()
+    self:add("SV $name=$box;")
+    after:push("sh_drop($name);")
+    return name
+  }
+
+  mut fn assign(t int, dst string, src string, copy bool) {
+    self:add("$dst=$src;")
+    if copy { self:add(types:ref(t, dst, true)) }
+  }
+
+  mut fn store(t int, place Place, src string) {
+    if place:boxed {
+      self:add("sh_store(&$(place:value),$(types:box(t, src)));")
+      if types:records[t] { self:add(types:ref(t, src, false)) }
+    } else {
+      val dst = place:value
+      if types:managed[t] {
+        val tmp = self:fresh()
+        self:add("$(types:names[t]) *$tmp=&$dst;")
+        self:add(types:ref(t, "(*$tmp)", false))
+        self:add("*$tmp=$src;")
+      } else { self:add("$dst=$src;") }
+    }
+  }
+
+  # Resolve paths after evaluating all arguments. Boxed tuples use label
+  # lookup because function results can permute their fields (TUP-10).
+  mut fn place(f IRFunc, id int, capture bool, insert bool) Place {
+    val x = f:insts[id]
+    if x:op == Op::Addr {
+      val value = local(f, x:aux, types, plan:heap)
+      if f:slots[x:aux]:cell and not capture { return Place { value: "$value.u.o->a[0]", boxed: true } }
+      return Place { value: value, boxed: f:slots[x:aux]:cell }
+    }
+    if x:op == Op::GlobalAddr { return Place { value: "g$(x:aux)", boxed: false } }
+    if x:op != Op::IndexAddr and x:op != Op::FieldAddr { return Place { value: plan:values[id], boxed: false } }
+    val parent = self:place(f, x:args[0], false, false)
+    val base = parent:value
+    val t = f:insts[x:args[0]]:typ
+    if x:op == Op::FieldAddr {
+      if types:records[t] {
+        val pos = offset(m, t, x:text)
+        if not parent:boxed { return Place { value: "$base.f$pos", boxed: false } }
+        return Place { value: "sh_unique(&$base)->a[$pos]", boxed: true }
+      }
+      return Place { value: "(*sh_field_ptr(&$base,$(quote(x:text))))", boxed: true }
+    }
+    val key = x:args[1]
+    val index = plan:values[key]
+    if types:vector(t) {
+      val seq = if parent:boxed then "$base.u.o" else base
+      val item = types:names[x:typ]
+      return Place { value: "(*($item *)sh_slot($t,&$seq,$index,loc,sizeof($item)))", boxed: false }
+    }
+    val arg = self:boxed(f:insts[key]:typ, index)
+    return Place { value: "(*sh_at(&$base,$arg,true,$insert,$(quote(x:text)),loc))", boxed: true }
+  }
+
+  # Direct and indirect calls share the same typed implementation. An
+  # inout crossing an SV boundary transfers ownership back on return.
+  mut fn argument(t int, p Place, inout bool, native bool) string {
+    val v = p:value
+    if not types:native(t) or p:boxed != native {
+      return if inout then "&$v" else v
+    }
+    if not inout { return if native then types:unbox(t, v, false) else self:boxed(t, v) }
+    val tmp = self:fresh()
+    if native {
+      val typ = types:names[t]
+      self:add("SV *$(tmp)p=&$v;")
+      self:add("$typ $tmp=$(types:unbox(t, "sh_take($(tmp)p)", true));")
+      after:push("*$(tmp)p=$(types:box(t, tmp));")
+      if types:records[t] { after:push(types:ref(t, tmp, false)) }
+    } else {
+      self:add("$(types:names[t]) *$(tmp)p=&$v;")
+      self:add("SV $tmp=$(types:box(t, "*$(tmp)p"));")
+      if types:records[t] { self:add(types:ref(t, "(*$(tmp)p)", false)) }
+      after:push("*$(tmp)p=$(types:unbox(t, tmp, true));")
+    }
+    return "&$tmp"
+  }
+
+  mut fn finish() {
+    for line in after { self:add(line) }
+    if after:len > 0 { after:clear() }
+  }
+
+  mut fn adapter(id int, f IRFunc) {
+    self:add("case $id:{")
+    var args = []string
+    for i, s in f:slots {
+      if s:role == Role::Local { continue }
+      val p = Place { value: "(*args[$i])", boxed: true }
+      if s:cell { args:push(p:value) }
+      else if by_pointer(f, i, types) {
+        self:add("$(types:names[s:typ]) p$i=$(types:unbox(s:typ, p:value, false));")
+        args:push("&p$i")
+      }
+      else { args:push(self:argument(s:typ, p, s:role == Role::Inout, true)) }
+    }
+    val t = f:result
+    if t == unit_type {
+      self:add("sh_f$id($(args:join(",")));")
+      self:finish()
+      self:add("return SH_ZERO;}")
+      return
+    }
+    self:add("$(types:names[t]) r=sh_f$id($(args:join(",")));")
+    self:finish()
+    self:add("SV out=$(types:box(t, "r"));")
+    if types:records[t] { self:add(types:ref(t, "r", false)) }
+    self:add("return out;}")
+  }
+
+  mut fn call(f IRFunc, x IRInst, dst string) {
+    val op = x:op
+    val k = x:aux
+    val n = x:args:len
+    val direct = op == Op::Call
+    val t = x:typ
+    var args = []string
+    var indices = []string
+    self:add("{")
+    for i, id in x:args {
+      val arg = f:insts[id]
+      val capture = op == Op::Closure or (direct and m:funcs[k]:slots[i]:role == Role::Capture)
+      var p = self:place(f, id, capture, false)
+      val by_ref = address(arg:op) and not capture
+      if by_ref and arg:op == Op::IndexAddr and (direct or op == Op::Invoke or op == Op::Dispatch) {
+        val ptr = self:fresh()
+        val typ = if p:boxed then "SV" else types:names[arg:typ]
+        self:add("$typ *$ptr=&$(p:value);")
+        for earlier in indices {
+          val target = if x:text == "" then "NULL" else quote(x:text)
+          self:add("if((void*)$ptr==(void*)$earlier)pino_panic_aliased_mut($(quote(arg:text)),$target,loc);")
+        }
+        indices:push(ptr)
+        p = Place { value: "(*$ptr)", boxed: p:boxed }
+      }
+      var value = p:value
+      if direct and by_pointer(m:funcs[k], i, types) { value = "&$value" }
+      else if not capture or not p:boxed { value = self:argument(arg:typ, p, by_ref, direct) }
+      if direct { args:push(value) }
+      else if by_ref { self:add("av[$i]=$value;") }
+      else if (not types:native(arg:typ) or p:boxed) and value == p:value { self:add("av[$i]=&$value;") }
+      else { self:add("buf[$i]=$value;av[$i]=&buf[$i];") }
+    }
+    val name = quote(x:text)
+    var rhs = ""
+    match op {
+      when Op::Call {
+        val call = "sh_f$k($(args:join(",")));"
+        self:add(if t == unit_type then call else "$dst=$call")
+      }
+      when Op::Invoke { rhs = "sh_invoke(*av[0],$t,$(n - 1),av+1,loc)" }
+      when Op::Intrinsic { rhs = "sh_native($name,$t,$n,av,loc)" }
+      when Op::Method { rhs = "sh_method($name,$t,$n,av,loc)" }
+      when Op::Dispatch { rhs = "sh_call(sh_method_id(av[0]->t,$name),av)" }
+      else { self:aggregate(x, dst) }
+    }
+    if rhs != "" { self:add("$dst=$(types:unbox(t, rhs, true));") }
+    self:finish()
+    self:add("}")
+  }
+
+  mut fn aggregate(x IRInst, dst string) {
+    val t = x:typ
+    val n = x:args:len
+    var tag = 0
+    if x:op == Op::Variant { tag = offset(m, t, x:text) }
+    if x:op == Op::Closure { tag = x:aux }
+    self:add("$dst=sh_new($t,$tag,$n);")
+    val o = "$dst.u.o"
+    if x:op == Op::Closure { self:add("$o->extra.name=$(quote(x:text));") }
+    if x:op == Op::Struct or x:op == Op::Tuple {
+      for i, label in x:labels {
+        val pos = offset(m, t, label)
+        self:add("$o->a[$pos]=sh_copy(*av[$i]);")
+      }
+      self:add("$o->len=$n;")
+    } else if x:op == Op::Map {
+      for i in n // 2 {
+        self:add("sh_store(sh_at(&$dst,*av[$(i * 2)],true,true,NULL,loc),sh_copy(*av[$(i * 2 + 1)]));")
+      }
+    } else if x:op == Op::Set {
+      for i in n { self:add("if(sh_find($dst,*av[$i])<0) sh_push($o,sh_copy(*av[$i]));") }
+    } else {
+      for i in n { self:add("sh_push($o,sh_copy(*av[$i]));") }
+    }
+  }
+
+  mut fn vector(x IRInst, dst string) {
+    val t = x:typ
+    if x:op == Op::VectorInit {
+      if x:args:len == 0 { self:add("$dst=&sh_empty;") return }
+      var length = "0"
+      var cap = ""
+      var callback = "NULL"
+      for i, label in x:labels {
+        val src = plan:values[x:args[i]]
+        if label == "init" { callback = "&$src" }
+        else if label == "len" or label == "length" { length = src }
+        else { cap = src }
+      }
+      if cap == "" { cap = length }
+      self:add("$dst=sh_init($t,$length,$cap,$callback,loc).u.o;")
+      return
+    }
+    val item = m:types:arg(t, 0)
+    self:add("$dst=sh_new($t,0,$(x:args:len)).u.o;")
+    for i, arg in x:args {
+      self:assign(item, "(($(types:names[item]) *)$dst->a)[$i]", plan:values[arg], true)
+    }
+    self:add("$dst->len=$(x:args:len);")
+  }
+
+  mut fn entry(tests bool) {
+    self:add("int main(int argc,char **argv){ int status=0;")
+    if tests { self:add("int selected=argc>1 ? atoi(argv[1]) : -1; (void)selected; pino_test_mode=true; pino_set_args(1,argv);") }
+    else { self:add("pino_set_args(argc,argv);") }
+    for id in m:initializers { self:add("sh_f$id();") }
+    if tests {
+      for i, id in m:tests {
+        self:add("if(selected==$i) sh_f$id();")
+      }
+    } else if m:entry >= 0 {
+      self:add("SV result=sh_call($(m:entry),NULL);")
+      val info = m:types:types[m:funcs[m:entry]:result]
+      if info:name == "Result" or info:name == "Option" {
+        self:add("if(sh_tag(result)==1){")
+        self:add("SV message=sh_show(result.u.o->len ? result.u.o->a[0] : result,false);")
+        self:add("PinoString parts[2]; parts[0]=SH_S(\"Error:\"); parts[1]=message.u.s; pino_eprintln(parts,2); sh_drop(message); status=1; }")
+      }
+      self:add("sh_drop(result);")
+    }
+    for id in m:shutdown { self:add(types:ref(m:globals[id]:typ, "g$id", false)) }
+    self:add("#ifdef PINO_DEBUG_RC")
+    if tests {
+      self:add("if(pino_debug_live_count()!=0){ pino_debug_test_leak_report(); pino_debug_reset_leaks(); status=102; }")
+    } else { self:add("if(pino_debug_live_count()!=0) status=102;") }
+    self:add("#endif")
+    self:add("return status; }")
+  }
+}

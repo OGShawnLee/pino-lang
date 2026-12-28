@@ -1,0 +1,156 @@
+module Checker
+
+from AST import Decl, DeclKind
+from Types import TypeTag, unknown, unit_type
+
+fn register(mut c State, index int) {
+  val d = c:a:decls[index]
+  if d:name < 0 or d:kind == DeclKind::Module or d:kind == DeclKind::Import or d:kind == DeclKind::From { return }
+  val name = c:words[d:name]
+  var kind = Binding::Variable
+  if nominal(d:kind) {
+    kind = Binding::Type
+    if not capital(name) { c:error(d:name, "PN3010", "A type name must start with an uppercase letter.") }
+    if c:scope != 0 and (name in c:scopes[0]:names or name == "Pool" or name == "Handle") {
+      c:error(d:name, "PN3002", "'$name' is a built-in type.")
+    }
+  } else if d:kind == DeclKind::Fn { kind = Binding::Function }
+  val id = c:define(name, kind, d:name, unknown)
+  if c:scope == c:mod_scope and c:global != c:mod_scope and name in c:scopes[c:global]:names {
+    c:error(d:name, "PN3002", "'$name' is already declared in this scope.")
+  }
+  c:declarations[index] = id
+  c:symbols[id]:decl = index
+  c:symbols[id]:mods = d:mods
+  if kind == Binding::Variable {
+    c:symbols[id]:ready = false
+    c:symbols[id]:assignable = d:kind == DeclKind::Var
+    if (d:mods:exported or d:mods:testable) and (d:mods:mutable or d:kind == DeclKind::Var) {
+      c:error(d:name, "PN3007", "Export a plain 'val' or a function.")
+    }
+    return
+  }
+  val outer = c:scope
+  c:open(if outer == c:mod_scope then c:global else outer)
+  c:symbols[id]:members = c:scope
+  var parts = []int
+  for i in d:mods:generics:count {
+    val p = c:a:params[d:mods:generics:start + i]
+    val key = c:words[p:name]
+    if c:lookup(key) >= 0 { c:error(p:name, "PN3011", "Type parameter '$key' hides another declaration.") }
+    val param = c:define(key, Binding::Parameter, p:name, unknown)
+    val typ = c:types:intern(TypeTag::Parameter, key, param, []int, []string)
+    c:symbols[param]:typ = typ
+    parts:push(typ)
+  }
+  val tag = match d:kind {
+    when DeclKind::Enum -> TypeTag::Enum
+    when DeclKind::Union -> TypeTag::Union
+    when DeclKind::Interface -> TypeTag::Interface
+    else -> TypeTag::Struct
+  }
+  val template = c:types:intern(tag, name, id, parts, []string)
+  c:symbols[id]:template = template
+  if kind == Binding::Type { c:symbols[id]:typ = template }
+  c:scope = outer
+}
+
+fn check_signature(mut c State, index int) {
+  val id = c:declarations[index]
+  if id < 0 or c:symbols[id]:members < 0 { return }
+  val d = c:a:decls[index]
+  val outer = c:scope
+  c:scope = c:symbols[id]:members
+  for i in d:mods:generics:count {
+    val p = c:a:params[d:mods:generics:start + i]
+    if p:typ >= 0 {
+      val param = c:local(c:scope, c:words[p:name])
+      val bound = check_annotation(mut c, p:typ)
+      c:symbols[param]:template = bound
+    }
+  }
+  if d:kind == DeclKind::Fn {
+    if d:mods:shared {
+      c:scopes[c:scope]:parent = c:global
+      c:hidden_scope = outer
+    }
+    var args = []int
+    var flags = []string
+    for i in d:parameters:count {
+      val p = c:a:params[d:parameters:start + i]
+      if p:default_value >= 0 { c:error(p:name, "PN3113", "Default parameters are not supported.") }
+      val typ = required_type(mut c, p:typ)
+      val param = c:define(c:words[p:name], Binding::Argument, p:name, typ)
+      c:symbols[param]:mods:mutable = p:mutable
+      c:symbols[param]:assignable = p:mutable
+      args:push(typ)
+      flags:push(if p:mutable then "mut" else "")
+    }
+    var ret = check_annotation(mut c, d:typ)
+    if d:body < 0 and ret == unknown { ret = unit_type }
+    val sig = c:types:function(args, flags, ret)
+    c:symbols[id]:typ = sig
+    c:hidden_scope = -1
+    c:symbols[id]:ready = d:body < 0
+    if (outer == c:global or outer == c:mod_scope) and c:words[d:name] == "main" and args:len != 0 {
+      c:error(d:name, "PN3412", "Main cannot take parameters.")
+    }
+  } else {
+    check_members(mut c, d, id)
+  }
+  c:scope = outer
+}
+
+fn check_members(mut c State, d Decl, id int) {
+  val owner = c:symbols[id]:typ
+  for i in d:fields:count {
+    val field = c:a:fields[d:fields:start + i]
+    val name = c:words[field:name]
+    if field:typ < 0 {
+      val base = c:lookup(name)
+      if base < 0 or c:symbols[base]:members < 0 or base == id {
+        c:error(field:name, "PN3003", "Unknown embedded struct '$name'.")
+        continue
+      }
+      val inherited = c:scopes[c:symbols[base]:members]:names
+      for key, member in inherited {
+        if c:symbols[member]:kind == Binding::Field or c:symbols[member]:kind == Binding::Function {
+          if key in c:scopes[c:scope]:names { c:error(field:name, "PN3002", "Duplicate embedded member '$key'.") }
+          c:scopes[c:scope]:names[key] = member
+        }
+      }
+      continue
+    }
+    val typ = required_type(mut c, field:typ)
+    if typ == owner { c:error(field:name, "PN3114", "A struct cannot contain itself directly.") }
+    val sym = c:define(name, Binding::Field, field:name, typ)
+    c:symbols[sym]:mods = field:mods
+    c:symbols[sym]:ready = field:default_value < 0
+  }
+  for i in d:variants:count {
+    val v = c:a:variants[d:variants:start + i]
+    val name = c:words[v:name]
+    if not capital(name) { c:error(v:name, "PN3010", "Variant names must start with an uppercase letter.") }
+    var parts = []int
+    var labels = []string
+    for j in v:payload:count {
+      val p = c:a:params[v:payload:start + j]
+      val typ = required_type(mut c, p:typ)
+      parts:push(typ)
+      labels:push(if p:name >= 0 then c:words[p:name] else "")
+    }
+    val sig = c:types:function(parts, labels, owner)
+    val sym = c:define(name, Binding::Variant, v:name, sig)
+    c:symbols[sym]:template = owner
+  }
+  for i in d:methods:count {
+    val method = c:a:int_lists[d:methods:start + i]
+    val name = c:words[c:a:decls[method]:name]
+    val prior = c:local(c:scope, name)
+    if prior >= 0 and c:symbols[prior]:scope != c:scope and c:symbols[prior]:kind == Binding::Function {
+      c:scopes[c:scope]:names:remove(name)
+    }
+    register(mut c, method)
+    check_signature(mut c, method)
+  }
+}

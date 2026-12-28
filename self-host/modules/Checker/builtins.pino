@@ -1,0 +1,296 @@
+module Checker
+
+from Types import TypeTag, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, tcp_listener, tcp_stream, file_type, string_builder_type
+
+fn define_builtins(mut c State) {
+  for name in [
+    "print", "println", "eprintln", "readline", "str", "type", "len", "byte", "int", "float", "bool", "rune",
+    "min", "max", "abs", "floor", "ceil", "sqrt", "round", "sin", "cos", "pow", "log", "rand", "rand_int", "rand_seed",
+    "time", "sleep", "now_unix_ms", "monotonic_ms", "sleep_ms", "clear", "panic", "regex", "json_parse", "json_stringify", "read_file", "write_file", "append_file",
+    "file_exists", "make_dir", "remove_file", "is_dir", "args", "env", "exit", "cwd", "temp_dir", "list_dir", "exec_process",
+    "file_open", "read_stdin_bytes", "write_stdout_raw", "string_builder",
+    "path_join", "path_dir", "path_base", "path_ext",
+    "base64_encode", "base64_decode", "hex_encode", "hex_decode", "sha256", "sha256_str",
+    "tcp_listen", "tcp_connect", "http_get", "http_request", "http_serve"
+  ] {
+    val sig = check_builtin(mut c, name, 1, unknown, unknown)
+    c:define(name, Binding::Builtin, -1, sig)
+  }
+}
+
+fn builtin_type(c State, name string) int {
+  val id = c:local(0, name)
+  if id < 0 { return unknown }
+  return c:symbols[id]:typ
+}
+
+fn option_type(mut c State, item int) int {
+  val base = builtin_type(c, "Option")
+  return c:types:apply(base, [item])
+}
+
+fn result_type(mut c State, item int, err_type int) int {
+  val base = builtin_type(c, "Result")
+  return c:types:apply(base, [item, err_type])
+}
+
+fn builtin_signature(mut c State, params []int, ret int) int {
+  return c:types:function(params, []string, ret)
+}
+
+# Use the same interned signatures for first-class builtins and calls.
+# An unknown parameter here denotes a polymorphic argument.
+fn check_builtin(mut c State, name string, count int, first int, second int) int {
+  val io = builtin_type(c, "IOError")
+  val json = builtin_type(c, "JSON")
+  match name {
+    when "println", "print", "eprintln" { return builtin_signature(mut c, side(count, unknown), unit_type) }
+    when "len" { return builtin_signature(mut c, [unknown], integer) }
+    when "str", "type" { return builtin_signature(mut c, [unknown], text_type) }
+    when "bool" { return builtin_signature(mut c, [unknown], boolean) }
+    when "byte" { return builtin_signature(mut c, [unknown], octet) }
+    when "rune" { return builtin_signature(mut c, [unknown], character) }
+    when "int", "float" {
+      var ret = if name == "int" then integer else decimal
+      if first == text_type { ret = result_type(mut c, ret, text_type) }
+      return builtin_signature(mut c, [unknown], ret)
+    }
+    when "abs" { return builtin_signature(mut c, [decimal], if first == decimal then decimal else integer) }
+    when "min", "max" { return builtin_signature(mut c, [decimal, decimal], if first == decimal or second == decimal then decimal else integer) }
+    when "sqrt", "floor", "ceil", "round", "sin", "cos", "log" { return builtin_signature(mut c, [decimal], decimal) }
+    when "pow" { return builtin_signature(mut c, [decimal, decimal], decimal) }
+    when "rand" {
+      if count == 0 { return builtin_signature(mut c, []int, decimal) }
+      return builtin_signature(mut c, [integer], integer)
+    }
+    when "rand_int" { return builtin_signature(mut c, [integer], integer) }
+    when "rand_seed", "sleep", "sleep_ms" { return builtin_signature(mut c, [integer], unit_type) }
+    when "now_unix_ms", "monotonic_ms" { return builtin_signature(mut c, []int, integer) }
+    when "time" { return builtin_signature(mut c, []int, decimal) }
+    when "read_stdin_bytes" { return builtin_signature(mut c, [integer], text_type) }
+    when "write_stdout_raw" { return builtin_signature(mut c, [text_type], unit_type) }
+    when "file_open" {
+      val ret = result_type(mut c, file_type, io)
+      return builtin_signature(mut c, [text_type, text_type], ret)
+    }
+    when "string_builder" { return builtin_signature(mut c, [integer], string_builder_type) }
+    when "path_join" { return builtin_signature(mut c, [text_type, text_type], text_type) }
+    when "path_dir", "path_base", "path_ext", "sha256_str" { return builtin_signature(mut c, [text_type], text_type) }
+    when "base64_encode", "hex_encode", "sha256" {
+      val bytes = c:types:vector(octet)
+      return builtin_signature(mut c, [bytes], text_type)
+    }
+    when "base64_decode", "hex_decode" {
+      val bytes = c:types:vector(octet)
+      val ret = result_type(mut c, bytes, io)
+      return builtin_signature(mut c, [text_type], ret)
+    }
+    when "clear" { return builtin_signature(mut c, []int, unit_type) }
+    when "exit" { return builtin_signature(mut c, [integer], never) }
+    when "panic" { return builtin_signature(mut c, [text_type], never) }
+    when "regex" { return builtin_signature(mut c, [text_type], regex_type) }
+    when "tcp_listen", "tcp_connect" {
+      val ret = result_type(mut c, if name == "tcp_listen" then tcp_listener else tcp_stream, io)
+      return builtin_signature(mut c, [text_type], ret)
+    }
+    when "http_get", "http_request" {
+      val response = builtin_type(c, "HTTPResponse")
+      val ret = result_type(mut c, response, io)
+      if name == "http_get" { return builtin_signature(mut c, [text_type], ret) }
+      val header = builtin_type(c, "HTTPHeader")
+      val headers = c:types:vector(header)
+      return builtin_signature(mut c, [text_type, text_type, headers, text_type], ret)
+    }
+    when "http_serve" {
+      val request = builtin_type(c, "HTTPRequest")
+      val response = builtin_type(c, "HTTPResponse")
+      val handler = builtin_signature(mut c, [request], response)
+      val ret = result_type(mut c, unit_type, io)
+      return builtin_signature(mut c, [text_type, handler], ret)
+    }
+    when "json_stringify" { return builtin_signature(mut c, [json], text_type) }
+    when "json_parse" {
+      val ret = result_type(mut c, json, text_type)
+      return builtin_signature(mut c, [text_type], ret)
+    }
+    when "args" {
+      val ret = c:types:vector(text_type)
+      return builtin_signature(mut c, []int, ret)
+    }
+    when "temp_dir" { return builtin_signature(mut c, []int, text_type) }
+    when "env" {
+      val ret = option_type(mut c, text_type)
+      return builtin_signature(mut c, [text_type], ret)
+    }
+    when "file_exists", "is_dir" { return builtin_signature(mut c, [text_type], boolean) }
+    when "readline" {
+      val ret = result_type(mut c, text_type, text_type)
+      if count == 0 { return builtin_signature(mut c, []int, ret) }
+      return builtin_signature(mut c, [text_type], ret)
+    }
+    when "read_file", "write_file", "append_file", "make_dir", "remove_file", "cwd" {
+      val ret = result_type(mut c, text_type, io)
+      if name == "cwd" { return builtin_signature(mut c, []int, ret) }
+      if name == "write_file" or name == "append_file" { return builtin_signature(mut c, [text_type, text_type], ret) }
+      return builtin_signature(mut c, [text_type], ret)
+    }
+    when "list_dir", "exec_process" {
+      val strings = c:types:vector(text_type)
+      if name == "list_dir" {
+        val ret = result_type(mut c, strings, io)
+        return builtin_signature(mut c, [text_type], ret)
+      }
+      val process = builtin_type(c, "ProcessResult")
+      val ret = result_type(mut c, process, io)
+      return builtin_signature(mut c, [text_type, strings], ret)
+    }
+    else { return unknown }
+  }
+}
+
+fn check_string_member(mut c State, name string) int {
+  match name {
+    when "byte_len", "len", "length" { return integer }
+    when "byte_at" { return builtin_signature(mut c, [integer], octet) }
+    when "bytes" {
+      val ret = c:types:vector(octet)
+      return builtin_signature(mut c, []int, ret)
+    }
+    when "lower", "upper", "trim", "trim_start", "trim_end", "to_owned", "clone", "to_cstring", "cstr" {
+      return builtin_signature(mut c, []int, text_type)
+    }
+    when "contains", "starts_with", "ends_with" { return builtin_signature(mut c, [text_type], boolean) }
+    when "index_of", "last_index_of" { return builtin_signature(mut c, [text_type], integer) }
+    when "substring", "byte_slice" { return builtin_signature(mut c, [integer, integer], text_type) }
+    when "split" {
+      val ret = c:types:vector(text_type)
+      return builtin_signature(mut c, [text_type], ret)
+    }
+    when "replace" { return builtin_signature(mut c, [text_type, text_type], text_type) }
+    else { return unknown }
+  }
+}
+
+fn check_method(mut c State, typ int, name string, arity int) int {
+  if c:types:types[typ]:kind == TypeTag::Resource {
+    if typ != string_builder_type and name == "close" { return builtin_signature(mut c, []int, unit_type) }
+    val io = builtin_type(c, "IOError")
+    if typ == tcp_listener and (name == "accept" or name == "local_addr") {
+      val ret = result_type(mut c, if name == "accept" then tcp_stream else text_type, io)
+      return builtin_signature(mut c, []int, ret)
+    }
+    if typ == tcp_stream and (name == "read" or name == "write") {
+      val bytes = c:types:vector(octet)
+      val ret = result_type(mut c, if name == "read" then bytes else unit_type, io)
+      return builtin_signature(mut c, [if name == "read" then integer else bytes], ret)
+    }
+    if typ == file_type {
+      val bytes = c:types:vector(octet)
+      return match name {
+        when "read" -> builtin_signature(mut c, [integer], result_type(mut c, bytes, io))
+        when "read_line" -> builtin_signature(mut c, []int, result_type(mut c, option_type(mut c, text_type), io))
+        when "write" -> builtin_signature(mut c, [bytes], result_type(mut c, unit_type, io))
+        when "write_str" -> builtin_signature(mut c, [text_type], result_type(mut c, unit_type, io))
+        when "flush" -> builtin_signature(mut c, []int, result_type(mut c, unit_type, io))
+        else -> unknown
+      }
+    }
+    if typ == string_builder_type {
+      return match name {
+        when "write_str", "write_line" -> builtin_signature(mut c, [text_type], unit_type)
+        when "write_byte" -> builtin_signature(mut c, [octet], unit_type)
+        when "write_int", "reserve" -> builtin_signature(mut c, [integer], unit_type)
+        when "clear" -> builtin_signature(mut c, []int, unit_type)
+        when "len" -> builtin_signature(mut c, []int, integer)
+        when "to_string" -> builtin_signature(mut c, []int, text_type)
+        else -> unknown
+      }
+    }
+    return unknown
+  }
+  if typ == text_type { return check_string_member(mut c, name) }
+  if typ == regex_type {
+    match name {
+      when "pattern" { return text_type }
+      when "has_match" { return builtin_signature(mut c, [text_type], boolean) }
+      when "match_prefix", "find" { return builtin_signature(mut c, [text_type], text_type) }
+      when "find_all" {
+        val ret = c:types:vector(text_type)
+        return builtin_signature(mut c, [text_type], ret)
+      }
+      when "count" { return builtin_signature(mut c, [text_type], integer) }
+      when "replace" { return builtin_signature(mut c, [text_type, text_type], text_type) }
+      else { return unknown }
+    }
+  }
+  val tag = c:types:types[typ]:kind
+  val item = c:types:arg(typ, 0)
+  if tag == TypeTag::Union and (c:types:types[typ]:name == "Result" or c:types:types[typ]:name == "Option") {
+    match name {
+      when "is_some", "is_none", "is_success", "is_failure" { return builtin_signature(mut c, []int, boolean) }
+      when "unwrap" { return builtin_signature(mut c, []int, item) }
+      when "unwrap_or" { return builtin_signature(mut c, [item], item) }
+      else { return unknown }
+    }
+  }
+  if tag != TypeTag::Vector and tag != TypeTag::Set and tag != TypeTag::Map and tag != TypeTag::Pool { return unknown }
+  if name == "len" or name == "length" { return integer }
+  if name == "clear" { return builtin_signature(mut c, []int, unit_type) }
+  if name == "reserve" and tag != TypeTag::Pool { return builtin_signature(mut c, [integer], unit_type) }
+  if tag == TypeTag::Map {
+    val value = c:types:arg(typ, 1)
+    if name == "keys" or name == "values" {
+      val ret = c:types:vector(if name == "keys" then item else value)
+      return builtin_signature(mut c, []int, ret)
+    }
+    if name == "remove" {
+      val ret = option_type(mut c, value)
+      return builtin_signature(mut c, [item], ret)
+    }
+    return unknown
+  }
+  if tag == TypeTag::Pool {
+    val handle = c:types:intern(TypeTag::Handle, "Handle", -1, [item], []string)
+    if name == "add" { return builtin_signature(mut c, [item], handle) }
+    if name == "get" or name == "remove" {
+      val ret = option_type(mut c, item)
+      return builtin_signature(mut c, [handle], ret)
+    }
+    if name == "handles" {
+      val ret = c:types:vector(handle)
+      return builtin_signature(mut c, []int, ret)
+    }
+    return unknown
+  }
+  if tag == TypeTag::Set {
+    if name == "add" or name == "remove" { return builtin_signature(mut c, [item], unit_type) }
+    if name != "each" and name != "any" and name != "all" { return unknown }
+  }
+  match name {
+    when "cap", "capacity" { return integer }
+    when "push", "add" { return builtin_signature(mut c, [item], unit_type) }
+    when "pop" {
+      val ret = option_type(mut c, item)
+      return builtin_signature(mut c, []int, ret)
+    }
+    when "swap" { return builtin_signature(mut c, [integer, integer], unit_type) }
+    when "join" { return builtin_signature(mut c, [text_type], text_type) }
+    when "map", "each", "filter", "find", "find_index", "any", "all", "count" {
+      var target = boolean
+      var ret = boolean
+      if name == "map" {
+        target = unknown
+        ret = c:types:vector(unknown)
+      } else if name == "each" {
+        target = unit_type
+        ret = unit_type
+      } else if name == "filter" { ret = typ }
+      else if name == "find" { ret = option_type(mut c, item) }
+      else if name == "count" or name == "find_index" { ret = integer }
+      val params = if arity == 2 and tag == TypeTag::Vector then [item, integer] else [item]
+      val callback = builtin_signature(mut c, params, target)
+      return builtin_signature(mut c, [callback], ret)
+    }
+    else { return unknown }
+  }
+}

@@ -1,0 +1,358 @@
+module Checker
+
+from Source import Diagnostic, SourceFile, Severity, Span
+from Tokens import TokenKind
+from AST import ASTArena, Decl, DeclKind, Modifiers, modifiers
+from Parser import parse, ParseResult
+from Modules import load, CompiledUnit
+from Types import TypeTable, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type
+
+pub enum Binding { Module Type Parameter Function Variable Argument Self Field Variant Builtin }
+
+pub struct Symbol {
+  pub name string
+  pub kind Binding
+  pub file int
+  pub token int
+  pub scope int
+  pub mut typ int
+  pub mut members int
+  pub mut template int
+  pub mut decl int
+  pub mut mods Modifiers
+  pub mut assignable bool
+  pub mut ready bool
+  pub mut checking bool
+  pub mut constant int
+}
+
+pub struct Scope {
+  pub mut parent int
+  pub mut names map[string, int]
+}
+
+pub struct CheckedFile {
+  pub scope int
+  pub module_scope int
+  pub expr_types []int
+  pub resolved_syms []int
+}
+
+pub struct CheckResult {
+  pub types TypeTable
+  pub symbols []Symbol
+  pub scopes []Scope
+  pub files []CheckedFile
+  pub expr_types []int
+  pub resolved_syms []int
+  pub diagnostics []Diagnostic
+  pub diagnostic_files []int
+}
+
+# Treat prelude declarations exactly like other nominal types, including
+# their payload labels, visibility, generic substitution and exhaustiveness.
+fn prelude() ParseResult {
+  return parse(SourceFile::new("<prelude>", """
+@@Generic[T] pub union Option { Some(T) None }
+@@Generic[T E] pub union Result { Success(T) Failure(E) }
+pub union IOError { NotFound(string) PermissionDenied(string) AlreadyExists(string) Gremlin(string) }
+pub struct ProcessResult { pub exit_code int pub stdout string pub stderr string }
+pub struct HTTPHeader { pub name string pub value string }
+pub struct HTTPRequest { pub method string pub target string pub headers []HTTPHeader pub body string }
+pub struct HTTPResponse { pub status int pub headers []HTTPHeader pub body string }
+pub union JSON { Null Bool(bool) Number(float) String(string) Array([]JSON) Object(map[string, JSON]) }
+"""))
+}
+
+pub fn check(source SourceFile) CheckResult {
+  return check_unit(load(source))
+}
+
+fn side(count int, initial int) []int {
+  return []int { len: count, init: initial }
+}
+
+fn empty_file() CheckedFile {
+  return CheckedFile { scope: -1, module_scope: -1, expr_types: []int, resolved_syms: []int }
+}
+
+struct FileCheckState {
+  file int
+  a ASTArena
+  global int
+  words []string
+  mut constants []int
+  mut expr_types []int
+  mut resolved []int
+  mut declarations []int
+  valid bool
+}
+
+struct Frame {
+  mut target int
+  mut inferred int
+  mut loops int
+  mut breaks bool
+  mut yield_type int
+  mut returned bool
+  mut function bool
+  mut receiver int
+  mut static_context bool
+  mut writable bool
+  mut tuple int
+  mut boundary int
+}
+
+fn frame() Frame {
+  return Frame { target: unknown, inferred: unknown, loops: 0, breaks: false, yield_type: -1, returned: false, function: false, receiver: -1, static_context: false, writable: false, tuple: -1, boundary: -1 }
+}
+
+fn make_seed() State {
+  val base = prelude()
+  var c = State {
+    a: base:arena, file: -1, scope: 0, global: 0, mod_scope: 0, program_mode: false,
+    types: TypeTable::new(), symbols: []Symbol, scopes: []Scope, files: []CheckedFile,
+    file_modules: []int, file_slots: map[int, int], file_states: []FileCheckState,
+    words: []string, constants: []int, expr_types: []int, resolved: []int, declarations: []int,
+    diagnostics: []Diagnostic, diagnostic_files: []int,
+    ctx: frame(), level: 0, hidden_scope: -1,
+    comparisons: []Comparison, instances: map[int, []int]
+  }
+  c:open(-1)
+  for id in (c:types:types:len - 1) {
+    val typ = id + 1
+    val name = c:types:types[typ]:name
+    if typ != integer and typ != decimal and typ != octet and typ != character and typ != boolean { c:define(name, Binding::Type, -1, typ) }
+  }
+  visit_file(mut c, base, -1, map[string, int])
+  define_builtins(mut c)
+  return c
+}
+
+# Copy-on-write keeps the shared prelude immutable. Each unit starts with
+# the same built-in symbol and type IDs, then owns its changes.
+val seed = make_seed()
+
+pub fn check_unit(unit CompiledUnit) CheckResult {
+  var c = seed
+  c:diagnostics = unit:diagnostics
+  c:diagnostic_files = unit:diagnostic_files
+  for i, m in unit:files {
+    c:files:push(empty_file())
+    c:file_modules:push(m:module_id)
+  }
+  for mod_id in unit:module_order {
+    visit_module(mut c, unit, mod_id)
+  }
+  validate_comparisons(mut c)
+  return CheckResult {
+    types: c:types, scopes: c:scopes, symbols: c:symbols, files: c:files,
+    expr_types: c:files[0]:expr_types, resolved_syms: c:files[0]:resolved_syms,
+    diagnostics: c:diagnostics, diagnostic_files: c:diagnostic_files
+  }
+}
+
+fn numeric(t int) bool { return t == integer or t == decimal }
+
+fn primitive(name string) int {
+  return match name {
+    when "void" -> unit_type
+    when "never" -> never
+    when "int" -> integer
+    when "float" -> decimal
+    when "bool" -> boolean
+    when "byte" -> octet
+    when "rune" -> character
+    when "string" -> text_type
+    when "Regex", "regex" -> regex_type
+    else -> unknown
+  }
+}
+
+fn nominal(k DeclKind) bool {
+  return k == DeclKind::Struct or k == DeclKind::Interface or k == DeclKind::Enum or k == DeclKind::Union
+}
+
+fn capital(name string) bool {
+  return name:byte_len > 0 and int(name:byte_at(0)) >= 65 and int(name:byte_at(0)) <= 90
+}
+
+# Turn byte positions into rune positions once, in token order. Avoid
+# SourceFile:slice's prefix walk at every identifier lookup.
+fn spellings(a ASTArena) []string {
+  val text = a:source:text
+  val ascii = text:byte_len == text:len
+  var offset = 0
+  var extra = 0
+  var words = []string
+  words:reserve(a:tokens:len)
+  for token in a:tokens {
+    if token:kind != TokenKind::Ident and token:kind != TokenKind::IntLit and token:kind != TokenKind::FloatLit {
+      words:push("")
+      continue
+    }
+    if not ascii {
+      for offset < token:start {
+        val b = int(text:byte_at(offset))
+        if b >= 128 and b < 192 { extra += 1 }
+        offset += 1
+      }
+    }
+    words:push(text:substring(token:start - extra, token:len))
+  }
+  return words
+}
+
+struct Comparison {
+  typ int
+  operation string
+  file int
+  span Span
+}
+
+struct State {
+  mut a ASTArena
+  mut file int
+  mut scope int
+  mut global int
+  mut mod_scope int
+  mut program_mode bool
+  mut types TypeTable
+  mut symbols []Symbol
+  mut scopes []Scope
+  mut files []CheckedFile
+  mut file_modules []int
+  mut file_slots map[int, int]
+  mut file_states []FileCheckState
+  mut words []string
+  mut constants []int
+  mut expr_types []int
+  mut resolved []int
+  mut declarations []int
+  mut diagnostics []Diagnostic
+  mut diagnostic_files []int
+  mut ctx Frame
+  mut level int
+  mut hidden_scope int
+  mut comparisons []Comparison
+  mut instances map[int, []int]
+
+  mut fn error(token int, code string, message string) {
+    val i = if token < 0 then 0 else token
+    diagnostics:push(Diagnostic { code: code, severity: Severity::Error, message: message, span: a:span(i, i + 1) })
+    diagnostic_files:push(file)
+  }
+
+  mut fn open(parent int) int {
+    scope = scopes:len
+    scopes:push(Scope { parent: parent, names: map[string, int] })
+    return scope
+  }
+
+  fn local(block int, name string) int {
+    if block < 0 or name not in scopes[block]:names { return -1 }
+    return scopes[block]:names[name]
+  }
+
+  fn lookup(name string) int {
+    var block = scope
+    for block >= 0 {
+      val found = self:local(block, name)
+      if found >= 0 { return found }
+      block = scopes[block]:parent
+    }
+    return -1
+  }
+
+  mut fn define(name string, kind Binding, token int, typ int) int {
+    val id = symbols:len
+    if name != "_" {
+      if name in scopes[scope]:names {
+        self:error(token, "PN3002", "'$name' is already declared in this scope.")
+      }
+      scopes[scope]:names[name] = id
+    }
+    symbols:push(Symbol {
+      name: name, kind: kind, file: file, token: token, scope: scope, typ: typ, members: -1,
+      template: unknown, decl: -1, mods: modifiers(), assignable: false, ready: true, checking: false, constant: -1
+    })
+    return id
+  }
+
+  fn same_module(other int) bool {
+    if other == file { return true }
+    if other < 0 or file < 0 { return false }
+    return file_modules[other] == file_modules[file]
+  }
+
+  fn visible(id int) bool {
+    val sym = symbols[id]
+    if sym:file == file or sym:file < 0 or sym:mods:exported { return true }
+    if self:same_module(sym:file) { return true }
+    val path = a:source:path:replace("\\", "/")
+    return sym:mods:testable and (path:ends_with("_test.pino") or path:contains("/test/") or path:starts_with("test/"))
+  }
+
+  mut fn exported(block int, token int) int {
+    val name = words[token]
+    val id = self:local(block, name)
+    if id < 0 { self:error(token, "PN3006", "No member named '$name' exists in this module.") }
+    else if not self:visible(id) { self:error(token, "PN3007", "'$name' is private to its module.") }
+    return id
+  }
+
+  mut fn import_names(d Decl, links map[string, int]) {
+    val name = words[d:name]
+    if name not in links { return }
+    val target = files[links[name]]:module_scope
+    if d:kind == DeclKind::Import {
+      if mod_scope != global and name in scopes[mod_scope]:names and symbols[scopes[mod_scope]:names[name]]:file == file {
+        self:error(d:name, "PN3002", "'$name' is already declared in this scope.")
+      }
+      val id = self:define(name, Binding::Module, d:name, unknown)
+      symbols[id]:members = target
+      return
+    }
+    for i in d:spec:items:count {
+      val item = a:imports[d:spec:items:start + i]
+      val id = self:exported(target, item:name)
+      val local = if item:alias >= 0 then words[item:alias] else words[item:name]
+      if local in scopes[scope]:names or (mod_scope != global and local in scopes[mod_scope]:names and symbols[scopes[mod_scope]:names[local]]:file == file) {
+        self:error(item:name, "PN3002", "'$local' is already defined.")
+      }
+      if id >= 0 { scopes[scope]:names[local] = id }
+    }
+  }
+
+  # Only the active file owns its mutable side tables. Leaving a second
+  # reference in the slot forces a full copy on the first write after a switch.
+  mut fn load_slot(slot int) {
+    val st = file_states[slot]
+    file = st:file
+    a = st:a
+    global = st:global
+    words = st:words
+    constants = st:constants
+    expr_types = st:expr_types
+    resolved = st:resolved
+    declarations = st:declarations
+    val empty = []int
+    file_states[slot]:constants = empty
+    file_states[slot]:expr_types = empty
+    file_states[slot]:resolved = empty
+    file_states[slot]:declarations = empty
+  }
+
+  mut fn save_slot(slot int) {
+    file_states[slot]:constants = constants
+    file_states[slot]:expr_types = expr_types
+    file_states[slot]:resolved = resolved
+    file_states[slot]:declarations = declarations
+  }
+
+  mut fn switch_file(target int) {
+    if target == file or target not in file_slots { return }
+    self:save_slot(file_slots[file])
+    self:load_slot(file_slots[target])
+  }
+}

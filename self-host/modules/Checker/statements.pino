@@ -1,0 +1,324 @@
+module Checker
+
+from Tokens import TokenKind
+from AST import Slice, Decl, DeclKind, Stmt, StmtKind, ExprKind
+from Types import TypeTag, unknown, unit_type, never, integer, boolean, character, text_type
+
+fn finish_return(mut c State, token int, exits bool) int {
+  var typ = c:ctx:target
+  if typ == unknown {
+    typ = if c:ctx:returned then c:ctx:inferred else unit_type
+    if typ == unknown { c:error(token, "PN3104", "Cannot infer this function's return type.") }
+  }
+  if not exits and typ != unit_type and typ != unknown { c:error(token, "PN3404", "Not every path returns a value.") }
+  return typ
+}
+
+# Schedule unannotated forward callees on a worklist. Checking a long
+# chain of return types must not nest one native call frame per function.
+# The checking flag also breaks cycles while a recursive signature is open.
+fn ensure_body(mut c State, root int) {
+  if c:symbols[root]:ready or c:symbols[root]:checking { return }
+  val orig = c:file
+  c:switch_file(c:symbols[root]:file)
+  val first = c:a:decls[c:symbols[root]:decl]:body
+  if first < 0 {
+    c:switch_file(orig)
+    return
+  }
+  var pending = [root]
+  var cursors = [c:a:stmts[first]:first]
+  c:symbols[root]:checking = true
+  for pending:len > 0 {
+    val top = pending:len - 1
+    val id = pending[top]
+    val sym = c:symbols[id]
+    c:switch_file(sym:file)
+    val block = c:a:decls[sym:decl]:body
+    val end = c:a:stmts[block]:end
+    var pushed = false
+    for cursors[top] + 1 < end {
+      val i = cursors[top]
+      cursors[top] += 1
+      if c:words[i] == "" or c:a:tokens[i + 1]:kind != TokenKind::OpenParen or c:a:tokens[i - 1]:kind == TokenKind::Colon or c:a:tokens[i - 1]:kind == TokenKind::ColonColon { continue }
+      val child = c:local(sym:scope, c:words[i])
+      if child < 0 { continue }
+      val dep = c:symbols[child]
+      if dep:kind != Binding::Function or not c:same_module(dep:file) or dep:ready or dep:checking or c:types:result(dep:typ) != unknown { continue }
+      val dep_file = dep:file
+      c:switch_file(dep_file)
+      val body = c:a:decls[dep:decl]:body
+      if body < 0 {
+        c:switch_file(sym:file)
+        continue
+      }
+      c:symbols[child]:checking = true
+      pending:push(child)
+      cursors:push(c:a:stmts[body]:first)
+      pushed = true
+      break
+    }
+    if not pushed {
+      c:symbols[id]:checking = false
+      check_body(mut c, id, -1)
+      pending:pop()
+      cursors:pop()
+    }
+  }
+  c:switch_file(orig)
+}
+
+fn check_body(mut c State, sym int, receiver int) {
+  val s = c:symbols[sym]
+  if s:ready or s:checking { return }
+  val d = c:a:decls[s:decl]
+  if d:body < 0 { return }
+  c:symbols[sym]:checking = true
+  val saved = c:ctx
+  val outer = c:scope
+  c:ctx = frame()
+  c:ctx:function = true
+  c:ctx:target = c:types:result(s:typ)
+  c:scope = s:members
+  c:ctx:static_context = receiver >= 0 and d:mods:shared
+  c:ctx:receiver = receiver
+  if receiver >= 0 and not d:mods:shared {
+    c:ctx:writable = d:mods:mutable
+    c:define("self", Binding::Self, d:first, receiver)
+  }
+  val exits = check_statements(mut c, c:a:stmts[d:body]:items)
+  val ret = finish_return(mut c, d:name, exits)
+  if c:ctx:target == unknown {
+    var args = []int
+    var flags = []string
+    for i in d:parameters:count {
+      args:push(c:types:arg(s:typ, i))
+      flags:push(c:types:label(s:typ, i))
+    }
+    val signature = c:types:function(args, flags, ret)
+    c:symbols[sym]:typ = signature
+  }
+  c:symbols[sym]:ready = true
+  c:symbols[sym]:checking = false
+  c:ctx = saved
+  c:scope = outer
+}
+
+fn mutable_interior(c State, typ int) bool {
+  val info = c:types:types[typ]
+  match info:kind {
+    when TypeTag::Vector, TypeTag::Map, TypeTag::Set, TypeTag::Pool, TypeTag::Parameter, TypeTag::Unknown { return true }
+    when TypeTag::Struct, TypeTag::Interface {
+      for key, member in c:scopes[c:symbols[info:owner]:members]:names {
+        if (c:symbols[member]:kind == Binding::Field or info:kind == TypeTag::Interface) and c:symbols[member]:mods:mutable { return true }
+      }
+    }
+    else {}
+  }
+  return false
+}
+
+fn check_binding(mut c State, d Decl, sym int) {
+  var expected = required_type(mut c, d:typ)
+  val value = eval(mut c, d:value, expected)
+  expect(mut c, d:first, expected, value, "PN3102")
+  if expected == unknown { expected = value }
+  if d:name < 0 {
+    for i in d:bindings:count {
+      val p = c:a:patterns[c:a:int_lists[d:bindings:start + i]]
+      val label = c:words[p:label]
+      var part = -1
+      for j in c:types:types[value]:count {
+        if c:types:label(value, j) == label { part = j }
+      }
+      if part < 0 { c:error(p:first, "PN3311", "Unknown tuple field '$label'.") }
+      val name = c:words[p:name]
+      if name in c:scopes[c:scope]:names { c:error(p:name, "PN3312", "Duplicate binding '$name'.") }
+      val typ = c:types:arg(value, part)
+      val id = c:define(name, Binding::Variable, p:name, typ)
+      c:symbols[id]:assignable = d:kind == DeclKind::Var
+    }
+    return
+  }
+  if sym < 0 { return }
+  val e = c:a:exprs[d:value]
+  if d:kind == DeclKind::Val and e:kind == ExprKind::StaticMember and c:words[e:token] == "None" and c:types:types[value]:name == "Option" {
+    c:error(d:name, "PN3206", "A 'val' cannot be initialized with Option::None.")
+  }
+  if d:mods:mutable and not mutable_interior(c, expected) {
+    c:error(d:name, "PN3230", "A 'val mut' needs a mutable interior.")
+  }
+  c:symbols[sym]:typ = expected
+  c:symbols[sym]:ready = true
+  if d:kind == DeclKind::Val and expected == integer {
+    val n = c:constants[d:value]
+    c:symbols[sym]:constant = n
+  }
+}
+
+fn check_declaration(mut c State, index int) {
+  val d = c:a:decls[index]
+  if c:scope != c:global and c:declarations[index] < 0 {
+    register(mut c, index)
+    check_signature(mut c, index)
+  }
+  val sym = c:declarations[index]
+  if d:kind == DeclKind::Fn { ensure_body(mut c, sym) }
+  else if d:kind == DeclKind::Val or d:kind == DeclKind::Var { check_binding(mut c, d, sym) }
+  else if d:kind == DeclKind::Test {
+    eval(mut c, d:value, text_type)
+    check_block(mut c, d:body)
+  }
+  else if d:kind == DeclKind::Struct {
+    for i in d:fields:count {
+      val f = c:a:fields[d:fields:start + i]
+      if f:default_value < 0 { continue }
+      val member = find_member(c, c:symbols[sym]:typ, c:words[f:name])
+      if member < 0 { continue }
+      val want = c:symbols[member]:typ
+      val got = eval(mut c, f:default_value, want)
+      expect(mut c, f:name, want, got, "PN3102")
+    }
+    for i in d:methods:count {
+      val method = c:declarations[c:a:int_lists[d:methods:start + i]]
+      val receiver = c:symbols[sym]:typ
+      check_body(mut c, method, receiver)
+    }
+  }
+}
+
+fn check_statements(mut c State, items Slice) bool {
+  var done = false
+  if c:scope != c:global {
+    for i in items:count {
+      val s = c:a:stmts[c:a:int_lists[items:start + i]]
+      if s:kind == StmtKind::Decl and c:a:decls[s:decl]:kind == DeclKind::Fn {
+        register(mut c, s:decl)
+        check_signature(mut c, s:decl)
+      }
+    }
+  }
+  for i in items:count {
+    val s = c:a:stmts[c:a:int_lists[items:start + i]]
+    if c:scope == c:global and c:program_mode {
+      if s:kind != StmtKind::Decl or c:a:decls[s:decl]:kind == DeclKind::Var or (c:a:decls[s:decl]:kind == DeclKind::Val and c:a:decls[s:decl]:mods:mutable) {
+        c:error(s:first, "PN3410", "This top-level statement is not allowed with main.")
+      }
+    }
+    # Still check unreachable code, but its breaks cannot exit a loop.
+    val previous = c:ctx:breaks
+    val exits = check_statement(mut c, s)
+    if done { c:ctx:breaks = previous }
+    else { done = exits }
+  }
+  return done
+}
+
+fn check_block(mut c State, id int) bool {
+  if id < 0 { return false }
+  val outer = c:scope
+  c:open(outer)
+  val done = check_statements(mut c, c:a:stmts[id]:items)
+  c:scope = outer
+  return done
+}
+
+fn check_loop(mut c State, s Stmt) bool {
+  val base = eval(mut c, s:value, unknown)
+  val info = c:types:types[base]
+  val outer = c:scope
+  c:open(outer)
+  var key = integer
+  var value = integer
+  if base == text_type { value = character }
+  if info:kind == TypeTag::Vector or info:kind == TypeTag::Set { value = c:types:arg(base, 0) }
+  if info:kind == TypeTag::Pool {
+    value = c:types:arg(base, 0)
+    key = c:types:intern(TypeTag::Handle, "Handle", -1, [value], []string)
+  }
+  if info:kind == TypeTag::Map {
+    key = c:types:arg(base, 0)
+    value = c:types:arg(base, 1)
+  }
+  if s:binding >= 0 {
+    c:define(c:words[s:binding], Binding::Variable, s:binding, if s:second >= 0 then key else value)
+    if s:second >= 0 { c:define(c:words[s:second], Binding::Variable, s:second, value) }
+  } else if base == integer { c:define("it", Binding::Variable, s:first, integer) }
+  val outer_breaks = c:ctx:breaks
+  c:ctx:breaks = false
+  c:ctx:loops += 1
+  check_statements(mut c, c:a:stmts[s:body]:items)
+  c:ctx:loops -= 1
+  val diverges = s:value < 0 and not c:ctx:breaks
+  c:ctx:breaks = outer_breaks
+  c:scope = outer
+  return diverges
+}
+
+fn check_statement(mut c State, s Stmt) bool {
+  match s:kind {
+    when StmtKind::Block {
+      val outer = c:scope
+      c:open(outer)
+      val exits = check_statements(mut c, s:items)
+      c:scope = outer
+      return exits
+    }
+    when StmtKind::Decl { check_declaration(mut c, s:decl) }
+    when StmtKind::Expr {
+      val e = c:a:exprs[s:value]
+      if e:kind == ExprKind::Match {
+        val typ = check_match_body(mut c, e, unknown, true)
+        c:expr_types[s:value] = typ
+        return typ == never
+      }
+      return eval(mut c, s:value, unknown) == never
+    }
+    when StmtKind::Return {
+      if not c:ctx:function { c:error(s:first, "PN3402", "Return is only allowed inside a function.") }
+      c:ctx:tuple = s:value
+      val expected = c:ctx:target
+      val ret = if s:value < 0 then unit_type else eval(mut c, s:value, expected)
+      c:ctx:tuple = -1
+      if expected == unknown {
+        val previous = c:ctx:inferred
+        val code = if previous == unit_type or ret == unit_type then "PN3403" else "PN3105"
+        c:ctx:inferred = join_types(mut c, s:first, previous, ret, code)
+      } else { expect(mut c, s:first, expected, ret, if s:value < 0 then "PN3403" else "PN3411") }
+      c:ctx:returned = true
+      return true
+    }
+    when StmtKind::Yield {
+      val expected = c:ctx:yield_type
+      if expected < 0 { c:error(s:first, "PN3405", "Yield needs a recovery or match block.") }
+      else {
+        val typ = eval(mut c, s:value, expected)
+        if expected == unknown { c:ctx:yield_type = typ }
+        else { expect(mut c, s:first, expected, typ, "PN3406") }
+      }
+    }
+    when StmtKind::If {
+      val outer = c:scope
+      c:open(outer)
+      val cond = eval(mut c, s:value, boolean)
+      expect(mut c, s:first, boolean, cond, "PN3112")
+      val yes = check_block(mut c, s:body)
+      c:scope = outer
+      var no = false
+      if s:alternate >= 0 { no = check_statement(mut c, c:a:stmts[s:alternate]) }
+      return yes and no
+    }
+    when StmtKind::For { return check_loop(mut c, s) }
+    when StmtKind::Break, StmtKind::Continue {
+      if c:ctx:loops == 0 { c:error(s:first, "PN3401", "This statement needs an enclosing loop.") }
+      else if s:kind == StmtKind::Break { c:ctx:breaks = true }
+      return true
+    }
+    when StmtKind::Assert {
+      val value = eval(mut c, s:value, boolean)
+      expect(mut c, s:first, boolean, value, "PN3112")
+      if s:message >= 0 { eval(mut c, s:message, text_type) }
+    }
+  }
+  return false
+}

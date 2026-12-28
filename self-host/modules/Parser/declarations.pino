@@ -1,0 +1,233 @@
+module Parser
+
+from Tokens import TokenKind
+from AST import Slice, empty, Decl, DeclKind, decl, Modifiers, modifiers, Pattern, PatternKind, FieldDecl, VariantDecl, ImportSpec, ImportItem
+
+fn parse_modifiers(mut p Reader) Modifiers {
+  var m = modifiers()
+  for {
+    if p:take(TokenKind::AtAt) {
+      if p:word(p:pos, "Generic") {
+        p:advance()
+        m:generics = p:parameters(Parameters::Generic)
+      } else if p:word(p:pos, "Testable") {
+        if m:exported or m:testable { p:report("PN2003", "Use only one visibility modifier.") }
+        m:testable = true
+        p:advance()
+      } else {
+        p:report("PN2003", "Expected 'Generic' or 'Testable' after '@@'.")
+        p:name()
+      }
+    } else if p:at(TokenKind::At) and p:word(p:pos + 1, "pub_testing") {
+      p:report_at(p:pos, 2, "PN2021", "Use '@@Testable' instead of '@pub_testing'.")
+      p:pos += 2
+      m:testable = true
+    } else if p:at(TokenKind::At) and p:word(p:pos + 1, "generic") {
+      p:report("PN2014", "Write '@@Generic' before the declaration.")
+      p:pos += 2
+      m:generics = p:parameters(Parameters::Generic)
+    } else if p:at(TokenKind::PubKeyword) {
+      if m:mutable or m:shared { p:report("PN2022", "Write 'pub' before the other modifiers.") }
+      if m:exported or m:testable { p:report("PN2003", "Use only one visibility modifier.") }
+      m:exported = true
+      p:advance()
+    } else if p:at(TokenKind::StaticKeyword) or p:at(TokenKind::MutKeyword) {
+      if m:mutable or m:shared { p:report("PN2022", "Choose either 'static' or 'mut'.") }
+      if p:take(TokenKind::StaticKeyword) { m:shared = true } else {
+        if p:peek(1) == TokenKind::ValKeyword or p:peek(1) == TokenKind::VarKeyword {
+          p:report("PN2022", "Use 'val mut' for a mutable value.")
+        }
+        m:mutable = true
+        p:advance()
+      }
+    } else { break }
+  }
+  return m
+}
+
+fn parse_function(mut p Reader, first int, mods Modifiers, signature bool) int {
+  p:advance()
+  var d = decl(DeclKind::Fn, first, mods)
+  d:name = p:name()
+  if p:at(TokenKind::OpenBracket) { d:mods:generics = p:parameters(Parameters::Generic) }
+  if p:at(TokenKind::OpenParen) { d:parameters = p:parameters(Parameters::Function) }
+  if p:type_start(0) and (not signature or p:same_line(p:pos)) and not (p:at(TokenKind::FnKeyword) and p:peek(1) == TokenKind::Ident) {
+    d:typ = p:read_type()
+  }
+  if not signature {
+    if p:at(TokenKind::Arrow) or p:fat_arrow() {
+      p:report("PN2019", "Named functions need a block body.")
+      p:arrow()
+      d:value = parse_value(mut p)
+    } else { d:body = parse_block(mut p) }
+  }
+  d:end = p:pos
+  return p:arena:add_decl(d)
+}
+
+fn parse_members(mut p Reader, mut d Decl) {
+  val fields = p:pending_fields:len
+  val methods = p:pending_int_lists:len
+  val signature = d:kind == DeclKind::Interface
+  for not p:boundary() {
+    if restart(p) { break }
+    val before = p:pos
+    val mods = parse_modifiers(mut p)
+    if p:at(TokenKind::FnKeyword) {
+      val method = parse_function(mut p, before, mods, signature)
+      p:pending_int_lists:push(method)
+    } else if p:at(TokenKind::Ident) {
+      if mods:shared { p:report("PN2003", "Only methods can be static.") }
+      val name = p:advance()
+      var typ = -1
+      var initial = -1
+      if p:same_line(p:pos) and p:type_start(0) and not (p:at(TokenKind::FnKeyword) and p:peek(1) == TokenKind::Ident) {
+        typ = p:read_type()
+      } else if signature or mods:mutable or mods:exported {
+        p:report("PN2004", "Expected a field type.")
+      }
+      if p:take(TokenKind::Assign) { initial = parse_value(mut p) }
+      p:pending_fields:push(FieldDecl { name: name, mods: mods, typ: typ, default_value: initial })
+    } else {
+      p:report("PN2003", "Expected a field or method.")
+    }
+    p:progress(before)
+  }
+  d:fields = finish(mut p:pending_fields, mut p:arena:fields, fields)
+  d:methods = finish(mut p:pending_int_lists, mut p:arena:int_lists, methods)
+}
+
+fn parse_variants(mut p Reader, is_union bool) Slice {
+  val mark = p:pending_variants:len
+  var style = -1
+  for p:more() {
+    val name = p:name()
+    if name < 0 { break }
+    var payload = empty()
+    if is_union and p:at(TokenKind::OpenParen) and p:same_line(p:pos) {
+      payload = p:parameters(Parameters::Payload)
+      for i in payload:count {
+        val param = p:arena:params[payload:start + i]
+        val form = if param:name < 0 then 0 else 1
+        if style >= 0 and style != form {
+          p:report_at(name, 1, "PN2015", "Cannot mix named and positional union payloads.")
+        }
+        style = form
+      }
+    }
+    p:pending_variants:push(VariantDecl { name: name, payload: payload })
+    if not is_union { p:separator(TokenKind::CloseBrace) }
+  }
+  if p:pending_variants:len == mark { p:report("PN2016", "Expected at least one variant.") }
+  return finish(mut p:pending_variants, mut p:arena:variants, mark)
+}
+
+fn parse_imports(mut p Reader, module_name int) ImportSpec {
+  p:expect(TokenKind::ImportKeyword, "import")
+  val start = p:arena:imports:len
+  for {
+    val name = p:name()
+    if name < 0 { break }
+    var alias = -1
+    if p:take(TokenKind::AsKeyword) { alias = p:name() }
+    p:arena:imports:push(ImportItem { name: name, alias: alias })
+    if p:at(TokenKind::Comma) {
+      if p:peek(1) != TokenKind::Ident { p:report("PN2007", "Expected another imported name.") }
+      p:advance()
+    } else if not p:same_line(p:pos) or not p:at(TokenKind::Ident) { break }
+  }
+  return ImportSpec { module_name: module_name, items: Slice { start: start, count: p:arena:imports:len - start } }
+}
+
+fn parse_binding(mut p Reader, mut d Decl) {
+  if p:at(TokenKind::MutKeyword) {
+    if d:kind == DeclKind::Var or p:peek(1) == TokenKind::At {
+      p:report("PN2022", "Use 'val mut' with a single name.")
+    }
+    d:mods:mutable = true
+    p:advance()
+  }
+  if p:take(TokenKind::At) {
+    if d:mods:exported or d:mods:testable { p:report("PN2003", "Tuple destructuring cannot have a visibility modifier.") }
+    p:expect(TokenKind::OpenParen, "(")
+    val mark = p:pending_int_lists:len
+    for p:more() {
+      val first = p:pos
+      val label = p:name()
+      if label < 0 { break }
+      var name = label
+      if p:take(TokenKind::Colon) { name = p:name() }
+      val id = p:arena:add_pattern(Pattern { kind: PatternKind::Label, first: first, end: p:pos, name: name, label: label, typ: -1, value: -1, children: empty() })
+      p:pending_int_lists:push(id)
+      p:separator(TokenKind::CloseParen)
+    }
+    d:bindings = finish(mut p:pending_int_lists, mut p:arena:int_lists, mark)
+    p:expect(TokenKind::CloseParen, ")")
+  } else {
+    d:name = p:name()
+    if p:type_start(0) { d:typ = p:read_type() }
+  }
+  p:expect(TokenKind::Assign, "=")
+  d:value = parse_value(mut p)
+}
+
+fn parse_declaration(mut p Reader) int {
+  val first = p:pos
+  val mods = parse_modifiers(mut p)
+  if p:at(TokenKind::FnKeyword) { return parse_function(mut p, first, mods, false) }
+  if mods:shared { p:report("PN2003", "Only functions can be static.") }
+  if mods:mutable and not p:at(TokenKind::ValKeyword) and not p:at(TokenKind::VarKeyword) {
+    p:report("PN2022", "Use 'mut' on a method, field or parameter, or after 'val'.")
+  }
+  val kind = match p:tokens[p:pos]:kind {
+    when TokenKind::ModuleKeyword -> DeclKind::Module
+    when TokenKind::ImportKeyword -> DeclKind::Import
+    when TokenKind::FromKeyword -> DeclKind::From
+    when TokenKind::TestKeyword -> DeclKind::Test
+    when TokenKind::ValKeyword -> DeclKind::Val
+    when TokenKind::VarKeyword -> DeclKind::Var
+    when TokenKind::StructKeyword -> DeclKind::Struct
+    when TokenKind::InterfaceKeyword -> DeclKind::Interface
+    when TokenKind::UnionKeyword -> DeclKind::Union
+    when TokenKind::EnumKeyword -> DeclKind::Enum
+    else {
+      p:report("PN2003", "Expected a declaration.")
+      return -1
+    }
+  }
+  if (mods:exported or mods:testable) and (kind == DeclKind::Import or kind == DeclKind::From or kind == DeclKind::Module or kind == DeclKind::Test) {
+    p:report("PN2003", "This declaration cannot have a visibility modifier.")
+  }
+  if mods:generics:count > 0 and kind != DeclKind::Struct and kind != DeclKind::Interface and kind != DeclKind::Union {
+    p:report("PN2003", "This declaration cannot be generic.")
+  }
+  p:advance()
+  var d = decl(kind, first, mods)
+  match kind {
+    when DeclKind::Module, DeclKind::Import, DeclKind::From {
+      d:name = p:name()
+      if kind == DeclKind::From { d:spec = parse_imports(mut p, d:name) }
+      else if kind == DeclKind::Import { d:spec = ImportSpec { module_name: d:name, items: empty() } }
+    }
+    when DeclKind::Test {
+      if not p:at(TokenKind::StringLit) and not p:at(TokenKind::InterpStart) { p:report("PN2002", "Expected string literal for test name.") }
+      d:value = parse_expression(mut p, 0, Context::Header)
+      d:body = parse_block(mut p)
+    }
+    when DeclKind::Val, DeclKind::Var { parse_binding(mut p, mut d) }
+    else {
+      d:name = p:name()
+      if p:at(TokenKind::OpenBracket) {
+        p:report("PN2014", "Write '@@Generic' before the declaration.")
+        d:mods:generics = p:parameters(Parameters::Generic)
+      }
+      if p:expect(TokenKind::OpenBrace, "{") {
+        if kind == DeclKind::Enum or kind == DeclKind::Union { d:variants = parse_variants(mut p, kind == DeclKind::Union) }
+        else { parse_members(mut p, mut d) }
+        p:expect(TokenKind::CloseBrace, "}")
+      }
+    }
+  }
+  d:end = p:pos
+  return p:arena:add_decl(d)
+}

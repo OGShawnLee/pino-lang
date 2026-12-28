@@ -190,24 +190,33 @@ fn validate_module_header(mut unit CompiledUnit, file int, expected string) {
 }
 
 # An overlay allows in-memory projects to use exactly the disk lookup rules.
-fn locate(importer string, name string, overlay map[string, SourceFile]) LocatedModule {
+fn locate(importer string, name string, overlay map[string, SourceFile], mut locations map[string, LocatedModule]) LocatedModule {
   var dir = directory(importer:replace("\\", "/"))
-  val lower = name:lower()
   for {
     val prefix = if dir == "" then "modules/" else "$dir/modules/"
-    val exact_file = "$prefix$name.pino"
-    val exact_dir = "$prefix$name"
-    val has_file = exact_file in overlay or (file_exists(exact_file) and not is_dir(exact_file))
-    val has_dir = overlay_has_dir(exact_dir, overlay) or is_dir(exact_dir)
-    if has_file and has_dir { return LocatedModule { path: exact_dir, is_dir: true, ambiguous: true, exists: true } }
-    if has_dir { return LocatedModule { path: exact_dir, is_dir: true, ambiguous: false, exists: true } }
-    if has_file { return LocatedModule { path: exact_file, is_dir: false, ambiguous: false, exists: true } }
-    val fallback = "$prefix$lower.pino"
-    if lower != name and (fallback in overlay or (file_exists(fallback) and not is_dir(fallback))) {
-      return LocatedModule { path: fallback, is_dir: false, ambiguous: false, exists: true }
-    }
+    # Siblings search the same ancestors. Cache each candidate, including
+    # misses, for this load only. The links and diagnostics remain per file.
+    val key = prefix + name
+    if key not in locations { locations[key] = locate_in(prefix, key, name, overlay) }
+    val found = locations[key]
+    if found:exists { return found }
     if dir == "" { break }
     dir = directory(dir)
+  }
+  return LocatedModule { path: "", is_dir: false, ambiguous: false, exists: false }
+}
+
+fn locate_in(prefix string, exact_dir string, name string, overlay map[string, SourceFile]) LocatedModule {
+  val exact_file = "$exact_dir.pino"
+  val has_file = exact_file in overlay or (file_exists(exact_file) and not is_dir(exact_file))
+  val has_dir = overlay_has_dir(exact_dir, overlay) or is_dir(exact_dir)
+  if has_file and has_dir { return LocatedModule { path: exact_dir, is_dir: true, ambiguous: true, exists: true } }
+  if has_dir { return LocatedModule { path: exact_dir, is_dir: true, ambiguous: false, exists: true } }
+  if has_file { return LocatedModule { path: exact_file, is_dir: false, ambiguous: false, exists: true } }
+  val lower = name:lower()
+  val fallback = "$prefix$lower.pino"
+  if lower != name and (fallback in overlay or (file_exists(fallback) and not is_dir(fallback))) {
+    return LocatedModule { path: fallback, is_dir: false, ambiguous: false, exists: true }
   }
   return LocatedModule { path: "", is_dir: false, ambiguous: false, exists: false }
 }
@@ -233,6 +242,7 @@ pub fn load_with(source SourceFile, sources []SourceFile) CompiledUnit {
     diagnostics: []Diagnostic, diagnostic_files: []int
   }
   var visited = map[string, int]
+  var locations = map[string, LocatedModule]
   val entry_path = source:path:replace("\\", "/")
   val entry_dir = dir_module_of(entry_path)
   if entry_dir != "" {
@@ -286,7 +296,7 @@ pub fn load_with(source SourceFile, sources []SourceFile) CompiledUnit {
     if d:name < 0 or (d:kind != DeclKind::Import and d:kind != DeclKind::From) { continue }
     val name = a:spelling(d:name)
     if name in unit:files[id]:links { continue }
-    val found = locate(a:source:path, name, overlay)
+    val found = locate(a:source:path, name, overlay, mut locations)
     if not found:exists {
       unit:report(id, d:name, "PN3004", "Cannot find module '$name'.")
       continue

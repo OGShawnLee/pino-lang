@@ -1,0 +1,160 @@
+module CEmitter
+
+from IR import IRModule, IRFunc, IRInst, Op, End
+from Types import TypeTag, integer, octet, character, text_type
+
+# Follow false edges only through single-predecessor, side-effect-free
+# tests of the same SSA value. Guards and payload bindings keep their edges.
+struct Chain {
+  subject int
+  mut blocks []int
+  mut cases []string
+  mut fallback int
+  mut skip int
+}
+
+fn chain(m IRModule, f IRFunc, start int, preds []int) Chain {
+  val first = f:insts[f:blocks[start]:exit:value]
+  val obj = if first:args:len > 0 then first:args[0] else -1
+  var result = Chain { subject: obj, blocks: []int, cases: []string, fallback: start, skip: 0 }
+  if obj < 0 { return result }
+  val typ = f:insts[obj]:typ
+  val tags = m:types:types[typ]:kind == TypeTag::Enum
+  if not tags and typ != integer and typ != character and typ != octet { return result }
+  var seen = set[string]
+  var id = start
+  for {
+    val block = f:blocks[id]
+    val exit = block:exit
+    if exit:kind != End::Branch or block:code:len == 0 or block:code[block:code:len - 1] != exit:value { break }
+    val x = f:insts[exit:value]
+    if x:args:len == 0 or x:args[0] != obj { break }
+    var key = ""
+    var count = 1
+    if tags and x:op == Op::Tag { key = str(offset(m, typ, x:text)) }
+    else if x:op == Op::Binary and x:text == "==" {
+      val v = x:args[1]
+      var item = f:insts[v]
+      if block:code:len < 2 or block:code[block:code:len - 2] != v { break }
+      count = 2
+      if item:op == Op::Unary and item:text == "-" and item:typ == integer {
+        if block:code:len < 3 or block:code[block:code:len - 3] != item:args[0] { break }
+        item = f:insts[item:args[0]]
+        count = 3
+      }
+      if item:op != Op::Literal or (item:typ != integer and item:typ != octet and item:typ != character) { break }
+      key = literal(item)
+      if count == 3 and key != "((int64_t)0ULL)" { key = "((int64_t)(0-(uint64_t)$key))" }
+    } else { break }
+    if key in seen or (id != start and block:code:len != count) { break }
+    if id == start { result:skip = count }
+    seen:add(key)
+    result:blocks:push(id)
+    result:cases:push("case $key:goto b$(exit:yes);")
+    result:fallback = exit:no
+    if exit:no <= start or preds[exit:no] != 1 { break }
+    id = exit:no
+  }
+  return result
+}
+
+struct StrCase {
+  len int
+  text string
+  target int
+}
+
+struct StrChain {
+  subject int
+  mut blocks []int
+  mut cases []StrCase
+  mut dup_targets []int
+  mut fallback int
+  mut skip int
+}
+
+fn str_chain(f IRFunc, start int, preds []int) StrChain {
+  val first = f:insts[f:blocks[start]:exit:value]
+  val obj = if first:args:len > 0 then first:args[0] else -1
+  var result = StrChain { subject: obj, blocks: []int, cases: []StrCase, dup_targets: []int, fallback: start, skip: 0 }
+  if obj < 0 or f:insts[obj]:typ != text_type { return result }
+  var seen = set[string]
+  var id = start
+  for {
+    val block = f:blocks[id]
+    val exit = block:exit
+    val n = block:code:len
+    if exit:kind != End::Branch or n < 2 { break }
+    var count = 2
+    var cmp_pos = n - 1
+    val tail = f:insts[block:code[n - 1]]
+    if tail:op == Op::Dec {
+      if n < 3 { break }
+      count = 3
+      cmp_pos = n - 2
+    }
+    val cmp_id = block:code[cmp_pos]
+    if cmp_id != exit:value { break }
+    val x = f:insts[cmp_id]
+    if x:op != Op::Binary or x:text != "==" or x:args:len != 2 or x:args[0] != obj { break }
+    val lit_id = x:args[1]
+    if block:code[cmp_pos - 1] != lit_id { break }
+    if count == 3 and tail:args[0] != lit_id { break }
+    val item = f:insts[lit_id]
+    if item:op != Op::Literal or item:typ != text_type or item:aux != 0 or item:text:byte_len >= 256 { break }
+    if id != start and n != count { break }
+    if id == start { result:skip = count }
+    val decoded = spelling(item)
+    result:blocks:push(id)
+    if decoded not in seen {
+      seen:add(decoded)
+      result:cases:push(StrCase { len: decoded:byte_len, text: decoded, target: exit:yes })
+    } else {
+      result:dup_targets:push(exit:yes)
+    }
+    result:fallback = exit:no
+    if exit:no <= start or preds[exit:no] != 1 { break }
+    id = exit:no
+  }
+  return result
+}
+
+fn emit_str_chain(f IRFunc, sc StrChain, plan Layout) string {
+  var groups = map[int, []StrCase]
+  var lengths = []int
+  for c in sc:cases {
+    if c:len not in groups {
+      groups[c:len] = []StrCase
+      lengths:push(c:len)
+    }
+    groups[c:len]:push(c)
+  }
+  val subj = plan:values[sc:subject]
+  var parts = []string
+  if f:insts[sc:subject]:op == Op::Literal {
+    parts:push("{PinoString sh_sv=$subj;int64_t sh_sl=pino_str_len(&sh_sv);const char *sh_sd=pino_str_data(&sh_sv);(void)sh_sd;switch(sh_sl){")
+  } else {
+    parts:push("{const PinoString *sh_sw=&($subj);int64_t sh_sl=pino_str_len(sh_sw);const char *sh_sd=pino_str_data(sh_sw);(void)sh_sd;switch(sh_sl){")
+  }
+  for blen in lengths {
+    parts:push("case $blen:")
+    for c in groups[blen] {
+      if blen == 0 { parts:push("goto b$(c:target);") }
+      else if blen == 1 { parts:push("if((unsigned char)sh_sd[0]==$(int(c:text:byte_at(0))))goto b$(c:target);") }
+      else { parts:push("if(memcmp(sh_sd,$(quote(c:text)),$blen)==0)goto b$(c:target);") }
+    }
+    if blen != 0 { parts:push("break;") }
+  }
+  parts:push("}goto b$(sc:fallback);}")
+  return parts:join("\n")
+}
+
+fn pure_scalar_intrinsic(f IRFunc, x IRInst) bool {
+  if x:op != Op::Intrinsic or x:args:len == 0 { return false }
+  val left = f:insts[x:args[0]]:typ
+  if left < integer or left > character { return false }
+  return match x:text {
+    when "int", "float", "byte", "rune", "sqrt", "abs", "floor", "ceil", "round", "sin", "cos", "log", "pow", "min", "max" -> true
+    else -> false
+  }
+}

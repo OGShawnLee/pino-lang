@@ -43,8 +43,11 @@ fn self_unit() CompiledUnit {
   var files = []SourceFile
   collect("self-host/modules", mut files)
   var source = ""
+  var imported = set[string]
   for file in files {
-    val name = file:path:replace("self-host/modules/", ""):replace(".pino", "")
+    val name = file:path:replace("self-host/modules/", ""):split("/")[0]:replace(".pino", "")
+    if name in imported { continue }
+    imported:add(name)
     source += "import $name\n"
   }
   val unit = load_with(SourceFile::new("self-host/oracle.pino", source), files)
@@ -85,7 +88,7 @@ test "self-host" {
   val start = time()
   var m = lower(unit, r)
   val elapsed = time() - start
-  println("$(unit:files:len - 1) modules, $(m:funcs:len) functions, $(count(m)) instructions in $elapsed ms")
+  println("$(unit:modules:len - 1) modules, $(unit:files:len - 1) files, $(m:funcs:len) functions, $(count(m)) instructions in $elapsed ms")
   assert verify(m, "self")
   run_passes(mut m)
   assert verify(m, "self RC")
@@ -116,6 +119,19 @@ fn ops(m IRModule, op Op) int {
 fn find(m IRModule, name string) int {
   for i, f in m:funcs { if f:name == name { return i } }
   panic("No function $name")
+}
+
+test "a match block that yields conditionally cannot load an unwritten result" {
+  val m = compile("""
+fn choose(n int, ok bool) int {
+  return match n {
+    when 1 { if ok { yield 42 } }
+    else -> 0
+  }
+}
+println(choose(1, true))
+""")
+  assert ops(m, Op::Store) >= 2
 }
 
 test "deterministic imports, startup, test roots and shared specialization" {
@@ -342,7 +358,7 @@ fn main {
     after = count(m)
     assert verify(m, "benchmark")
   }
-  println("$(unit:files:len - 1) modules, $bytes bytes, $functions functions, $before pre-RC, $after post-RC")
+  println("$(unit:modules:len - 1) modules, $(unit:files:len - 1) files, $bytes bytes, $functions functions, $before pre-RC, $after post-RC")
   println("$rounds rounds, $(lowering / rounds) ms lowering, $(passes / rounds) ms RC per round")
 }
 

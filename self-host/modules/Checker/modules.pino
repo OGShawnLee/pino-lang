@@ -1,0 +1,163 @@
+module Checker
+
+from Source import Severity
+from AST import DeclKind, StmtKind
+from Parser import ParseResult
+from Modules import CompiledUnit
+from Types import unknown
+
+fn visit_module(mut c State, unit CompiledUnit, mod_id int) {
+  val mod_info = unit:modules[mod_id]
+  val mod_files = mod_info:files
+  if mod_files:len == 1 {
+    val fid = mod_files[0]
+    val m = unit:files[fid]
+    visit_file(mut c, m:tree, fid, m:links)
+    return
+  }
+  c:mod_scope = c:open(0)
+  c:file_slots = map[int, int]
+  c:file_states = []FileCheckState
+  for slot, fid in mod_files {
+    val tree = unit:files[fid]:tree
+    val arena = tree:arena
+    val file_scope = c:open(c:mod_scope)
+    var valid = true
+    for d in tree:diagnostics { if d:severity == Severity::Error { valid = false } }
+    c:file_slots[fid] = slot
+    c:file_states:push(FileCheckState {
+      file: fid, a: arena, global: file_scope, words: spellings(arena),
+      constants: side(arena:exprs:len, -1), expr_types: side(arena:exprs:len, unknown),
+      resolved: side(arena:exprs:len, -1), declarations: side(arena:decls:len, -1), valid: valid
+    })
+  }
+  # Phase 1: keep imports local to each file's scope while registering all
+  # top-level declarations into the shared logical module scope.
+  for slot, fid in mod_files {
+    if not c:file_states[slot]:valid { continue }
+    val m = unit:files[fid]
+    c:load_slot(slot)
+    c:ctx = frame()
+    val items = m:tree:program:items
+    for i in items:count {
+      val s = c:a:stmts[c:a:int_lists[items:start + i]]
+      if s:kind != StmtKind::Decl { continue }
+      val d = c:a:decls[s:decl]
+      if d:kind == DeclKind::From or d:kind == DeclKind::Import {
+        c:scope = c:global
+        c:import_names(d, m:links)
+      } else {
+        c:scope = c:mod_scope
+        register(mut c, s:decl)
+      }
+    }
+    c:scope = c:global
+    c:save_slot(slot)
+  }
+  val main = c:local(c:mod_scope, "main")
+  c:program_mode = main >= 0 and c:symbols[main]:kind == Binding::Function
+  if c:program_mode and (c:symbols[main]:file > 0 or mod_info:is_dir) {
+    val mslot = c:file_slots[c:symbols[main]:file]
+    c:load_slot(mslot)
+    c:error(c:symbols[main]:token, "PN3008", "An imported module cannot define main.")
+    c:save_slot(mslot)
+  }
+  # Phase 2: resolve signatures after all sibling types and functions exist.
+  for slot, fid in mod_files {
+    if not c:file_states[slot]:valid { continue }
+    c:load_slot(slot)
+    c:ctx = frame()
+    c:scope = c:global
+    val items = unit:files[fid]:tree:program:items
+    for i in items:count {
+      val s = c:a:stmts[c:a:int_lists[items:start + i]]
+      if s:kind == StmtKind::Decl { check_signature(mut c, s:decl) }
+    }
+    c:save_slot(slot)
+  }
+  # Phase 3a: check top-level bindings and statements in deterministic
+  # sorted file order so initializer order stays strict across siblings.
+  for slot, fid in mod_files {
+    if not c:file_states[slot]:valid { continue }
+    c:load_slot(slot)
+    c:ctx = frame()
+    c:scope = c:global
+    val items = unit:files[fid]:tree:program:items
+    for i in items:count {
+      val s = c:a:stmts[c:a:int_lists[items:start + i]]
+      if c:program_mode {
+        if s:kind != StmtKind::Decl or c:a:decls[s:decl]:kind == DeclKind::Var or (c:a:decls[s:decl]:kind == DeclKind::Val and c:a:decls[s:decl]:mods:mutable) {
+          c:error(s:first, "PN3410", "This top-level statement is not allowed with main.")
+        }
+      }
+      if s:kind == StmtKind::Decl {
+        val dk = c:a:decls[s:decl]:kind
+        if dk == DeclKind::Val or dk == DeclKind::Var { check_declaration(mut c, s:decl) }
+      } else { check_statement(mut c, s) }
+    }
+    c:save_slot(c:file_slots[c:file])
+  }
+  # Phase 3b: check function bodies, struct defaults/methods, and tests once
+  # all sibling module bindings are registered and initialized.
+  for slot, fid in mod_files {
+    if not c:file_states[slot]:valid { continue }
+    c:load_slot(slot)
+    c:ctx = frame()
+    c:scope = c:global
+    val items = unit:files[fid]:tree:program:items
+    for i in items:count {
+      val s = c:a:stmts[c:a:int_lists[items:start + i]]
+      if s:kind == StmtKind::Decl {
+        val dk = c:a:decls[s:decl]:kind
+        if dk == DeclKind::Fn or dk == DeclKind::Struct or dk == DeclKind::Test { check_declaration(mut c, s:decl) }
+      }
+    }
+    c:save_slot(c:file_slots[c:file])
+  }
+  for slot, fid in mod_files {
+    val st = c:file_states[slot]
+    c:files[fid] = CheckedFile {
+      scope: st:global, module_scope: c:mod_scope,
+      expr_types: st:expr_types, resolved_syms: st:resolved
+    }
+  }
+  c:file_slots = map[int, int]
+  c:file_states = []FileCheckState
+}
+
+fn visit_file(mut c State, tree ParseResult, index int, links map[string, int]) {
+  c:file = index
+  c:a = tree:arena
+  c:words = spellings(c:a)
+  c:ctx = frame()
+  if index >= 0 { c:open(0) }
+  c:global = c:scope
+  c:mod_scope = c:scope
+  c:constants = side(c:a:exprs:len, -1)
+  c:expr_types = side(c:a:exprs:len, unknown)
+  c:resolved = side(c:a:exprs:len, -1)
+  c:declarations = side(c:a:decls:len, -1)
+  var valid = true
+  for d in tree:diagnostics { if d:severity == Severity::Error { valid = false } }
+  if valid {
+    val items = tree:program:items
+    for i in items:count {
+      val s = c:a:stmts[c:a:int_lists[items:start + i]]
+      if s:kind != StmtKind::Decl { continue }
+      val d = c:a:decls[s:decl]
+      if d:kind == DeclKind::From or d:kind == DeclKind::Import { c:import_names(d, links) }
+      else { register(mut c, s:decl) }
+    }
+    val main = c:local(c:global, "main")
+    c:program_mode = main >= 0 and c:symbols[main]:kind == Binding::Function
+    if c:program_mode and c:file > 0 { c:error(c:symbols[main]:token, "PN3008", "An imported module cannot define main.") }
+    for i in items:count {
+      val s = c:a:stmts[c:a:int_lists[items:start + i]]
+      if s:kind == StmtKind::Decl { check_signature(mut c, s:decl) }
+    }
+    check_statements(mut c, items)
+  }
+  if index >= 0 {
+    c:files[index] = CheckedFile { scope: c:global, module_scope: c:mod_scope, expr_types: c:expr_types, resolved_syms: c:resolved }
+  }
+}

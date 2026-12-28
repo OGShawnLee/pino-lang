@@ -1,0 +1,234 @@
+module CEmitter
+
+from IR import IRModule, Op, MemberKind
+from Types import TypeTag, integer, decimal, character, text_type
+
+# A vector's common header owns a contiguous array of the element's C
+# type. Tuples, interfaces, cells and union payloads keep their runtime tag.
+struct ABI {
+  mut names []string
+  mut vectors []bool
+  effects []bool
+  mut records []bool
+  mut managed []bool
+  mut order []int
+  mut sizes []int
+  used set[int]
+
+  fn native(t int) bool { return names[t] != "SV" }
+
+  fn scalar(t int) bool { return (t >= integer and t <= character) or names[t] == "int32_t" }
+
+  fn vector(t int) bool { return vectors[t] }
+
+  fn box(t int, v string) string {
+    if not self:native(t) { return v }
+    if t == decimal { return "sh_float($v)" }
+    if t == text_type { return "sh_str($v)" }
+    if records[t] { return "sh_pack$t($v)" }
+    if self:vector(t) { return "sh_obj($t,$v)" }
+    return "sh_int($t,$v)"
+  }
+
+  fn unbox(t int, v string, take bool) string {
+    if not self:native(t) { return v }
+    if records[t] { return if take then "sh_unpack$t($v)" else "sh_view$t($v)" }
+    if t == decimal { return "($v).u.d" }
+    if t == text_type { return "($v).u.s" }
+    if self:vector(t) { return "($v).u.o" }
+    return "($v).u.i"
+  }
+
+  fn ref(t int, v string, retain bool) string {
+    if not managed[t] { return "" }
+    if records[t] { return if retain then "sh_inc$t(&$v);" else "sh_dec$t(&$v);" }
+    if t == text_type { return if retain then "pino_str_retain($v);" else "pino_str_release($v);" }
+    if self:vector(t) { return if retain then "sh_retain_vec($v);" else "sh_release_vec($t,$v);" }
+    return if retain then "sh_copy($v);" else "sh_drop($v);"
+  }
+
+  # Only emit records after their by-value dependencies. Recursive edges
+  # through vectors and unions already have fixed-size representations.
+  mut fn record(m IRModule, id int, mut visiting set[int]) {
+    if records[id] or id in visiting { return }
+    visiting:add(id)
+    var size = 1
+    var owned = false
+    for member in m:defs[id]:members {
+      if member:kind != MemberKind::Field { continue }
+      val t = member:typ
+      if m:types:types[t]:kind == TypeTag::Struct {
+        self:record(m, t, mut visiting)
+        if not records[t] { return }
+      }
+      if managed[t] { owned = true }
+      size += sizes[t]
+    }
+    sizes[id] = size
+    managed[id] = owned
+    records[id] = true
+    names[id] = "ShRec$id"
+    order:push(id)
+  }
+}
+
+# A call without mutable arguments may still write through a global or
+# callback. Propagate these effects backwards, including recursive calls.
+fn effects(m IRModule) []bool {
+  var callers = [][]int { len: m:funcs:len, init: []int }
+  var dirty = []bool { len: m:funcs:len, init: false }
+  var work = []int
+  for i, f in m:funcs {
+    for x in f:insts {
+      match x:op {
+        when Op::Call { callers[x:aux]:push(i) }
+        when Op::SetGlobal, Op::GlobalAddr, Op::Invoke, Op::Dispatch, Op::VectorInit { dirty[i] = true }
+        when Op::Method {
+          if x:args:len > 1 and m:types:types[f:insts[x:args[1]]:typ]:kind == TypeTag::Function { dirty[i] = true }
+        }
+        else {}
+      }
+      if dirty[i] { work:push(i) break }
+    }
+  }
+  var pos = 0
+  for pos < work:len {
+    for i in callers[work[pos]] {
+      if not dirty[i] { dirty[i] = true work:push(i) }
+    }
+    pos += 1
+  }
+  return dirty
+}
+
+fn reachable_types(m IRModule) set[int] {
+  var used = set[int]
+  var queue = []int
+  for g in m:globals {
+    if g:typ not in used { used:add(g:typ) queue:push(g:typ) }
+  }
+  for f in m:funcs {
+    if f:result not in used { used:add(f:result) queue:push(f:result) }
+    for s in f:slots {
+      if s:typ not in used { used:add(s:typ) queue:push(s:typ) }
+    }
+    for x in f:insts {
+      if x:typ not in used { used:add(x:typ) queue:push(x:typ) }
+    }
+  }
+  var head = 0
+  for head < queue:len {
+    val t = queue[head]
+    head += 1
+    val info = m:types:types[t]
+    for i in info:count {
+      val arg = m:types:arg(t, i)
+      if arg not in used { used:add(arg) queue:push(arg) }
+    }
+    if info:kind == TypeTag::Struct {
+      for member in m:defs[t]:members {
+        if member:kind == MemberKind::Field and member:typ not in used {
+          used:add(member:typ)
+          queue:push(member:typ)
+        }
+      }
+    }
+  }
+  return used
+}
+
+fn abi(m IRModule) ABI {
+  val used = reachable_types(m)
+  var a = ABI { names: []string, vectors: []bool, effects: effects(m), records: []bool, managed: []bool, order: []int, sizes: []int, used: used }
+  for t, info in m:types:types {
+    var name = "SV"
+    var size = 32
+    if t >= integer and t <= character {
+      name = scalar_type(t)
+      size = 8
+    } else if t == text_type { name = "PinoString" }
+    else if info:kind == TypeTag::Vector { name = "PinoVec$t*" size = 8 }
+    else if info:kind == TypeTag::Enum { name = "int32_t" size = 4 }
+    a:names:push(name)
+    a:vectors:push(info:kind == TypeTag::Vector)
+    a:records:push(false)
+    a:managed:push(m:defs[t]:managed)
+    a:sizes:push(size)
+  }
+  var seen = set[int]
+  for t, info in m:types:types {
+    if info:kind == TypeTag::Struct and t in used { a:record(m, t, mut seen) }
+  }
+  return a
+}
+
+fn layouts(m IRModule, a ABI) string {
+  var lines = []string
+  var elems = set[int]
+  var element = ["int sh_element(int t){switch(t){"]
+  for t, info in m:types:types {
+    if info:kind != TypeTag::Vector or t not in a:used { continue }
+    lines:push("typedef ShObj PinoVec$t;")
+    val item = m:types:arg(t, 0)
+    if a:native(item) {
+      element:push("case $t:return $item;")
+      elems:add(item)
+    }
+  }
+  element:push("default:return 0;}}")
+  for t in a:order {
+    var fields = []string
+    var inc = ["void sh_inc$t(ShRec$t *p){(void)p;"]
+    var dec = ["void sh_dec$t(ShRec$t *p){(void)p;"]
+    var pack = []string
+    var view = ["ShRec$t sh_view$t(SV v){ShRec$t r={0};(void)v;"]
+    for field in m:defs[t]:members {
+      if field:kind != MemberKind::Field { continue }
+      val i = fields:len
+      val ft = field:typ
+      fields:push("$(a:names[ft]) f$i;")
+      if a:managed[ft] {
+        inc:push(a:ref(ft, "p->f$i", true))
+        dec:push(a:ref(ft, "p->f$i", false))
+      }
+      var boxed = a:box(ft, "r.f$i")
+      if a:managed[ft] and not a:records[ft] { boxed = "sh_copy($boxed)" }
+      pack:push("sh_push(v.u.o,$boxed);")
+      val value = a:unbox(ft, "v.u.o->a[$i]", false)
+      view:push("r.f$i=$value;")
+    }
+    val count = fields:len
+    if count == 0 { fields:push("char empty;") }
+    lines:push("typedef struct {$(fields:join(" "))} ShRec$t;")
+    if a:managed[t] {
+      lines:push(inc:join("") + "}")
+      lines:push(dec:join("") + "}")
+    }
+    lines:push("static inline SV sh_pack$t(ShRec$t r){SV v=sh_new($t,0,$count);(void)r;$(pack:join(""))return v;}")
+    lines:push("static inline " + view:join("") + "return r;}")
+    val retain = if a:managed[t] then "sh_inc$t(&r);" else ""
+    lines:push("static inline ShRec$t sh_unpack$t(SV v){ShRec$t r=sh_view$t(v);$(retain)sh_drop(v);return r;}")
+  }
+  var width = ["size_t sh_width(int elem){switch(elem){"]
+  var get = ["SV sh_get(ShObj *o,int64_t i){switch(o->elem){"]
+  var put = ["void sh_put(ShObj *o,int64_t i,SV v){switch(o->elem){"]
+  var refs = ["void sh_items(ShObj *o,int64_t start,bool retain){switch(o->elem){"]
+  for t in elems {
+    val typ = a:names[t]
+    val item = "(($typ *)o->a)[i]"
+    width:push("case $t:return sizeof($typ);")
+    var boxed = a:box(t, item)
+    if a:managed[t] and not a:records[t] { boxed = "sh_copy($boxed)" }
+    get:push("case $t:return $boxed;")
+    put:push("case $t:$item=$(a:unbox(t, "v", true));return;")
+    if a:managed[t] {
+      refs:push("case $t:for(int64_t i=start;i<o->len;i++){if(retain){$(a:ref(t, item, true))}else{$(a:ref(t, item, false))}}return;")
+    }
+  }
+  width:push("default:return sizeof(SV);}}")
+  get:push("default:return sh_copy(o->a[i]);}}")
+  put:push("default:o->a[i]=v;}}")
+  refs:push("case 0:for(int64_t i=start;i<o->len;i++){if(retain)sh_copy(o->a[i]);else sh_drop(o->a[i]);}return;default:return;}}")
+  for group in [element, width, get, put, refs] { lines:push(group:join("\n")) }
+  return lines:join("\n")
+}

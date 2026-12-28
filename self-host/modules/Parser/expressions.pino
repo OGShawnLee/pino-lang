@@ -1,0 +1,447 @@
+module Parser
+
+from Tokens import TokenKind
+from AST import Slice, empty, Expr, ExprKind, expr, TypeExpr, TypeKind, Pattern, PatternKind, MatchArm, CallArg, MapEntry, StructInitField
+
+fn save_expr(mut p Reader, node Expr) int {
+  var e = node
+  e:end = p:pos
+  return p:arena:add_expr(e)
+}
+
+fn parse_value(mut p Reader) int { return parse_expression(mut p, 0, Context::Normal) }
+
+fn parse_expression(mut p Reader, minimum int, context Context) int {
+  if not p:enter() { return -1 }
+  val first = p:pos
+  var left = parse_primary(mut p, context)
+  for p:pos > first {
+    val k = p:tokens[p:pos]:kind
+    if (k == TokenKind::OpenParen or k == TokenKind::OpenBracket) and not p:same_line(p:pos) { break }
+    if k == TokenKind::Colon and context == Context::Key { break }
+    if k == TokenKind::OpenParen or k == TokenKind::OpenBracket or k == TokenKind::Colon or k == TokenKind::ColonColon or k == TokenKind::Question or (k == TokenKind::Or and p:peek(1) == TokenKind::OpenBrace) {
+      left = parse_postfix(mut p, first, left, context)
+      continue
+    }
+    val bp = power(k)
+    if bp == 0 or bp < minimum or p:fat_arrow() { break }
+    if k == TokenKind::Not and p:peek(1) != TokenKind::InKeyword { break }
+    if k == TokenKind::Minus and context == Context::List and p:adjacent(p:pos) != p:adjacent(p:pos + 1) {
+      p:report("PN2009", "Ambiguous '-' in a comma-optional list.")
+      if not p:adjacent(p:pos) { break }
+    }
+    val op = p:advance()
+    if k == TokenKind::IsKeyword {
+      val negated = p:take(TokenKind::Not)
+      var check = expr(if negated then ExprKind::IsNot else ExprKind::Is, first)
+      check:token = op
+      check:left = left
+      check:right = parse_pattern(mut p, false, false)
+      left = save_expr(mut p, check)
+      continue
+    }
+    if k == TokenKind::Not { p:advance() }
+    if (k == TokenKind::EqualEqual or k == TokenKind::BangEqual) and p:at(TokenKind::Assign) and p:adjacent(p:pos) {
+      p:report_at(op, 2, "PN2023", "Identity operators have been removed. Use '==' or '!='.")
+      p:advance()
+    }
+    var binary = expr(if bp == 10 then ExprKind::Assign else ExprKind::Binary, first)
+    binary:left = left
+    binary:token = op
+    binary:right = parse_expression(mut p, if bp == 10 then bp else bp + 1, context)
+    left = save_expr(mut p, binary)
+  }
+  p:depth -= 1
+  return left
+}
+
+# Only try parsing types when the closing bracket has a generic
+# follower. Roll back every table touched by a failed type probe.
+fn generic_follower(p Reader, braces bool) bool {
+  if not p:type_start(1) { return false }
+  var level = 0
+  var i = p:pos
+  for i < p:tokens:len - 1 {
+    val k = p:tokens[i]:kind
+    if k == TokenKind::OpenBracket { level += 1 }
+    else if k == TokenKind::CloseBracket {
+      level -= 1
+      if level == 0 {
+        val after = p:tokens[i + 1]:kind
+        return (after == TokenKind::OpenParen and p:same_line(i + 1)) or after == TokenKind::ColonColon or (braces and after == TokenKind::OpenBrace)
+      }
+    }
+    i += 1
+  }
+  return false
+}
+
+fn probe_types(mut p Reader) Slice {
+  val saved = p:pos
+  val errors = p:diagnostics:len
+  val last = p:previous_error
+  val types = p:arena:types:len
+  val params = p:arena:params:len
+  val ids = p:arena:int_lists:len
+  val items = p:type_args(-1)
+  if errors == p:diagnostics:len { return items }
+  for p:diagnostics:len > errors { p:diagnostics:pop() }
+  for p:arena:types:len > types { p:arena:types:pop() }
+  for p:arena:params:len > params { p:arena:params:pop() }
+  for p:arena:int_lists:len > ids { p:arena:int_lists:pop() }
+  p:previous_error = last
+  p:pos = saved
+  return empty()
+}
+
+fn parse_postfix(mut p Reader, first int, left int, context Context) int {
+  val op = p:pos
+  var e = expr(ExprKind::Bubble, first)
+  e:token = op
+  if p:at(TokenKind::OpenParen) {
+    e = expr(ExprKind::Call, first)
+    e:items = parse_arguments(mut p)
+  } else if p:at(TokenKind::OpenBracket) {
+    var types = empty()
+    if generic_follower(p, context != Context::Header) { types = probe_types(mut p) }
+    if types:count > 0 {
+      e = expr(ExprKind::Generic, first)
+      e:items = types
+    } else {
+      p:advance()
+      e = expr(ExprKind::Index, first)
+      e:right = parse_value(mut p)
+      p:expect(TokenKind::CloseBracket, "]")
+    }
+  } else if p:take(TokenKind::Or) {
+    e = expr(ExprKind::Recover, first)
+    e:body = parse_block(mut p)
+  } else if not p:take(TokenKind::Question) {
+    val access = p:advance()
+    e = expr(if p:tokens[access]:kind == TokenKind::Colon then ExprKind::Member else ExprKind::StaticMember, first)
+    e:token = p:name()
+  }
+  e:left = left
+  val id = save_expr(mut p, e)
+  if context != Context::Header and p:at(TokenKind::OpenBrace) and (e:kind == ExprKind::Generic or e:kind == ExprKind::StaticMember) {
+    return parse_struct_init(mut p, first, id)
+  }
+  return id
+}
+
+fn parse_arguments(mut p Reader) Slice {
+  p:advance()
+  val mark = p:pending_args:len
+  for p:more() {
+    val before = p:pos
+    var name = -1
+    # A spaced label separates a named argument from x:member.
+    if p:at(TokenKind::Ident) and p:peek(1) == TokenKind::Colon and (not p:adjacent(p:pos + 2) or p:peek(2) != TokenKind::Ident) {
+      name = p:advance()
+      p:advance()
+    }
+    val mutable = p:take(TokenKind::MutKeyword)
+    val id = parse_expression(mut p, 0, Context::List)
+    if before == p:pos { break }
+    p:pending_args:push(CallArg { name: name, mutable: mutable, value: id })
+    p:separator(TokenKind::CloseParen)
+  }
+  p:expect(TokenKind::CloseParen, ")")
+  return finish(mut p:pending_args, mut p:arena:args, mark)
+}
+
+fn parse_elements(mut p Reader, close TokenKind) Slice {
+  val mark = p:pending_int_lists:len
+  for p:more() {
+    val before = p:pos
+    val id = parse_expression(mut p, 0, Context::List)
+    if before == p:pos { break }
+    p:pending_int_lists:push(id)
+    p:separator(close)
+  }
+  p:expect(close, if close == TokenKind::CloseBrace then "}" else "]")
+  return finish(mut p:pending_int_lists, mut p:arena:int_lists, mark)
+}
+
+fn parse_initializers(mut p Reader, close TokenKind) Slice {
+  val mark = p:pending_struct_fields:len
+  for p:more() {
+    val name = p:name()
+    if name < 0 { break }
+    var id = -1
+    if p:take(TokenKind::Colon) { id = parse_expression(mut p, 0, Context::List) }
+    else { id = save_expr(mut p, expr(ExprKind::Name, name)) }
+    p:pending_struct_fields:push(StructInitField { name: name, value: id })
+    p:separator(close)
+  }
+  p:expect(close, if close == TokenKind::CloseBrace then "}" else ")")
+  return finish(mut p:pending_struct_fields, mut p:arena:struct_fields, mark)
+}
+
+fn parse_struct_init(mut p Reader, first int, base int) int {
+  p:advance()
+  var e = expr(ExprKind::Struct, first)
+  e:left = base
+  e:items = parse_initializers(mut p, TokenKind::CloseBrace)
+  return save_expr(mut p, e)
+}
+
+fn parse_map_entries(mut p Reader, inferred bool) Slice {
+  val mark = p:pending_map_entries:len
+  for p:more() {
+    val before = p:pos
+    val key = parse_expression(mut p, 0, if inferred then Context::Key else Context::List)
+    if before == p:pos { break }
+    if inferred { p:expect(TokenKind::Colon, ":") }
+    else if not p:arrow() { p:report("PN2001", "Expected '->' after the map key.") }
+    val value = parse_expression(mut p, 0, Context::List)
+    p:pending_map_entries:push(MapEntry { key: key, value: value })
+    p:separator(TokenKind::CloseBrace)
+  }
+  p:expect(TokenKind::CloseBrace, "}")
+  return finish(mut p:pending_map_entries, mut p:arena:map_entries, mark)
+}
+
+fn parse_collection(mut p Reader, kind ExprKind, context Context) int {
+  var e = expr(kind, p:pos)
+  e:typ = p:read_type()
+  if context != Context::Header and kind != ExprKind::Pool and kind != ExprKind::Handle and p:take(TokenKind::OpenBrace) {
+    if kind == ExprKind::Map { e:items = parse_map_entries(mut p, false) }
+    else if kind == ExprKind::Set { e:items = parse_elements(mut p, TokenKind::CloseBrace) }
+    else { e:items = parse_initializers(mut p, TokenKind::CloseBrace) }
+  }
+  return save_expr(mut p, e)
+}
+
+fn parse_string_parts(mut p Reader) int {
+  var e = expr(ExprKind::StringParts, p:pos)
+  p:advance()
+  val mark = p:pending_int_lists:len
+  for not p:boundary() {
+    var id = -1
+    if p:at(TokenKind::InterpText) {
+      val first = p:advance()
+      id = save_expr(mut p, expr(ExprKind::Literal, first))
+    } else if p:take(TokenKind::InterpExprStart) {
+      id = parse_value(mut p)
+      p:expect(TokenKind::InterpExprEnd, ")")
+    } else {
+      p:report("PN2001", "Expected a string segment.")
+      p:advance()
+    }
+    if id >= 0 { p:pending_int_lists:push(id) }
+  }
+  p:expect(TokenKind::InterpEnd, "\"")
+  e:items = finish(mut p:pending_int_lists, mut p:arena:int_lists, mark)
+  return save_expr(mut p, e)
+}
+
+fn parse_conditional(mut p Reader, first int, condition int, context Context) int {
+  var e = expr(ExprKind::If, first)
+  e:left = condition
+  p:expect(TokenKind::ThenKeyword, "then")
+  e:right = parse_value(mut p)
+  p:expect(TokenKind::ElseKeyword, "else")
+  e:third = parse_expression(mut p, 0, context)
+  return save_expr(mut p, e)
+}
+
+fn parse_primary(mut p Reader, context Context) int {
+  val first = p:pos
+  val k = p:tokens[p:pos]:kind
+  if literal(k) {
+    p:advance()
+    return save_expr(mut p, expr(ExprKind::Literal, first))
+  }
+  if k == TokenKind::Ident { return parse_identifier(mut p, context) }
+  if k == TokenKind::Minus or k == TokenKind::Not {
+    p:advance()
+    var e = expr(ExprKind::Unary, first)
+    e:left = parse_expression(mut p, 80, context)
+    return save_expr(mut p, e)
+  }
+  if p:take(TokenKind::OpenParen) {
+    var e = expr(ExprKind::Group, first)
+    e:left = parse_value(mut p)
+    p:expect(TokenKind::CloseParen, ")")
+    return save_expr(mut p, e)
+  }
+  if k == TokenKind::OpenBracket or k == TokenKind::OpenBrace or k == TokenKind::At { return parse_aggregate(mut p, k, context) }
+  if p:take(TokenKind::IfKeyword) {
+    val condition = parse_value(mut p)
+    return parse_conditional(mut p, first, condition, context)
+  }
+  if k == TokenKind::MatchKeyword { return parse_match_expr(mut p, false) }
+  if k == TokenKind::InterpStart { return parse_string_parts(mut p) }
+  if k == TokenKind::FnKeyword and p:peek(1) == TokenKind::OpenParen { return parse_lambda(mut p, context) }
+  if p:fat_arrow() { p:arrow() }
+  else if p:at(TokenKind::Invalid) { p:advance() }
+  else { p:report("PN2002", "Expected an expression.") }
+  return save_expr(mut p, expr(ExprKind::Missing, first))
+}
+
+fn parse_identifier(mut p Reader, context Context) int {
+  val first = p:pos
+  if p:peek(1) == TokenKind::OpenBracket and p:same_line(p:pos + 1) {
+    if p:word(p:pos, "map") { return parse_collection(mut p, ExprKind::Map, context) }
+    if p:word(p:pos, "set") { return parse_collection(mut p, ExprKind::Set, context) }
+    if p:word(p:pos, "Pool") { return parse_collection(mut p, ExprKind::Pool, context) }
+    if p:word(p:pos, "Handle") { return parse_collection(mut p, ExprKind::Handle, context) }
+  }
+  p:advance()
+  if context != Context::Header and p:at(TokenKind::OpenBrace) {
+    if p:word(first, "do") {
+      var e = expr(ExprKind::Do, first)
+      e:body = parse_block(mut p)
+      return save_expr(mut p, e)
+    }
+    val base = save_expr(mut p, expr(ExprKind::Name, first))
+    return parse_struct_init(mut p, first, base)
+  }
+  return save_expr(mut p, expr(ExprKind::Name, first))
+}
+
+fn parse_lambda(mut p Reader, context Context) int {
+  val first = p:pos
+  p:advance()
+  var e = expr(ExprKind::Lambda, first)
+  e:items = p:parameters(Parameters::Lambda)
+  if p:type_start(0) {
+    e:typ = p:read_type()
+    if not p:at(TokenKind::OpenBrace) { p:report("PN2001", "Expected '{' after the return type.") }
+  }
+  if p:arrow() { e:left = parse_expression(mut p, 0, if context == Context::List then Context::Normal else context) }
+  else { e:body = parse_block(mut p) }
+  return save_expr(mut p, e)
+}
+
+fn parse_aggregate(mut p Reader, k TokenKind, context Context) int {
+  val first = p:pos
+  if k == TokenKind::OpenBracket {
+    if p:peek(1) == TokenKind::CloseBracket and p:type_start(2) { return parse_collection(mut p, ExprKind::VectorInit, context) }
+    p:advance()
+    var e = expr(ExprKind::Vector, first)
+    e:items = parse_elements(mut p, TokenKind::CloseBracket)
+    return save_expr(mut p, e)
+  }
+  if p:take(TokenKind::At) {
+    var e = expr(ExprKind::Tuple, first)
+    p:expect(TokenKind::OpenParen, "(")
+    e:items = parse_initializers(mut p, TokenKind::CloseParen)
+    return save_expr(mut p, e)
+  }
+  if p:peek(2) == TokenKind::Colon {
+    p:advance()
+    var e = expr(ExprKind::Map, first)
+    e:items = parse_map_entries(mut p, true)
+    return save_expr(mut p, e)
+  }
+  p:report("PN2017", "Unexpected '{' in expression position. Use 'set[T]' before a set literal.")
+  p:advance()
+  var e = expr(ExprKind::Set, first)
+  e:items = parse_elements(mut p, TokenKind::CloseBrace)
+  return save_expr(mut p, e)
+}
+
+fn parse_pattern(mut p Reader, labels bool, nested bool) int {
+  if not p:enter() { return -1 }
+  val first = p:pos
+  var kind = PatternKind::Missing
+  var name = -1
+  var label = -1
+  var typ = -1
+  var value = -1
+  var children = empty()
+  if p:at(TokenKind::At) and nested {
+    if not labels { p:report("PN2005", "Label bindings are only valid in 'when' patterns.") }
+    p:advance()
+    kind = PatternKind::Label
+    label = p:name()
+    name = label
+    if p:take(TokenKind::Colon) { name = p:name() }
+  } else if p:at(TokenKind::Ident) {
+    kind = PatternKind::Binding
+    name = p:advance()
+    var types = empty()
+    if p:at(TokenKind::OpenBracket) and p:same_line(p:pos) { types = p:type_args(name) }
+    if p:at(TokenKind::ColonColon) or types:count > 0 {
+      kind = PatternKind::Variant
+      typ = p:arena:add_type(TypeExpr { kind: TypeKind::Named, first: first, end: p:pos, name: name, qualifier: -1, child: -1, items: types })
+      p:expect(TokenKind::ColonColon, "::")
+      name = p:name()
+      if p:same_line(p:pos) and p:take(TokenKind::OpenParen) { children = parse_patterns(mut p, labels, true) }
+    }
+  } else if literal(p:tokens[p:pos]:kind) or p:at(TokenKind::InterpStart) or p:at(TokenKind::Minus) {
+    kind = PatternKind::Literal
+    if p:take(TokenKind::Minus) {
+      var negative = expr(ExprKind::Unary, first)
+      if not p:at(TokenKind::IntLit) and not p:at(TokenKind::FloatLit) { p:report("PN2005", "Expected a number after '-'.") }
+      negative:left = parse_primary(mut p, Context::Header)
+      value = save_expr(mut p, negative)
+    } else { value = parse_primary(mut p, Context::Header) }
+  } else { p:report("PN2005", "Expected a pattern.") }
+  p:depth -= 1
+  return p:arena:add_pattern(Pattern { kind: kind, first: first, end: p:pos, name: name, label: label, typ: typ, value: value, children: children })
+}
+
+fn arm_boundary(p Reader) bool {
+  return p:at(TokenKind::OpenBrace) or p:at(TokenKind::Arrow) or p:fat_arrow() or p:at(TokenKind::IfKeyword) or p:at(TokenKind::ElseKeyword) or p:at(TokenKind::WhenKeyword)
+}
+
+fn parse_patterns(mut p Reader, labels bool, nested bool) Slice {
+  val mark = p:pending_int_lists:len
+  for p:more() and not arm_boundary(p) {
+    val before = p:pos
+    val id = parse_pattern(mut p, labels, nested)
+    if before == p:pos { break }
+    p:pending_int_lists:push(id)
+    if p:separator(TokenKind::CloseParen) and arm_boundary(p) {
+      p:report_at(p:pos - 1, 1, "PN2007", "Trailing comma is not allowed.")
+    }
+  }
+  if nested { p:expect(TokenKind::CloseParen, ")") }
+  else if p:pending_int_lists:len == mark { p:report("PN2005", "Expected a pattern after 'when'.") }
+  return finish(mut p:pending_int_lists, mut p:arena:int_lists, mark)
+}
+
+fn parse_match_expr(mut p Reader, statement bool) int {
+  var e = expr(ExprKind::Match, p:pos)
+  p:advance()
+  if p:at(TokenKind::OpenBrace) { p:report("PN2002", "Expected a match subject.") }
+  else { e:left = parse_expression(mut p, 0, Context::Header) }
+  if not p:expect(TokenKind::OpenBrace, "{") { return save_expr(mut p, e) }
+  val mark = p:pending_arms:len
+  var seen_else = false
+  for not p:boundary() {
+    var patterns = empty()
+    var guard = -1
+    var body = -1
+    var value = -1
+    val fallback = p:at(TokenKind::ElseKeyword)
+    if fallback {
+      if seen_else { p:report("PN2018", "A match can have only one 'else' arm.") }
+      seen_else = true
+      p:advance()
+    } else if p:take(TokenKind::WhenKeyword) {
+      patterns = parse_patterns(mut p, true, false)
+      if p:take(TokenKind::IfKeyword) { guard = parse_expression(mut p, 0, Context::Header) }
+    } else {
+      p:report("PN2001", "Expected 'when' or 'else'.")
+      p:advance()
+      continue
+    }
+    if p:at(TokenKind::OpenBrace) { body = parse_block(mut p) }
+    else if p:at(TokenKind::Arrow) or p:fat_arrow() {
+      if statement { p:report("PN2001", "Expected '{' to start a match statement arm.") }
+      p:arrow()
+      if p:at(TokenKind::OpenBrace) {
+        p:report("PN2013", "Unexpected '{' after '->' in match arm.")
+        body = parse_block(mut p)
+      } else { value = parse_value(mut p) }
+    } else { p:report("PN2001", "Expected a block or '->' after the pattern.") }
+    p:pending_arms:push(MatchArm { patterns: patterns, guard: guard, value: value, body: body, fallback: fallback })
+  }
+  p:expect(TokenKind::CloseBrace, "}")
+  e:items = finish(mut p:pending_arms, mut p:arena:arms, mark)
+  return save_expr(mut p, e)
+}

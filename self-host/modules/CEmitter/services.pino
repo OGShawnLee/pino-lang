@@ -1,0 +1,202 @@
+module CEmitter
+
+fn json_helpers() string {
+  return """
+#include "pino_json.h"
+typedef struct {
+  SV root, key;
+  ShObj *levels[PINO_JSON_MAX_DEPTH];
+  int depth;
+} ShJson;
+bool sh_json_add(ShJson *s,SV v) {
+  if (!s->depth) s->root=v;
+  else {
+    ShObj *o=s->levels[s->depth-1];
+    if (s->key.t) {
+      SV map=SH_ZERO; map.t=SH_OBJECT; map.u.o=o;
+      int64_t i=sh_find(map,s->key);
+      if (i>=0) {
+        sh_drop(sh_take(&s->key)); sh_store(&o->a[i+1],v); return true;
+      }
+      sh_push(o,sh_take(&s->key));
+    }
+    sh_push(o,v);
+  }
+  return true;
+}
+bool sh_jnull(void *ctx) { return sh_json_add(ctx,sh_new(SH_JSON,0,0)); }
+bool sh_jbool(void *ctx,bool v) { return sh_json_add(ctx,sh_wrap(SH_JSON,1,sh_bool(v))); }
+bool sh_jnumber(void *ctx,double v) { return sh_json_add(ctx,sh_wrap(SH_JSON,2,sh_float(v))); }
+bool sh_jstring(void *ctx,const char *p,size_t n) {
+  return sh_json_add(ctx,sh_wrap(SH_JSON,3,sh_str(pino_str_from_bytes(p,(int64_t)n))));
+}
+bool sh_jkey(void *ctx,const char *p,size_t n) {
+  ShJson *s=ctx; s->key=sh_str(pino_str_from_bytes(p,(int64_t)n)); return true;
+}
+bool sh_jbegin(ShJson *s,int tag,int t) {
+  if (s->depth>=PINO_JSON_MAX_DEPTH) return false;
+  SV v=sh_new(t,0,0);
+  sh_json_add(s,sh_wrap(SH_JSON,tag,v)); s->levels[s->depth++]=v.u.o; return true;
+}
+bool sh_jarray(void *ctx) { return sh_jbegin(ctx,4,SH_ARRAY); }
+bool sh_jobject(void *ctx) { return sh_jbegin(ctx,5,SH_OBJECT); }
+bool sh_jend(void *ctx) { ShJson *s=ctx; s->depth--; return true; }
+SV sh_parse(int t,PinoString text) {
+  ShJson s={0};
+  const PinoJsonCallbacks cb={sh_jnull,sh_jbool,sh_jnumber,sh_jstring,sh_jarray,sh_jend,sh_jobject,sh_jkey,sh_jend};
+  if (pino_json_parse_str(text,&cb,&s)) return sh_wrap(t,0,s.root);
+  sh_drop(s.root); sh_drop(s.key);
+  return sh_wrap(t,1,sh_str(SH_S(PINO_JSON_INVALID_ERR)));
+}
+bool sh_write_json(PinoJsonWriter *w,SV v,int depth) {
+  int tag=sh_tag(v);
+  if (tag==0) return pino_json_write_null(w);
+  SV x=v.u.o->a[0];
+  if (tag==1) return pino_json_write_bool(w,x.u.i!=0);
+  if (tag==2) return pino_json_write_number(w,sh_num(x));
+  if (tag==3) return pino_json_write_pino_str(w,x.u.s);
+  if (depth>=PINO_JSON_MAX_DEPTH || !pino_json_write_char(w,tag==4 ? '[' : '{')) return false;
+  for (int64_t i=0;i<x.u.o->len;i++) {
+    if (i && !pino_json_write_comma(w)) return false;
+    if (tag==5 && (!pino_json_write_pino_str(w,x.u.o->a[i++].u.s) || !pino_json_write_colon(w))) return false;
+    if (!sh_write_json(w,x.u.o->a[i],depth+1)) return false;
+  }
+  return pino_json_write_char(w,tag==4 ? ']' : '}');
+}
+SV sh_stringify(SV v,PinoLoc loc) {
+  PinoJsonWriter w; pino_json_writer_init(&w);
+  if (!sh_write_json(&w,v,0)) {
+    pino_json_writer_free(&w); pino_panic_cstr_at(PINO_JSON_WRITE_PANIC,loc);
+  }
+  return sh_str(pino_json_writer_finish(&w));
+}
+"""
+}
+
+fn http_helpers() string {
+  return """
+SV sh_http(int t,int n,SV **a) {
+  PinoHttpMessage msg;
+  PinoNetResult r;
+  if (n==1) {
+    r=pino_http_get(a[0]->u.s,&msg);
+  } else {
+    /* Borrow the header strings. Pass the original count to the codec so
+       it rejects oversized requests instead of silently truncating them. */
+    ShObj *headers=a[2]->u.o;
+    PinoHttpHeader input[PINO_HTTP_MAX_HEADERS];
+    for (int64_t i=0;i<headers->len && i<PINO_HTTP_MAX_HEADERS;i++) {
+      SV h=sh_get(headers,i);
+      SV *fields=h.u.o->a;
+      input[i].name=fields[0].u.s;
+      input[i].value=fields[1].u.s;
+      sh_drop(h);
+    }
+    r=pino_http_request(a[0]->u.s,a[1]->u.s,input,headers->len,a[3]->u.s,&msg);
+  }
+  if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+  /* Move the owned response strings into ordinary PIR records. */
+  SV out=sh_new(SH_HTTP_HEADERS,0,msg.count);
+  for (int i=0;i<msg.count;i++) {
+    SV h=sh_new(sh_types[SH_HTTP_HEADERS].first,0,2);
+    sh_push(h.u.o,sh_str(msg.headers[i].name));
+    sh_push(h.u.o,sh_str(msg.headers[i].value));
+    sh_push(out.u.o,h);
+  }
+  SV response=sh_new(sh_types[t].first,0,3);
+  sh_push(response.u.o,sh_int(3,msg.status));
+  sh_push(response.u.o,out);
+  sh_push(response.u.o,sh_str(msg.body));
+  return sh_wrap(t,0,response);
+}
+SV sh_http_serve(int t,SV addr,SV handler,PinoLoc loc) {
+  PinoTcpListenerResult lr=pino_net_listen(addr.u.s);
+  if (lr.err_kind) return sh_error(t,lr.err_kind,lr.err_msg);
+  int req_t=sh_types[handler.t].first;
+  int res_t=sh_types[handler.t].second;
+  for (;;) {
+    PinoTcpStreamResult cr=pino_tcp_listener_accept(lr.value);
+    if (cr.err_kind) {
+      pino_tcp_listener_release(lr.value);
+      return sh_error(t,cr.err_kind,cr.err_msg);
+    }
+    PinoHttpMessage req;
+    if (pino_http_receive_request(cr.value,&req)) {
+      SV headers=sh_new(SH_HTTP_HEADERS,0,req.count);
+      for (int i=0;i<req.count;i++) {
+        SV h=sh_new(sh_types[SH_HTTP_HEADERS].first,0,2);
+        sh_push(h.u.o,sh_str(req.headers[i].name));
+        sh_push(h.u.o,sh_str(req.headers[i].value));
+        sh_push(headers.u.o,h);
+      }
+      SV r=sh_new(req_t,0,4);
+      sh_push(r.u.o,sh_str(req.method));
+      sh_push(r.u.o,sh_str(req.target));
+      sh_push(r.u.o,headers);
+      sh_push(r.u.o,sh_str(req.body));
+      SV *argv[1]={&r};
+      SV resp=sh_invoke(handler,res_t,1,argv,loc);
+      sh_drop(r);
+      SV *rf=resp.u.o->a;
+      ShObj *rh=rf[1].u.o;
+      PinoHttpHeader out_headers[PINO_HTTP_MAX_HEADERS];
+      for (int64_t i=0;i<rh->len && i<PINO_HTTP_MAX_HEADERS;i++) {
+        SV h=sh_get(rh,i);
+        SV *hf=h.u.o->a;
+        out_headers[i].name=hf[0].u.s;
+        out_headers[i].value=hf[1].u.s;
+        sh_drop(h);
+      }
+      pino_http_write_response(cr.value,rf[0].u.i,out_headers,rh->len,rf[2].u.s);
+      sh_drop(resp);
+    }
+    pino_tcp_stream_release(cr.value);
+  }
+}
+"""
+}
+
+fn network_helpers() string {
+  return """
+SV sh_network(const char *name,int t,int n,SV **a) {
+  SV x=*a[0],v=SH_ZERO;
+  (void)n;
+  if (SH_IS("close")) {
+    if (x.t==10) pino_tcp_listener_close(x.u.ptr);
+    else pino_tcp_stream_close(x.u.ptr);
+    return SH_ZERO;
+  }
+  if (SH_IS("tcp_listen")) {
+    PinoTcpListenerResult r=pino_net_listen(x.u.s);
+    if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+    v.t=10; v.u.ptr=r.value;
+  } else if (SH_IS("tcp_connect") || SH_IS("accept")) {
+    PinoTcpStreamResult r=SH_IS("accept") ? pino_tcp_listener_accept(x.u.ptr) : pino_net_connect(x.u.s);
+    if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+    v.t=11; v.u.ptr=r.value;
+  } else if (SH_IS("local_addr")) {
+    PinoNetAddrResult r=pino_tcp_listener_local_addr(x.u.ptr);
+    if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+    v=sh_str(r.value);
+  } else if (SH_IS("read")) {
+    PinoNetReadResult r=pino_tcp_stream_read(x.u.ptr,a[1]->u.i);
+    if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+    v=sh_new(sh_types[t].first,0,r.len);
+    if (r.len>0) {
+      if (v.u.o->elem==6) {
+        memcpy(v.u.o->a,r.data,(size_t)r.len);
+        v.u.o->len=r.len;
+      } else {
+        for (int64_t i=0;i<r.len;i++) sh_push(v.u.o,sh_int(6,r.data[i]));
+      }
+    }
+    if (r.data) SH_FREE(r.data,(size_t)r.len);
+  } else {
+    ShObj *o=a[1]->u.o;
+    PinoNetResult r=pino_tcp_stream_write(x.u.ptr,(const uint8_t *)o->a,o->len);
+    if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+  }
+  return sh_wrap(t,0,v);
+}
+"""
+}

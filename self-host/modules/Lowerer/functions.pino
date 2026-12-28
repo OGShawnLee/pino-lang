@@ -1,0 +1,275 @@
+module Lowerer
+
+from Modules import CompiledUnit
+from Checker import CheckResult, Binding
+from AST import DeclKind, TypeKind
+from Types import TypeTag, is_refcounted, unit_type
+from IR import IRModule, IRFunc, IRSlot, IRTypeDef, IRMember, MemberKind, Role, function, slot
+
+fn lower_descriptors(mut b Builder) {
+  # Do not recursively expand a growing type like Node[T] containing
+  # []Node[[]T]. An unrequested recursive instance still has its template
+  # layout, with the concrete arguments in the interned type table.
+  var ancestors = map[int, set[int]]
+  var i = 0
+  for i < b:m:types:types:len {
+    val info = b:m:types:types[i]
+    var fields = []IRMember
+    if info:owner >= 0 and b:checked:symbols[info:owner]:kind == Binding::Type {
+      val scope = b:checked:symbols[info:owner]:members
+      var parents = set[int]
+      if i in ancestors { parents = ancestors[i] }
+      val recursive = info:owner in parents
+      parents:add(info:owner)
+      for key, sym in b:checked:scopes[scope]:names {
+        val s = b:checked:symbols[sym]
+        if s:kind == Binding::Parameter { continue }
+        var k = MemberKind::Field
+        if s:kind == Binding::Function { k = MemberKind::Method }
+        if s:kind == Binding::Variant { k = MemberKind::Variant }
+        val start = b:m:types:types:len
+        val typ = if recursive then s:typ else b:member_type(i, sym)
+        for n in b:m:types:types:len - start { ancestors[start + n] = parents }
+        val base = if s:mods:shared then 0 else i
+        val instance = "$sym/$typ/$base"
+        val target = if instance in b:instances then b:instances[instance] else -1
+        fields:push(IRMember { kind: k, name: key, typ: typ, mutable: s:mods:mutable, symbol: sym, target: target })
+      }
+    }
+    b:m:defs:push(IRTypeDef { managed: is_refcounted(b:m:types, i), members: fields })
+    i += 1
+  }
+}
+
+fn find_captures(b Builder, first int, end int) []int {
+  var ids = []int
+  var seen = set[int]
+  val refs = b:files[b:file]:references
+  for pos in end - first {
+    val i = refs[first + pos]
+    if i < 0 or b:a:exprs[i]:end > end { continue }
+    var id = b:syms[i]
+    if id < 0 { continue }
+    val s = b:checked:symbols[id]
+    if s:kind == Binding::Field { id = b:receiver }
+    if id < 0 or id in seen or id in b:globals or id not in b:locals { continue }
+    if s:token >= first and s:token < end and s:kind != Binding::Field { continue }
+    seen:add(id)
+    ids:push(id)
+  }
+  return ids
+}
+
+# A formal that occurs only in the body cannot be recovered from
+# the instantiated call signature. Resolve its explicit type argument.
+fn lower_annotation(mut b Builder, id int) int {
+  if id < 0 { return unit_type }
+  val t = b:a:types[id]
+  if t:kind == TypeKind::Vector {
+    val item = lower_annotation(mut b, t:child)
+    return b:m:types:vector(item)
+  }
+  var args = []int
+  if t:kind == TypeKind::Function or t:kind == TypeKind::Tuple {
+    var labels = []string
+    for i in t:items:count {
+      val p = b:a:params[t:items:start + i]
+      val child = lower_annotation(mut b, p:typ)
+      args:push(child)
+      if p:name >= 0 { labels:push(b:names[p:name]) }
+      else { labels:push(if p:mutable then "mut" else "") }
+    }
+    if t:kind == TypeKind::Tuple { return b:m:types:intern(TypeTag::Tuple, "@", -1, args, labels) }
+    val ret = lower_annotation(mut b, t:child)
+    return b:m:types:function(args, labels, ret)
+  }
+  for i in t:items:count {
+    val part = lower_annotation(mut b, b:a:int_lists[t:items:start + i])
+    args:push(part)
+  }
+  val name = b:names[t:name]
+  for param, actual in b:subst { if b:m:types:types[param]:name == name { return actual } }
+  var scope = b:checked:files[b:file]:scope
+  if t:qualifier >= 0 {
+    val module_id = b:checked:scopes[scope]:names[b:names[t:qualifier]]
+    scope = b:checked:symbols[module_id]:members
+  } else if name not in b:checked:scopes[scope]:names {
+    scope = b:checked:files[b:file]:module_scope
+  }
+  if name not in b:checked:scopes[scope]:names { scope = 0 }
+  if name in b:checked:scopes[scope]:names {
+    val sym = b:checked:scopes[scope]:names[name]
+    if b:checked:symbols[sym]:kind == Binding::Type { return b:m:types:apply(b:checked:symbols[sym]:typ, args) }
+  }
+  for index, info in b:m:types:types {
+    if info:owner == -1 and info:name == name { return b:m:types:apply(index, args) }
+  }
+  return 0
+}
+
+fn lower_named(mut b Builder, id int, sig int, base int) int {
+  return lower_instance(mut b, id, sig, base, -1)
+}
+
+fn lower_instance(mut b Builder, id int, sig int, base int, generic int) int {
+  var key = "$id/$sig/$base"
+  val s = b:checked:symbols[id]
+  var replacements = map[int, int]
+  if s:mods:generics:count > 0 {
+    unify(b:m:types, s:typ, sig, mut replacements)
+    if generic >= 0 {
+      val items = b:a:exprs[generic]:items
+      for i in items:count {
+        val param = b:m:types:arg(s:template, i)
+        if param in replacements { continue }
+        val actual = lower_annotation(mut b, b:a:int_lists[items:start + i])
+        replacements[param] = actual
+        key += "/$actual"
+      }
+    }
+  }
+  if s:scope not in b:owners and s:scope != b:checked:files[s:file]:module_scope {
+    for param, actual in b:subst {
+      if param not in replacements {
+        replacements[param] = actual
+        key += "/$param=$actual"
+      }
+    }
+  }
+  if key in b:instances { return b:instances[key] }
+  val tree = b:unit:files[s:file]:tree:arena
+  val d = tree:decls[s:decl]
+  var j = job(s:file, s:name)
+  j:sym = id
+  j:sig = sig
+  j:body = d:body
+  j:subst = replacements
+  if s:scope in b:owners {
+    val nominal = b:owners[s:scope]
+    unify(b:m:types, nominal, base, mut j:subst)
+    if not s:mods:shared {
+      j:receiver = b:checked:scopes[s:members]:names["self"]
+      j:base = base
+      j:params:push(j:receiver)
+    }
+  } else if s:scope != b:checked:files[s:file]:module_scope {
+    j:captures = find_captures(b, d:first, d:end)
+  }
+  for i in d:parameters:count {
+    val p = tree:params[d:parameters:start + i]
+    j:params:push(b:files[s:file]:symbols[p:name])
+  }
+  val index = b:enqueue(j)
+  b:instances[key] = index
+  return index
+}
+
+fn prepare_jobs(mut b Builder) {
+  for source in b:unit:files {
+    b:files:push(index_file(source:tree:arena))
+    b:m:paths:push(source:tree:arena:source:path)
+  }
+  for id, s in b:checked:symbols {
+    if s:file < 0 or s:token < 0 { continue }
+    if s:kind == Binding::Type { b:owners[s:members] = s:typ }
+    if s:name == "it" or s:name == "err" or s:kind == Binding::Self {
+      b:files[s:file]:implicit["$(s:token)/$(s:name)"] = id
+    }
+    if b:files[s:file]:names[s:token] == s:name { b:files[s:file]:symbols[s:token] = id }
+    if s:kind == Binding::Variable and s:scope == b:checked:files[s:file]:module_scope {
+      b:globals[id] = b:m:globals:len
+      b:m:globals:push(slot(s:name, s:typ, Role::Local))
+    }
+  }
+  for index in b:unit:order {
+    val init = b:enqueue(job(index, "__init"))
+    b:m:initializers:push(init)
+    val tree = b:unit:files[index]:tree:arena
+    for d in tree:decls {
+      if d:kind == DeclKind::Test {
+        var j = job(index, b:files[index]:names[tree:exprs[d:value]:first])
+        j:body = d:body
+        val idx = b:enqueue(j)
+        b:m:tests:push(idx)
+      }
+    }
+  }
+  for id, s in b:checked:symbols {
+    if s:kind != Binding::Function or s:file < 0 or s:mods:generics:count > 0 { continue }
+    if b:unit:files[s:file]:tree:arena:decls[s:decl]:body < 0 { continue }
+    var base = 0
+    if s:scope in b:owners {
+      base = b:owners[s:scope]
+      if b:m:types:types[base]:count > 0 and not s:mods:shared { continue }
+      if s:mods:shared { base = 0 }
+    } else if s:scope != b:checked:files[s:file]:module_scope { continue }
+    val index = lower_named(mut b, id, s:typ, base)
+    if s:file == 0 and s:name == "main" and s:scope == b:checked:files[0]:module_scope { b:m:entry = index }
+  }
+}
+
+fn lower_function(mut b Builder, j Job) {
+  b:file = j:file
+  b:a = b:unit:files[b:file]:tree:arena
+  b:names = b:files[b:file]:names
+  b:syms = b:checked:files[b:file]:resolved_syms
+  b:subst = j:subst
+  b:locals = map[int, int]
+  b:receiver = j:receiver
+  b:stop = -1
+  b:advance = -1
+  b:output = -1
+  b:join = -1
+  b:line = 1
+  val ret = if j:sig == 0 then unit_type else b:m:types:result(j:sig)
+  b:f = function(j:name, b:file, j:sym, ret)
+  b:current = b:f:block()
+  for id in j:captures {
+    val s = b:checked:symbols[id]
+    val typ = b:specialize(s:typ)
+    val idx = b:local(id, typ, s:name, Role::Capture)
+    b:f:slots[idx]:cell = s:assignable or s:mods:mutable
+    if s:kind == Binding::Self { b:receiver = id }
+  }
+  for id in j:params {
+    val s = b:checked:symbols[id]
+    val typ = if id == j:receiver then j:base else b:specialize(s:typ)
+    var mutable = s:mods:mutable
+    if s:kind == Binding::Self { mutable = b:checked:symbols[j:sym]:mods:mutable }
+    b:local(id, typ, s:name, if mutable then Role::Inout else Role::Param)
+  }
+  if j:body >= 0 { lower_statement(mut b, j:body) }
+  else if j:value >= 0 {
+    val value = lower_value(mut b, j:value)
+    b:finish(value)
+  } else { lower_statements(mut b, b:unit:files[b:file]:tree:program:items) }
+  if b:current >= 0 {
+    if ret == unit_type { b:finish(-1) }
+    else { b:trap() }
+  }
+  b:m:funcs:push(b:f)
+}
+
+# The checker bounds expression depth and the parser bounds block depth.
+# Binary spines and function discovery, which can be unbounded, are iterative.
+pub fn lower(unit CompiledUnit, checked CheckResult) IRModule {
+  val module_ir = IRModule {
+    types: checked:types, defs: []IRTypeDef, paths: []string, globals: []IRSlot,
+    funcs: []IRFunc, initializers: []int, shutdown: []int, entry: -1, tests: []int, rc: false
+  }
+  var builder = Builder {
+    unit: unit, checked: checked, files: []FileInfo, owners: map[int, int], globals: map[int, int],
+    jobs: []Job, instances: map[string, int], m: module_ir, f: function("", 0, -1, unit_type),
+    a: unit:files[0]:tree:arena, file: 0, names: []string, syms: []int, subst: map[int, int], locals: map[int, int],
+    receiver: -1, current: -1, line: 1, stop: -1, advance: -1, join: -1, output: -1
+  }
+  prepare_jobs(mut builder)
+  var cursor = 0
+  for cursor < builder:jobs:len {
+    val j = builder:jobs[cursor]
+    lower_function(mut builder, j)
+    cursor += 1
+  }
+  lower_descriptors(mut builder)
+  return builder:m
+}

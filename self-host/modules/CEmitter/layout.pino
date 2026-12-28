@@ -1,0 +1,237 @@
+module CEmitter
+
+from IR import IRModule, IRFunc, IRInst, Op, Role, address
+from Types import TypeTag, integer, decimal, octet, character, boolean, text_type, regex_type, unit_type
+
+struct Layout {
+  mut values []string
+  mut borrowed []bool
+  mut temps []int
+  mut width int
+  mut heap bool
+}
+
+fn empty_layout() Layout { return Layout { values: []string, borrowed: []bool, temps: []int, width: 1, heap: false } }
+
+# Addresses are recipes. An index is read by each consuming operation,
+# including both halves of a compound assignment. Extend the last use
+# through those instructions and only pin keys that actually cross blocks.
+fn uses(f IRFunc, x IRInst) []int {
+  var args = x:args
+  if address(x:op) { return args }
+  for arg in x:args {
+    var v = arg
+    for f:insts[v]:op == Op::FieldAddr or f:insts[v]:op == Op::IndexAddr {
+      val step = f:insts[v]
+      if step:op == Op::IndexAddr { args:push(step:args[1]) }
+      v = step:args[0]
+    }
+  }
+  return args
+}
+
+fn layout(m IRModule, f IRFunc, a ABI) Layout {
+  val n = f:insts:len
+  var plan = empty_layout()
+  plan:borrowed = []bool { len: n, init: false }
+  # Within one read-only interval a chain of projections rooted at a
+  # live slot needs no intermediate retain/drop pairs. A transfer (no
+  # matching Dec), mutation, callback or block edge ends the proof.
+  var roots = []int { len: n, init: -1 }
+  var epoch = 0
+  var owner = []int { len: n, init: -1 }
+  for b, block in f:blocks { for id in block:code { owner[id] = b } }
+  var last = []int { len: n, init: -1 }
+  for b, block in f:blocks {
+    epoch += 1
+    for id in block:code {
+      val x = f:insts[id]
+      match x:op {
+        when Op::Load, Op::Borrow {
+          if not f:slots[x:aux]:cell {
+            roots[id] = epoch
+            if x:op == Op::Borrow { plan:borrowed[id] = true }
+          }
+        }
+        when Op::Index, Op::Field {
+          val parent = x:args[0]
+          val typ = f:insts[parent]:typ
+          if a:records[typ] or a:vector(typ) { roots[id] = roots[parent] }
+        }
+        when Op::Dec {
+          val v = x:args[0]
+          if roots[v] == epoch { plan:borrowed[v] = true }
+        }
+        when Op::Call {
+          if a:effects[x:aux] { epoch += 1 }
+          else {
+            for arg in x:args { if address(f:insts[arg]:op) { epoch += 1 break } }
+          }
+        }
+        when Op::Store, Op::Move, Op::Write, Op::Read, Op::SetGlobal, Op::DropSlot,
+        Op::Dispatch, Op::Invoke, Op::Method, Op::VectorInit { epoch += 1 }
+        else {}
+      }
+      if x:args:len > plan:width { plan:width = x:args:len }
+      for arg in uses(f, x) {
+        if owner[arg] != b { last[arg] = -2 }
+        else if last[arg] != -2 {
+          last[arg] = id
+          val typ = f:insts[arg]:typ
+          if typ >= integer and typ <= character and f:insts[arg]:op == Op::Load {
+            plan:borrowed[arg] = roots[arg] == epoch
+          }
+        }
+      }
+    }
+    val v = block:exit:value
+    if v >= 0 and last[v] != -2 {
+      last[v] = if owner[v] == b then n else -2
+      if f:insts[v]:op == Op::Load and roots[v] != epoch { plan:borrowed[v] = false }
+    }
+  }
+  # Per-type free lists. Reserve a destination before freeing its operands.
+  var free = []int { len: a:names:len, init: -1 }
+  var next = []int
+  var ids = []int { len: n, init: -1 }
+  plan:values = []string { len: n, init: "" }
+  for block in f:blocks {
+    for id in block:code {
+      val x = f:insts[id]
+      if address(x:op) { continue }
+      val t = x:typ
+      if (x:op == Op::Literal and t >= integer and t <= text_type and x:text:byte_len < 256) or (x:op == Op::Variant and m:types:types[t]:kind == TypeTag::Enum) {
+        plan:values[id] = if x:op == Op::Literal then literal(x) else str(offset(m, t, x:text))
+        plan:borrowed[id] = true
+      } else if x:op == Op::Index and a:records[t] and plan:borrowed[id] {
+        # Keep the address of an immutable element for short projections.
+        plan:values[id] = "(*r$id)"
+      } else {
+        val slot_read = last[id] != -2 and (x:op == Op::Borrow or x:op == Op::Load)
+        val projection = x:op == Op::Field and ids[x:args[0]] < 0
+        if plan:borrowed[id] and (slot_read or projection) { continue }
+        if x:op == Op::Load { plan:borrowed[id] = false }
+        var slot = free[t]
+        if slot < 0 {
+          slot = plan:temps:len
+          plan:temps:push(t)
+          next:push(-1)
+        } else { free[t] = next[slot] }
+        ids[id] = slot
+      }
+      for arg in uses(f, x) {
+        if last[arg] == id and ids[arg] >= 0 {
+          val typ = f:insts[arg]:typ
+          next[ids[arg]] = free[typ]
+          free[typ] = ids[arg]
+          last[arg] = -1
+        }
+      }
+      if last[id] == -1 and ids[id] >= 0 {
+        next[ids[id]] = free[t]
+        free[t] = ids[id]
+      }
+    }
+    val term = block:exit:value
+    if term >= 0 and last[term] == n and ids[term] >= 0 {
+      val typ = f:insts[term]:typ
+      next[ids[term]] = free[typ]
+      free[typ] = ids[term]
+    }
+  }
+  var size = 0
+  for t in plan:temps { size += a:sizes[t] }
+  for s in f:slots { if s:role == Role::Local { size += a:sizes[s:typ] } }
+  plan:heap = size > 2048
+  for block in f:blocks {
+    for id in block:code {
+      val x = f:insts[id]
+      if ids[id] >= 0 {
+        val prefix = if plan:heap and not a:scalar(x:typ) then "v->" else ""
+        plan:values[id] = "$(prefix)x$(ids[id])"
+      } else if x:op == Op::Borrow or x:op == Op::Load {
+        plan:values[id] = local(f, x:aux, a, plan:heap)
+      } else if x:op == Op::Field {
+        val parent = x:args[0]
+        plan:values[id] = "$(plan:values[parent]).f$(offset(m, f:insts[parent]:typ, x:text))"
+      }
+    }
+  }
+  return plan
+}
+
+fn needs_location(f IRFunc, x IRInst) bool {
+  match x:op {
+    when Op::Literal { return x:typ == regex_type }
+    when Op::Binary { return x:text == "/" or x:text == "//" or x:text == "%" }
+    when Op::Call {
+      for arg in x:args { if address(f:insts[arg]:op) and f:insts[arg]:op != Op::Addr { return true } }
+      return false
+    }
+    when Op::Invoke, Op::Dispatch, Op::Method, Op::Intrinsic,
+    Op::Read, Op::Write, Op::Index, Op::Assert, Op::VectorInit { return true }
+    else { return false }
+  }
+}
+
+fn scalar_type(typ int) string {
+  if typ == decimal { return "double" }
+  if typ == boolean { return "bool" }
+  if typ == octet { return "uint8_t" }
+  return "int64_t"
+}
+
+fn binary(op string, t int, left int, right int, a string, b string, types ABI) string {
+  if left >= integer and left <= character and right >= integer and right <= character {
+    if a == b and left != decimal and t == boolean {
+      if op == "==" or op == "<=" or op == ">=" { return "true" }
+      if op == "!=" or op == "<" or op == ">" { return "false" }
+    }
+    if t == boolean and (op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=") { return "$a$op$b" }
+    if t == decimal {
+      if op == "/" { return "pino_div_f64($a,$b,loc)" }
+      if op == "//" { return "pino_floordiv_f64($a,$b,loc)" }
+      if op == "%" { return "pino_floormod_f64($a,$b,loc)" }
+      if op == "+" or op == "-" or op == "*" { return "(double)$a$op$b" }
+    }
+    if t == integer or t == octet {
+      val cast = scalar_type(t)
+      if op == "+" or op == "-" or op == "*" { return "($cast)((uint64_t)$a$op(uint64_t)$b)" }
+      if op == "//" { return "($cast)pino_floordiv_i64($a,$b,loc)" }
+      if op == "%" { return "($cast)pino_floormod_i64($a,$b,loc)" }
+    }
+  }
+  if left == text_type and right == text_type {
+    if op == "==" { return "pino_str_eq($a,$b)" }
+    if op == "!=" { return "!pino_str_eq($a,$b)" }
+    if op == "+" { return "pino_str_concat($a,$b)" }
+  }
+  if left == right and types:names[left] == "int32_t" { return "$a$op$b" }
+  return ""
+}
+
+fn by_pointer(f IRFunc, i int, a ABI) bool {
+  val s = f:slots[i]
+  return s:borrowed and not s:cell and s:role != Role::Inout and a:records[s:typ] and a:sizes[s:typ] > 32
+}
+
+fn local(f IRFunc, i int, a ABI, heap bool) string {
+  val s = f:slots[i]
+  if s:role == Role::Inout or by_pointer(f, i, a) { return "(*p$i)" }
+  if s:role != Role::Local { return "p$i" }
+  return if heap and (s:cell or not a:scalar(s:typ)) then "v->s$i" else "s$i"
+}
+
+fn signature(id int, f IRFunc, a ABI) string {
+  var params = []string
+  for i, s in f:slots {
+    if s:role == Role::Local { continue }
+    val typ = if s:cell then "SV" else a:names[s:typ]
+    if by_pointer(f, i, a) { params:push("const $typ *p$i") continue }
+    val star = if s:role == Role::Inout then "*" else ""
+    params:push("$typ $star" + "p$i")
+  }
+  if params:len == 0 { params:push("void") }
+  val result = if f:result == unit_type then "void" else a:names[f:result]
+  return "$result sh_f$id($(params:join(",")))"
+}

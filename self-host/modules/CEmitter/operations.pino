@@ -1,0 +1,262 @@
+module CEmitter
+
+fn operations() string {
+  return """
+void sh_append(PinoString *s,PinoString part) { *s=pino_str_append_owned(*s,part); }
+void sh_render(PinoString *s,SV v,bool nested) {
+  SV text=sh_show(v,nested); sh_append(s,text.u.s); sh_drop(text);
+}
+SV sh_show(SV v,bool nested) {
+  int k=sh_kind(v.t);
+  if (v.t==8) {
+    if (!nested) return sh_copy(v);
+    PinoString s=SH_S("\\"");
+    sh_append(&s,v.u.s); sh_append(&s,SH_S("\\"")); return sh_str(s);
+  }
+  if (v.t==9) return sh_str(pino_regex_pattern(v.u.re));
+  if (v.t==4) return sh_str(pino_f64_to_str(v.u.d));
+  if (v.t==5) return sh_str(pino_bool_to_str(v.u.i!=0));
+  if (v.t==7) return sh_str(pino_rune_to_str((int32_t)v.u.i));
+  if (k==SH_HANDLE) return sh_str(pino_handle_to_str(v.u.h));
+  if (k==SH_SCALAR) return sh_str(pino_i64_to_str(v.u.i));
+  if (k==SH_FUNCTION) return sh_str(SH_S("<fn>"));
+  const ShType *d=&sh_types[v.t];
+  PinoString s=PINO_STR_EMPTY;
+  if (k==SH_ENUM || k==SH_UNION) {
+    sh_append(&s,sh_text(d->name)); sh_append(&s,SH_S("::"));
+    sh_append(&s,sh_text(d->fields[sh_tag(v)]));
+    if (k==SH_ENUM || !v.u.o->len) return sh_str(s);
+    sh_append(&s,SH_S("("));
+  } else if (k==SH_VECTOR) sh_append(&s,SH_S("["));
+  else if (k==SH_TUPLE) sh_append(&s,SH_S("@("));
+  else {
+    sh_append(&s,sh_text(d->display)); sh_append(&s,SH_S(" {"));
+  }
+  ShObj *o=v.u.o;
+  bool first=true;
+  for (int64_t i=0;i<o->len;i++) {
+    if (k==SH_POOL && !o->a[i+1].t) { i++; continue; }
+    if (!first) sh_append(&s,SH_S(", "));
+    else if (k!=SH_VECTOR && k!=SH_UNION && k!=SH_TUPLE) sh_append(&s,SH_S(" "));
+    first=false;
+    if (k==SH_STRUCT || k==SH_TUPLE) {
+      sh_append(&s,sh_text(d->fields[i])); sh_append(&s,SH_S(": "));
+    }
+    if (k==SH_MAP || k==SH_POOL) {
+      sh_render(&s,o->a[i++],true); sh_append(&s,SH_S(" -> "));
+    }
+    SV item=sh_get(o,i); sh_render(&s,item,true); sh_drop(item);
+  }
+  if (k==SH_VECTOR) sh_append(&s,SH_S("]"));
+  else if (k==SH_UNION || k==SH_TUPLE) sh_append(&s,SH_S(")"));
+  else sh_append(&s,SH_S(" }"));
+  return sh_str(s);
+}
+SV sh_convert(SV v,int t) {
+  if (t==4) return sh_float(sh_num(v));
+  if (t==6) return sh_int(6,(uint8_t)v.u.i);
+  if (v.t==t || sh_kind(t)==SH_INTERFACE) return sh_copy(v);
+  if (sh_kind(t)==SH_TUPLE) {
+    const ShType *d=&sh_types[t];
+    SV tuple=sh_new(t,0,d->count);
+    for (int i=0;i<d->count;i++) {
+      SV field=v.u.o->a[sh_field_id(v.t,d->fields[i])];
+      sh_push(tuple.u.o,sh_convert(field,d->types[i]));
+    }
+    return tuple;
+  }
+  SV r=sh_copy(v);
+  if (sh_kind(v.t)==sh_kind(t)) r.t=t;
+  return r;
+}
+SV sh_binary(const char *name,int t,SV a,SV b,PinoLoc loc) {
+  if (SH_IS("==")) return sh_bool(sh_eq(a,b));
+  if (SH_IS("!=")) return sh_bool(!sh_eq(a,b));
+  if (SH_IS("in") || SH_IS("not in")) {
+    bool has=b.t==8 ? pino_str_contains(b.u.s,a.u.s) : sh_find(b,a)>=0;
+    return sh_bool(SH_IS("in") ? has : !has);
+  }
+  if (t==8) {
+    if (a.t==7) return sh_str(pino_rune_concat_str((int32_t)a.u.i,b.u.s));
+    if (b.t==7) return sh_str(pino_str_concat_rune(a.u.s,(int32_t)b.u.i));
+    return sh_str(pino_str_concat(a.u.s,b.u.s));
+  }
+  if (t==5) {
+    int cmp;
+    if (a.t==8) cmp=pino_str_cmp(a.u.s,b.u.s);
+    else if (a.t==4 || b.t==4) {
+      double x=sh_num(a),y=sh_num(b);
+      if (x!=x || y!=y) return sh_bool(false);
+      cmp=(x>y)-(x<y);
+    } else cmp=(a.u.i>b.u.i)-(a.u.i<b.u.i);
+    return sh_bool(SH_IS("<") ? cmp<0 : SH_IS(">") ? cmp>0 : SH_IS("<=") ? cmp<=0 : cmp>=0);
+  }
+  if (t==4) {
+    double x=sh_num(a),y=sh_num(b);
+    if (SH_IS("+")) return sh_float(x+y);
+    if (SH_IS("-")) return sh_float(x-y);
+    if (SH_IS("*")) return sh_float(x*y);
+    if (SH_IS("/")) return sh_float(pino_div_f64(x,y,loc));
+    if (SH_IS("//")) return sh_float(pino_floordiv_f64(x,y,loc));
+    return sh_float(pino_floormod_f64(x,y,loc));
+  }
+  int64_t x=a.u.i,y=b.u.i,z;
+  if (SH_IS("..") || SH_IS("..=")) {
+    SV r=sh_new(t,0,0);
+    for (int64_t i=x;i<y;i++) sh_push(r.u.o,sh_int(3,i));
+    if (x<=y && SH_IS("..=")) sh_push(r.u.o,sh_int(3,y));
+    return r;
+  }
+  if (SH_IS("+")) z=(int64_t)((uint64_t)x+(uint64_t)y);
+  else if (SH_IS("-")) z=(int64_t)((uint64_t)x-(uint64_t)y);
+  else if (SH_IS("*")) z=(int64_t)((uint64_t)x*(uint64_t)y);
+  else if (SH_IS("//")) z=pino_floordiv_i64(x,y,loc);
+  else z=pino_floormod_i64(x,y,loc);
+  return sh_int(t,t==6 ? (int64_t)(uint8_t)z : z);
+}
+SV sh_strings(int t,PinoVec_string *list) {
+  SV v=sh_new(t,0,list->len);
+  for (int64_t i=0;i<list->len;i++) sh_push(v.u.o,sh_str(pino_str_retain(list->data[i])));
+  pino_vec_string_release(list); return v;
+}
+SV sh_invoke(SV fn,int t,int n,SV **args,PinoLoc loc) {
+  ShObj *o=fn.u.o;
+  if (!o->len) return o->tag>=0 ? sh_call(o->tag,args) : sh_native(o->extra.name,t,n,args,loc);
+  size_t size=(size_t)(o->len+n+1)*sizeof(SV*);
+  SV **all=SH_ALLOC(size);
+  for (int64_t i=0;i<o->len;i++) all[i]=&o->a[i];
+  for (int i=0;i<n;i++) all[o->len+i]=args[i];
+  SV r;
+  if (o->tag>=0) r=sh_call(o->tag,all);
+  else {
+    int id=sh_method_id(all[0]->t,o->extra.name);
+    r=id>=0 ? sh_call(id,all) : sh_method(o->extra.name,t,n+1,all,loc);
+  }
+  SH_FREE(all,size); return r;
+}
+SV sh_init(int t,int64_t len,int64_t cap,SV *fn,PinoLoc loc) {
+  if (len<0) { pino_warn_stderr("Negative vector length adjusted to zero."); len=0; }
+  if (cap<len) { pino_warn_stderr("Vector capacity adjusted to its length."); cap=len; }
+  if (cap<4) cap=4;
+  SV v=sh_new(t,0,cap);
+  /* A length without an initializer reserves space but creates no items. */
+  if (!fn) return v;
+  for (int64_t i=0;i<len;i++) {
+    SV index=sh_int(3,i),*a=&index;
+    int item=sh_types[t].first;
+    SV x=sh_invoke(*fn,item,1,&a,loc);
+    sh_push(v.u.o,x);
+  }
+  return v;
+}
+SV sh_callback(const char *name,int t,SV seq,SV fn,PinoLoc loc) {
+  ShObj *o=seq.u.o;
+  SV result=SH_ZERO;
+  if (SH_IS("map") || SH_IS("filter")) result=sh_new(t,0,o->len);
+  int64_t count=0;
+  for (int64_t i=0;i<o->len;i++) {
+    SV index=sh_int(3,i), item=sh_get(o,i), *a[]={&item,&index};
+    SV v=sh_invoke(fn,sh_types[fn.t].second,sh_types[fn.t].arity,a,loc);
+    sh_drop(item);
+    if (SH_IS("map")) { sh_push(result.u.o,v); continue; }
+    if (v.u.i) {
+      if (SH_IS("any")) return sh_bool(true);
+      if (SH_IS("find")) return sh_wrap(t,0,sh_get(o,i));
+      if (SH_IS("find_index")) return index;
+      if (SH_IS("filter")) sh_push(result.u.o,sh_get(o,i));
+      count++;
+    } else if (SH_IS("all")) return sh_bool(false);
+    sh_drop(v);
+  }
+  if (SH_IS("find_index")) return sh_int(3,-1);
+  if (SH_IS("find")) return sh_new(t,1,0);
+  if (SH_IS("count")) return sh_int(3,count);
+  if (SH_IS("any") || SH_IS("all")) return sh_bool(SH_IS("all"));
+  return result;
+}
+void sh_free_slot(ShObj *o,int64_t pos) {
+  if (o->a[pos].u.h.gen==UINT32_MAX) return;
+  o->a[pos+1].u.i=o->extra.free_head;
+  o->extra.free_head=pos;
+}
+SV sh_collection(const char *name,int t,SV **a,PinoLoc loc) {
+  SV *seq=a[0];
+  int kind=sh_kind(seq->t);
+  ShObj *o=seq->u.o;
+  if (SH_IS("join")) {
+    PinoString s=PINO_STR_EMPTY;
+    for (int64_t i=0;i<o->len;i++) {
+      if (i) sh_append(&s,a[1]->u.s);
+      SV item=sh_get(o,i); sh_render(&s,item,false); sh_drop(item);
+    }
+    return sh_str(s);
+  }
+  if (SH_IS("keys") || SH_IS("values") || SH_IS("handles")) {
+    SV v=sh_new(t,0,o->len/2);
+    for (int64_t i=0;i<o->len;i+=2) {
+      if (o->a[i+1].t) sh_push(v.u.o,sh_copy(o->a[i+SH_IS("values")]));
+    }
+    return v;
+  }
+  if (SH_IS("get")) {
+    int64_t i=sh_find(*seq,*a[1]);
+    return i<0 ? sh_new(t,1,0) : sh_wrap(t,0,sh_copy(o->a[i+1]));
+  }
+  if (SH_IS("map") || SH_IS("filter") || SH_IS("find") || SH_IS("find_index") ||
+      SH_IS("each") || SH_IS("any") || SH_IS("all") || SH_IS("count")) return sh_callback(name,t,*seq,*a[1],loc);
+  o=sh_unique(seq);
+  if (SH_IS("reserve")) { sh_reserve(o,a[1]->u.i*(kind==SH_MAP ? 2 : 1)); return SH_ZERO; }
+  if (SH_IS("clear")) {
+    if (kind==SH_MAP || kind==SH_SET) sh_forget(o);
+    if (kind==SH_POOL) {
+      o->extra.free_head=-1;
+      for (int64_t i=o->len-2;i>=0;i-=2) {
+        if (o->a[i+1].t) { sh_drop(sh_take(&o->a[i+1])); o->a[i].u.h.gen++; }
+        sh_free_slot(o,i);
+      }
+    } else { sh_items(o,0,false); o->len=0; }
+    return SH_ZERO;
+  }
+  if (SH_IS("swap")) {
+    size_t width=sh_width(o->elem);
+    char *x=(char *)o->a+(size_t)sh_check(o,a[1]->u.i,loc)*width;
+    char *y=(char *)o->a+(size_t)sh_check(o,a[2]->u.i,loc)*width;
+    for (size_t i=0;i<width;i++) { char c=x[i]; x[i]=y[i]; y[i]=c; }
+    return SH_ZERO;
+  }
+  if (SH_IS("pop")) {
+    if (!o->len) return sh_new(t,1,0);
+    SV item=sh_get(o,o->len-1);
+    sh_items(o,o->len-1,false); o->len--;
+    return sh_wrap(t,0,item);
+  }
+  if (SH_IS("remove")) {
+    int64_t pos=sh_find(*seq,*a[1]);
+    if (pos<0) return kind==SH_SET ? SH_ZERO : sh_new(t,1,0);
+    if (kind==SH_POOL) {
+      o->a[pos].u.h.gen++;
+      SV removed=sh_take(&o->a[pos+1]);
+      sh_free_slot(o,pos);
+      return sh_wrap(t,0,removed);
+    }
+    sh_forget(o);
+    int size=kind==SH_MAP ? 2 : 1;
+    SV result=kind==SH_MAP ? sh_wrap(t,0,o->a[pos+1]) : SH_ZERO;
+    sh_drop(o->a[pos]); o->len-=size;
+    memmove(o->a+pos,o->a+pos+size,(size_t)(o->len-pos)*sizeof(SV));
+    return result;
+  }
+  if (kind==SH_POOL) {
+    if (o->extra.free_head>=0) {
+      int64_t i=o->extra.free_head;
+      o->extra.free_head=o->a[i+1].u.i;
+      o->a[i+1]=sh_copy(*a[1]); return o->a[i];
+    }
+    SV key=sh_handle(t,(uint32_t)(o->len/2),0);
+    sh_push(o,key); sh_push(o,sh_copy(*a[1])); return key;
+  }
+  if (kind!=SH_SET || sh_find(*seq,*a[1])<0) sh_push(o,sh_copy(*a[1]));
+  return SH_ZERO;
+}
+"""
+}

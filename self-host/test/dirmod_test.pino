@@ -217,6 +217,17 @@ test "directory module isolates imports per file while allowing independent sibl
   assert find_error_file(leak_from_unit, leak_from_res, "PN3001"):ends_with("/b.pino")
 }
 
+test "repeated sibling imports still use the nearest module in each directory" {
+  val entry = SourceFile::new("proj/main.pino", "import Math\nimport Box\nval n = Math::outer + Box::total()")
+  val outer = SourceFile::new("proj/modules/Math.pino", "module Math\npub val outer = 10")
+  val inner = SourceFile::new("proj/modules/Box/modules/Math.pino", "module Math\npub val inner = 20")
+  val a = SourceFile::new("proj/modules/Box/a.pino", "module Box\nimport Math\nfn first() int { return Math::inner }")
+  val b = SourceFile::new("proj/modules/Box/b.pino", "module Box\nfrom Math import inner\npub fn total() int { return first() + inner }")
+  val unit = load_with(entry, [outer, inner, a, b])
+  assert unit:modules:len == 4
+  assert check_unit(unit):diagnostics:len == 0
+}
+
 test "external callers see only pub declarations across siblings and tests see @@Testable" {
   val sources = core_sources()
   val bad_fn = load_with(SourceFile::new("proj/main.pino", "import Counter\nval x = Counter::secret_value(Counter::Secret { value: 1 })"), sources)

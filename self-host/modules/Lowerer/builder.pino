@@ -1,0 +1,282 @@
+module Lowerer
+
+from Modules import CompiledUnit
+from Checker import CheckResult, Binding
+from AST import ASTArena, ExprKind
+from Types import TypeTable, TypeTag, substitute_type_params, is_refcounted, unit_type, never
+from IR import IRModule, IRFunc, Op, End, Role, slot, inst, term
+
+struct FileInfo {
+  references []int
+  rune_starts []int
+  mut names []string
+  mut symbols []int
+  mut implicit map[string, int]
+}
+
+# Compute byte-to-rune offsets once per file, including literal tokens.
+fn index_file(a ASTArena) FileInfo {
+  var names = []string
+  names:reserve(a:tokens:len)
+  var starts = []int
+  val source = a:source:text
+  val ascii = source:byte_len == source:len
+  var cursor = 0
+  var extra = 0
+  for t in a:tokens {
+    if ascii { names:push(source:substring(t:start, t:len)) }
+    else {
+      for cursor < t:start {
+        val b = int(source:byte_at(cursor))
+        if b >= 128 and b < 192 { extra += 1 }
+        cursor += 1
+      }
+      val start = t:start - extra
+      starts:push(start)
+      for cursor < t:start + t:len {
+        val b = int(source:byte_at(cursor))
+        if b >= 128 and b < 192 { extra += 1 }
+        cursor += 1
+      }
+      names:push(source:substring(start, cursor - extra - start))
+    }
+  }
+  var refs = []int { len: names:len, init: -1 }
+  for i, e in a:exprs { if e:kind == ExprKind::Name { refs[e:first] = i } }
+  return FileInfo { references: refs, rune_starts: starts, names: names, symbols: []int { len: names:len, init: -1 }, implicit: map[string, int] }
+}
+
+# A job contains IDs, never a suspended builder. Nested functions, generic
+# calls and lambdas only enqueue work, including mutually recursive calls.
+struct Job {
+  file int
+  name string
+  mut sym int
+  mut receiver int
+  mut base int
+  mut params []int
+  mut captures []int
+  mut body int
+  mut value int
+  mut sig int
+  mut subst map[int, int]
+}
+
+fn job(file int, name string) Job {
+  return Job { file: file, name: name, sym: -1, receiver: -1, base: 0, params: []int, captures: []int, body: -1, value: -1, sig: 0, subst: map[int, int] }
+}
+
+fn unify(table TypeTable, formal int, actual int, mut subst map[int, int]) {
+  if formal == actual or actual == 0 { return }
+  val info = table:types[formal]
+  if info:kind == TypeTag::Parameter { subst[formal] = actual }
+  else if info:kind == table:types[actual]:kind and info:count == table:types[actual]:count {
+    for i in info:count { unify(table, table:arg(formal, i), table:arg(actual, i), mut subst) }
+  }
+}
+
+fn mutator(name string) bool {
+  return match name {
+    when "push", "pop", "add", "remove", "reserve", "clear", "swap" -> true
+    else -> false
+  }
+}
+
+struct Builder {
+  unit CompiledUnit
+  checked CheckResult
+  mut files []FileInfo
+  mut owners map[int, int]
+  mut globals map[int, int]
+  mut jobs []Job
+  mut instances map[string, int]
+  mut m IRModule
+  mut f IRFunc
+  mut a ASTArena
+  mut file int
+  mut names []string
+  mut syms []int
+  mut subst map[int, int]
+  mut locals map[int, int]
+  mut receiver int
+  mut current int
+  mut line int
+  mut stop int
+  mut advance int
+  mut join int
+  mut output int
+
+  mut fn enqueue(j Job) int {
+    jobs:push(j)
+    return jobs:len - 1
+  }
+
+  fn member(typ int, key string) int {
+    val id = m:types:types[typ]:owner
+    if id < 0 { return -1 }
+    val scope = checked:symbols[id]:members
+    if scope < 0 or key not in checked:scopes[scope]:names { return -1 }
+    return checked:scopes[scope]:names[key]
+  }
+
+  mut fn specialize(typ int) int {
+    if subst:len == 0 { return typ }
+    return substitute_type_params(mut m:types, typ, subst)
+  }
+
+  mut fn typ(id int) int {
+    if id < 0 { return unit_type }
+    val base = checked:files[file]:expr_types[id]
+    return self:specialize(base)
+  }
+
+  mut fn member_type(typ int, sym int) int {
+    val info = m:types:types[typ]
+    val raw = checked:symbols[sym]:typ
+    if info:count == 0 { return raw }
+    var sub = map[int, int]
+    unify(m:types, checked:symbols[info:owner]:typ, typ, mut sub)
+    return substitute_type_params(mut m:types, raw, sub)
+  }
+
+  mut fn local(sym int, typ int, name string, role Role) int {
+    val id = f:slots:len
+    f:slots:push(slot(name, typ, role))
+    if sym >= 0 { locals[sym] = id }
+    return id
+  }
+
+  mut fn emit(op Op, typ int, text string, aux int, args []int) int {
+    if current < 0 { return -1 }
+    val id = f:add(inst(op, typ, text, aux, args, line))
+    f:blocks[current]:code:push(id)
+    # Keep map keys alive until all deferred address paths have been
+    # resolved. The snapshots are needed even across later argument calls.
+    if op == Op::Write or op == Op::Call or op == Op::Invoke or op == Op::Dispatch or op == Op::Method {
+      for arg in args {
+        var cursor = arg
+        for cursor >= 0 {
+          val path = f:insts[cursor]
+          if path:op != Op::IndexAddr and path:op != Op::FieldAddr { break }
+          if path:op == Op::IndexAddr and is_refcounted(m:types, f:insts[path:args[1]]:typ) {
+            val keep = f:add(inst(Op::Keep, unit_type, "", -1, [path:args[1]], line))
+            f:blocks[current]:code:push(keep)
+          }
+          cursor = path:args[0]
+        }
+      }
+    }
+    if typ == never { self:trap() }
+    return id
+  }
+
+  mut fn trap() {
+    if current >= 0 { f:blocks[current]:exit = term(End::Trap, -1, -1, -1) }
+    current = -1
+  }
+
+  mut fn jump(dst int) {
+    if current >= 0 { f:blocks[current]:exit = term(End::Jump, -1, dst, -1) }
+    current = -1
+  }
+
+  mut fn branch(test_id int, yes int, no int) {
+    if current >= 0 { f:blocks[current]:exit = term(End::Branch, test_id, yes, no) }
+    current = -1
+  }
+
+  mut fn convert(v int, typ int) int {
+    if v < 0 or typ == 0 or f:insts[v]:typ == typ { return v }
+    val op = if m:types:types[typ]:kind == TypeTag::Interface then Op::Box else Op::Convert
+    if op == Op::Box {
+      val base = f:insts[v]:typ
+      val owner = m:types:types[typ]:owner
+      val scope = checked:symbols[owner]:members
+      for name, required in checked:scopes[scope]:names {
+        if checked:symbols[required]:kind != Binding::Function { continue }
+        val method = self:member(base, name)
+        if method >= 0 and m:types:types[base]:kind == TypeTag::Struct {
+          val sig = self:member_type(base, method)
+          lower_named(mut self, method, sig, base)
+        }
+      }
+    }
+    return self:emit(op, typ, "", -1, [v])
+  }
+
+  mut fn finish(v int) {
+    if current < 0 { return }
+    val value = if f:result == unit_type then -1 else self:convert(v, f:result)
+    f:blocks[current]:exit = term(End::Return, value, -1, -1)
+    current = -1
+  }
+
+  mut fn store(idx int, v int) {
+    if idx < 0 or current < 0 { return }
+    val value = self:convert(v, f:slots[idx]:typ)
+    self:emit(Op::Store, unit_type, "", idx, [value])
+  }
+
+  mut fn load(idx int) int {
+    if idx < 0 { return self:emit(Op::Literal, unit_type, "", -1, []int) }
+    return self:emit(Op::Load, f:slots[idx]:typ, "", idx, []int)
+  }
+
+  mut fn bind(sym int, v int) {
+    if sym < 0 or current < 0 { return }
+    val s = checked:symbols[sym]
+    var typ = self:specialize(s:typ)
+    if typ == 0 { typ = f:insts[v]:typ }
+    if sym in globals {
+      val value = self:convert(v, typ)
+      self:emit(Op::SetGlobal, unit_type, "", globals[sym], [value])
+    } else {
+      val idx = self:local(sym, typ, s:name, Role::Local)
+      self:store(idx, v)
+    }
+  }
+
+  mut fn reference(sym int, place bool) int {
+    val s = checked:symbols[sym]
+    if s:kind == Binding::Field {
+      val base = self:reference(receiver, place)
+      val typ = self:specialize(s:typ)
+      return self:emit(if place then Op::FieldAddr else Op::Field, typ, s:name, -1, [base])
+    }
+    if sym in globals {
+      return self:emit(if place then Op::GlobalAddr else Op::Global, s:typ, "", globals[sym], []int)
+    }
+    val idx = locals[sym]
+    if place { return self:emit(Op::Addr, f:slots[idx]:typ, "", idx, []int) }
+    return self:load(idx)
+  }
+
+  fn expression_text(id int) string {
+    val e = a:exprs[id]
+    val starts = files[file]:rune_starts
+    if starts:len == 0 {
+      val span = a:span(e:first, e:end)
+      return a:source:text:substring(span:start, span:len)
+    }
+    val start = starts[e:first]
+    val last = e:end - 1
+    return a:source:text:substring(start, starts[last] + names[last]:len - start)
+  }
+
+  fn collection_name(id int) string {
+    val e = a:exprs[id]
+    if e:kind == ExprKind::Name or e:kind == ExprKind::Member { return names[e:token] }
+    return "collection"
+  }
+
+  mut fn place(id int) int {
+    val e = a:exprs[id]
+    if e:kind == ExprKind::Group { return self:place(e:left) }
+    if e:kind == ExprKind::Name or e:kind == ExprKind::StaticMember { return self:reference(syms[id], true) }
+    val parent = self:place(e:left)
+    val typ = self:typ(id)
+    if e:kind == ExprKind::Member { return self:emit(Op::FieldAddr, typ, names[e:token], -1, [parent]) }
+    val key = lower_value(mut self, e:right)
+    return self:emit(Op::IndexAddr, typ, self:collection_name(e:left), -1, [parent, key])
+  }
+}

@@ -1,0 +1,378 @@
+module LSP
+
+from Source import SourceFile, Severity
+from Tokens import TokenKind
+from AST import ASTArena, DeclKind, StmtKind, ExprKind
+from Checker import CheckResult, Binding, Symbol
+from Types import TypeTag, type_name, unknown, text_type
+
+# The lexer discards comments. A '#' in the gap after the last token on
+# this line is trivia, whereas a '#' inside a literal belongs to its token.
+fn suppressed(a ASTArena, offset int) bool {
+  var gap = a:source:line_starts[a:source:span(offset, 0):line - 1]
+  for t in a:tokens {
+    if t:start >= offset { break }
+    val end = t:start + t:len
+    if end > offset or (end == offset and (t:kind == TokenKind::InterpText or t:kind == TokenKind::InterpStart)) {
+      match t:kind {
+        when TokenKind::StringLit, TokenKind::RawStringLit, TokenKind::RuneLit, TokenKind::RegexLit,
+        TokenKind::InterpStart, TokenKind::InterpText { return true }
+        else { return false }
+      }
+    }
+    if end > gap { gap = end }
+  }
+  for i in (offset - gap) {
+    if int(a:source:text:byte_at(gap + i)) == 35 { return true }
+  }
+  return false
+}
+
+# A syntax error prevents Checker from registering this file. For interactive
+# requests only, complete the unfinished prefix in a temporary source file.
+fn syntax_errors(view Snapshot) bool {
+  for d in view:unit:files[0]:tree:diagnostics {
+    if d:severity == Severity::Error { return true }
+  }
+  return false
+}
+
+fn recover_input(view Snapshot, offset int, overlays []SourceFile) Snapshot {
+  if not syntax_errors(view) { return view }
+  val source = view:a:source
+  var prefix = source:slice(0, offset)
+  var stack = []string
+  var prev = TokenKind::EOF
+  for t in view:a:tokens {
+    if t:start >= offset { break }
+    prev = t:kind
+    match t:kind {
+      when TokenKind::OpenBrace { stack:push("}") }
+      when TokenKind::OpenParen { stack:push(")") }
+      when TokenKind::OpenBracket { stack:push("]") }
+      when TokenKind::CloseBrace, TokenKind::CloseParen, TokenKind::CloseBracket {
+        if stack:len > 0 { stack:pop() }
+      }
+      else {}
+    }
+  }
+  if prev == TokenKind::Colon or prev == TokenKind::ColonColon or prev == TokenKind::Assign or prev == TokenKind::Comma {
+    prefix += "pino_cursor"
+    # Retain forward declarations whenever the rest of the file parses.
+    if offset < source:text:byte_len {
+      val edited = prefix + source:slice(offset, source:text:byte_len - offset)
+      val whole = analyze(SourceFile::new(source:path, edited), overlays)
+      if not syntax_errors(whole) { return whole }
+    }
+  }
+  for stack:len > 0 {
+    prefix += stack[stack:len - 1]
+    stack:pop()
+  }
+  val recovered = analyze(SourceFile::new(source:path, prefix), overlays)
+  if prev == TokenKind::Ident and syntax_errors(recovered) {
+    # A partial annotation still needs an initializer or function body
+    # before the checker will register the surrounding declarations.
+    for d in recovered:a:decls {
+      if d:kind == DeclKind::Val or d:kind == DeclKind::Var {
+        if d:typ >= 0 and d:value >= 0 and recovered:a:exprs[d:value]:kind == ExprKind::Missing {
+          return analyze(SourceFile::new(source:path, prefix + " = 0"), overlays)
+        }
+      }
+      if d:kind == DeclKind::Fn and d:end >= recovered:a:tokens:len - 1 {
+        return analyze(SourceFile::new(source:path, prefix + " {}"), overlays)
+      }
+    }
+  }
+  return recovered
+}
+
+fn intrinsic_names(c CheckResult, typ int) []string {
+  val t = c:types:types[typ]
+  if typ == text_type {
+    return ["len", "length", "byte_len", "byte_at", "bytes", "lower", "upper", "trim", "trim_start", "trim_end",
+      "contains", "starts_with", "ends_with", "split", "replace", "substring", "index_of", "last_index_of", "clone", "to_owned", "cstr", "to_cstring"]
+  }
+  if t:name == "Option" { return ["is_some", "is_none", "unwrap", "unwrap_or"] }
+  if t:name == "Result" { return ["is_success", "is_failure", "unwrap", "unwrap_or"] }
+  if t:name == "Regex" { return ["pattern", "has_match", "match_prefix", "find", "find_all", "count", "replace"] }
+  return match t:kind {
+    when TypeTag::Vector -> ["len", "length", "cap", "capacity", "push", "add", "pop", "clear", "reserve", "swap", "join", "map", "each", "filter", "find", "find_index", "any", "all", "count"]
+    when TypeTag::Map -> ["len", "length", "keys", "values", "remove", "clear", "reserve"]
+    when TypeTag::Set -> ["len", "length", "add", "remove", "clear", "reserve", "each", "any", "all"]
+    when TypeTag::Pool -> ["len", "length", "add", "get", "remove", "handles", "clear"]
+    else -> []string
+  }
+}
+
+fn property(name string) bool {
+  return name == "len" or name == "length" or name == "cap" or name == "capacity" or name == "byte_len" or name == "pattern"
+}
+
+fn intrinsic_params(c CheckResult, name string, sig int) []string {
+  val labels = match name {
+    when "push", "add", "remove" -> ["item"]
+    when "substring" -> ["start", "len"]
+    when "replace" -> ["old", "new"]
+    when "swap" -> ["i", "j"]
+    when "reserve" -> ["capacity"]
+    when "byte_at" -> ["i"]
+    when "split", "join" -> ["sep"]
+    when "starts_with" -> ["prefix"]
+    when "ends_with" -> ["suffix"]
+    when "contains", "index_of", "last_index_of" -> ["sub"]
+    else -> []string
+  }
+  var params = []string
+  if c:types:types[sig]:kind == TypeTag::Function {
+    for i in (c:types:types[sig]:count - 1) {
+      val label = if i < labels:len then labels[i] + " " else ""
+      params:push(label + type_name(c:types, c:types:arg(sig, i)))
+    }
+  }
+  return params
+}
+
+fn intrinsic(c CheckResult, receiver int, name string, sig int) string {
+  if sig == unknown or name not in intrinsic_names(c, receiver) { return "" }
+  if property(name) { return name + " " + type_name(c:types, sig) }
+  val prefix = if name in ["push", "add", "pop", "swap", "remove", "reserve", "clear"] then "mut fn " else "fn "
+  return prefix + name + "(" + intrinsic_params(c, name, sig):join(", ") + ") " + type_name(c:types, c:types:result(sig))
+}
+
+struct Suggestions {
+  mut expression bool
+  snippets bool
+  prefix string
+  mut seen set[string]
+  mut items []JSON
+
+  mut fn add(label string, kind int, detail string) {
+    if label in seen or not label:lower():starts_with(prefix) or label == "_" { return }
+    seen:add(label)
+    items:push(JSON::Object(map[string, JSON] {
+      "label" -> JSON::String(label), "kind" -> number(kind), "detail" -> JSON::String(detail)
+    }))
+  }
+
+  mut fn symbol(view Snapshot, label string, s Symbol, member bool) {
+    val kind = match s:kind {
+      when Binding::Field -> 5
+      when Binding::Function -> if member then 2 else 3
+      when Binding::Builtin -> 3
+      when Binding::Type -> match view:c:types:types[s:typ]:kind {
+        when TypeTag::Enum, TypeTag::Union -> 13
+        when TypeTag::Interface -> 8
+        else -> 22
+      }
+      when Binding::Variant -> 20
+      when Binding::Parameter -> 25
+      when Binding::Module -> 9
+      else -> 6
+    }
+    if label:lower():starts_with(prefix) {
+      val detail = if s:kind == Binding::Type then type_name(view:c:types, s:typ) else describe(view, s)
+      if expression and kind == 22 and label not in seen {
+        val insert = literal(view, label, s, snippets)
+        if insert != "" {
+          seen:add(label)
+          items:push(JSON::Object(map[string, JSON] {
+            "label" -> JSON::String(label), "kind" -> number(kind), "detail" -> JSON::String(detail),
+            "insertText" -> JSON::String(insert), "insertTextFormat" -> number(if snippets then 2 else 1)
+          }))
+          return
+        }
+      }
+      self:add(label, kind, detail)
+    }
+  }
+}
+
+fn members(view Snapshot, colon int, mut list Suggestions) {
+  val a = view:a
+  val c = view:c
+  val shared = a:tokens[colon]:kind == TokenKind::ColonColon
+  var scope = -1
+  var module_access = false
+  var typ = unknown
+  for i, e in a:exprs {
+    if e:end != colon { continue }
+    val id = c:resolved_syms[i]
+    if shared and id >= 0 and c:symbols[id]:kind == Binding::Module {
+      scope = c:symbols[id]:members
+      module_access = true
+      break
+    }
+    typ = c:expr_types[i]
+    scope = member_scope(c, typ)
+  }
+  if scope >= 0 {
+    val is_interface = c:types:types[typ]:kind == TypeTag::Interface
+    val path = a:source:path
+    val testing = path:ends_with("_test.pino") or path:contains("/test/")
+    for name, id in c:scopes[scope]:names {
+      val s = c:symbols[id]
+      if s:kind == Binding::Parameter { continue }
+      if not module_access and shared != (s:kind == Binding::Variant or s:mods:shared) { continue }
+      val same_module = s:file >= 0 and view:unit:files[s:file]:module_id == view:unit:files[0]:module_id
+      if s:file > 0 and not same_module and not s:mods:exported and not (testing and s:mods:testable) and s:kind != Binding::Variant and not is_interface { continue }
+      list:symbol(view, name, s, not module_access)
+    }
+  }
+  if not shared {
+    for name in intrinsic_names(c, typ) { list:add(name, if property(name) then 10 else 2, type_name(c:types, typ)) }
+  }
+}
+
+fn contains_offset(a ASTArena, first int, end int, offset int) bool {
+  if first < 0 or end <= first { return false }
+  val last = a:tokens[end - 1]
+  return a:tokens[first]:start <= offset and offset < last:start + last:len
+}
+
+# Mark closed scopes with a difference array. One prefix sum tells us
+# which declaration tokens are hidden, even when blocks are nested.
+fn hide(mut levels []int, first int, end int) {
+  if first >= 0 and first < end {
+    levels[first] += 1
+    levels[end] -= 1
+  }
+}
+
+fn lexical_locals(view Snapshot, offset int, mut list Suggestions) {
+  val a = view:a
+  val c = view:c
+  var levels = []int { len: a:tokens:len + 1, init: 0 }
+  var shared = false
+  for d in a:decls {
+    val inside = contains_offset(a, d:first, d:end, offset)
+    match d:kind {
+      when DeclKind::Fn {
+        if inside { shared = d:mods:shared }
+        else {
+          hide(mut levels, d:first, d:name)
+          hide(mut levels, d:name + 1, d:end)
+        }
+      }
+      when DeclKind::Struct, DeclKind::Interface, DeclKind::Enum, DeclKind::Union, DeclKind::Test {
+        if not inside { hide(mut levels, d:first, d:end) }
+      }
+      when DeclKind::Val, DeclKind::Var {
+        if inside { hide(mut levels, d:first, d:end) }
+      }
+      else {}
+    }
+  }
+  for block in a:stmts {
+    if block:kind == StmtKind::Block or block:kind == StmtKind::For {
+      if not contains_offset(a, block:first, block:end, offset) { hide(mut levels, block:first, block:end) }
+    }
+  }
+  for e in a:exprs {
+    if e:kind == ExprKind::Lambda and not contains_offset(a, e:first, e:end, offset) { hide(mut levels, e:first, e:end) }
+  }
+  for arm in a:arms {
+    if arm:patterns:count == 0 { continue }
+    val first = a:patterns[a:int_lists[arm:patterns:start]]:first
+    var end = first
+    if arm:body >= 0 { end = a:stmts[arm:body]:end }
+    else if arm:value >= 0 { end = a:exprs[arm:value]:end }
+    if not contains_offset(a, first, end, offset) { hide(mut levels, first, end) }
+  }
+  var depth = 0
+  for i in a:tokens:len {
+    depth += levels[i]
+    levels[i] = depth
+  }
+  var index = c:symbols:len
+  for index > 0 {
+    index -= 1
+    val s = c:symbols[index]
+    if s:file != 0 or s:scope == c:files[0]:scope or s:scope == c:files[0]:module_scope or s:kind == Binding::Variant { continue }
+    if s:token < 0 or levels[s:token] > 0 { continue }
+    if s:kind == Binding::Variable and a:tokens[s:token]:start >= offset { continue }
+    if shared and (s:kind == Binding::Field or s:kind == Binding::Self) { continue }
+    list:symbol(view, s:name, s, false)
+  }
+}
+
+fn expression_position(a ASTArena, before int, prefix string) bool {
+  if prefix != "" {
+    for e in a:exprs {
+      if (e:kind == ExprKind::Name or e:kind == ExprKind::StaticMember) and e:token == before + 1 { return true }
+    }
+    return false
+  }
+  if before < 0 { return true }
+  match a:tokens[before]:kind {
+    when TokenKind::Assign, TokenKind::ReturnKeyword, TokenKind::YieldKeyword, TokenKind::ThenKeyword, TokenKind::ElseKeyword, TokenKind::Arrow, TokenKind::Colon { return true }
+    when TokenKind::OpenParen, TokenKind::Comma {
+      for d in a:decls {
+        if d:kind == DeclKind::Fn and d:first <= before and d:body >= 0 and before < a:stmts[d:body]:first { return false }
+      }
+      return true
+    }
+    else { return false }
+  }
+}
+
+fn completions(original Snapshot, offset int, snippets bool, sources map[string, SourceFile], mut workspace map[string, ExportIndex]) JSON {
+  val a = original:a
+  var before = -1
+  var prefix = ""
+  for i, t in a:tokens {
+    if t:start >= offset { break }
+    val b = int(a:source:text:byte_at(t:start))
+    if t:start + t:len >= offset and ((b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95) {
+      prefix = a:source:slice(t:start, offset - t:start):lower()
+      break
+    }
+    before = i
+  }
+  var list = Suggestions { prefix: prefix, expression: false, snippets: snippets, seen: set[string], items: []JSON }
+  if before >= 0 and a:tokens[before]:line == a:source:span(offset, 0):line {
+    var first = before
+    for first > 0 and a:tokens[first - 1]:line == a:tokens[before]:line { first -= 1 }
+    if a:tokens[first]:kind == TokenKind::ImportKeyword or a:tokens[first]:kind == TokenKind::FromKeyword {
+      import_items(a, first, before, nearby(a:source:path, sources), sources, mut workspace, mut list)
+      return JSON::Array(list:items)
+    }
+  }
+  val view = recover_input(original, offset, sources:values())
+  val c = view:c
+  list:expression = expression_position(view:a, before, prefix)
+  if before >= 0 and a:tokens[before]:line == a:source:span(offset, 0):line {
+    val k = a:tokens[before]:kind
+    var label = false
+    if k == TokenKind::Colon {
+      for f in a:struct_fields { if f:name == before - 1 { label = true } }
+      for arg in a:args { if arg:name == before - 1 { label = true } }
+    }
+    if k == TokenKind::ColonColon or (k == TokenKind::Colon and not label) {
+      members(view, before, mut list)
+      return JSON::Array(list:items)
+    }
+  }
+  lexical_locals(view, offset, mut list)
+  for scope in [c:files[0]:scope, c:files[0]:module_scope, 0] {
+    for name, id in c:scopes[scope]:names { list:symbol(view, name, c:symbols[id], false) }
+  }
+  for word in ["val", "var", "mut", "fn", "struct", "enum", "union", "interface", "if", "then", "else", "match", "when", "for", "in",
+    "return", "break", "continue", "yield", "pub", "static", "module", "import", "from", "as", "test", "true", "false", "and", "or", "not",
+    "is", "assert", "map", "set", "Pool", "Handle", "regex"] {
+      list:add(word, 14, "keyword")
+    }
+  if prefix != "" {
+    for name, path in nearby(a:source:path, sources) {
+      for item in exports_of(path, sources, mut workspace) {
+        if item:kind == 6 or item:name in list:seen or not item:name:lower():starts_with(prefix) { continue }
+        list:items:push(JSON::Object(map[string, JSON] {
+          "label" -> JSON::String(item:name), "kind" -> number(item:kind),
+          "detail" -> JSON::String("from $name - $(item:detail)"),
+          "additionalTextEdits" -> JSON::Array([import_edit(a, name, item:name)])
+        }))
+      }
+    }
+  }
+  return JSON::Array(list:items)
+}
