@@ -1,5 +1,5 @@
 {
-  "ruleCount": 699,
+  "ruleCount": 709,
   "rules": [
     {
       "id": "IF-1",
@@ -4078,86 +4078,156 @@
     {
       "id": "JSON-1",
       "file": "spec/stdlib/json.md",
-      "line": 24,
+      "line": 26,
       "section": "Rules",
       "summary": "The global `JSON` union has the six variants shown above, in declaration order. Arrays and objects use ordinary copy-on-write collections. Inserting an earlier snapshot into its source preserves the snapshot. [src: spec/decisions/D-196-json-stdlib.md]"
     },
     {
       "id": "JSON-2",
       "file": "spec/stdlib/json.md",
-      "line": 25,
+      "line": 27,
       "section": "Rules",
       "summary": "`json_parse(text)` accepts one complete UTF-8 JSON value and returns `Result::Success(value)`. Only space, tab, carriage return and line feed may surround the value. Each array or object adds one level of nesting, up to 64 inclusive. [src: spec/decisions/D-196-json-stdlib.md]"
     },
     {
       "id": "JSON-3",
       "file": "spec/stdlib/json.md",
-      "line": 26,
+      "line": 28,
       "section": "Rules",
       "summary": "Numbers use JSON decimal syntax with an optional minus sign, no leading zero on multi-digit integers, and at least one digit in each fraction or exponent. Conversion rounds to the nearest finite IEEE-754 binary64 value with ties to even. Integers beyond 53 significant bits can lose precision. [src: spec/decisions/D-196-json-stdlib.md]"
     },
     {
       "id": "JSON-4",
       "file": "spec/stdlib/json.md",
-      "line": 27,
+      "line": 29,
       "section": "Rules",
       "summary": "Strings and object keys decode JSON escapes, including paired UTF-16 surrogate escapes. An escaped NUL is part of the string and does not terminate it. [src: spec/decisions/D-196-json-stdlib.md]"
     },
     {
       "id": "JSON-5",
       "file": "spec/stdlib/json.md",
-      "line": 28,
+      "line": 30,
       "section": "Rules",
       "summary": "Parsing rejects a UTF-8 BOM, malformed UTF-8, invalid escapes, lone surrogates, unescaped control characters, comments, trailing commas, trailing tokens, numeric overflow to infinity and nesting beyond 64 levels. [src: spec/decisions/D-196-json-stdlib.md]"
     },
     {
       "id": "JSON-6",
       "file": "spec/stdlib/json.md",
-      "line": 29,
+      "line": 31,
       "section": "Rules",
       "summary": "When decoded keys are equal, the last value replaces the earlier one at the original insertion position (D-004). [src: spec/decisions/D-196-json-stdlib.md]"
     },
     {
       "id": "JSON-7",
       "file": "spec/stdlib/json.md",
-      "line": 30,
+      "line": 32,
       "section": "Rules",
       "summary": "`json_stringify(v)` returns compact JSON without surrounding whitespace or spaces between values. `Null` becomes `null` and booleans become `true` or `false`. [src: spec/decisions/D-196-json-stdlib.md]"
     },
     {
       "id": "JSON-8",
       "file": "spec/stdlib/json.md",
-      "line": 31,
+      "line": 33,
       "section": "Rules",
       "summary": "Arrays preserve element order. Objects emit live entries in insertion order, skipping removed entries. [src: spec/decisions/D-196-json-stdlib.md]"
     },
     {
       "id": "JSON-9",
       "file": "spec/stdlib/json.md",
-      "line": 32,
+      "line": 34,
       "section": "Rules",
       "summary": "Strings and keys escape `\"` and `\\` and use `\\b`, `\\f`, `\\n`, `\\r`, `\\t` and lowercase `\\u00xx` for the remaining U+0000 through U+001F controls. Other scalars remain unescaped, including `/`, HTML characters, U+2028 and supplementary characters. [src: spec/decisions/D-196-json-stdlib.md]"
     },
     {
       "id": "JSON-10",
       "file": "spec/stdlib/json.md",
-      "line": 33,
+      "line": 35,
       "section": "Rules",
       "summary": "Finite numbers use the invariant shortest round-trip float spelling of TYPE-20, including `-0.0` for negative zero. [src: spec/decisions/D-196-json-stdlib.md]"
     },
     {
-      "id": "JSON-E1",
+      "id": "JSON-11",
       "file": "spec/stdlib/json.md",
       "line": 36,
+      "section": "Rules",
+      "summary": "`json_decode[T](text)` and `json_encode(value)` work automatically on eligible types `T` without boilerplate by generating streaming codec code over `runtime-re/pino_json.h` only when called and with no runtime reflection. [src: spec/decisions/D-201-typed-json-serde.md, runtime-re/pino_json.h] [no-case: compile-time typed JSON contract pending implementation in ticket 182]"
+    },
+    {
+      "id": "JSON-12",
+      "file": "spec/stdlib/json.md",
+      "line": 37,
+      "section": "Rules",
+      "summary": "Recursively eligible types `T` are `int`, `float`, `bool`, `string`, `byte` (JSON integer `0..255`), `JSON` (pass-through dynamic subtree), `[]E`, `map[string, V]`, `Option[E]`, and user-defined structs whose non-skipped fields are recursively eligible. [src: spec/decisions/D-201-typed-json-serde.md, runtime-re/pino_json.h] [no-case: compile-time typed JSON contract pending implementation in ticket 182]"
+    },
+    {
+      "id": "JSON-13",
+      "file": "spec/stdlib/json.md",
+      "line": 38,
+      "section": "Rules",
+      "summary": "Structs and fields accept the single optional ALL-CAPS `@@JSON(...)` attribute (`rename_all = \"camelCase\" | \"snake_case\" | \"PascalCase\" | \"kebab-case\"` on structs; `\"custom_name\"` or `rename = \"custom_name\"`, `skip = true`, and `omit_empty = true` combinable on fields), and lowercase `@@json` is not used. [src: spec/decisions/D-201-typed-json-serde.md, runtime-re/pino_json.h] [no-case: compile-time typed JSON contract pending implementation in ticket 182]"
+    },
+    {
+      "id": "JSON-14",
+      "file": "spec/stdlib/json.md",
+      "line": 39,
+      "section": "Rules",
+      "summary": "On `json_decode[T]`, unknown JSON object keys are ignored, duplicate keys follow last-key-wins (JSON-6), missing `Option[E]` fields decode to `Option::None`, and missing fields with a struct default expression use their default. [src: spec/decisions/D-201-typed-json-serde.md, runtime-re/pino_json.h] [no-case: compile-time typed JSON contract pending implementation in ticket 182]"
+    },
+    {
+      "id": "JSON-15",
+      "file": "spec/stdlib/json.md",
+      "line": 40,
+      "section": "Rules",
+      "summary": "On `json_decode[T]`, `null` decodes `Option[E]` to `Option::None`, and `@@JSON(skip = true)` fields are excluded from encoding and decoding while using their declared default or `Option::None` on decode. [src: spec/decisions/D-201-typed-json-serde.md, runtime-re/pino_json.h] [no-case: compile-time typed JSON contract pending implementation in ticket 182]"
+    },
+    {
+      "id": "JSON-16",
+      "file": "spec/stdlib/json.md",
+      "line": 41,
+      "section": "Rules",
+      "summary": "`json_encode(value)` streams directly through `PinoJsonWriter` in struct field declaration order without building an intermediate `JSON` tree, encoding `Option::Some(v)` as `v` and `Option::None` as `null` unless `omit_empty = true`. [src: spec/decisions/D-201-typed-json-serde.md, runtime-re/pino_json.h] [no-case: compile-time typed JSON contract pending implementation in ticket 182]"
+    },
+    {
+      "id": "JSON-17",
+      "file": "spec/stdlib/json.md",
+      "line": 42,
+      "section": "Rules",
+      "summary": "A field annotated with `@@JSON(omit_empty = true)` is omitted during `json_encode` when its value is `Option::None`, empty string `\"\"`, empty `[]E`, or empty `map[string, V]`. [src: spec/decisions/D-201-typed-json-serde.md, runtime-re/pino_json.h] [no-case: compile-time typed JSON contract pending implementation in ticket 182]"
+    },
+    {
+      "id": "JSON-E1",
+      "file": "spec/stdlib/json.md",
+      "line": 45,
       "section": "Errors",
       "summary": "All invalid inputs to `json_parse` return `Result::Failure(\"Invalid JSON.\")`. [src: spec/decisions/D-196-json-stdlib.md]"
     },
     {
       "id": "JSON-E2",
       "file": "spec/stdlib/json.md",
-      "line": 37,
+      "line": 46,
       "section": "Errors",
       "summary": "`json_stringify` panics with `This value cannot be written as JSON.` for a non-finite number or more than 64 nested containers. [src: spec/decisions/D-196-json-stdlib.md]"
+    },
+    {
+      "id": "JSON-E3",
+      "file": "spec/stdlib/json.md",
+      "line": 47,
+      "section": "Errors",
+      "summary": "Passing an ineligible type `T` (containing opaque resources such as `File`, `TCPStream`, `Channel`, or `Task`, functions, closures, interfaces, `Pool`, or `Handle`), invalid `@@JSON(...)` arguments, unknown option keys, duplicate effective wire names on the same struct, or a `skip = true` field without a default or `Option[E]` type is a compile-time error. [src: spec/decisions/D-201-typed-json-serde.md, runtime-re/pino_json.h] [no-case: compile-time typed JSON contract pending implementation in ticket 182]"
+    },
+    {
+      "id": "JSON-E4",
+      "file": "spec/stdlib/json.md",
+      "line": 48,
+      "section": "Errors",
+      "summary": "`json_decode[T]` returns `Result::Failure(\"Invalid JSON.\")` for invalid JSON syntax or nesting beyond 64 levels, `Result::Failure(\"Missing required JSON field '<wire_name>'.\")` for missing required fields, and `Result::Failure(\"Expected <expected> for JSON field '<wire_name>'.\")` (or a root type mismatch message) for type mismatches. [src: spec/decisions/D-201-typed-json-serde.md, runtime-re/pino_json.h] [no-case: compile-time typed JSON contract pending implementation in ticket 182]"
+    },
+    {
+      "id": "JSON-E5",
+      "file": "spec/stdlib/json.md",
+      "line": 49,
+      "section": "Errors",
+      "summary": "`json_encode(value)` panics with `This value cannot be written as JSON.` for non-finite floats (`NaN`, `±Infinity`) or nesting beyond 64 levels. [src: spec/decisions/D-201-typed-json-serde.md, runtime-re/pino_json.h] [no-case: compile-time typed JSON contract pending implementation in ticket 182]"
     },
     {
       "id": "MAPLIB-1",
