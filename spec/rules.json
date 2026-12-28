@@ -1,5 +1,5 @@
 {
-  "ruleCount": 716,
+  "ruleCount": 718,
   "rules": [
     {
       "id": "IF-1",
@@ -3933,7 +3933,7 @@
       "file": "spec/stdlib/http.md",
       "line": 28,
       "section": "Rules",
-      "summary": "The global prelude provides the three ordinary value structs and the client functions `http_get` and `http_request`. `http_get(url)` is equivalent to `http_request(\"GET\", url, []HTTPHeader, \"\")`. The client supports only GET and POST to plain `http://host[:port]/path?query` URLs. The default port is 80 and the default path is `/`. [src: spec/decisions/D-197-tcp-and-http-stdlib.md]"
+      "summary": "The global prelude provides the three ordinary value structs and the client functions `http_get` and `http_request`. `http_get(url)` is equivalent to `http_request(\"GET\", url, []HTTPHeader, \"\")`. The client supports GET and POST to plain `http://host[:port]/path?query` URLs, with additional native methods in HTTP-6. The default port is 80 and the default path is `/`. [src: spec/decisions/D-197-tcp-and-http-stdlib.md]"
     },
     {
       "id": "HTTP-2",
@@ -3961,26 +3961,40 @@
       "file": "spec/stdlib/http.md",
       "line": 32,
       "section": "Rules",
-      "summary": "Requests require CRLF, exactly one valid Host and a valid GET or POST start line. A missing Content-Length means an empty request body. The server generates Connection (close) and the byte Content-Length for responses with bodies. Status 204 and 304 carry no body. The limits in HTTP-3 apply in both directions. [src: spec/decisions/D-197-tcp-and-http-stdlib.md] [no-case: requires a listener, covered by HttpServerTests]"
+      "summary": "Requests require CRLF, exactly one valid Host and a valid start line with GET, POST or a native method from HTTP-6. A missing Content-Length means an empty request body. The server generates Connection (close) and the byte Content-Length for responses with bodies. Status 204 and 304 carry no body. The limits in HTTP-3 apply in both directions. [src: spec/decisions/D-197-tcp-and-http-stdlib.md] [no-case: requires a listener, covered by HttpServerTests]"
+    },
+    {
+      "id": "HTTP-6",
+      "file": "spec/stdlib/http.md",
+      "line": 33,
+      "section": "Rules",
+      "summary": "The native client and server accept exactly GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS, with case-sensitive names and origin-form targets. Unsupported methods fail client validation or receive 501 before server dispatch. The server uses the reason phrases in D-202 and an empty phrase for other valid statuses. [src: spec/decisions/D-202-http-rest-verbs-and-keepalive.md] [no-case: native 0.6 HTTP REST extension verified by test_runtime.c]"
+    },
+    {
+      "id": "HTTP-7",
+      "file": "spec/stdlib/http.md",
+      "line": 34,
+      "section": "Rules",
+      "summary": "The native client rejects nonempty HEAD request bodies. It returns an empty body immediately after validating the response headers, regardless of Content-Length, without waiting for EOF. For HEAD the server validates the equivalent GET response and sends its UTF-8 byte Content-Length without body bytes. Status 204 and 304 still require an empty body and omit the generated length. [src: spec/decisions/D-202-http-rest-verbs-and-keepalive.md] [no-case: native 0.6 HTTP REST extension verified by test_runtime.c]"
     },
     {
       "id": "HTTP-E1",
       "file": "spec/stdlib/http.md",
-      "line": 36,
+      "line": 38,
       "section": "Errors",
       "summary": "A host with networking disabled returns `IOError::PermissionDenied(\"Network access is disabled.\")` before parsing or resolving the URL. Invalid requests return `IOError::Gremlin` on enabled hosts. Reject unsupported schemes, user information, fragments, invalid targets, NUL or CR/LF injection, invalid field names or values, and caller overrides of Host, Connection, Content-Length or Transfer-Encoding. [src: spec/decisions/D-197-tcp-and-http-stdlib.md]"
     },
     {
       "id": "HTTP-E2",
       "file": "spec/stdlib/http.md",
-      "line": 37,
+      "line": 39,
       "section": "Errors",
       "summary": "Transport or framing errors return Failure. Malformed start lines, interim responses, missing CRLF, folded fields, control bytes in fields, Transfer-Encoding, repeated or invalid decimal lengths, limit violations, truncation and invalid UTF-8 return `IOError::Gremlin`. [src: spec/decisions/D-197-tcp-and-http-stdlib.md] [no-case: requires a peer, covered by HttpClientTests]"
     },
     {
       "id": "HTTP-E3",
       "file": "spec/stdlib/http.md",
-      "line": 38,
+      "line": 40,
       "section": "Errors",
       "summary": "Invalid peer requests bypass the handler. The server answers malformed requests with 400, timeouts with 408, excessive body lengths with 413, excessive header blocks or field counts with 431 and unsupported methods or Transfer-Encoding with 501. Invalid handler output, including a status outside 200 through 599, invalid fields, reserved header overrides or a body on 204 or 304, produces 500. The server closes the peer and continues accepting connections after these errors or a failed peer write. [src: spec/decisions/D-197-tcp-and-http-stdlib.md] [no-case: requires a listener, covered by HttpServerTests]"
     },

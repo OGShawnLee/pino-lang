@@ -36,3 +36,4 @@ Allowed `Status:` values: `open`, `accepted`, `rejected`.
 | [`D-199`](D-199-selfhost-process-and-stderr.md) | `accepted` | Standard error, temporary directories and opt-in process execution with captured output. |
 | [`D-200`](D-200-directory-modules.md) | `accepted` | Directory modules (`modules/Foo/*.pino`) with explicit `module Foo` headers, shared private module visibility, deterministic lexicographical loading, per-file imports, and no `extend`/`partial` structs. |
 | [`D-201`](D-201-typed-json-serde.md) | `accepted` | Compile-time typed JSON (`json_decode[T]`, `json_encode(value)`) with automatic struct eligibility, zero reflection, streaming `pino_json.h` codegen, and single optional ALL-CAPS `@@JSON(...)` attribute. |
+| [`D-202`](D-202-http-rest-verbs-and-keepalive.md) | `accepted` | Native REST methods, HEAD framing, HTTP reason phrases and a separate opt-in pool for future persistent connections. |
