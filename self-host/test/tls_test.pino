@@ -1,0 +1,139 @@
+from Checker import check
+from Source import SourceFile, Severity
+from CodegenSupport import lower_source
+from CEmitter import emit_c, features, runtime_files
+
+fn gremlin(failure IOError) string {
+  if failure is IOError::Gremlin(message) { return message }
+  panic("Unexpected error: $(str(failure))")
+}
+
+fn rejected(result Result[TLSStream, IOError]) string {
+  if result is Result::Failure(failure) { return gremlin(failure) }
+  panic("Unexpected TLS success.")
+}
+
+test "invalid server names and refused loopback connections fail cleanly" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val connect = tls_connect
+  assert rejected(connect(addr, "")) == "Invalid TLS server name."
+  listener:accept():unwrap():close()
+  listener:close()
+  assert rejected(tls_connect(addr, "localhost")) != ""
+}
+
+fn plaintext(listener TCPListener, greeting bool) {
+  val peer = listener:accept():unwrap()
+  listener:close()
+  if greeting { peer:write_bytes("HELO":bytes()):unwrap() }
+  # Verify a TLS handshake record reached the peer before rejecting it.
+  val hello = peer:read_bytes(8192):unwrap()
+  assert hello:len > 0 and hello[0] == byte(22)
+  peer:write_bytes("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n":bytes()):unwrap()
+  peer:close()
+}
+
+test "worker-local TLS connect rejects a plaintext peer" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val worker = spawn fn { return rejected(tls_connect(addr, "localhost")) }
+  plaintext(listener, false)
+  assert worker:join() != ""
+}
+
+test "StartTLS after a four-byte greeting leaves TCP available for cleanup" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val worker = spawn fn {
+    val stream = tcp_connect(addr):unwrap()
+    var greeting = ""
+    for greeting:len < 4 {
+      val part = stream:read_bytes(4 - greeting:len):unwrap()
+      assert part:len > 0
+      greeting += bytes_to_string(part):unwrap()
+    }
+    assert greeting == "HELO"
+    val message = rejected(tls_upgrade(stream, "localhost"))
+    stream:close()
+    return message
+  }
+  plaintext(listener, true)
+  assert worker:join() != ""
+}
+
+test "HTTPS GET and request negotiate TLS even for a runtime URL" {
+  for get in [true, false] {
+    val listener = tcp_listen("127.0.0.1:0"):unwrap()
+    val url = "https://$(listener:local_addr():unwrap())/probe"
+    val worker = spawn fn {
+      if get { return http_get(url) }
+      return http_request("POST", url, []HTTPHeader, "test")
+    }
+    plaintext(listener, false)
+    if worker:join() is Result::Failure(failure) {
+      val message = gremlin(failure)
+      assert message != "" and message != "Invalid HTTP request."
+    } else { panic("Accepted a plaintext HTTPS response.") }
+  }
+}
+
+fn reject(source string, code string) {
+  val checked = check(SourceFile::new("invalid.pino", source))
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error and d:code == code { return }
+  }
+  panic("Expected $code for $source")
+}
+
+test "TLS streams cannot cross task or channel boundaries" {
+  reject("fn f(s TLSStream) { val t = spawn fn { s:close() return true } t:join() }", "PN3606")
+  reject("fn main { val ch = channel[TLSStream](1) }", "PN3606")
+  reject("fn main { val t = spawn fn { return tls_connect(\"a\", \"b\"):unwrap() } t:join() }", "PN3606")
+  reject("fn f(s TLSStream) { s:write([]byte) }", "PN3102")
+  reject("fn f(s TLSStream) { s:write_bytes(\"text\") }", "PN3102")
+}
+
+test "HTTP pool workers can own TLS streams but cannot invoke HTTP clients" {
+  val source = """
+fn handle(req HTTPRequest) HTTPResponse {
+  val tcp = tcp_connect(req:target):unwrap()
+  val s = tls_upgrade(tcp, "localhost"):unwrap()
+  s:write(req:body):unwrap()
+  s:write_bytes(req:body:bytes()):unwrap()
+  val bytes = s:read_bytes(128):unwrap()
+  val text = s:read(128):unwrap()
+  s:close()
+  val other = tls_connect(req:target, "localhost"):unwrap()
+  other:close()
+  return HTTPResponse { status: 200, headers: []HTTPHeader, body: text }
+}
+fn make() Result[fn (HTTPRequest) -> HTTPResponse, IOError] { return Result::Success(handle) }
+fn main() Result[void, IOError] { return http_serve_pool(":0", HTTPServerOptions {}, make) }
+"""
+  val code = emit_c(lower_source(source), true, false)
+  for op in ["read_into", "read", "write", "close", "retain", "release"] {
+    assert code:contains("pino_tls_stream_$op(")
+  }
+  reject(source:replace("other:close()", "other:close() http_get(req:target)"), "PN3605")
+}
+
+test "only TLS and HTTP clients opt into the TLS runtime" {
+  for source in ["println(1)", "println(tcp_connect(\"localhost:1\"))", "val serve = http_serve"] {
+    val m = lower_source(source)
+    assert not features(m):uses_tls and "pino_tls.c" not in runtime_files(features(m))
+    for unity in [true, false] {
+      val code = emit_c(m, unity, false)
+      assert not code:contains("PINO_TLS") and not code:contains("pino_tls")
+    }
+  }
+  for source in ["val get = http_get", "val request = http_request", "val connect = tls_connect", "val upgrade = tls_upgrade", "fn read(s TLSStream) { s:read_bytes(8) }"] {
+    val m = lower_source(source)
+    assert features(m):uses_tls and "pino_tls.c" in runtime_files(features(m))
+    for unity in [true, false] {
+      val code = emit_c(m, unity, false)
+      assert code:contains("#define PINO_TLS 1") and code:contains("#include \"pino_tls.h\"")
+      assert code:contains("#include \"pino_tls.c\"") == unity
+    }
+  }
+}

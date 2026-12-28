@@ -52,8 +52,8 @@ function Invoke-BootstrapStep {
 function Invoke-Stage2Suites {
   param([string]$Compiler, [string[]]$NativeFlags)
 
-  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'codegen_cli', 'codegen_runtime', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'crypto_chan', 'bytes', 'json_serde', 'http_pool', 'rest', 'mysql', 'redis', 'ws', 'jwt', 'env', 'log', 'cache', 'bitwise_tcp', 'sql_cli'
-  $heavy = 'codegen_runtime', 'checker', 'codegen', 'dirmod', 'codegen_cli', 'sql_cli', 'ir', 'bitwise_tcp', 'concurrency', 'mysql'
+  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'codegen_cli', 'codegen_runtime', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'crypto_chan', 'bytes', 'json_serde', 'http_pool', 'rest', 'mysql', 'redis', 'ws', 'jwt', 'env', 'log', 'cache', 'bitwise_tcp', 'sql_cli', 'tls', 'toml', 'csv', 's3', 'cli', 'metrics', 'webhook'
+  $heavy = 'codegen_runtime', 'checker', 'codegen', 'dirmod', 'codegen_cli', 'sql_cli', 'ir', 'bitwise_tcp', 'concurrency', 'mysql', 'tls', 's3'
   $queue = $heavy + @($suites | Where-Object { $_ -notin $heavy })
   $limit = [Math]::Min([Math]::Max([Environment]::ProcessorCount, 1), 4)
   # Stage 3 and the live probes consume only the finished Stage 2 binary.
@@ -83,6 +83,12 @@ function Invoke-Stage2Suites {
           'env' { 'stdlib/Env/env_test.pino' }
           'log' { 'stdlib/Log/log_test.pino' }
           'cache' { 'stdlib/Cache/cache_test.pino' }
+          'toml' { 'stdlib/TOML/toml_test.pino' }
+          'csv' { 'stdlib/CSV/csv_test.pino' }
+          's3' { 'stdlib/S3/s3_test.pino' }
+          'cli' { 'stdlib/CLI/cli_test.pino' }
+          'metrics' { 'stdlib/Metrics/metrics_test.pino' }
+          'webhook' { 'stdlib/Webhook/webhook_test.pino' }
           default { "self-host/test/$($suite)_test.pino" }
         }
         $proc.StartInfo.Arguments = (@('test', $testPath, '--strict') + $NativeFlags) -join ' '
@@ -586,7 +592,12 @@ function Invoke-StageChecks {
   Invoke-BootstrapStep 'Stage 3 version' $three @('version')
   Invoke-BootstrapStep 'Stage 2 smoke' $two (@('run', 'conformance/tuples/order-literal.pino') + $native) -Expected "10`n20`n"
   $httpExpected = [IO.File]::ReadAllText((Join-Path $root 'conformance/stdlib-http/client.out')).Replace("`r`n", "`n")
-  Invoke-BootstrapStep 'Stage 2 HTTP client' $two (@('run', 'conformance/stdlib-http/client.pino') + $native) -Expected $httpExpected
+  # Until the shared fixture recognizes HTTPS, use a malformed host to
+  # exercise the invalid-request path without attempting DNS resolution.
+  $httpClient = Join-Path $work 'http_client.pino'
+  $clientSource = [IO.File]::ReadAllText((Join-Path $root 'conformance/stdlib-http/client.pino'))
+  [IO.File]::WriteAllText($httpClient, $clientSource.Replace('https://example.invalid', 'https://bad host'))
+  Invoke-BootstrapStep 'Stage 2 HTTP client' $two (@('run', $httpClient) + $native) -Expected $httpExpected
   $httpServerExpected = [IO.File]::ReadAllText((Join-Path $root 'conformance/stdlib-http/server.out')).Replace("`r`n", "`n").TrimEnd("`n") + "`n"
   Invoke-BootstrapStep 'Stage 2 HTTP server' $two (@('run', 'conformance/stdlib-http/server.pino') + $native) -Expected $httpServerExpected
   $sample = 'conformance/tuples/order-literal.pino'

@@ -3,8 +3,11 @@ module CEmitter
 from IR import IRModule, Op
 
 pub fn emit_c(m IRModule, unity bool, tests bool) string {
+  return emit_with_features(m, unity, tests, features(m))
+}
+
+pub fn emit_with_features(m IRModule, unity bool, tests bool, options Features) string {
   assert m:rc
-  val options = features(m)
   val types = abi(m)
   var w = Writer {
     m: m, types: types, threads: options:threads, lines: []string, plan: empty_layout(), after: []string, serial: 0,
@@ -17,6 +20,10 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
     w:add("#ifndef $(thread_flag())\n#define $(thread_flag()) 1\n#endif")
     w:add("#include \"$(thread_file("h"))\"")
     w:add("enum { SH_TASK = -2, SH_CHANNEL = -1 };")
+  }
+  if options:uses_tls {
+    w:add("#ifndef $(tls_flag())\n#define $(tls_flag()) 1\n#endif")
+    w:add("#include \"$(tls_file("h"))\"")
   }
   if options:encoding { w:add("#define SH_ENCODING 1") }
   if options:net { w:add("#define SH_NET 1") }
@@ -42,17 +49,17 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
       }
     }
   }
-  w:add(prelude(options:threads))
+  w:add(prelude(options:threads, options:uses_tls))
   w:add(metadata(m, options))
   w:add(layouts(m, types))
   if options:json { w:add(json_helpers()) }
   w:add("SV sh_error(int t,int tag,PinoString msg);")
-  if options:net { w:add(network_helpers()) }
+  if options:net { w:add(network_helpers(options:uses_tls)) }
   if options:http { w:add(http_helpers(m, types)) }
   if options:threads { w:add(snapshot_helpers()) }
   w:add(operations(options:threads))
   if options:bytes_to_string { w:add(bytes_helper()) }
-  w:add(natives(options:threads, options:bytes_to_string))
+  w:add(natives(options:threads, options:bytes_to_string, options:uses_tls))
   for i, g in m:globals { w:add("$(types:names[g:typ]) g$i;") }
   var indirect = set[int]
   var dispatched = set[string]

@@ -1,9 +1,13 @@
 module CEmitter
 
+from Types import tls_stream
+
 # Direct calls and storage use the PIR type. SV is the interchange format
 # for dynamic operations, closures, interfaces and heterogeneous containers.
 
-fn prelude(threads bool) string {
+fn prelude(threads bool, uses_tls bool) string {
+  val keep_tls = if uses_tls then "  else if (v.t==$tls_stream) $(tls_prefix())stream_retain(v.u.ptr);" else ""
+  val drop_tls = if uses_tls then "  else if (v.t==$tls_stream) $(tls_prefix())stream_release(v.u.ptr);" else ""
   val retain = if threads then """
   else if (sh_kind(v.t)==SH_CHANNEL) $(chan_prefix())retain(v.u.ptr);
   else if (sh_kind(v.t)==SH_TASK) $(task_prefix())retain(v.u.ptr);
@@ -118,6 +122,7 @@ SV sh_copy(SV v) {
 #ifdef SH_NET
   else if (v.t==10) pino_tcp_listener_retain(v.u.ptr);
   else if (v.t==11) pino_tcp_stream_retain(v.u.ptr);
+$keep_tls
 #endif
   else if (v.t==12) pino_file_retain(v.u.ptr);
   else if (v.t==13) pino_sb_retain(v.u.ptr);
@@ -132,6 +137,7 @@ void sh_drop(SV v) {
 #ifdef SH_NET
   else if (v.t==10) pino_tcp_listener_release(v.u.ptr);
   else if (v.t==11) pino_tcp_stream_release(v.u.ptr);
+$drop_tls
 #endif
   else if (v.t==12) pino_file_release(v.u.ptr);
   else if (v.t==13) pino_sb_release(v.u.ptr);
@@ -257,7 +263,10 @@ static void sh_compact(ShObj *o) {
     dst+=2;
   }
   o->len=dst; o->tag=0;
-  sh_forget(o);
+  /* Native maps rebuild lazily from saved hashes. Keep the allocation,
+   * but mark all offsets invalid, including any pre-compaction miss. */
+  if (o->elem==SH_STRING_INT && o->extra.index) o->extra.index->indexed=-1;
+  else sh_forget(o);
 }
 /* Do not compact a full table on every remove/append pair. Reclaim
  * substantial holes in place, otherwise leave headroom for amortized
@@ -329,9 +338,12 @@ static inline size_t sh_bucket(ShIndex *idx,uint64_t hash) {
 static ShIndex *sh_reindex(ShObj *o) {
   size_t size=16;
   while ((size_t)o->len/2+1>size*3/4) size*=2;
-  sh_forget(o);
-  ShIndex *idx=SH_ALLOC(sizeof *idx+size*sizeof(int64_t));
-  idx->size=size;
+  ShIndex *idx=o->extra.index;
+  if (!idx || idx->size!=size) {
+    sh_forget(o);
+    idx=SH_ALLOC(sizeof *idx+size*sizeof(int64_t));
+    idx->size=size;
+  }
   idx->indexed=o->len;
   memset(idx->slots,0,size*sizeof(int64_t));
   for (int64_t i=0;i<o->len/2;i++)
@@ -359,7 +371,7 @@ static inline bool sh_key_equal(const PinoString *a,const PinoString *b) {
 }
 static inline ShProbe sh_probe(ShObj *o,PinoString key) {
   ShIndex *idx=o->extra.index;
-  if (!idx) idx=sh_reindex(o);
+  if (!idx || idx->indexed<0) idx=sh_reindex(o);
   uint64_t hash=sh_entry_hash(key);
   size_t mask=idx->size-1,bucket=hash&mask;
   while (idx->slots[bucket]) {
@@ -379,7 +391,7 @@ static int64_t *sh_insert(SV *v,PinoString key,ShProbe p) {
   ShObj *o=sh_unique(v);
   sh_map_room(o);
   ShIndex *idx=o->extra.index;
-  if (!idx || (size_t)o->len/2+1>idx->size*3/4) {
+  if (!idx || idx->indexed<0 || (size_t)o->len/2+1>idx->size*3/4) {
     idx=sh_reindex(o);
     p.bucket=sh_bucket(idx,p.hash);
   }

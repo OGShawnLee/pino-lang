@@ -155,6 +155,8 @@ fn builtin_params(name string) []string {
     when "pow" -> ["base float", "exponent float"]
     when "read_file", "file_exists", "make_dir", "remove_file", "list_dir", "is_dir" -> ["path string"]
     when "write_file", "append_file" -> ["path string", "text string"]
+    when "tls_connect" -> ["addr string", "host string"]
+    when "tls_upgrade" -> ["stream TCPStream", "host string"]
     when "bytes_to_string" -> ["b []byte"]
     when "json_parse" -> ["text string"]
     when "json_stringify" -> ["value JSON"]

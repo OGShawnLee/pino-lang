@@ -1,6 +1,6 @@
 module Checker
 
-from Types import TypeTag, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, tcp_listener, tcp_stream, file_type, string_builder_type
+from Types import TypeTag, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, tcp_listener, tcp_stream, tls_stream, file_type, string_builder_type
 
 fn define_builtins(mut c State) {
   for name in [
@@ -13,7 +13,7 @@ fn define_builtins(mut c State) {
     "executable_path", "path_join", "path_dir", "path_base", "path_ext",
     "base64_encode", "base64_decode", "hex_encode", "hex_decode", "sha256", "sha256_str",
     "base64url_encode", "base64url_decode", "hmac_sha256", "hmac_sha256_hex", "random_bytes", "constant_time_eq",
-    "tcp_listen", "tcp_connect", "http_get", "http_request", "http_serve",
+    "tcp_listen", "tcp_connect", "tls_connect", "tls_upgrade", "http_get", "http_request", "http_serve",
     "http_serve_pool", "http_serve_pool_with", "eprint_line_sync"
   ] {
     val sig = check_builtin(mut c, name, 1, unknown, unknown)
@@ -102,6 +102,10 @@ fn check_builtin(mut c State, name string, count int, first int, second int) int
     when "exit" { return builtin_signature(mut c, [integer], never) }
     when "panic" { return builtin_signature(mut c, [text_type], never) }
     when "regex" { return builtin_signature(mut c, [text_type], regex_type) }
+    when "tls_connect", "tls_upgrade" {
+      val ret = result_type(mut c, tls_stream, io)
+      return builtin_signature(mut c, [if name == "tls_connect" then text_type else tcp_stream, text_type], ret)
+    }
     when "tcp_listen", "tcp_connect" {
       val ret = result_type(mut c, if name == "tcp_listen" then tcp_listener else tcp_stream, io)
       return builtin_signature(mut c, [text_type], ret)
@@ -233,7 +237,11 @@ fn check_method(mut c State, typ int, name string, arity int) int {
       val ret = result_type(mut c, if name == "accept" then tcp_stream else text_type, io)
       return builtin_signature(mut c, []int, ret)
     }
-    if typ == tcp_stream {
+    if typ == tls_stream {
+      if name == "read" { return builtin_signature(mut c, [integer], result_type(mut c, text_type, io)) }
+      if name == "write" { return builtin_signature(mut c, [text_type], result_type(mut c, unit_type, io)) }
+    }
+    if typ == tcp_stream or typ == tls_stream {
       val read = name == "read" or name == "read_bytes"
       if not read and name != "write" and name != "write_bytes" { return unknown }
       val bytes = c:types:vector(octet)

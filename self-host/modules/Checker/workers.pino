@@ -2,7 +2,13 @@ module Checker
 
 from AST import ExprKind, DeclKind, Expr, ASTArena
 from Modules import CompiledUnit
-from Types import TypeTag, type_name, string_builder_type, tcp_stream, unify, substitute_type_params
+from Types import TypeTag, type_name, string_builder_type, tcp_stream, tls_stream, unify, substitute_type_params
+
+# HTTP clients have worker-local sockets and return ordinary values.
+# Pool handlers retain their own narrower allowlist.
+fn spawn_builtin(name string) bool {
+  return name == "http_get" or name == "http_request" or worker_builtin(name)
+}
 
 fn worker_builtin(name string) bool {
   return match name {
@@ -13,7 +19,7 @@ fn worker_builtin(name string) bool {
     "sha256", "sha256_str", "base64url_encode", "base64url_decode", "hmac_sha256",
     "hmac_sha256_hex", "constant_time_eq", "random_bytes", "uuid_v4", "url_encode", "url_decode",
     "json_decode", "json_encode", "now_unix_ms", "monotonic_ms", "sleep_ms", "format_iso8601",
-    "parse_iso8601", "eprint_line_sync", "tcp_connect" -> true
+    "parse_iso8601", "eprint_line_sync", "tcp_connect", "tls_connect", "tls_upgrade" -> true
     else -> false
   }
 }
@@ -173,7 +179,7 @@ fn check_worker(mut c State, unit CompiledUnit, start int, end int, fn_decls map
           val base = checked:expr_types[target:left]
           val info = c:types:types[base]
           if callee < 0 { direct = true }
-          if info:kind == TypeTag::Interface or (info:kind == TypeTag::Resource and info:name != "Channel" and base != string_builder_type and base != tcp_stream) { direct = false }
+          if info:kind == TypeTag::Interface or (info:kind == TypeTag::Resource and info:name != "Channel" and base != string_builder_type and base != tcp_stream and base != tls_stream) { direct = false }
         }
         if not direct {
           c:error(token, "PN3605", "A task can only make direct calls to worker-safe functions.")
@@ -183,7 +189,7 @@ fn check_worker(mut c State, unit CompiledUnit, start int, end int, fn_decls map
       val id = checked:resolved_syms[i]
       if id < 0 { continue }
       val s = c:symbols[id]
-      if s:kind == Binding::Builtin and not worker_builtin(s:name) {
+      if s:kind == Binding::Builtin and not spawn_builtin(s:name) {
         c:error(token, "PN3605", "A task cannot use '$(s:name)'.")
         return
       }

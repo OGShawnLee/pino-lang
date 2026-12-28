@@ -6,7 +6,7 @@ from Checker import check_unit, CheckResult
 from Lowerer import lower
 from IR import verify_module, IRModule, print_module
 from RCPasses import run_passes
-from CEmitter import thread_flag, emit_c, features, runtime_files, Features
+from CEmitter import thread_flag, tls_flag, emit_with_features, features, runtime_files, Features
 import Formatter
 import MCP
 import LSP
@@ -132,6 +132,11 @@ fn compile_c(source string, exe string, options Options, used Features) Output {
   if rt == "" { return error("Cannot find runtime-re in the working directory or user installation.") }
   var cc = options:cc
   if cc == "" { cc = if options:opt == "low" then "tcc" else "gcc" }
+  # Windows FTLC 0.4.26 has a POSIX ABI without dynamic loading or
+  # OpenSSL. Use a Win32 compiler for SChannel clients only.
+  if used:uses_tls and cc == "ftlc" and windows() {
+    cc = if file_exists(compiler("tcc")) then "tcc" else "gcc"
+  }
   var flags = ["-I", rt]
   if cc == "gcc" or cc == "clang" {
     for flag in ["-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror"] { flags:push(flag) }
@@ -147,19 +152,23 @@ fn compile_c(source string, exe string, options Options, used Features) Output {
     if windows() { flags:push("-DSH_FTLC_WINDOWS") }
     flags:push(if options:opt == "low" then "-O0" else "-O3")
   }
+  if used:uses_tls and not options:unity { flags:push("-D$(tls_flag())") }
   if used:threads {
     if not options:unity { flags:push("-D$(thread_flag())") }
     if not windows() { flags:push("-pthread") }
   }
   if options:memory { flags:push("-DPINO_DEBUG_RC") }
   flags:push(source)
-  if not options:unity and cc != "ftlc" {
+  if not options:unity {
     for name in runtime_files(used) { flags:push("$rt/$name") }
   }
   if used:net and windows() and cc != "ftlc" {
     flags:push(if cc == "tcc" then "$rt/ws2_32.def" else "-lws2_32")
   }
-  if cc == "gcc" or cc == "clang" { flags:push("-lm") }
+  if cc == "gcc" or cc == "clang" {
+    if used:uses_tls and not windows() { flags:push("-lssl") flags:push("-lcrypto") }
+    flags:push("-lm")
+  }
   flags:push("-o")
   flags:push(exe)
   return invoke(compiler(cc), flags)
@@ -265,7 +274,8 @@ fn run_tests(m IRModule, exe string, options Options) Output {
 
 pub fn execute(m IRModule, action string, options Options) Output {
   val unity = options:unity or options:cc == "ftlc"
-  val code = emit_c(m, unity, action == "test")
+  val used = features(m)
+  val code = emit_with_features(m, unity, action == "test", used)
   if action == "emit-c" or action == "compile" {
     if options:output == "" { return ok(code) }
     write_file(options:output, code) or { return error("Cannot write C output. $(str(err))") }
@@ -276,8 +286,9 @@ pub fn execute(m IRModule, action string, options Options) Output {
   val exe = if action == "build" then options:output else path + suffix()
   write_file(source, code) or { return error("Cannot write temporary C source. $(str(err))") }
   var build_options = options
+  build_options:unity = unity
   if action == "test" { build_options:memory = true }
-  val build = compile_c(source, exe, build_options, features(m))
+  val build = compile_c(source, exe, build_options, used)
   if options:emit_path == "" { remove(source) }
   if build:code != 0 or action == "build" {
     if action != "build" { remove(exe) }

@@ -3,7 +3,7 @@ module CEmitter
 from AST import literal_body
 from Tokens import integer_value
 from IR import IRModule, IRInst, Op, MemberKind
-from Types import TypeTag, tcp_stream, decimal, character, boolean, text_type, regex_type, unit_type
+from Types import TypeTag, tcp_stream, tls_stream, decimal, character, boolean, text_type, regex_type, unit_type
 
 # C99 trigraphs are processed even inside literals. Escape question marks
 # and keep each token below the portable translation limit.
@@ -84,6 +84,7 @@ fn kind(tag TypeTag) string {
 pub struct Features {
   pub mut json bool
   pub mut net bool
+  pub mut uses_tls bool = false
   pub mut http bool
   pub mut http_pool bool
   pub mut encoding bool
@@ -98,10 +99,15 @@ pub fn features(m IRModule) Features {
   }
   for f in m:funcs {
     for x in f:insts {
-      if x:op == Op::Method and x:args:len > 0 and f:insts[x:args[0]]:typ == tcp_stream { result:net = true }
+      if (x:op == Op::Method or x:op == Op::Closure) and x:args:len > 0 {
+        val receiver = f:insts[x:args[0]]:typ
+        if receiver == tcp_stream { result:net = true }
+        if receiver == tls_stream { result:uses_tls = true }
+      }
       if x:op != Op::Intrinsic and x:op != Op::Closure { continue }
       if x:text == "json_parse" or x:text == "json_stringify" or x:text == "json_encode" or x:text == "json_decode" { result:json = true }
       if x:text == "tcp_listen" or x:text == "tcp_connect" { result:net = true }
+      if x:text == "tls_connect" or x:text == "tls_upgrade" or x:text == "http_get" or x:text == "http_request" { result:uses_tls = true }
       if x:text == "http_get" or x:text == "http_request" or x:text == "http_serve" {
         result:http = true
         result:net = true
@@ -122,8 +128,16 @@ pub fn features(m IRModule) Features {
       }
     }
   }
+  if result:uses_tls { result:net = true }
   return result
 }
+
+# Keep optional runtime directives out of the compiler's own translation unit.
+pub fn tls_flag() string { return "PINO_" + "TLS" }
+
+fn tls_prefix() string { return "pino_" + "tls_" }
+
+fn tls_file(ext string) string { return "pino_" + "tls.$ext" }
 
 pub fn runtime_files(options Features) []string {
   var files = ["pino_alloc.c", "pino_str.c", "pino_io.c", "pino_regex.c"]
@@ -131,6 +145,7 @@ pub fn runtime_files(options Features) []string {
   if options:json { files:push("pino_json.c") }
   if options:encoding { files:push("pino_encoding.c") }
   if options:net { files:push("pino_net.c") }
+  if options:uses_tls { files:push(tls_file("c")) }
   if options:http { files:push("pino_http.c") }
   return files
 }

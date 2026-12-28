@@ -219,16 +219,16 @@ $read_srv_resp_hdrs
 """
 }
 
-fn network_helpers() string {
+fn stream_helpers(name string, stream string, prefix string) string {
   return """
 /* Result[[]byte, IOError] always uses a native uint8_t vector. */
-SV sh_tcp_read(int t,PinoTcpStream *stream,int64_t limit) {
+SV sh_$(name)_read(int t,$(stream) *stream,int64_t limit) {
   if (limit<1 || limit>1048576) {
-    PinoReadIntoResult r=pino_tcp_stream_read_into(stream,NULL,limit);
+    PinoReadIntoResult r=$(prefix)stream_read_into(stream,NULL,limit);
     return sh_error(t,r.err_tag,r.err_msg);
   }
   SV bytes=sh_new(sh_types[t].first,0,limit);
-  PinoReadIntoResult r=pino_tcp_stream_read_into(stream,(uint8_t *)bytes.u.o->a,limit);
+  PinoReadIntoResult r=$(prefix)stream_read_into(stream,(uint8_t *)bytes.u.o->a,limit);
   if (!r.ok) {
     sh_drop(bytes);
     return sh_error(t,r.err_tag,r.err_msg);
@@ -244,10 +244,19 @@ SV sh_tcp_read(int t,PinoTcpStream *stream,int64_t limit) {
   bytes.u.o->len=r.n;
   return sh_wrap(t,0,bytes);
 }
-SV sh_tcp_write(int t,PinoTcpStream *stream,ShObj *bytes) {
-  PinoNetResult r=pino_tcp_stream_write(stream,(const uint8_t *)bytes->a,bytes->len);
+SV sh_$(name)_write(int t,$(stream) *stream,ShObj *bytes) {
+  PinoNetResult r=$(prefix)stream_write(stream,(const uint8_t *)bytes->a,bytes->len);
   return r.err_kind ? sh_error(t,r.err_kind,r.err_msg) : sh_wrap(t,0,SH_ZERO);
 }
+"""
+}
+
+fn network_helpers(uses_tls bool) string {
+  val tcp = stream_helpers("tcp", "PinoTcpStream", "pino_tcp_")
+  val tls = if uses_tls then stream_helpers("tls", "PinoTlsStream", tls_prefix()) + tls_helpers() else ""
+  return """
+$tcp
+$tls
 SV sh_network(const char *name,int t,int n,SV **a) {
   SV x=*a[0],v=SH_ZERO;
   (void)n;

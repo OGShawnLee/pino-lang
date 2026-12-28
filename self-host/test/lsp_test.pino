@@ -354,6 +354,21 @@ test "prelude and channel completions include crypto and timed receives" {
   }
 }
 
+test "TLS resources complete methods and show builtin parameter names" {
+  var server = LSPServer::new()
+  send(mut server, opened(uri, "println(1)"))
+  val names = labels(mut server, 0, 0)
+  for name in ["TLSStream", "tls_connect", "tls_upgrade"] { assert name in names }
+  assert text(get(completion(mut server, 0, 0, "tls_connect"), "detail")):contains("addr string, host string")
+  assert text(get(completion(mut server, 0, 0, "tls_upgrade"), "detail")):contains("stream TCPStream, host string")
+  send(mut server, changed(uri, "fn use(s TLSStream) {\n  s:\n}"))
+  val methods = labels(mut server, 1, 4)
+  for name in ["read", "read_bytes", "write", "write_bytes", "close"] { assert name in methods }
+  send(mut server, changed(uri, "fn use(s TLSStream) {\n  s:read(10)\n  s:write_bytes([]byte)\n}"))
+  assert hover(mut server, 1, 5):contains("read(max_bytes int) Result[string, IOError]")
+  assert hover(mut server, 2, 5):contains("write_bytes(data []byte) Result[void, IOError]")
+}
+
 test "lexical completion respects block scope, prefix, comments and strings" {
   var server = LSPServer::new()
   clean(mut server, """fn helper(arg int) {

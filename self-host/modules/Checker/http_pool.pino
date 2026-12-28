@@ -2,7 +2,7 @@ module Checker
 
 from AST import ExprKind, StmtKind, DeclKind, Expr, ASTArena
 from Modules import CompiledUnit
-from Types import TypeTag, string_builder_type, tcp_stream, unify, substitute_type_params
+from Types import TypeTag, string_builder_type, tcp_stream, tls_stream, unify, substitute_type_params
 
 struct HttpPoolUse {
   file int
@@ -579,7 +579,7 @@ fn check_http_worker_body(mut c State, unit CompiledUnit, idx HttpPoolIndex, use
                 c:error(use:token, "PN3605", "An HTTP worker can only send on a Channel.")
                 return
               }
-            } else if base != string_builder_type and base != tcp_stream {
+            } else if base != string_builder_type and base != tcp_stream and base != tls_stream {
               c:error(use:token, "PN3605", "An HTTP worker cannot use '$(info:name)'.")
               return
             }

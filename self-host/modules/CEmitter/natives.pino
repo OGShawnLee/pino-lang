@@ -1,6 +1,8 @@
 module CEmitter
 
-fn natives(threads bool, bytes_to_string bool) string {
+fn natives(threads bool, bytes_to_string bool, uses_tls bool) string {
+  val tls_calls = if uses_tls then tls_builtins() else ""
+  val tls_members = if uses_tls then tls_methods() else ""
   val decode = if bytes_to_string then "if (SH_IS(\"bytes_to_string\")) return sh_bytes_to_string(t,x.u.o);" else ""
   val eprint_sync = if threads then "pino_eprint_line_sync(x.u.s);" else "pino_eprintln(&x.u.s,1);"
   return """
@@ -278,6 +280,7 @@ SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
   if (SH_IS("sha256_str")) return sh_str(pino_sha256_str(x.u.s));
 #endif
 #ifdef SH_NET
+  $tls_calls
   if (SH_IS("tcp_connect") || SH_IS("tcp_listen")) return sh_network(name,t,n,a);
 #endif
 #ifdef SH_HTTP
@@ -374,6 +377,7 @@ SV sh_method(const char *name,int t,int n,SV **a,PinoLoc loc) {
     pino_panic_cstr_at("Cannot unwrap a failed result or empty option.",loc);
   }
 #ifdef SH_NET
+  $tls_members
   if (x.t==10 || x.t==11) return sh_network(name,t,n,a);
 #endif
   if (x.t==12) {

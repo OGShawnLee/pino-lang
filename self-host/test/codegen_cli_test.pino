@@ -69,12 +69,13 @@ test "strings" { val xs = ["hello", "world"] assert xs:join(" ") == "hello world
 test "HTTP clients lower to native calls with checked ownership" {
   val source = read_file("conformance/stdlib-http/client.pino") or { panic("Cannot read HTTP client.") }
   val expected = read_file("conformance/stdlib-http/client.out") or { panic("Missing HTTP output.") }
-  val m = lower_source(source)
+  # Keep the fixture offline now that HTTPS is a supported scheme.
+  val m = lower_source(source:replace("https://example.invalid", "https://bad host"))
   expect(run(m, "run", "tcc", false, []string), expected:replace("\r\n", "\n"))
   expect(run(m, "run", "gcc", true, []string), expected:replace("\r\n", "\n"))
   val indirect = lower_source("""
 val get = http_get
-println(get("https://example.invalid"):is_failure())
+println(get("https://bad host"):is_failure())
 """)
   val code = emit_c(indirect, true, false)
   assert code:contains("#include \"pino_http.c\"") and code:contains("#include \"pino_net.c\"")

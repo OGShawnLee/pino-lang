@@ -1,7 +1,7 @@
 module CEmitter
 
 from IR import IRFunc, IRInst
-from Types import integer, character, text_type, tcp_stream, file_type, string_builder_type
+from Types import integer, character, text_type, tcp_stream, tls_stream, file_type, string_builder_type
 
 fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int, a string, b string) bool {
   val n = x:args:len
@@ -56,6 +56,16 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
       when "clear" { w:add("pino_sb_clear($a.u.ptr);") return true }
       when "len" { w:add("$dst=pino_sb_len($a.u.ptr);") return true }
       when "to_string" { w:add("$dst=pino_sb_to_string($a.u.ptr);") return true }
+      else {}
+    }
+  }
+  if left == tls_stream {
+    match x:text {
+      when "read" { w:add("$dst=sh_tls_text($t,$a.u.ptr,$b);") return true }
+      when "read_bytes" { w:add("$dst=sh_tls_read($t,$a.u.ptr,$b);") return true }
+      when "write" { w:add("$dst=sh_tls_write_text($t,$a.u.ptr,$b);") return true }
+      when "write_bytes" { w:add("$dst=sh_tls_write($t,$a.u.ptr,$b);") return true }
+      when "close" { w:add("$(tls_prefix())stream_close($a.u.ptr);") return true }
       else {}
     }
   }
@@ -125,6 +135,8 @@ fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right 
       w:finish()
       return true
     }
+    when "tls_connect" { w:add("$dst=sh_tls_open($t,$(tls_prefix())connect($a,$b));") return true }
+    when "tls_upgrade" { w:add("$dst=sh_tls_open($t,$(tls_prefix())upgrade_tcp($a.u.ptr,$b));") return true }
     when "bytes_to_string" { w:add("$dst=sh_bytes_to_string($t,$a);") return true }
     when "url_encode", "format_iso8601" { w:add("$dst=pino_$(x:text)($a);") return true }
     when "uuid_v4" { w:add("$dst=pino_uuid_v4();") return true }

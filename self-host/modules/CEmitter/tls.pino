@@ -1,0 +1,47 @@
+module CEmitter
+
+from Types import tls_stream
+
+# The runtime owns the TCP handle after connect. StartTLS takes a
+# borrowed TCP reference and retains it only on a successful upgrade.
+fn tls_helpers() string {
+  val prefix = tls_prefix()
+  return """
+SV sh_tls_open(int t,PinoTlsStreamResult r) {
+  if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+  SV v=SH_ZERO; v.t=$tls_stream; v.u.ptr=r.value;
+  return sh_wrap(t,0,v);
+}
+SV sh_tls_text(int t,PinoTlsStream *stream,int64_t limit) {
+  PinoNetReadResult r=$(prefix)stream_read(stream,limit);
+  if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
+  PinoString text=pino_str_from_bytes((const char *)r.data,r.len);
+  if (r.data) SH_FREE(r.data,(size_t)r.len);
+  return sh_wrap(t,0,sh_str(text));
+}
+SV sh_tls_write_text(int t,PinoTlsStream *stream,PinoString text) {
+  PinoNetResult r=$(prefix)stream_write(stream,(const uint8_t *)pino_str_data(&text),pino_str_len(&text));
+  return r.err_kind ? sh_error(t,r.err_kind,r.err_msg) : sh_wrap(t,0,SH_ZERO);
+}
+"""
+}
+
+fn tls_builtins() string {
+  val prefix = tls_prefix()
+  return """
+  if (SH_IS("tls_connect")) return sh_tls_open(t,$(prefix)connect(x.u.s,y.u.s));
+  if (SH_IS("tls_upgrade")) return sh_tls_open(t,$(prefix)upgrade_tcp(x.u.ptr,y.u.s));
+"""
+}
+
+fn tls_methods() string {
+  return """
+  if (x.t==$tls_stream) {
+    if (SH_IS("read")) return sh_tls_text(t,x.u.ptr,y.u.i);
+    if (SH_IS("read_bytes")) return sh_tls_read(t,x.u.ptr,y.u.i);
+    if (SH_IS("write")) return sh_tls_write_text(t,x.u.ptr,y.u.s);
+    if (SH_IS("write_bytes")) return sh_tls_write(t,x.u.ptr,y.u.o);
+    $(tls_prefix())stream_close(x.u.ptr); return SH_ZERO;
+  }
+"""
+}
