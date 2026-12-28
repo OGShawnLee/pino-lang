@@ -35,6 +35,28 @@ static PinoNetResult conn_read(void* ctx, uint8_t* data, size_t cap, int64_t dea
   }
 }
 
+static PinoNetResult conn_read_idle(PinoHttpConn* conn, uint8_t* data, size_t cap,
+                                    int64_t idle_ms, size_t* count) {
+  if (!conn->stop) {
+    int64_t n = 0;
+    PinoNetResult r = pino_tcp_stream_receive_timeout(conn->stream, data, (int64_t)cap, idle_ms, &n);
+    *count = (size_t)n;
+    return r;
+  }
+  int64_t first_ms = conn->poll_ms < idle_ms ? conn->poll_ms : idle_ms;
+  int64_t n = 0;
+  PinoNetResult r = pino_tcp_stream_receive_timeout(conn->stream, data, (int64_t)cap, first_ms, &n);
+  *count = (size_t)n;
+  if (first_ms == idle_ms || !http_timeout(r)) return r;
+  pino_str_release(r.err_msg);
+  if (http_stopped(conn->stop)) {
+    *count = 0;
+    return OK;
+  }
+  int64_t deadline = pino_net_now_ms() + (idle_ms - first_ms);
+  return conn_read(conn, data, cap, deadline, count);
+}
+
 void pino_http_conn_init(PinoHttpConn* conn, PinoTcpStream* stream, int64_t accepted_ms) {
   conn->reader.read = conn_read;
   conn->reader.context = conn;
@@ -74,18 +96,29 @@ bool pino_http_conn_receive(PinoHttpConn* conn, int64_t idle_ms, int64_t read_ms
   if (idle_ms <= 0 || idle_ms > PINO_NET_TIMEOUT_MS || read_ms <= 0 || read_ms > PINO_NET_TIMEOUT_MS) return false;
 
   /* Only the first read includes queue time. On reuse, buffered input or
-   * the first byte ends idle time and starts a single new phase deadline. */
-  if (conn->first) in->deadline = conn->accepted_ms + read_ms;
-  else in->deadline = pino_net_now_ms() + idle_ms;
-  if (in->pos == in->end) {
-    PinoNetResult first = refill(in);
-    if (first.err_kind || !in->end) {
-      if (conn->first && http_timeout(first) && !http_stopped(stop_flag)) *status = 408;
-      pino_str_release(first.err_msg);
-      return false;
+   * the first byte ends idle time without a clock call when data is ready,
+   * then arms a single deadline for the request read phase. */
+  if (conn->first) {
+    in->deadline = conn->accepted_ms + read_ms;
+    if (in->pos == in->end) {
+      PinoNetResult first = refill(in);
+      if (first.err_kind || !in->end) {
+        if (http_timeout(first) && !http_stopped(stop_flag)) *status = 408;
+        pino_str_release(first.err_msg);
+        return false;
+      }
     }
+  } else {
+    if (in->pos == in->end) {
+      in->pos = 0;
+      PinoNetResult first = conn_read_idle(conn, in->bytes, sizeof in->bytes, idle_ms, &in->end);
+      if (first.err_kind || !in->end) {
+        pino_str_release(first.err_msg);
+        return false;
+      }
+    }
+    in->deadline = pino_net_now_ms() + read_ms;
   }
-  if (!conn->first) in->deadline = pino_net_now_ms() + read_ms;
   conn->first = false;
   int rejection;
   PinoNetResult r = read_frame(in, HTTP_REQUEST, req, &rejection);

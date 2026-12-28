@@ -277,9 +277,62 @@ static void pool_test_full_stop(PinoHttpPoolOptions o) {
   CHECK(pool_test.handled == 1);
 }
 
+static void pool_test_receive_timeout(void) {
+  PinoTcpListenerResult l = pino_net_listen(LIT("127.0.0.1:0"));
+  CHECK(!l.err_kind && l.value);
+  PinoNetAddrResult a = pino_tcp_listener_local_addr(l.value);
+  CHECK(!a.err_kind);
+  PinoTcpStreamResult c = pino_net_connect(a.value);
+  CHECK(!c.err_kind && c.value);
+  PinoTcpStreamResult s = pino_tcp_listener_accept(l.value);
+  CHECK(!s.err_kind && s.value);
+
+  uint8_t buf[16];
+  int64_t n = -1;
+  PinoNetResult r = pino_tcp_stream_receive_timeout(s.value, buf, sizeof buf, 0, &n);
+  CHECK(r.err_kind && n == 0 && str_is(r.err_msg, "The connection timed out."));
+  pino_str_release(r.err_msg);
+
+  r = pino_tcp_stream_receive_timeout(s.value, buf, sizeof buf, 25, &n);
+  CHECK(r.err_kind && n == 0 && str_is(r.err_msg, "The connection timed out."));
+  pino_str_release(r.err_msg);
+
+  pool_send(c.value, "ok");
+  int64_t deadline = pino_net_now_ms() + 1000;
+  int64_t got = 0;
+  while (got < 2 && pino_net_now_ms() < deadline) {
+    r = pino_tcp_stream_receive_timeout(s.value, buf + got, (int64_t)sizeof buf - got, 200, &n);
+    CHECK(!r.err_kind && n > 0);
+    pino_str_release(r.err_msg);
+    got += n;
+  }
+  CHECK(got == 2 && buf[0] == 'o' && buf[1] == 'k');
+
+  r = pino_tcp_stream_receive_timeout(NULL, buf, sizeof buf, 50, &n);
+  CHECK(r.err_kind && n == 0);
+  pino_str_release(r.err_msg);
+  r = pino_tcp_stream_receive_timeout(s.value, buf, 0, 50, &n);
+  CHECK(r.err_kind && n == 0);
+  pino_str_release(r.err_msg);
+  r = pino_tcp_stream_receive_timeout(s.value, buf, sizeof buf, 50, NULL);
+  CHECK(r.err_kind);
+  pino_str_release(r.err_msg);
+
+  pino_tcp_stream_release(s.value);
+  pino_tcp_stream_release(c.value);
+  pino_str_release(a.value);
+  pino_str_release(a.err_msg);
+  pino_str_release(c.err_msg);
+  pino_str_release(s.err_msg);
+  pino_str_release(l.err_msg);
+  pino_tcp_listener_release(l.value);
+}
+
 static void test_http_pool(void) {
   uint64_t allocs = pino_stat_alloc_count, frees = pino_stat_dealloc_count;
   PinoHttpPoolOptions o = PINO_HTTP_POOL_DEFAULTS;
+  CHECK(pino_net_test_open_sockets() == 0);
+  pool_test_receive_timeout();
   CHECK(pino_net_test_open_sockets() == 0);
   o.workers = INT64_MAX;
   PinoNetResult r = pino_http_serve_pool(LIT("127.0.0.1:0"), &o, &pool_test_callbacks, 0, NULL);

@@ -153,13 +153,16 @@ PinoBytesResult pino_base64_decode(PinoString s) {
       int a = enc_sextet(p[i]), b = enc_sextet(p[i + 1]);
       int c = enc_sextet(p[i + 2]), d = enc_sextet(p[i + 3]);
       if ((a | b | c | d) < 0) return enc_invalid("Invalid Base64 input.");
-      *w++ = (uint8_t)((a << 2) | (b >> 4));
-      *w++ = (uint8_t)((b << 4) | (c >> 2));
-      *w++ = (uint8_t)((c << 6) | d);
+      uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
+      w[0] = (uint8_t)(v >> 16);
+      w[1] = (uint8_t)(v >> 8);
+      w[2] = (uint8_t)v;
+      w += 3;
     }
-    *w++ = (uint8_t)((la << 2) | (lb >> 4));
-    if (pad < 2) *w++ = (uint8_t)((lb << 4) | (lc >> 2));
-    if (!pad) *w++ = (uint8_t)((lc << 6) | ld);
+    uint32_t tv = ((uint32_t)la << 18) | ((uint32_t)lb << 12) | ((uint32_t)lc << 6) | (uint32_t)ld;
+    *w++ = (uint8_t)(tv >> 16);
+    if (pad < 2) *w++ = (uint8_t)(tv >> 8);
+    if (!pad) *w++ = (uint8_t)tv;
     PinoBytesResult r = enc_bytes(out_len);
     memcpy(r.data, stack, (size_t)out_len);
     return r;
@@ -173,15 +176,17 @@ PinoBytesResult pino_base64_decode(PinoString s) {
   PinoBytesResult r = enc_bytes(out_len);
   uint8_t* out = r.data;
   for (int64_t i = 0; i < body; i += 4) {
-    int a = enc_sextet(p[i]), b = enc_sextet(p[i + 1]);
-    int c = enc_sextet(p[i + 2]), d = enc_sextet(p[i + 3]);
-    *out++ = (uint8_t)((a << 2) | (b >> 4));
-    *out++ = (uint8_t)((b << 4) | (c >> 2));
-    *out++ = (uint8_t)((c << 6) | d);
+    uint32_t v = ((uint32_t)enc_sextet(p[i]) << 18) | ((uint32_t)enc_sextet(p[i + 1]) << 12) |
+                 ((uint32_t)enc_sextet(p[i + 2]) << 6) | (uint32_t)enc_sextet(p[i + 3]);
+    out[0] = (uint8_t)(v >> 16);
+    out[1] = (uint8_t)(v >> 8);
+    out[2] = (uint8_t)v;
+    out += 3;
   }
-  *out++ = (uint8_t)((la << 2) | (lb >> 4));
-  if (pad < 2) *out++ = (uint8_t)((lb << 4) | (lc >> 2));
-  if (!pad) *out++ = (uint8_t)((lc << 6) | ld);
+  uint32_t tv = ((uint32_t)la << 18) | ((uint32_t)lb << 12) | ((uint32_t)lc << 6) | (uint32_t)ld;
+  *out++ = (uint8_t)(tv >> 16);
+  if (pad < 2) *out++ = (uint8_t)(tv >> 8);
+  if (!pad) *out++ = (uint8_t)tv;
   return r;
 }
 
@@ -245,13 +250,16 @@ PinoStrResult pino_base64url_decode(PinoString input) {
       int a = enc_sextet_url(p[i]), b = enc_sextet_url(p[i + 1]);
       int c = enc_sextet_url(p[i + 2]), d = enc_sextet_url(p[i + 3]);
       if ((a | b | c | d) < 0) return enc_base64url_invalid();
-      *w++ = (char)(uint8_t)((a << 2) | (b >> 4));
-      *w++ = (char)(uint8_t)((b << 4) | (c >> 2));
-      *w++ = (char)(uint8_t)((c << 6) | d);
+      uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
+      w[0] = (char)(uint8_t)(v >> 16);
+      w[1] = (char)(uint8_t)(v >> 8);
+      w[2] = (char)(uint8_t)v;
+      w += 3;
     }
     if (rem >= 2) {
-      *w++ = (char)(uint8_t)((ta << 2) | (tb >> 4));
-      if (rem == 3) *w++ = (char)(uint8_t)((tb << 4) | (tc >> 2));
+      uint32_t tv = ((uint32_t)ta << 18) | ((uint32_t)tb << 12) | ((uint32_t)tc << 6);
+      *w++ = (char)(uint8_t)(tv >> 16);
+      if (rem == 3) *w++ = (char)(uint8_t)(tv >> 8);
     }
     r.ok = true;
     if ((uint64_t)out_len <= PINO_STR_INLINE_MAX) {
@@ -273,15 +281,17 @@ PinoStrResult pino_base64url_decode(PinoString input) {
   PinoStrBuf* buf = pino_strbuf_alloc(out_len);
   char* out = buf->data;
   for (int64_t i = 0; i < full; i += 4) {
-    int a = enc_sextet_url(p[i]), b = enc_sextet_url(p[i + 1]);
-    int c = enc_sextet_url(p[i + 2]), d = enc_sextet_url(p[i + 3]);
-    *out++ = (char)(uint8_t)((a << 2) | (b >> 4));
-    *out++ = (char)(uint8_t)((b << 4) | (c >> 2));
-    *out++ = (char)(uint8_t)((c << 6) | d);
+    uint32_t v = ((uint32_t)enc_sextet_url(p[i]) << 18) | ((uint32_t)enc_sextet_url(p[i + 1]) << 12) |
+                 ((uint32_t)enc_sextet_url(p[i + 2]) << 6) | (uint32_t)enc_sextet_url(p[i + 3]);
+    out[0] = (char)(uint8_t)(v >> 16);
+    out[1] = (char)(uint8_t)(v >> 8);
+    out[2] = (char)(uint8_t)v;
+    out += 3;
   }
   if (rem >= 2) {
-    *out++ = (char)(uint8_t)((ta << 2) | (tb >> 4));
-    if (rem == 3) *out++ = (char)(uint8_t)((tb << 4) | (tc >> 2));
+    uint32_t tv = ((uint32_t)ta << 18) | ((uint32_t)tb << 12) | ((uint32_t)tc << 6);
+    *out++ = (char)(uint8_t)(tv >> 16);
+    if (rem == 3) *out++ = (char)(uint8_t)(tv >> 8);
   }
   r.ok = true;
   r.value = pino_strbuf_seal(buf, out_len);
@@ -365,6 +375,34 @@ PinoStrResult pino_url_decode(PinoString text) {
     return r;
   }
   const char* p = pino_str_data(&text);
+  char stack[384];
+  if (n <= (int64_t)sizeof stack) {
+    /* Single-pass validate+decode into stack storage (0 heap allocs on invalid). */
+    char* w = stack;
+    for (int64_t i = 0; i < n; i++) {
+      if (p[i] == '%') {
+        if (i + 2 >= n) return enc_url_invalid();
+        int hi = enc_nibble(p[i + 1]);
+        int lo = enc_nibble(p[i + 2]);
+        if ((hi | lo) < 0) return enc_url_invalid();
+        *w++ = (char)((hi << 4) | lo);
+        i += 2;
+      } else {
+        *w++ = p[i];
+      }
+    }
+    int64_t out_len = (int64_t)(w - stack);
+    r.ok = true;
+    if ((uint64_t)out_len <= PINO_STR_INLINE_MAX) {
+      r.value = pino_str_make_inline(stack, (size_t)out_len);
+    } else {
+      PinoStrBuf* buf = pino_strbuf_alloc(out_len);
+      memcpy(buf->data, stack, (size_t)out_len);
+      r.value = pino_strbuf_seal(buf, out_len);
+    }
+    return r;
+  }
+  /* Large inputs (> 384 B): validate before allocating so invalid inputs never hit the heap. */
   int64_t out_len = 0;
   bool escaped = false;
   for (int64_t i = 0; i < n; i++) {
@@ -377,10 +415,9 @@ PinoStrResult pino_url_decode(PinoString text) {
     }
     out_len++;
   }
-  char small[PINO_STR_INLINE_CAP];
-  bool is_small = (uint64_t)out_len <= PINO_STR_INLINE_MAX;
-  PinoStrBuf* buf = is_small ? NULL : pino_strbuf_alloc(out_len);
-  char* out = is_small ? small : buf->data;
+  /* Every percent escape shrinks 3 input bytes to 1, so n > 384 implies out_len >= 129 > 22. */
+  PinoStrBuf* buf = pino_strbuf_alloc(out_len);
+  char* out = buf->data;
   if (!escaped) {
     memcpy(out, p, (size_t)n);
   } else {
@@ -397,6 +434,6 @@ PinoStrResult pino_url_decode(PinoString text) {
     }
   }
   r.ok = true;
-  r.value = is_small ? pino_str_make_inline(small, (size_t)out_len) : pino_strbuf_seal(buf, out_len);
+  r.value = pino_strbuf_seal(buf, out_len);
   return r;
 }

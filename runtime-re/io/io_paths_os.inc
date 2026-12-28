@@ -214,7 +214,11 @@ static void io_win32_time_init_body(void) {
 
 static void io_win32_time_init(void) {
 #ifdef PINO_THREADS
+#if defined(__GNUC__) || defined(__clang__)
+  if (__atomic_load_n(&g_precise_time_state, __ATOMIC_ACQUIRE) == 2) return;
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
   if (g_precise_time_state == 2) return;
+#endif
   for (;;) {
     long cur = InterlockedCompareExchange(&g_precise_time_state, 0, 0);
     if (cur == 2) return;

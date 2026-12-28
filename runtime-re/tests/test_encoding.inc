@@ -100,12 +100,93 @@ static void test_encoding(void) {
     pino_str_release(dec_empty.value);
     pino_str_release(dec_empty.err);
     const char* bad_urls[] = {"%", "%2", "abc%", "abc%a", "%GG", "%2g", "%z0"};
+    uint64_t ua0 = pino_stat_alloc_count, uf0 = pino_stat_dealloc_count;
     for (size_t i = 0; i < sizeof bad_urls / sizeof bad_urls[0]; i++) {
       PinoStrResult br = pino_url_decode(PINO_STR_STATIC(bad_urls[i], strlen(bad_urls[i])));
       CHECK(!br.ok && str_is(br.err, "Invalid URL encoding."));
       pino_str_release(br.value);
       pino_str_release(br.err);
     }
+    CHECK(pino_stat_alloc_count == ua0 && pino_stat_dealloc_count == uf0);
+
+    /* Single-pass stack-buffered pino_url_decode: <= 22 B SSO, 23..384 B 1 alloc, > 384 B 1 alloc. */
+    uint64_t va0 = pino_stat_alloc_count, vf0 = pino_stat_dealloc_count;
+    PinoStrResult dec22 = pino_url_decode(LIT("0123456789%2012345678901")); /* 24 B in -> 22 B out */
+    CHECK(dec22.ok && pino_str_is_inline(&dec22.value) && str_is(dec22.value, "0123456789 12345678901"));
+    CHECK(pino_stat_alloc_count == va0 && pino_stat_dealloc_count == vf0);
+    pino_str_release(dec22.value);
+    pino_str_release(dec22.err);
+
+    char url_med[384], exp_med[384];
+    for (size_t i = 0; i < sizeof url_med; i++) url_med[i] = exp_med[i] = (char)('a' + (i % 26));
+    memcpy(url_med + 100, "%2F", 3);
+    memcpy(exp_med + 100, "/", 1);
+    memmove(exp_med + 101, exp_med + 103, sizeof exp_med - 103);
+    uint64_t ma0 = pino_stat_alloc_count, mf0 = pino_stat_dealloc_count;
+    PinoStrResult dec384 = pino_url_decode(PINO_STR_STATIC(url_med, sizeof url_med));
+    CHECK(dec384.ok && !pino_str_is_inline(&dec384.value) &&
+          pino_str_len(&dec384.value) == (int64_t)(sizeof exp_med - 2) &&
+          memcmp(pino_str_data(&dec384.value), exp_med, sizeof exp_med - 2) == 0);
+    CHECK(pino_stat_alloc_count == ma0 + 1 && pino_stat_dealloc_count == mf0);
+    pino_str_release(dec384.value);
+    pino_str_release(dec384.err);
+
+    PinoStrResult dec23 = pino_url_decode(LIT("0123456789abcdef01234%20x")); /* 25 B in -> 23 B out */
+    CHECK(dec23.ok && !pino_str_is_inline(&dec23.value) && str_is(dec23.value, "0123456789abcdef01234 x"));
+    pino_str_release(dec23.value);
+    pino_str_release(dec23.err);
+
+    url_med[200] = '%';
+    url_med[201] = 'Z';
+    url_med[202] = '0';
+    uint64_t mi0 = pino_stat_alloc_count, mif0 = pino_stat_dealloc_count;
+    PinoStrResult bmed1 = pino_url_decode(PINO_STR_STATIC(url_med, sizeof url_med));
+    CHECK(!bmed1.ok && str_is(bmed1.err, "Invalid URL encoding."));
+    pino_str_release(bmed1.value);
+    pino_str_release(bmed1.err);
+    url_med[383] = '%';
+    PinoStrResult bmed2 = pino_url_decode(PINO_STR_STATIC(url_med, 384));
+    CHECK(!bmed2.ok && str_is(bmed2.err, "Invalid URL encoding."));
+    pino_str_release(bmed2.value);
+    pino_str_release(bmed2.err);
+    CHECK(pino_stat_alloc_count == mi0 && pino_stat_dealloc_count == mif0);
+
+    char url_big[420], exp_big[420];
+    for (size_t i = 0; i < sizeof url_big; i++) url_big[i] = exp_big[i] = (char)('A' + (i % 26));
+    uint64_t ba0 = pino_stat_alloc_count, bf0 = pino_stat_dealloc_count;
+    PinoStrResult dec_big_raw = pino_url_decode(PINO_STR_STATIC(url_big, sizeof url_big));
+    CHECK(dec_big_raw.ok && pino_str_len(&dec_big_raw.value) == (int64_t)sizeof url_big &&
+          memcmp(pino_str_data(&dec_big_raw.value), url_big, sizeof url_big) == 0);
+    CHECK(pino_stat_alloc_count == ba0 + 1 && pino_stat_dealloc_count == bf0);
+    pino_str_release(dec_big_raw.value);
+    pino_str_release(dec_big_raw.err);
+
+    memcpy(url_big + 150, "%20", 3);
+    memcpy(exp_big + 150, " ", 1);
+    memmove(exp_big + 151, exp_big + 153, sizeof exp_big - 153);
+    uint64_t be0 = pino_stat_alloc_count, bef0 = pino_stat_dealloc_count;
+    PinoStrResult dec_big_esc = pino_url_decode(PINO_STR_STATIC(url_big, sizeof url_big));
+    CHECK(dec_big_esc.ok && pino_str_len(&dec_big_esc.value) == (int64_t)(sizeof exp_big - 2) &&
+          memcmp(pino_str_data(&dec_big_esc.value), exp_big, sizeof exp_big - 2) == 0);
+    CHECK(pino_stat_alloc_count == be0 + 1 && pino_stat_dealloc_count == bef0);
+    pino_str_release(dec_big_esc.value);
+    pino_str_release(dec_big_esc.err);
+
+    url_big[400] = '%';
+    url_big[401] = '2';
+    url_big[402] = 'g';
+    uint64_t bi0 = pino_stat_alloc_count, bif0 = pino_stat_dealloc_count;
+    PinoStrResult bbig1 = pino_url_decode(PINO_STR_STATIC(url_big, sizeof url_big));
+    CHECK(!bbig1.ok && str_is(bbig1.err, "Invalid URL encoding."));
+    pino_str_release(bbig1.value);
+    pino_str_release(bbig1.err);
+    url_big[400] = 'X';
+    url_big[419] = '%';
+    PinoStrResult bbig2 = pino_url_decode(PINO_STR_STATIC(url_big, sizeof url_big));
+    CHECK(!bbig2.ok && str_is(bbig2.err, "Invalid URL encoding."));
+    pino_str_release(bbig2.value);
+    pino_str_release(bbig2.err);
+    CHECK(pino_stat_alloc_count == bi0 && pino_stat_dealloc_count == bif0);
   }
 
   /* RFC 4122 UUID v4 */

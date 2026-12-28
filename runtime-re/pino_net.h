@@ -75,6 +75,10 @@ int64_t pino_net_now_ms(void);
 /* Receive into caller-owned storage. On success *count is zero only at EOF. */
 PinoNetResult pino_tcp_stream_receive(PinoTcpStream* stream, uint8_t* data, size_t cap,
                                       int64_t deadline_ms, size_t* count);
+/* Receive into caller-owned storage with a lazy relative timeout.
+ * On success *count is zero only at EOF. */
+PinoNetResult pino_tcp_stream_receive_timeout(PinoTcpStream* stream, uint8_t* dst, int64_t cap,
+                                              int64_t timeout_ms, int64_t* count);
 PinoNetReadResult pino_tcp_stream_read_deadline(PinoTcpStream* stream, int64_t max_bytes, int64_t deadline_ms);
 PinoNetResult pino_tcp_stream_write_deadline(PinoTcpStream* stream, const uint8_t* data, int64_t len,
                                              int64_t deadline_ms);

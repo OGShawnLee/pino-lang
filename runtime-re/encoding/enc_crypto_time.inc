@@ -5,6 +5,27 @@ static uint32_t enc_rotr(uint32_t x, unsigned n) {
   return (x >> n) | (x << (32 - n));
 }
 
+static uint32_t enc_load_be32(const uint8_t* p) {
+#if defined(__GNUC__) || defined(__clang__)
+  uint32_t v;
+  memcpy(&v, p, sizeof v);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  return __builtin_bswap32(v);
+#elif defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  return v;
+#else
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+#endif
+#elif defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__))
+  uint32_t v;
+  memcpy(&v, p, sizeof v);
+  __asm__("bswap %0" : "+r"(v));
+  return v;
+#else
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+#endif
+}
+
 static void enc_sha256_block(uint32_t state[8], const uint8_t* block) {
   static const uint32_t enc_k[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
@@ -17,9 +38,9 @@ static void enc_sha256_block(uint32_t state[8], const uint8_t* block) {
     0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
   };
   uint32_t w[16];
-  for (int i = 0; i < 16; i++) {
-    const uint8_t* p = block + 4 * i;
-    w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+  const uint8_t* p = block;
+  for (int i = 0; i < 16; i++, p += 4) {
+    w[i] = enc_load_be32(p);
   }
   uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
   uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
