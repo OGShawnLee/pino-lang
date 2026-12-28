@@ -52,7 +52,7 @@ function Invoke-BootstrapStep {
 function Invoke-Stage2Suites {
   param([string]$Compiler, [string[]]$NativeFlags)
 
-  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'crypto_chan', 'json_serde', 'http_pool', 'rest', 'mysql', 'jwt', 'env', 'log', 'cache', 'bitwise_tcp'
+  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'crypto_chan', 'json_serde', 'http_pool', 'rest', 'mysql', 'redis', 'jwt', 'env', 'log', 'cache', 'bitwise_tcp'
   $heavy = 'codegen', 'bitwise_tcp', 'dirmod', 'checker'
   $queue = $heavy + @($suites | Where-Object { $_ -notin $heavy })
   $limit = [Math]::Min([Math]::Max([Environment]::ProcessorCount, 1), 4)
@@ -72,6 +72,7 @@ function Invoke-Stage2Suites {
         $testPath = switch ($suite) {
           'rest' { 'stdlib/REST/rest_test.pino' }
           'mysql' { 'stdlib/MySQL/mysql_test.pino' }
+          'redis' { 'stdlib/Redis/redis_test.pino' }
           'jwt' { 'stdlib/JWT/jwt_test.pino' }
           'env' { 'stdlib/Env/env_test.pino' }
           'log' { 'stdlib/Log/log_test.pino' }

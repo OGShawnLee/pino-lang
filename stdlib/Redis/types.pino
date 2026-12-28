@@ -1,0 +1,53 @@
+module Redis
+
+pub struct Config {
+  pub host string = "127.0.0.1"
+  pub port int = 6379
+  pub username string = ""
+  pub password string = ""
+  pub db int = 0
+}
+
+pub struct PoolConfig {
+  pub config Config
+  pub max_open int = 4
+  pub max_idle int = 4
+  pub acquire_timeout_ms int = 5000
+  pub ping_on_borrow bool = true
+}
+
+pub union RedisError {
+  IO(string)
+  Protocol(string)
+  Server(string)
+  Auth(string)
+  TypeMismatch(string)
+  PoolTimeout(string)
+  PoolClosed(string)
+}
+
+pub union Reply {
+  Simple(string)
+  Error(string)
+  Int(int)
+  Bulk(string)
+  Bytes([]byte)
+  Null
+  Array([]Reply)
+  Bool(bool)
+}
+
+pub struct StreamEntry {
+  pub id string
+  pub fields map[string, string]
+}
+
+pub struct PubSubMessage {
+  pub channel string
+  pub payload string
+}
+
+pub struct QueueItem {
+  pub queue string
+  pub payload string
+}

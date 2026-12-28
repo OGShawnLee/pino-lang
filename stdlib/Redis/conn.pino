@@ -1,0 +1,378 @@
+module Redis
+
+# Aliases of a socket share its unread tail and lease, even when the
+# connection is returned to a LocalPool and checked out again.
+struct State {
+  mut buf []byte = []byte
+  mut pos int = 0
+  mut lease int = 0
+  mut closed bool = false
+  mut dirty bool = false
+  mut subscriptions int = 0
+  mut pending []PubSubMessage = []PubSubMessage
+  mut head int = 0
+}
+
+fn mismatch(expected string) RedisError {
+  return RedisError::TypeMismatch("Expected $expected from Redis.")
+}
+
+fn checked(reply Reply) Result[Reply, RedisError] {
+  if reply is Reply::Error(msg) { return Result::Failure(RedisError::Server(msg)) }
+  return Result::Success(reply)
+}
+
+fn status(reply Reply, expected string) Result[void, RedisError] {
+  if reply is Reply::Simple(s) {
+    if s == expected { return Result::Success }
+  }
+  return Result::Failure(mismatch(expected))
+}
+
+fn number(reply Reply) Result[int, RedisError] {
+  if reply is Reply::Int(n) { return Result::Success(n) }
+  return Result::Failure(mismatch("an integer"))
+}
+
+fn text(reply Reply) Result[string, RedisError] {
+  if reply is Reply::Bulk(s) { return Result::Success(s) }
+  if reply is Reply::Simple(s) { return Result::Success(s) }
+  return Result::Failure(mismatch("a string"))
+}
+
+fn optional(reply Reply) Result[Option[string], RedisError] {
+  if reply is Reply::Null { var none Option[string] = Option::None return Result::Success(none) }
+  return Result::Success(Option::Some(text(reply)?))
+}
+
+fn array(reply Reply) Result[[]Reply, RedisError] {
+  if reply is Reply::Array(items) { return Result::Success(items) }
+  return Result::Failure(mismatch("an array"))
+}
+
+fn tuple(reply Reply, size int) Result[[]Reply, RedisError] {
+  val items = array(reply)?
+  if items:len != size { return Result::Failure(mismatch("$size elements")) }
+  return Result::Success(items)
+}
+
+fn arguments(name string, values []string) []string {
+  var args = [name]
+  for v in values { args:push(v) }
+  return args
+}
+
+fn login(c Conn, cfg Config) Result[void, RedisError] {
+  if cfg:username != "" or cfg:password != "" {
+    var args = ["AUTH"]
+    if cfg:username != "" { args:push(cfg:username) }
+    args:push(cfg:password)
+    val reply = c:cmd(args) or {
+      if err is RedisError::Server(msg) { return Result::Failure(RedisError::Auth(msg)) }
+      return Result::Failure(err)
+    }
+    status(reply, "OK")?
+  }
+  if cfg:db != 0 { status(c:cmd(["SELECT", str(cfg:db)])?, "OK")? }
+  return Result::Success
+}
+
+pub fn connect(cfg Config) Result[Conn, RedisError] {
+  val stream = tcp_connect("$(cfg:host):$(cfg:port)") or { return Result::Failure(RedisError::IO(str(err))) }
+  val token = channel[State](1)
+  token:send(State {})
+  val c = Conn { stream: stream, state: token }
+  login(c, cfg) or {
+    c:close()
+    return Result::Failure(err)
+  }
+  var s = token:recv():unwrap()
+  s:dirty = false
+  token:send(s)
+  return Result::Success(c)
+}
+
+fn changes_session(name string) bool {
+  return name:upper() in ["AUTH", "SELECT", "MULTI", "WATCH", "HELLO", "CLIENT", "READONLY", "ASKING", "RESET", "QUIT"]
+}
+
+fn validate(name string) Result[void, RedisError] {
+  if name:upper() in ["SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE", "SSUBSCRIBE", "SUNSUBSCRIBE", "MONITOR"] {
+    return Result::Failure(RedisError::Protocol("Use the subscription API for streaming commands."))
+  }
+  return Result::Success
+}
+
+fn event(parts []Reply) Result[PubSubMessage, RedisError] {
+  if text(parts[0])? != "message" { return Result::Failure(mismatch("a Pub/Sub message")) }
+  return Result::Success(PubSubMessage { channel: text(parts[1])?, payload: text(parts[2])? })
+}
+
+pub struct Conn {
+  stream TCPStream
+  state Channel[State]
+  mut lease int = 0
+  mut owner string = ""
+  mut slot int = -1
+
+  fn take() Result[State, RedisError] {
+    val s = self:state:recv():unwrap()
+    if s:closed or s:lease != self:lease {
+      self:state:send(s)
+      return Result::Failure(RedisError::IO("This Redis connection is closed or returned."))
+    }
+    return Result::Success(s)
+  }
+
+  pub fn close() {
+    var s = self:take() or { return }
+    s:closed = true
+    self:stream:close()
+    self:state:send(s)
+  }
+
+  fn finish(mut s State, reader RespReader, failed bool) {
+    if failed {
+      s:closed = true
+      self:stream:close()
+    }
+    if failed or reader:pos == reader:buf:len {
+      s:buf = []byte
+      s:pos = 0
+    } else {
+      s:buf = reader:buf
+      s:pos = reader:pos
+    }
+    self:state:send(s)
+  }
+
+  # A short write, EOF or malformed frame loses synchronization. No
+  # retries here since even a failed write may already have taken effect.
+  fn exchange(data []byte, count int, dirty bool) Result[[]Reply, RedisError] {
+    var s = self:take()?
+    if s:subscriptions > 0 {
+      self:state:send(s)
+      return Result::Failure(RedisError::Protocol("Unsubscribe before issuing commands."))
+    }
+    s:dirty = s:dirty or dirty
+    var reader = RespReader { stream: self:stream, buf: s:buf, pos: s:pos }
+    val result = batch(mut reader, data, count)
+    self:finish(mut s, reader, result is Result::Failure)
+    return result
+  }
+
+  pub fn cmd(args []string) Result[Reply, RedisError] {
+    if args:len == 0 { return Result::Failure(RedisError::Protocol("Expected a Redis command.")) }
+    validate(args[0])?
+    val replies = self:exchange(encode_command(args), 1, changes_session(args[0]))?
+    return checked(replies[0])
+  }
+
+  pub fn cmd_bytes(args [][]byte) Result[Reply, RedisError] {
+    if args:len == 0 { return Result::Failure(RedisError::Protocol("Expected a Redis command.")) }
+    val name = as_text(args[0])
+    validate(name)?
+    val replies = self:exchange(encode_bytes_command(args), 1, changes_session(name))?
+    return checked(replies[0])
+  }
+
+  pub fn pipeline(commands [][]string) Result[[]Reply, RedisError] {
+    var data = []byte
+    var dirty = false
+    for args in commands {
+      if args:len == 0 { return Result::Failure(RedisError::Protocol("Expected a Redis command.")) }
+      validate(args[0])?
+      dirty = dirty or changes_session(args[0])
+      command(mut data, args)
+    }
+    return self:exchange(data, commands:len, dirty)
+  }
+
+  pub fn ping() Result[void, RedisError] { return status(self:cmd(["PING"])?, "PONG") }
+
+  pub fn get(key string) Result[Option[string], RedisError] { return optional(self:cmd(["GET", key])?) }
+
+  pub fn set(key string, value string) Result[void, RedisError] {
+    return status(self:cmd(["SET", key, value])?, "OK")
+  }
+
+  pub fn set_ex(key string, value string, ttl_sec int) Result[void, RedisError] {
+    return status(self:cmd(["SET", key, value, "EX", str(ttl_sec)])?, "OK")
+  }
+
+  pub fn set_nx_px(key string, value string, ttl_ms int) Result[bool, RedisError] {
+    val reply = self:cmd(["SET", key, value, "NX", "PX", str(ttl_ms)])?
+    if reply is Reply::Null { return Result::Success(false) }
+    status(reply, "OK")?
+    return Result::Success(true)
+  }
+
+  pub fn del(keys []string) Result[int, RedisError] {
+    if keys:len == 0 { return Result::Success(0) }
+    return number(self:cmd(arguments("DEL", keys))?)
+  }
+
+  pub fn expire(key string, ttl_sec int) Result[bool, RedisError] {
+    return Result::Success(number(self:cmd(["EXPIRE", key, str(ttl_sec)])?)? == 1)
+  }
+
+  pub fn ttl(key string) Result[int, RedisError] { return number(self:cmd(["TTL", key])?) }
+  pub fn incr(key string) Result[int, RedisError] { return number(self:cmd(["INCR", key])?) }
+  pub fn incr_by(key string, amount int) Result[int, RedisError] {
+    return number(self:cmd(["INCRBY", key, str(amount)])?)
+  }
+
+  pub fn mget(keys []string) Result[[]Option[string], RedisError] {
+    var values = []Option[string]
+    if keys:len > 0 {
+      val items = tuple(self:cmd(arguments("MGET", keys))?, keys:len)?
+      for item in items { values:push(optional(item)?) }
+    }
+    return Result::Success(values)
+  }
+
+  fn scan(prefix string, count int, remove bool, mut keys []string) Result[int, RedisError] {
+    val pattern = prefix:replace("\\", "\\\\"):replace("*", "\\*"):replace("?", "\\?"):replace("[", "\\[") + "*"
+    var cursor = "0"
+    var removed = 0
+    for {
+      val page = tuple(self:cmd(["SCAN", cursor, "MATCH", pattern, "COUNT", str(count)])?, 2)?
+      cursor = text(page[0])?
+      for item in array(page[1])? {
+        val key = text(item)?
+        if key:starts_with(prefix) { keys:push(key) }
+        if remove and keys:len == 100 {
+          removed += self:del(keys)?
+          keys = []string
+        }
+      }
+      if cursor == "0" { break }
+    }
+    if remove { removed += self:del(keys)? }
+    return Result::Success(removed)
+  }
+
+  pub fn scan_prefix(prefix string, count int) Result[[]string, RedisError] {
+    var keys = []string
+    self:scan(prefix, count, false, mut keys)?
+    return Result::Success(keys)
+  }
+
+  pub fn invalidate_prefix(prefix string) Result[int, RedisError] {
+    var keys = []string
+    return self:scan(prefix, 100, true, mut keys)
+  }
+
+  pub fn rate_limit_fixed_window(key string, limit int, window_sec int) Result[bool, RedisError] {
+    if limit < 0 or window_sec < 1 { return Result::Failure(RedisError::Protocol("Invalid rate limit or window.")) }
+    # Keep creation and expiry atomic even if the client disconnects.
+    val script = "local n=redis.call('INCR',KEYS[1]) if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end return n"
+    val n = number(self:cmd(["EVAL", script, "1", key, str(window_sec)])?)?
+    return Result::Success(n <= limit)
+  }
+
+  pub fn lpush(queue string, value string) Result[int, RedisError] { return number(self:cmd(["LPUSH", queue, value])?) }
+  pub fn rpush(queue string, value string) Result[int, RedisError] { return number(self:cmd(["RPUSH", queue, value])?) }
+  pub fn lpop(queue string) Result[Option[string], RedisError] { return optional(self:cmd(["LPOP", queue])?) }
+  pub fn rpop(queue string) Result[Option[string], RedisError] { return optional(self:cmd(["RPOP", queue])?) }
+  pub fn llen(queue string) Result[int, RedisError] { return number(self:cmd(["LLEN", queue])?) }
+
+  pub fn blpop(queues []string, timeout_sec int) Result[Option[QueueItem], RedisError] {
+    var args = arguments("BLPOP", queues)
+    args:push(str(timeout_sec))
+    val reply = self:cmd(args)?
+    if reply is Reply::Null { var none Option[QueueItem] = Option::None return Result::Success(none) }
+    val pair = tuple(reply, 2)?
+    val item = QueueItem { queue: text(pair[0])?, payload: text(pair[1])? }
+    return Result::Success(Option::Some(item))
+  }
+
+  pub fn xadd(stream string, id string, fields map[string, string]) Result[string, RedisError] {
+    var args = ["XADD", stream, id]
+    for k, v in fields { args:push(k) args:push(v) }
+    return text(self:cmd(args)?)
+  }
+
+  pub fn xlen(stream string) Result[int, RedisError] { return number(self:cmd(["XLEN", stream])?) }
+
+  pub fn xread(stream string, last_id string, count int) Result[[]StreamEntry, RedisError] {
+    val reply = self:cmd(["XREAD", "COUNT", str(count), "STREAMS", stream, last_id])?
+    var entries = []StreamEntry
+    if reply is Reply::Null { return Result::Success(entries) }
+    val items = array(reply)?
+    # RESP2 wraps the stream pair in an array. RESP3 sends a map.
+    val pair = if items:len == 1 then tuple(items[0], 2)? else items
+    if pair:len != 2 or text(pair[0])? != stream { return Result::Failure(mismatch("the requested stream")) }
+    for row in array(pair[1])? {
+      val entry = tuple(row, 2)?
+      val values = array(entry[1])?
+      if values:len % 2 != 0 { return Result::Failure(mismatch("stream field pairs")) }
+      var fields = map[string, string]
+      for i in values:len // 2 { fields[text(values[2 * i])?] = text(values[2 * i + 1])? }
+      entries:push(StreamEntry { id: text(entry[0])?, fields: fields })
+    }
+    return Result::Success(entries)
+  }
+
+  pub fn publish(channel string, msg string) Result[int, RedisError] {
+    return number(self:cmd(["PUBLISH", channel, msg])?)
+  }
+
+  fn change(kind string, channels []string) Result[void, RedisError] {
+    var s = self:take()?
+    var reader = RespReader { stream: self:stream, buf: s:buf, pos: s:pos }
+    val result = change_subscriptions(mut reader, mut s, kind, channels)
+    self:finish(mut s, reader, result is Result::Failure)
+    return result
+  }
+
+  pub fn subscribe(channels []string) Result[void, RedisError] {
+    if channels:len == 0 { return Result::Failure(RedisError::Protocol("Expected at least one channel.")) }
+    return self:change("subscribe", channels)
+  }
+
+  pub fn unsubscribe(channels []string) Result[void, RedisError] {
+    return self:change("unsubscribe", channels)
+  }
+
+  pub fn next_message() Result[PubSubMessage, RedisError] {
+    var s = self:take()?
+    if s:head < s:pending:len {
+      val msg = s:pending[s:head]
+      s:head += 1
+      if s:head == s:pending:len {
+        s:pending = []PubSubMessage
+        s:head = 0
+      }
+      self:state:send(s)
+      return Result::Success(msg)
+    }
+    if s:subscriptions == 0 {
+      self:state:send(s)
+      return Result::Failure(RedisError::Protocol("Subscribe before reading messages."))
+    }
+    var reader = RespReader { stream: self:stream, buf: s:buf, pos: s:pos }
+    val reply = reader:read()
+    self:finish(mut s, reader, reply is Result::Failure)
+    return event(tuple(checked(reply?)?, 3)?)
+  }
+}
+
+fn change_subscriptions(mut reader RespReader, mut s State, kind string, channels []string) Result[void, RedisError] {
+  val args = arguments(kind:upper(), channels)
+  reader:stream:write_bytes(encode_command(args)) or { return Result::Failure(RedisError::IO(str(err))) }
+  var remaining = max(1, channels:len)
+  for remaining > 0 {
+    val parts = tuple(checked(reader:read()?)?, 3)?
+    val name = text(parts[0])?
+    if name == "message" {
+      s:pending:push(event(parts)?)
+      continue
+    }
+    if name != kind { return Result::Failure(mismatch("a $kind acknowledgement")) }
+    s:subscriptions = number(parts[2])?
+    remaining -= 1
+    if channels:len == 0 and s:subscriptions > 0 { remaining = 1 }
+  }
+  return Result::Success
+}

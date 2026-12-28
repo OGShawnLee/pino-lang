@@ -1,0 +1,217 @@
+module Redis
+
+pub struct PoolStats {
+  pub open int
+  pub idle int
+}
+
+fn closed_error() RedisError { return RedisError::PoolClosed("The Redis pool is closed.") }
+fn busy_error() RedisError { return RedisError::PoolTimeout("No Redis connection became available.") }
+
+# Retain each live socket, including borrowed ones, so close can drain all
+# of them. Increment the lease on return to reject stale user handles.
+pub struct LocalPool {
+  cfg PoolConfig
+  owner string
+  mut sockets []Option[Conn] = []Option[Conn]
+  mut idle []int = []int
+  mut open int = 0
+  mut closed bool = false
+
+  pub static fn new(cfg PoolConfig) LocalPool {
+    return LocalPool { cfg: cfg, owner: uuid_v4() }
+  }
+
+  pub fn stats() PoolStats { return PoolStats { open: self:open, idle: self:idle:len } }
+
+  pub mut fn acquire() Result[Conn, RedisError] {
+    if self:closed { return Result::Failure(closed_error()) }
+    for self:idle:len > 0 {
+      val i = self:idle[self:idle:len - 1]
+      self:idle:pop()
+      val conn = self:sockets[i]:unwrap()
+      if not self:cfg:ping_on_borrow or conn:ping() is Result::Success {
+        return Result::Success(conn)
+      }
+      self:discard(conn)
+    }
+    if self:open >= self:cfg:max_open { return Result::Failure(busy_error()) }
+    var conn = connect(self:cfg:config)?
+    conn:owner = self:owner
+    var i = 0
+    for i < self:sockets:len and self:sockets[i] is Option::Some { i += 1 }
+    conn:slot = i
+    if i == self:sockets:len { self:sockets:push(Option::None) }
+    self:sockets[i] = Option::Some(conn)
+    self:open += 1
+    return Result::Success(conn)
+  }
+
+  fn owns(conn Conn) bool {
+    if self:closed or conn:owner != self:owner or conn:slot < 0 or conn:slot >= self:sockets:len { return false }
+    val live = self:sockets[conn:slot] or { return false }
+    val s = conn:state:recv():unwrap()
+    conn:state:send(s)
+    return live:lease == conn:lease and s:lease == conn:lease
+  }
+
+  pub mut fn discard(conn Conn) {
+    if not self:owns(conn) { return }
+    conn:close()
+    var s = conn:state:recv():unwrap()
+    s:lease += 1
+    conn:state:send(s)
+    self:sockets[conn:slot] = Option::None
+    self:open -= 1
+  }
+
+  pub mut fn release(conn Conn) {
+    if not self:owns(conn) { return }
+    var s = conn:state:recv():unwrap()
+    if s:closed or s:dirty or s:subscriptions > 0 or s:pending:len > 0 or self:idle:len >= self:cfg:max_idle {
+      conn:state:send(s)
+      self:discard(conn)
+      return
+    }
+    var next = conn
+    next:lease += 1
+    s:lease = next:lease
+    conn:state:send(s)
+    self:sockets[conn:slot] = Option::Some(next)
+    self:idle:push(conn:slot)
+  }
+
+  pub mut fn cmd(args []string) Result[Reply, RedisError] {
+    val c = self:acquire()?
+    val result = c:cmd(args)
+    self:release(c)
+    return result
+  }
+
+  pub mut fn pipeline(commands [][]string) Result[[]Reply, RedisError] {
+    val c = self:acquire()?
+    val result = c:pipeline(commands)
+    self:release(c)
+    return result
+  }
+
+  pub mut fn close() {
+    self:closed = true
+    for slot in self:sockets {
+      match slot {
+        when Option::Some(c) { c:close() }
+        else {}
+      }
+    }
+    self:sockets = []Option[Conn]
+    self:idle = []int
+    self:open = 0
+  }
+}
+
+pub struct PoolReq {
+  slot int
+  commands [][]string
+}
+
+pub struct PoolReply {
+  slot int
+  result Result[[]Reply, RedisError]
+}
+
+fn worker(cfg PoolConfig, requests Channel[PoolReq], replies Channel[PoolReply], remaining Channel[int], drained Channel[bool]) bool {
+  var local = LocalPool::new(cfg)
+  for {
+    val req = requests:recv() or { break }
+    val result = local:pipeline(req:commands)
+    replies:send(PoolReply { slot: req:slot, result: result })
+  }
+  local:close()
+  val n = remaining:recv():unwrap()
+  if n == 1 { drained:close() } else { remaining:send(n - 1) }
+  return true
+}
+
+# One permit per worker bounds both the queue and all outstanding replies.
+# A caller can time out only before enqueueing, never during a pending write.
+pub struct SharedPool {
+  pub permits Channel[int]
+  pub requests Channel[PoolReq]
+  pub replies Channel[PoolReply]
+  pub timeout_ms int
+  drained Option[Channel[bool]] = Option::None
+
+  pub static fn run(cfg PoolConfig, body fn (SharedPool)) Result[void, RedisError] {
+    if cfg:max_open < 1 or cfg:max_open > 128 or cfg:max_idle < 0 or cfg:acquire_timeout_ms < 0 {
+      return Result::Failure(RedisError::Protocol("Expected 1 to 128 workers and nonnegative idle and timeout limits."))
+    }
+    val permits = channel[int](cfg:max_open)
+    for i in cfg:max_open { permits:send(i) }
+    val remaining = channel[int](1)
+    remaining:send(cfg:max_open)
+    val pool = SharedPool {
+      permits: permits,
+      requests: channel[PoolReq](cfg:max_open),
+      replies: channel[PoolReply](cfg:max_open),
+      timeout_ms: cfg:acquire_timeout_ms,
+      drained: Option::Some(channel[bool](1))
+    }
+    run_workers(cfg, pool, cfg:max_open, remaining, body)
+    return Result::Success
+  }
+
+  pub fn pipeline(commands [][]string) Result[[]Reply, RedisError] {
+    val slot = self:permits:recv_timeout(self:timeout_ms) or {
+      if err == RecvError::Closed { return Result::Failure(closed_error()) }
+      return Result::Failure(busy_error())
+    }
+    val req = PoolReq { slot: slot, commands: commands }
+    if not self:requests:send(req) { return Result::Failure(closed_error()) }
+    for {
+      val reply = self:replies:recv() or { return Result::Failure(closed_error()) }
+      if reply:slot == slot {
+        self:permits:send(slot)
+        return reply:result
+      }
+      # Channels cannot be nested inside messages. Return another caller's
+      # response to the bounded FIFO, then give its owner a turn.
+      self:replies:send(reply)
+      sleep_ms(1 + (slot % 4))
+    }
+  }
+
+  pub fn cmd(args []string) Result[Reply, RedisError] {
+    val results = self:pipeline([args])?
+    return checked(results[0])
+  }
+
+  pub fn shutdown() {
+    self:requests:close()
+    self:permits:close()
+    # The owner waits for the last socket close. Repeated waits are safe.
+    val drained = self:drained or { return }
+    val _ = drained:recv()
+  }
+}
+
+# Tasks must be joined in their declaring lexical block. One stack frame
+# per worker lets the caller select a runtime width without escaping a task.
+fn run_workers(cfg PoolConfig, pool SharedPool, n int, remaining Channel[int], body fn (SharedPool)) {
+  if n == 0 {
+    body(pool)
+    pool:shutdown()
+    return
+  }
+  val requests = pool:requests
+  val replies = pool:replies
+  val local = PoolConfig {
+    config: cfg:config,
+    max_open: 1,
+    max_idle: if n <= cfg:max_idle then 1 else 0,
+    ping_on_borrow: cfg:ping_on_borrow
+  }
+  val drained = pool:drained:unwrap()
+  val task = spawn fn { return worker(local, requests, replies, remaining, drained) }
+  run_workers(cfg, pool, n - 1, remaining, body)
+  task:join()
+}

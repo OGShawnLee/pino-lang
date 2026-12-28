@@ -1,0 +1,209 @@
+module Redis
+
+fn append(mut out []byte, data []byte) {
+  for b in data { out:push(b) }
+}
+
+fn argument(mut out []byte, data []byte) {
+  out:push(byte('$'))
+  append(mut out, "$(data:len)\r\n":bytes())
+  append(mut out, data)
+  out:push(byte(13))
+  out:push(byte(10))
+}
+
+fn command(mut out []byte, args []string) {
+  append(mut out, "*$(args:len)\r\n":bytes())
+  for arg in args { argument(mut out, arg:bytes()) }
+}
+
+pub fn encode_command(args []string) []byte {
+  var out = []byte
+  command(mut out, args)
+  return out
+}
+
+pub fn encode_bytes_command(args [][]byte) []byte {
+  var out = "*$(args:len)\r\n":bytes()
+  for arg in args { argument(mut out, arg) }
+  return out
+}
+
+fn invalid() RedisError { return RedisError::Protocol("Invalid RESP frame.") }
+
+fn decimal(text string) Result[int, RedisError] {
+  for i in text:byte_len {
+    val b = int(text:byte_at(i))
+    if i == 0 and (b == 45 or b == 43) { continue }
+    if b < 48 or b > 57 { return Result::Failure(invalid()) }
+  }
+  val n = int(text) or { return Result::Failure(invalid()) }
+  return Result::Success(n)
+}
+
+# Bulk strings have no encoding tag. Preserve arbitrary octets, including
+# overlong encodings, surrogates and truncated sequences, as Reply::Bytes.
+fn utf8(data []byte) bool {
+  var left = 0
+  var lo = 128
+  var hi = 191
+  for b in data {
+    val n = int(b)
+    if left > 0 {
+      if n < lo or n > hi { return false }
+      left -= 1
+      lo = 128
+      hi = 191
+    } else if n >= 128 {
+      if n < 194 or n > 244 { return false }
+      left = if n < 224 then 1 else if n < 240 then 2 else 3
+      if n == 224 { lo = 160 }
+      if n == 237 { hi = 159 }
+      if n == 240 { lo = 144 }
+      if n == 244 { hi = 143 }
+    }
+  }
+  return left == 0
+}
+
+fn as_text(data []byte) string {
+  val sb = string_builder(data:len)
+  for b in data { sb:write_byte(b) }
+  return sb:to_string()
+}
+
+# Only replace the read buffer once exhausted. A single TCP read may
+# contain the end of one reply and any number of subsequent replies.
+pub struct RespReader {
+  pub stream TCPStream
+  pub read_size int = 16384
+  mut buf []byte = []byte
+  mut pos int = 0
+
+  mut fn fill() Result[void, RedisError] {
+    if self:pos < self:buf:len { return Result::Success }
+    val data = self:stream:read_bytes(self:read_size) or { return Result::Failure(RedisError::IO(str(err))) }
+    if data:len == 0 { return Result::Failure(RedisError::IO("Unexpected end of Redis stream.")) }
+    self:buf = data
+    self:pos = 0
+    return Result::Success
+  }
+
+  mut fn next_byte() Result[byte, RedisError] {
+    self:fill()?
+    val b = self:buf[self:pos]
+    self:pos += 1
+    return Result::Success(b)
+  }
+
+  mut fn line() Result[string, RedisError] {
+    val sb = string_builder(32)
+    for 65537 {
+      val b = self:next_byte()?
+      if b == byte(13) {
+        if self:next_byte()? != byte(10) { return Result::Failure(invalid()) }
+        return Result::Success(sb:to_string())
+      }
+      if b == byte(10) { return Result::Failure(invalid()) }
+      sb:write_byte(b)
+    }
+    return Result::Failure(RedisError::Protocol("RESP line exceeds 64 KiB."))
+  }
+
+  mut fn payload(mut data []byte, size int) Result[void, RedisError] {
+    if size < 0 or size > 536870912 - data:len { return Result::Failure(invalid()) }
+    var remaining = size
+    for remaining > 0 {
+      self:fill()?
+      val n = min(remaining, self:buf:len - self:pos)
+      for i in n { data:push(self:buf[self:pos + i]) }
+      self:pos += n
+      remaining -= n
+    }
+    if self:next_byte()? != byte(13) or self:next_byte()? != byte(10) { return Result::Failure(invalid()) }
+    return Result::Success
+  }
+
+  mut fn blob(tag byte, header string) Result[Reply, RedisError] {
+    if header == "-1" and tag == byte('$') { return Result::Success(Reply::Null) }
+    var data = []byte
+    if header == "?" and tag == byte('$') {
+      for {
+        if self:next_byte()? != byte(';') { return Result::Failure(invalid()) }
+        val n = decimal(self:line()?)?
+        if n == 0 { break }
+        self:payload(mut data, n)?
+      }
+    } else {
+      self:payload(mut data, decimal(header)?)?
+    }
+    if tag == byte('!') { return Result::Success(Reply::Error(as_text(data))) }
+    if not utf8(data) { return Result::Success(Reply::Bytes(data)) }
+    return Result::Success(Reply::Bulk(as_text(data)))
+  }
+
+  mut fn aggregate(tag byte, header string, depth int) Result[Reply, RedisError] {
+    if header == "-1" and tag == byte('*') { return Result::Success(Reply::Null) }
+    val pairs = tag == byte('%') or tag == byte('|')
+    val streamed = header == "?"
+    var count = 0
+    if not streamed {
+      count = decimal(header)?
+      if count < 0 or count > 1048576 { return Result::Failure(invalid()) }
+      if pairs { count *= 2 }
+    }
+    var items = []Reply
+    for streamed or items:len < count {
+      val kind = self:next_byte()?
+      if streamed and kind == byte('.') {
+        if self:line()? != "" or (pairs and items:len % 2 != 0) { return Result::Failure(invalid()) }
+        break
+      }
+      if items:len >= 2097152 { return Result::Failure(invalid()) }
+      items:push(self:frame(kind, depth + 1)?)
+    }
+    # RESP3 attributes decorate the following reply and do not consume
+    # a pipeline position.
+    if tag == byte('|') {
+      val kind = self:next_byte()?
+      return self:frame(kind, depth + 1)
+    }
+    return Result::Success(Reply::Array(items))
+  }
+
+  mut fn frame(tag byte, depth int) Result[Reply, RedisError] {
+    if depth > 64 { return Result::Failure(RedisError::Protocol("RESP nesting exceeds 64 levels.")) }
+    val header = self:line()?
+    match tag {
+      when byte('+') { return Result::Success(Reply::Simple(header)) }
+      when byte('-') { return Result::Success(Reply::Error(header)) }
+      when byte(':') { return Result::Success(Reply::Int(decimal(header)?)) }
+      when byte('$'), byte('!'), byte('=') { return self:blob(tag, header) }
+      when byte('*'), byte('%'), byte('~'), byte('>'), byte('|') { return self:aggregate(tag, header, depth) }
+      when byte('_') { if header == "" { return Result::Success(Reply::Null) } }
+      when byte('#') {
+        if header == "t" or header == "f" { return Result::Success(Reply::Bool(header == "t")) }
+      }
+      when byte(',') {
+        if header == "inf" or header == "-inf" or header == "nan" or float(header) is Result::Success {
+          return Result::Success(Reply::Simple(header))
+        }
+      }
+      when byte('(') { return Result::Success(Reply::Simple(header)) }
+      else {}
+    }
+    return Result::Failure(invalid())
+  }
+
+  pub mut fn read() Result[Reply, RedisError] {
+    val tag = self:next_byte()?
+    return self:frame(tag, 0)
+  }
+}
+
+fn batch(mut reader RespReader, data []byte, count int) Result[[]Reply, RedisError] {
+  reader:stream:write_bytes(data) or { return Result::Failure(RedisError::IO(str(err))) }
+  var replies = []Reply
+  for count { replies:push(reader:read()?) }
+  return Result::Success(replies)
+}

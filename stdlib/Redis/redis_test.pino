@@ -1,0 +1,437 @@
+from STD::Redis import Config, Conn, Reply, RedisError, RespReader, encode_command, encode_bytes_command, connect, PoolConfig, LocalPool, SharedPool
+
+fn port(listener TCPListener) int {
+  return int(listener:local_addr():unwrap():split(":")[1]):unwrap()
+}
+
+fn expect_bytes(stream TCPStream, expected []byte) {
+  var received = []byte
+  for received:len < expected:len {
+    val data = stream:read_bytes(expected:len - received:len):unwrap()
+    assert data:len > 0
+    for b in data { received:push(b) }
+  }
+  if received != expected { panic("Expected $(hex_encode(expected)), received $(hex_encode(received)).") }
+}
+
+fn expect(stream TCPStream, args []string) { expect_bytes(stream, encode_command(args)) }
+
+fn respond(stream TCPStream, args []string, reply string) {
+  expect(stream, args)
+  stream:write_bytes(reply:bytes()):unwrap()
+}
+
+fn done(stream TCPStream) {
+  assert stream:read_bytes(1):unwrap():len == 0
+  stream:close()
+}
+
+fn bulk(s string) string { return "\$$(s:byte_len)\r\n$s\r\n" }
+
+fn list(values []string) string {
+  var result = "*$(values:len)\r\n"
+  for value in values { result += bulk(value) }
+  return result
+}
+
+fn binary() []byte { return [byte(13), byte(10), byte(0), byte(255)] }
+
+test "RESP command lengths count bytes and preserve CRLF, NUL and ff" {
+  assert encode_command(["SET", "clé", "a\r\nb"]) == "*3\r\n\$3\r\nSET\r\n\$4\r\nclé\r\n\$4\r\na\r\nb\r\n":bytes()
+  assert hex_encode(encode_bytes_command(["ECHO":bytes(), binary()])) == "2a320d0a24340d0a4543484f0d0a24340d0a0d0a00ff0d0a"
+}
+
+test "one-byte reads decode nested RESP2, RESP3, binary blobs and premature EOF" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val peer = spawn fn {
+    val stream = tcp_connect(addr):unwrap()
+    stream:write_bytes("*4\r\n\$-1\r\n*-1\r\n*2\r\n:0\r\n-ERR bad\r\n\$4\r\n":bytes()):unwrap()
+    stream:write_bytes(binary()):unwrap()
+    stream:write_bytes("\r\n%2\r\n+a\r\n~2\r\n#t\r\n#f\r\n+b\r\n*2\r\n_\r\n,3.25\r\n":bytes()):unwrap()
+    stream:write_bytes(hex_decode("24350d0a61000d0a620d0a"):unwrap()):unwrap()
+    stream:write_bytes("|1\r\n+k\r\n+v\r\n*?\r\n\$?\r\n;3\r\nabc\r\n;0\r\n.\r\n\$3\r\nab":bytes()):unwrap()
+    stream:close()
+    return true
+  }
+  var r = RespReader { stream: listener:accept():unwrap(), read_size: 1 }
+  listener:close()
+  val nested = Reply::Array([Reply::Int(0), Reply::Error("ERR bad")])
+  assert r:read():unwrap() == Reply::Array([Reply::Null, Reply::Null, nested, Reply::Bytes(binary())])
+  val flags = Reply::Array([Reply::Bool(true), Reply::Bool(false)])
+  val values = Reply::Array([Reply::Null, Reply::Simple("3.25")])
+  assert r:read():unwrap() == Reply::Array([Reply::Simple("a"), flags, Reply::Simple("b"), values])
+  val nul = r:read():unwrap()
+  if nul is Reply::Bulk(value) { assert hex_encode(value:bytes()) == "61000d0a62" }
+  else { panic("Lost embedded NUL.") }
+  assert r:read():unwrap() == Reply::Array([Reply::Bulk("abc")])
+  match r:read() {
+    when Result::Failure(e) { assert e is RedisError::IO }
+    else { panic("Accepted a truncated payload.") }
+  }
+  r:stream:close()
+  assert peer:join()
+}
+
+test "invalid sizes, tags, terminators and booleans fail as protocol errors" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val bad = ["\$-2\r\n", "*-9\r\n", "\$536870913\r\n", "%999999999999999999999\r\n", "?x\r\n", "#yes\r\n", "+ok\n", "\$1\r\nx!!"]
+  val peer = spawn fn {
+    for frame in bad {
+      val s = tcp_connect(addr):unwrap()
+      s:write_bytes(frame:bytes()):unwrap()
+      s:close()
+    }
+    return true
+  }
+  malformed(listener, bad)
+  listener:close()
+  assert peer:join()
+}
+
+test "pipeline writes all ten requests before reading, preserves errors and the unread tail" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val cfg = Config { port: port(listener) }
+  val client = spawn fn {
+    val c = connect(cfg):unwrap()
+    var commands = [][]string
+    for i in 10 { commands:push(["INCR", str(i)]) }
+    val replies = c:pipeline(commands):unwrap()
+    assert replies:len == 10
+    for i in 10 {
+      if i == 4 { assert replies[i] == Reply::Error("ERR failed") }
+      else { assert replies[i] == Reply::Int(i) }
+    }
+    assert c:cmd_bytes(["ECHO":bytes(), binary()]):unwrap() == Reply::Bytes(binary())
+    c:ping():unwrap()
+    c:close()
+    return true
+  }
+  val s = listener:accept():unwrap()
+  listener:close()
+  pipeline_server(s)
+  done(s)
+  assert client:join()
+}
+
+test "bad AUTH closes the stream before SELECT" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val cfg = Config { port: port(listener), password: "bad", db: 3 }
+  val client = spawn fn {
+    match connect(cfg) {
+      when Result::Failure(e) { assert e == RedisError::Auth("WRONGPASS denied") }
+      else { panic("Accepted invalid credentials.") }
+    }
+    return true
+  }
+  val s = listener:accept():unwrap()
+  listener:close()
+  respond(s, ["AUTH", "bad"], "-WRONGPASS denied\r\n")
+  done(s)
+  assert client:join()
+}
+
+fn cache_client(c Conn) {
+  c:ping():unwrap()
+  c:set("a", "b\r\nc"):unwrap()
+  assert c:get("a"):unwrap():unwrap() == "b\r\nc"
+  assert c:get("missing"):unwrap() is Option::None
+  c:set_ex("a", "v", 60):unwrap()
+  assert c:expire("a", 45):unwrap()
+  assert c:ttl("a"):unwrap() == 45
+  assert c:set_nx_px("lock", "id", 999):unwrap()
+  assert not c:set_nx_px("lock", "other", 999):unwrap()
+  assert c:incr("n"):unwrap() == 1
+  assert c:incr_by("n", 4):unwrap() == 5
+  val values = c:mget(["a", "absent", "n"]):unwrap()
+  assert values[0]:unwrap() == "v" and values[1] is Option::None and values[2]:unwrap() == "5"
+  assert c:del(["a", "n"]):unwrap() == 2
+  assert c:invalidate_prefix("x*"):unwrap() == 2
+  for i in 3 { assert c:rate_limit_fixed_window("ip", 2, 10):unwrap() == (i < 2) }
+  match c:get("list") {
+    when Result::Failure(e) { assert e == RedisError::Server("WRONGTYPE list") }
+    else { panic("Expected a Redis error.") }
+  }
+  assert c:ttl("bad") is Result::Failure
+  c:ping():unwrap()
+  c:close()
+}
+
+test "ACL AUTH, SELECT, cache operations, literal prefix scan and atomic rate limit" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val cfg = Config { port: port(listener), username: "user", password: "secret", db: 3 }
+  val client = spawn fn {
+    cache_client(connect(cfg):unwrap())
+    return true
+  }
+  val s = listener:accept():unwrap()
+  listener:close()
+  cache_server(s)
+  done(s)
+  assert client:join()
+}
+
+fn malformed(listener TCPListener, bad []string) {
+  for bad:len {
+    var reader = RespReader { stream: listener:accept():unwrap() }
+    match reader:read() {
+      when Result::Failure(e) { assert e is RedisError::Protocol }
+      else { panic("Accepted malformed RESP.") }
+    }
+    reader:stream:close()
+  }
+}
+
+fn pipeline_server(s TCPStream) {
+  var burst = ""
+  for i in 10 {
+    expect(s, ["INCR", str(i)])
+    burst += if i == 4 then "-ERR failed\r\n" else ":$i\r\n"
+  }
+  s:write_bytes(burst:bytes()):unwrap()
+  expect_bytes(s, encode_bytes_command(["ECHO":bytes(), binary()]))
+  s:write_bytes(hex_decode("24340d0a0d0a00ff0d0a"):unwrap()):unwrap()
+  respond(s, ["PING"], "+PONG\r\n")
+}
+
+fn cache_server(s TCPStream) {
+  respond(s, ["AUTH", "user", "secret"], "+OK\r\n")
+  respond(s, ["SELECT", "3"], "+OK\r\n")
+  respond(s, ["PING"], "+PONG\r\n")
+  respond(s, ["SET", "a", "b\r\nc"], "+OK\r\n")
+  respond(s, ["GET", "a"], bulk("b\r\nc"))
+  respond(s, ["GET", "missing"], "\$-1\r\n")
+  respond(s, ["SET", "a", "v", "EX", "60"], "+OK\r\n")
+  respond(s, ["EXPIRE", "a", "45"], ":1\r\n")
+  respond(s, ["TTL", "a"], ":45\r\n")
+  respond(s, ["SET", "lock", "id", "NX", "PX", "999"], "+OK\r\n")
+  respond(s, ["SET", "lock", "other", "NX", "PX", "999"], "\$-1\r\n")
+  respond(s, ["INCR", "n"], ":1\r\n")
+  respond(s, ["INCRBY", "n", "4"], ":5\r\n")
+  respond(s, ["MGET", "a", "absent", "n"], "*3\r\n" + bulk("v") + "\$-1\r\n" + bulk("5"))
+  respond(s, ["DEL", "a", "n"], ":2\r\n")
+  respond(s, ["SCAN", "0", "MATCH", "x\\**", "COUNT", "100"], "*2\r\n" + bulk("8") + list(["x*a", "xother"]))
+  respond(s, ["SCAN", "8", "MATCH", "x\\**", "COUNT", "100"], "*2\r\n" + bulk("0") + list(["x*b"]))
+  respond(s, ["DEL", "x*a", "x*b"], ":2\r\n")
+  val script = "local n=redis.call('INCR',KEYS[1]) if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end return n"
+  for i in 3 { respond(s, ["EVAL", script, "1", "ip", "10"], ":$(i + 1)\r\n") }
+  respond(s, ["GET", "list"], "-WRONGTYPE list\r\n")
+  respond(s, ["TTL", "bad"], "+no\r\n")
+  respond(s, ["PING"], "+PONG\r\n")
+}
+
+test "list and stream queues with blocking timeout and both XREAD reply shapes" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val cfg = Config { port: port(listener) }
+  val client = spawn fn {
+    val c = connect(cfg):unwrap()
+    assert c:rpush("jobs", "b"):unwrap() == 1
+    assert c:lpush("jobs", "a"):unwrap() == 2
+    assert c:llen("jobs"):unwrap() == 2
+    assert c:lpop("jobs"):unwrap():unwrap() == "a"
+    val job = c:blpop(["other", "jobs"], 1):unwrap():unwrap()
+    assert job:queue == "jobs" and job:payload == "b"
+    assert c:blpop(["jobs"], 1):unwrap() is Option::None
+    assert c:rpop("jobs"):unwrap() is Option::None
+    val fields = map[string, string] { "event" -> "start" }
+    assert c:xadd("log", "*", fields):unwrap() == "1-0"
+    assert c:xlen("log"):unwrap() == 1
+    for 2 {
+      val rows = c:xread("log", "0-0", 3):unwrap()
+      assert rows:len == 1 and rows[0]:id == "1-0"
+      assert rows[0]:fields["event"] == "start"
+      assert rows[0]:fields["id"] == "42"
+    }
+    assert c:xread("log", "1-0", 3):unwrap():len == 0
+    assert c:xread("log", "0-0", 3) is Result::Failure
+    c:close()
+    return true
+  }
+  val s = listener:accept():unwrap()
+  listener:close()
+  respond(s, ["RPUSH", "jobs", "b"], ":1\r\n")
+  respond(s, ["LPUSH", "jobs", "a"], ":2\r\n")
+  respond(s, ["LLEN", "jobs"], ":2\r\n")
+  respond(s, ["LPOP", "jobs"], bulk("a"))
+  respond(s, ["BLPOP", "other", "jobs", "1"], list(["jobs", "b"]))
+  respond(s, ["BLPOP", "jobs", "1"], "*-1\r\n")
+  respond(s, ["RPOP", "jobs"], "\$-1\r\n")
+  respond(s, ["XADD", "log", "*", "event", "start"], bulk("1-0"))
+  respond(s, ["XLEN", "log"], ":1\r\n")
+  val read = ["XREAD", "COUNT", "3", "STREAMS", "log", "0-0"]
+  val row = bulk("log") + "*1\r\n*2\r\n" + bulk("1-0")
+  val fields = list(["event", "start", "id", "42"])
+  respond(s, read, "*1\r\n*2\r\n" + row + fields)
+  respond(s, read, "%1\r\n" + row + fields)
+  respond(s, ["XREAD", "COUNT", "3", "STREAMS", "log", "1-0"], "_\r\n")
+  respond(s, read, "%1\r\n" + row + list(["dangling"]))
+  done(s)
+  assert client:join()
+}
+
+fn ack(kind string, name string, n int) string {
+  return "*3\r\n" + bulk(kind) + bulk(name) + ":$n\r\n"
+}
+
+test "concurrent publish and subscribe preserve interleaved messages and drain every acknowledgement" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val cfg = Config { port: port(listener) }
+  val sub = spawn fn {
+    val c = connect(cfg):unwrap()
+    c:subscribe(["cache", "news"]):unwrap()
+    assert c:ping() is Result::Failure
+    val msg = c:next_message():unwrap()
+    assert msg:channel == "cache" and msg:payload == "evict"
+    assert c:next_message():unwrap():payload == "follow-up"
+    c:unsubscribe([]string):unwrap()
+    assert c:next_message():unwrap():payload == "last"
+    assert c:next_message() is Result::Failure
+    c:ping():unwrap()
+    c:close()
+    return true
+  }
+  val a = listener:accept():unwrap()
+  respond(a, ["SUBSCRIBE", "cache", "news"], ack("subscribe", "cache", 1) + ack("subscribe", "news", 2))
+  val publisher = spawn fn {
+    val c = connect(cfg):unwrap()
+    assert c:publish("cache", "evict"):unwrap() == 1
+    c:close()
+    return true
+  }
+  val b = listener:accept():unwrap()
+  listener:close()
+  respond(b, ["PUBLISH", "cache", "evict"], ":1\r\n")
+  a:write_bytes((">3\r\n" + bulk("message") + bulk("cache") + bulk("evict") + list(["message", "news", "follow-up"])):bytes()):unwrap()
+  val interleaved = ack("unsubscribe", "cache", 1) + list(["message", "news", "last"]) + ack("unsubscribe", "news", 0)
+  respond(a, ["UNSUBSCRIBE"], interleaved)
+  respond(a, ["PING"], "+PONG\r\n")
+  done(a)
+  done(b)
+  assert publisher:join()
+  assert sub:join()
+}
+
+test "LocalPool enforces leases, evicts failed PING, drains borrowed sockets and honors zero idle" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val cfg = Config { port: port(listener) }
+  val client = spawn fn {
+    var pool = LocalPool::new(PoolConfig { config: cfg, max_open: 1, max_idle: 1 })
+    val first = pool:acquire():unwrap()
+    match pool:acquire() {
+      when Result::Failure(e) { assert e is RedisError::PoolTimeout }
+      else { panic("Exceeded max_open.") }
+    }
+    pool:release(first)
+    assert pool:stats():idle == 1
+    val second = pool:acquire():unwrap()
+    assert first:ping() is Result::Failure
+    pool:release(first)
+    assert pool:stats():idle == 0
+    second:ping():unwrap()
+    pool:release(second)
+    assert pool:cmd(["INCR", "n"]):unwrap() == Reply::Int(5)
+    assert pool:stats():open == 1 and pool:stats():idle == 1
+    val borrowed = pool:acquire():unwrap()
+    pool:close()
+    assert pool:stats():open == 0 and pool:stats():idle == 0
+    assert borrowed:ping() is Result::Failure
+    assert pool:acquire() is Result::Failure
+    var transient = LocalPool::new(PoolConfig { config: cfg, max_idle: 0 })
+    transient:cmd(["PING"]):unwrap()
+    assert transient:stats():open == 0
+    transient:close()
+    return true
+  }
+  val first = listener:accept():unwrap()
+  respond(first, ["PING"], "+PONG\r\n")
+  respond(first, ["PING"], "+PONG\r\n")
+  expect(first, ["PING"])
+  first:close()
+  val replacement = listener:accept():unwrap()
+  respond(replacement, ["INCR", "n"], ":5\r\n")
+  respond(replacement, ["PING"], "+PONG\r\n")
+  done(replacement)
+  val single = listener:accept():unwrap()
+  listener:close()
+  respond(single, ["PING"], "+PONG\r\n")
+  done(single)
+  assert client:join()
+}
+
+fn busy_clients(pool SharedPool, listener TCPListener) {
+  val permits = pool:permits
+  val requests = pool:requests
+  val replies = pool:replies
+  val a = spawn fn {
+    val p = SharedPool { permits: permits, requests: requests, replies: replies, timeout_ms: 5000 }
+    return p:cmd(["GET", "first"]):unwrap()
+  }
+  val first = listener:accept():unwrap()
+  expect(first, ["GET", "first"])
+  val b = spawn fn {
+    val p = SharedPool { permits: permits, requests: requests, replies: replies, timeout_ms: 5000 }
+    return p:pipeline([["GET", "second"], ["INCR", "n"]]):unwrap()
+  }
+  val second = listener:accept():unwrap()
+  listener:close()
+  expect(second, ["GET", "second"])
+  expect(second, ["INCR", "n"])
+  match pool:cmd(["never submitted"]) {
+    when Result::Failure(e) { assert e is RedisError::PoolTimeout }
+    else { panic("A third caller should time out.") }
+  }
+  second:write_bytes((bulk("b") + ":2\r\n"):bytes()):unwrap()
+  first:write_bytes(bulk("a"):bytes()):unwrap()
+  pool:shutdown()
+  assert a:join() == Reply::Bulk("a")
+  assert b:join() == [Reply::Bulk("b"), Reply::Int(2)]
+  done(first)
+  done(second)
+  match pool:cmd(["closed"]) {
+    when Result::Failure(e) { assert e is RedisError::PoolClosed }
+    else { panic("Accepted work after shutdown.") }
+  }
+}
+
+test "SharedPool routes concurrent replies, times out before enqueue and drains on shutdown" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val cfg = PoolConfig { config: Config { port: port(listener) }, max_open: 2, acquire_timeout_ms: 10 }
+  SharedPool::run(cfg, fn (pool SharedPool) { busy_clients(pool, listener) }):unwrap()
+}
+
+fn live_config(url string) Config {
+  assert url:starts_with("redis://")
+  val parts = url:byte_slice(8, url:byte_len):split("@")
+  assert parts:len == 1 or parts:len == 2
+  var user = ""
+  var password = ""
+  if parts:len == 2 {
+    val auth = parts[0]:split(":")
+    assert auth:len == 1 or auth:len == 2
+    if auth:len == 2 { user = url_decode(auth[0]):unwrap() }
+    password = url_decode(auth[auth:len - 1]):unwrap()
+  }
+  val path = parts[parts:len - 1]:split("/")
+  val address = path[0]:split(":")
+  assert path:len <= 2 and address:len <= 2
+  var db = 0
+  if path:len == 2 and path[1] != "" { db = int(path[1]):unwrap() }
+  val n = if address:len == 2 then int(address[1]):unwrap() else 6379
+  return Config { host: address[0], port: n, username: user, password: password, db: db }
+}
+
+test "live Redis only with PINO_REDIS_URL" {
+  match env("PINO_REDIS_URL") {
+    when Option::Some(url) {
+      if url != "" {
+        val c = connect(live_config(url)) or { panic(str(err)) }
+        c:ping():unwrap()
+        val replies = c:pipeline([["ECHO", "pino\r\n"], ["PING"]]):unwrap()
+        assert replies == [Reply::Bulk("pino\r\n"), Reply::Simple("PONG")]
+        c:close()
+      }
+    }
+    else {}
+  }
+}
