@@ -1,0 +1,43 @@
+from STD::REST import Context, Router, Server
+
+@@JSON(rename_all = "camelCase")
+struct Payment {
+  amount_cents int
+}
+
+@@JSON(rename_all = "camelCase")
+struct Receipt {
+  store string
+  amount_cents int
+  tax_cents int
+  total_cents int
+}
+
+fn text(c Context) HTTPResponse {
+  return c:send_text("ok")
+}
+
+fn issue(c Context) HTTPResponse {
+  val raw = c:params:raw("store") or { return c:status(400):send_text("Missing store.") }
+  val store = url_decode(raw) or { return c:status(400):send_text("Invalid store.") }
+  val p = c:json[Payment]() or { return c:status(400):send_text("Invalid payment.") }
+  val amount = p:amount_cents
+  if amount <= 0 { return c:status(422):send_text("Expected a positive amount.") }
+  val tax = amount * 8 // 100
+  val receipt = Receipt { store, amount_cents: amount, tax_cents: tax, total_cents: amount + tax }
+  return c:status(201):send_json(receipt)
+}
+
+fn routes() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  val mut r = Router::new()
+  r:get("/text", text)
+  r:post("/api/v1/receipts/:store", issue)
+  return r:freeze()
+}
+
+fn main {
+  if args():len != 2 or args()[0] != "--port" { panic("Expected --port PORT.") }
+  val port = args()[1]
+  val opts = HTTPServerOptions { workers: 4, queue_capacity: 64, max_keepalive_requests: 100000 }
+  Server::new(routes):with_options(opts):listen("127.0.0.1:$port") or { panic(str(err)) }
+}
