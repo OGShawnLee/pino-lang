@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -33,7 +34,6 @@ WINBASEAPI int WINAPI MultiByteToWideChar(UINT, DWORD, LPCSTR, int, LPWSTR, int)
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/wait.h>
-#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -756,62 +756,47 @@ PinoFileResult pino_read_file(PinoString path) {
     return r;
   }
 
-  /* Pre-size PinoStrBuf on seekable regular files; fall back to streaming growth otherwise. */
+  /* Size is only a hint. Keep the buffered cursor intact for pipes,
+   * changing files and virtual files that report a size of zero. */
   int64_t cap = 4096;
-  bool exact_eof = false;
-  if (fseek(f, 0, SEEK_END) == 0) {
-    long end_pos = ftell(f);
-    if (end_pos >= (long)probe_len) {
-      if (end_pos == (long)probe_len) {
-        exact_eof = true;
-        cap = (int64_t)probe_len;
-      } else if (fseek(f, (long)probe_len, SEEK_SET) != 0) {
-        int err = errno;
-        fclose(f);
-        return file_failure(err != 0 ? err : EIO, path);
-      } else {
-        int64_t file_size = (int64_t)end_pos;
-        int64_t max_bytes = PINO_STR_MAX_BYTES;
-        if (file_size <= max_bytes) {
-          cap = file_size;
-        }
-      }
-    } else if (fseek(f, (long)probe_len, SEEK_SET) != 0) {
-      int err = errno;
-      fclose(f);
-      return file_failure(err != 0 ? err : EIO, path);
-    }
+#ifdef _WIN32
+  struct _stat64 st;
+  bool regular = _fstat64(_fileno(f), &st) == 0 && (st.st_mode & _S_IFMT) == _S_IFREG;
+#else
+  struct stat st;
+  bool regular = fstat(fileno(f), &st) == 0 && S_ISREG(st.st_mode);
+#endif
+  if (regular && st.st_size >= (int64_t)probe_len && st.st_size <= PINO_STR_MAX_BYTES) {
+    cap = (int64_t)st.st_size;
   }
 
   int64_t len = (int64_t)probe_len;
   PinoStrBuf* b = pino_strbuf_alloc(cap);
   memcpy(b->data, probe, probe_len);
-  if (!exact_eof) {
-    for (;;) {
-      if (len == cap) {
-        char extra;
-        size_t more = fread(&extra, 1, 1, f);
-        if (more == 0) {
-          break;
-        }
-        int64_t next_cap = cap > PINO_STR_MAX_BYTES / 2 ? PINO_STR_MAX_BYTES : cap * 2;
-        if (next_cap <= cap) {
-          if (pino_rc_dec(&b->hdr)) pino_str_free_buf(b);
-          fclose(f);
-          return file_failure(EIO, path);
-        }
-        b = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, b, strbuf_size(cap), strbuf_size(next_cap), "string buffer");
-        cap = next_cap;
-        b->cap = cap;
-        b->data[len++] = extra;
-        continue;
-      }
-      size_t got = fread(b->data + len, 1, (size_t)(cap - len), f);
-      if (got == 0) {
+  for (;;) {
+    if (len == cap) {
+      char extra;
+      size_t more = fread(&extra, 1, 1, f);
+      if (more == 0) {
         break;
       }
-      len += (int64_t)got;
+      int64_t next_cap = cap > PINO_STR_MAX_BYTES / 2 ? PINO_STR_MAX_BYTES : cap * 2;
+      if (next_cap <= cap) {
+        if (pino_rc_dec(&b->hdr)) pino_str_free_buf(b);
+        fclose(f);
+        return file_failure(EIO, path);
+      }
+      b = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, b, strbuf_size(cap), strbuf_size(next_cap), "string buffer");
+      cap = next_cap;
+      b->cap = cap;
+      b->data[len++] = extra;
+      continue;
     }
+    size_t got = fread(b->data + len, 1, (size_t)(cap - len), f);
+    if (got == 0) {
+      break;
+    }
+    len += (int64_t)got;
   }
   bool failed = ferror(f) != 0;
   int err = errno;

@@ -668,8 +668,16 @@ static bool write_borrowed(PinoTcpStream* stream, const PinoHttpResponse* resp, 
     pino_str_release(r.err_msg);
     return false;
   }
-  if (!http_send(stream, block, n + (int64_t)used, deadline, drain)) return false;
-  return head || http_send(stream, pino_str_data(&resp->body), pino_str_len(&resp->body), deadline, drain);
+  used += (size_t)n;
+  int64_t body_len = head ? 0 : pino_str_len(&resp->body);
+  /* Bound the copy even though the header scratch space is much larger. */
+  if (body_len > 0 && used < 4096 && (uint64_t)body_len <= 4096 - used) {
+    memcpy(block + used, pino_str_data(&resp->body), (size_t)body_len);
+    used += (size_t)body_len;
+    body_len = 0;
+  }
+  if (!http_send(stream, block, (int64_t)used, deadline, drain)) return false;
+  return !body_len || http_send(stream, pino_str_data(&resp->body), body_len, deadline, drain);
 }
 
 bool pino_http_write_response_ex(PinoTcpStream* stream, const PinoHttpResponse* response, bool head,
@@ -748,6 +756,7 @@ typedef struct HttpPool {
   int64_t factory_id;
   const volatile int* stop;
   PinoChannel* queue;
+  volatile int32_t queue_full;
   PinoChannel* ready;
   HttpDrain drain;
 } HttpPool;
@@ -784,7 +793,10 @@ static void serve_peer(HttpPool* pool, void* ctx, PinoNetRaw* raw) {
     }
     PinoHttpResponse resp = {0};
     pool->callbacks.handle(ctx, &req, &resp);
-    reuse = reuse && left > 1 && !pool_stopping(pool) && pino_chan_wait_space(pool->queue, 0);
+    /* A dequeue can precede the owner's wakeup. Confirm pressure only
+     * while the owner has marked the queue full. */
+    reuse = reuse && left > 1 && !pool_stopping(pool) &&
+            (!http_stopped(&pool->queue_full) || pino_chan_wait_space(pool->queue, 0));
     bool sent = write_borrowed(stream, &resp, head_request(req.method), reuse,
                                pino_net_now_ms() + o->write_timeout_ms, &pool->drain);
     if (pool->callbacks.finish) pool->callbacks.finish(ctx);
@@ -846,14 +858,20 @@ static PinoNetResult run_pool(HttpPool* pool, PinoTcpListener* listener, PinoTas
     }
   }
   while (!result.err_kind && !pool_stopping(pool)) {
-    /* A single producer can reserve space by observation. Other threads
-     * only remove items, so send cannot block after a successful wait. */
-    if (!pino_chan_wait_space(pool->queue, HTTP_POLL_MS)) continue;
-    if (pool_stopping(pool)) break;
     PinoNetRaw raw;
     result = pino_net_accept_raw(listener, pino_net_now_ms() + HTTP_POLL_MS, &raw);
     if (result.err_kind || raw.handle == UINTPTR_MAX) continue;
-    if (pool_stopping(pool) || !pino_chan_send(pool->queue, &raw)) pino_net_close_raw(&raw);
+    if (pool_stopping(pool) || !pino_chan_send(pool->queue, &raw)) {
+      pino_net_close_raw(&raw);
+      break;
+    }
+    /* Only this producer can fill the initially empty FIFO. Reserve space
+     * for the next accept and publish only transitions into/out of pressure. */
+    if (!pino_chan_wait_space(pool->queue, 0)) {
+      pino_atomic_add_fetch(&pool->queue_full, 1);
+      while (!pool_stopping(pool) && !pino_chan_wait_space(pool->queue, HTTP_POLL_MS)) {}
+      pino_atomic_add_fetch(&pool->queue_full, -1);
+    }
   }
   pool->drain.deadline = pino_net_now_ms() + pool->options.drain_timeout_ms;
   pino_atomic_add_fetch(&pool->drain.active, 1);

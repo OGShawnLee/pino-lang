@@ -633,6 +633,7 @@ void* pino_alloc_at(PinoAlloc* a, size_t size, const char* type_name, const char
 #ifdef PINO_STATS
   stats_on_alloc(size);
 #endif
+  if (a == &pino_sys_alloc) return sys_alloc(NULL, size);
   return a->alloc(a->ctx, size);
 #endif
 }
@@ -683,6 +684,7 @@ void* pino_realloc_at(PinoAlloc* a, void* p, size_t old_size, size_t new_size, c
     stats_on_dealloc(old_size - new_size);
   }
 #endif
+  if (a == &pino_sys_alloc) return sys_realloc(NULL, p, old_size, new_size);
   return a->realloc(a->ctx, p, old_size, new_size);
 #endif
 }
@@ -715,6 +717,10 @@ void pino_dealloc(PinoAlloc* a, void* p, size_t size) {
 #ifdef PINO_STATS
   stats_on_dealloc(size);
 #endif
+  if (a == &pino_sys_alloc) {
+    sys_dealloc(NULL, p, size);
+    return;
+  }
   a->dealloc(a->ctx, p, size);
 #endif
 }

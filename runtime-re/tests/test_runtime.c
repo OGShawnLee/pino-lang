@@ -2527,6 +2527,7 @@ static void test_encoding(void) {
   check_byte_error(pino_base64_decode(LIT("Zm\0v")), "Invalid Base64 input.");
   check_byte_error(pino_hex_decode(LIT("012")), "Invalid hexadecimal input.");
   check_byte_error(pino_hex_decode(LIT("123g")), "Invalid hexadecimal input.");
+  check_byte_error(pino_hex_decode(LIT("\xff" "a")), "Invalid hexadecimal input.");
   check_byte_error(pino_hex_decode(LIT("\0a")), "Invalid hexadecimal input.");
 
   uint8_t bytes[256];
@@ -3971,8 +3972,8 @@ static void pool_test_handle(void* ctx, const PinoHttpMessage* req, PinoHttpResp
   PoolTestContext* local = ctx;
   pino_atomic_add_fetch(&pool_test.handled, 1);
   if (str_is(req->target, "/hold")) {
-    pino_atomic_add_fetch(&pool_test.held, 1);
-    if (!pool_wait(&pool_test.resume, 1)) pino_atomic_add_fetch(&pool_test.errors, 1);
+    int order = pino_atomic_add_fetch(&pool_test.held, 1);
+    if (!pool_wait(&pool_test.resume, order)) pino_atomic_add_fetch(&pool_test.errors, 1);
   }
   out->status = 200;
   out->body = pino_str_len(&req->body) ? req->body : req->method;
@@ -4150,7 +4151,8 @@ static void pool_test_backpressure(void) {
   int32_t base = pino_net_test_accept_count();
   PinoTcpStream* busy[4];
   for (int i = 0; i < 4; i++) {
-    busy[i] = pool_connect("GET /hold" POOL_HOST "Connection: close\r\n\r\n");
+    busy[i] = pool_connect(i == 0 ? "GET /hold" POOL_HOST "\r\n"
+                                  : "GET /hold" POOL_HOST "Connection: close\r\n\r\n");
     CHECK(pool_wait(&pool_test.held, i + 1));
   }
   PinoTcpStream* queued = pool_connect("DELETE /" POOL_HOST "Connection: close\r\n\r\n");
@@ -4158,8 +4160,13 @@ static void pool_test_backpressure(void) {
   pool_wait_accepts(base + 5);
   pino_sleep_ms(100);
   CHECK(pino_net_test_accept_count() == base + 5); /* four busy plus one queued */
+  /* Only the first worker may return. The full FIFO must force close
+   * on its reusable request before any worker can dequeue the next peer. */
   pino_atomic_add_fetch(&pool_test.resume, 1);
-  for (int i = 0; i < 4; i++) {
+  pool_expect(busy[0], POOL_CLOSE "3\r\n\r\nGET");
+  pool_expect_closed(busy[0]);
+  pino_atomic_add_fetch(&pool_test.resume, 3);
+  for (int i = 1; i < 4; i++) {
     pool_expect(busy[i], POOL_CLOSE "3\r\n\r\nGET");
     pool_expect_closed(busy[i]);
   }
@@ -4168,6 +4175,9 @@ static void pool_test_backpressure(void) {
   pool_expect(backlog, POOL_CLOSE "4\r\n\r\nPOST");
   pool_expect_closed(backlog);
   CHECK(pino_net_test_accept_count() == base + 6);
+  PinoTcpStream* recovered = pool_connect(POOL_GET "GET /" POOL_HOST "Connection: close\r\n\r\n");
+  pool_expect(recovered, POOL_KEEP "3\r\n\r\nGET" POOL_CLOSE "3\r\n\r\nGET");
+  pool_expect_closed(recovered);
 }
 
 static void pool_test_full_stop(PinoHttpPoolOptions o) {
