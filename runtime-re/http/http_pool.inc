@@ -201,13 +201,9 @@ static bool write_borrowed(PinoTcpStream* stream, const PinoHttpResponse* resp, 
   }
   if (n < 0 || !format_headers(block + n, &used, NULL, 0, no_body(resp->status), keep_alive,
                                 resp->headers, resp->count, resp->body)) {
-    PinoString wire;
-    PinoNetResult r = pino_http_encode_response(500, NULL, 0, PINO_STR_EMPTY, &wire);
-    if (!r.err_kind) {
-      http_send(stream, pino_str_data(&wire), pino_str_len(&wire), deadline, drain, timeout_ms);
-      pino_str_release(wire);
-    }
-    pino_str_release(r.err_msg);
+    static const char err500[] =
+        "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    http_send(stream, err500, (int64_t)(sizeof err500 - 1u), deadline, drain, timeout_ms);
     return false;
   }
   used += (size_t)n;

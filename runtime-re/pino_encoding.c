@@ -23,7 +23,6 @@
 #include <unistd.h>
 #endif
 
-static const char enc_hex[] = "0123456789abcdef";
 static const char enc_hex_upper[] = "0123456789ABCDEF";
 static const char enc_base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 static const char enc_base64url[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

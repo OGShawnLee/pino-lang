@@ -460,4 +460,201 @@ static void test_http(void) {
     CHECK(r.err_kind == PINO_IOERR_GREMLIN);
     pino_str_release(r.err_msg);
   }
+
+  /* Perf pass 21: exhaustive 256-byte token/target LUT, single-pass field_text,
+   * length-switched reserved headers, and bulk CRLF decode boundary tests. */
+  {
+    static const char tok_punct[] = "!#$%&'*+-.^_~|`";
+    static const char tgt_punct[] = "-._~!$&'()*+,;=:@/?";
+    for (int b = 0; b < 256; b++) {
+      bool is_alnum = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z');
+      bool tok_ok = is_alnum || (b != 0 && strchr(tok_punct, b) != NULL);
+      char hname[3] = {'X', (char)b, 'Y'};
+      PinoHttpHeader h = {pino_str_from_bytes(hname, 3), LIT("v")};
+      r = pino_http_encode_request(LIT("GET"), LIT("http://a/"), &h, 1, PINO_STR_EMPTY, &addr, &wire);
+      CHECK((r.err_kind == 0) == tok_ok);
+      if (r.err_kind) pino_str_release(r.err_msg);
+      else { pino_str_release(addr); pino_str_release(wire); }
+      pino_str_release(h.name);
+
+      if (b != '%') {
+        bool tgt_ok = is_alnum || (b != 0 && strchr(tgt_punct, b) != NULL);
+        char urlbuf[12];
+        memcpy(urlbuf, "http://a/", 9);
+        urlbuf[9] = (char)b;
+        urlbuf[10] = 'z';
+        PinoString url = pino_str_from_bytes(urlbuf, 11);
+        r = pino_http_encode_request(LIT("GET"), url, NULL, 0, PINO_STR_EMPTY, &addr, &wire);
+        CHECK((r.err_kind == 0) == tgt_ok);
+        if (r.err_kind) pino_str_release(r.err_msg);
+        else { pino_str_release(addr); pino_str_release(wire); }
+        pino_str_release(url);
+      }
+    }
+    /* Empty token and target percent-encoding boundaries. */
+    PinoHttpHeader empty_h = {PINO_STR_EMPTY, LIT("v")};
+    r = pino_http_encode_request(LIT("GET"), LIT("http://a/"), &empty_h, 1, PINO_STR_EMPTY, &addr, &wire);
+    CHECK(r.err_kind == PINO_IOERR_GREMLIN);
+    pino_str_release(r.err_msg);
+
+    const struct { const char* url; bool ok; } pct_cases[] = {
+      {"http://a/%09", true}, {"http://a/%af", true}, {"http://a/%AF", true},
+      {"http://a/%0g", false}, {"http://a/%g0", false}, {"http://a/%0", false}, {"http://a/%", false}
+    };
+    for (size_t i = 0; i < sizeof pct_cases / sizeof pct_cases[0]; i++) {
+      PinoString u = pino_str_from_bytes(pct_cases[i].url, (int64_t)strlen(pct_cases[i].url));
+      r = pino_http_encode_request(LIT("GET"), u, NULL, 0, PINO_STR_EMPTY, &addr, &wire);
+      CHECK((r.err_kind == 0) == pct_cases[i].ok);
+      if (r.err_kind) pino_str_release(r.err_msg);
+      else { pino_str_release(addr); pino_str_release(wire); }
+      pino_str_release(u);
+    }
+
+    /* field_text: ASCII, valid UTF-8, invalid UTF-8, and control bytes (0x00, 0x09, 0x1F, 0x7F). */
+    const struct { const char* val; size_t len; bool ok; } ft_cases[] = {
+      {"a b~c", 5, true},
+      {"caf\xc3\xa9", 5, true},
+      {"bad\xff", 4, false},
+      {"bad\xc3", 4, false},
+      {"a\x00" "b", 3, false},
+      {"a\x09" "b", 3, false},
+      {"a\x1f" "b", 3, false},
+      {"a\x7f" "b", 3, false}
+    };
+    for (size_t i = 0; i < sizeof ft_cases / sizeof ft_cases[0]; i++) {
+      PinoHttpHeader h = {LIT("X-FT"), pino_str_from_bytes(ft_cases[i].val, (int64_t)ft_cases[i].len)};
+      r = pino_http_encode_request(LIT("GET"), LIT("http://a/"), &h, 1, PINO_STR_EMPTY, &addr, &wire);
+      CHECK((r.err_kind == 0) == ft_cases[i].ok);
+      if (r.err_kind) pino_str_release(r.err_msg);
+      else { pino_str_release(addr); pino_str_release(wire); }
+      pino_str_release(h.value);
+    }
+    /* Decode path for field_text with valid UTF-8, invalid UTF-8, and control byte. */
+    static const char ft_utf8_req[] = "GET / HTTP/1.1\r\nHost: a\r\nX-FT: caf\xc3\xa9\r\n\r\n";
+    static const char ft_bad_req[] = "GET / HTTP/1.1\r\nHost: a\r\nX-FT: bad\xff\r\n\r\n";
+    static const char ft_ctl_req[] = "GET / HTTP/1.1\r\nHost: a\r\nX-FT: a\x1f" "b\r\n\r\n";
+    for (int fsz = 0; fsz < 2; fsz++) {
+      size_t fr = fsz ? 8192u : 1u;
+      HttpFixture fx = {ft_utf8_req, sizeof ft_utf8_req - 1u, fr, 0};
+      PinoHttpMessage msg; int rej = 0;
+      r = pino_http_decode(http_fragment, &fx, true, &msg, &rej);
+      CHECK(!r.err_kind && msg.count == 2 && str_is(msg.headers[1].value, "caf\xc3\xa9"));
+      pino_http_release(&msg);
+      HttpFixture fb = {ft_bad_req, sizeof ft_bad_req - 1u, fr, 0};
+      r = pino_http_decode(http_fragment, &fb, true, &msg, &rej);
+      CHECK(r.err_kind && rej == 400); pino_str_release(r.err_msg);
+      HttpFixture fc = {ft_ctl_req, sizeof ft_ctl_req - 1u, fr, 0};
+      r = pino_http_decode(http_fragment, &fc, true, &msg, &rej);
+      CHECK(r.err_kind && rej == 400); pino_str_release(r.err_msg);
+    }
+
+    /* Length-switched reserved headers (mixed case) vs custom headers of same lengths. */
+    const char* reserved[] = {"hOsT", "cOnNeCtIoN", "cOnTeNt-LeNgTh", "tRaNsFeR-eNcOdInG"};
+    for (size_t i = 0; i < sizeof reserved / sizeof reserved[0]; i++) {
+      PinoHttpHeader h = {pino_str_from_bytes(reserved[i], (int64_t)strlen(reserved[i])), LIT("v")};
+      r = pino_http_encode_request(LIT("GET"), LIT("http://a/"), &h, 1, PINO_STR_EMPTY, &addr, &wire);
+      CHECK(r.err_kind == PINO_IOERR_GREMLIN);
+      pino_str_release(r.err_msg);
+      pino_str_release(h.name);
+    }
+    const char* allowed_same_len[] = {"X-Id", "X-Custom-1", "Content-Type-X", "X-Transfer-Encod1"};
+    for (size_t i = 0; i < sizeof allowed_same_len / sizeof allowed_same_len[0]; i++) {
+      PinoHttpHeader h = {pino_str_from_bytes(allowed_same_len[i], (int64_t)strlen(allowed_same_len[i])), LIT("v")};
+      r = pino_http_encode_request(LIT("GET"), LIT("http://a/"), &h, 1, PINO_STR_EMPTY, &addr, &wire);
+      CHECK(!r.err_kind);
+      pino_str_release(addr); pino_str_release(wire);
+      pino_str_release(h.name);
+    }
+
+    /* Bare \n, bare \r, and split \r/\n across refills in bulk decode(). */
+    const char* bad_lines[] = {
+      "GET / HTTP/1.1\nHost: a\r\n\r\n",
+      "GET / HTTP/1.1\r\nHost: a\n\r\n",
+      "GET / HTTP/1.1\r\nX: a\nb\r\nHost: a\r\n\r\n",
+      "GET / HTTP/1.1\rXHost: a\r\n\r\n",
+      "GET / HTTP/1.1\r\nHost: a\rX\r\n\r\n"
+    };
+    for (size_t i = 0; i < sizeof bad_lines / sizeof bad_lines[0]; i++) {
+      size_t frs[2] = {1u, 8192u};
+      for (int k = 0; k < 2; k++) {
+        HttpFixture fx = {bad_lines[i], strlen(bad_lines[i]), frs[k], 0};
+        PinoHttpMessage msg; int rej = 0;
+        r = pino_http_decode(http_fragment, &fx, true, &msg, &rej);
+        CHECK(r.err_kind && rej == 400);
+        pino_str_release(r.err_msg);
+      }
+    }
+    static const char mixed_req[] = "GET /%2Fok HTTP/1.1\r\nHOST: a\r\ncOnTeNt-LeNgTh: 0\r\n\r\n";
+    size_t split_frags[] = {1u, 2u, 19u, 20u, 28u, 8192u};
+    for (size_t i = 0; i < sizeof split_frags / sizeof split_frags[0]; i++) {
+      HttpFixture fx = {mixed_req, sizeof mixed_req - 1u, split_frags[i], 0};
+      PinoHttpMessage msg; int rej = 0;
+      r = pino_http_decode(http_fragment, &fx, true, &msg, &rej);
+      CHECK(!r.err_kind && str_is(msg.target, "/%2Fok") && msg.count == 2);
+      pino_http_release(&msg);
+    }
+
+    /* Exact LINE_LIMIT (8192 OK / 8193 -> 400) and HEADER_LIMIT (32768 OK / 32769 -> 431). */
+    char* lim = PINO_ALLOC(pino_cur_alloc, 40960, "http line/hdr limits");
+    memcpy(lim, "GET /", 5);
+    memset(lim + 5, 'a', 8178); /* 5 + 8178 + 9 (" HTTP/1.1") = 8192 */
+    memcpy(lim + 8183, " HTTP/1.1\r\nHost: a\r\n\r\n", 22);
+    for (int fsz = 0; fsz < 2; fsz++) {
+      HttpFixture fx = {lim, 8183 + 22, fsz ? 8192u : 1u, 0};
+      PinoHttpMessage msg; int rej = 0;
+      r = pino_http_decode(http_fragment, &fx, true, &msg, &rej);
+      CHECK(!r.err_kind);
+      pino_http_release(&msg);
+    }
+    lim[8183] = 'b'; /* 8193-byte start line */
+    memcpy(lim + 8184, " HTTP/1.1\r\nHost: a\r\n\r\n", 22);
+    for (int fsz = 0; fsz < 2; fsz++) {
+      HttpFixture fx = {lim, 8184 + 22, fsz ? 8192u : 1u, 0};
+      PinoHttpMessage msg; int rej = 0;
+      r = pino_http_decode(http_fragment, &fx, true, &msg, &rej);
+      CHECK(r.err_kind && rej == 400);
+      pino_str_release(r.err_msg);
+    }
+    /* Header block: "Host: a\r\n" (9) + "X: " (3) + N*'a' + "\r\n\r\n" (4) = 16 + N. */
+    memcpy(lim, "GET / HTTP/1.1\r\nHost: a\r\nX: ", 28);
+    memset(lim + 28, 'a', 32752);
+    memcpy(lim + 28 + 32752, "\r\n\r\n", 4);
+    for (int fsz = 0; fsz < 2; fsz++) {
+      HttpFixture fx = {lim, 28 + 32752 + 4, fsz ? 8192u : 1u, 0};
+      PinoHttpMessage msg; int rej = 0;
+      r = pino_http_decode(http_fragment, &fx, true, &msg, &rej);
+      CHECK(!r.err_kind && msg.count == 2);
+      pino_http_release(&msg);
+    }
+    /* 32769 bytes: valid extra byte, bare \n at byte 32769, and \r at 32768 + 'X' at 32769 -> all 431. */
+    lim[28 + 32752] = 'a';
+    memcpy(lim + 28 + 32753, "\r\n\r\n", 4);
+    for (int fsz = 0; fsz < 2; fsz++) {
+      HttpFixture fx = {lim, 28 + 32753 + 4, fsz ? 8192u : 1u, 0};
+      PinoHttpMessage msg; int rej = 0;
+      r = pino_http_decode(http_fragment, &fx, true, &msg, &rej);
+      CHECK(r.err_kind && rej == 431);
+      pino_str_release(r.err_msg);
+    }
+    memset(lim + 28 + 32752, 'a', 4);
+    lim[28 + 32756] = '\n';
+    memcpy(lim + 28 + 32757, "\r\n\r\n", 4);
+    for (int fsz = 0; fsz < 2; fsz++) {
+      HttpFixture fx = {lim, 28 + 32757 + 4, fsz ? 8192u : 1u, 0};
+      PinoHttpMessage msg; int rej = 0;
+      r = pino_http_decode(http_fragment, &fx, true, &msg, &rej);
+      CHECK(r.err_kind && rej == 431);
+      pino_str_release(r.err_msg);
+    }
+    lim[28 + 32755] = '\r';
+    lim[28 + 32756] = 'X';
+    for (int fsz = 0; fsz < 2; fsz++) {
+      HttpFixture fx = {lim, 28 + 32757 + 4, fsz ? 8192u : 1u, 0};
+      PinoHttpMessage msg; int rej = 0;
+      r = pino_http_decode(http_fragment, &fx, true, &msg, &rej);
+      CHECK(r.err_kind && rej == 431);
+      pino_str_release(r.err_msg);
+    }
+    pino_dealloc(pino_cur_alloc, lim, 40960);
+  }
 }

@@ -12,27 +12,59 @@ static bool utf8(const char* p, size_t len) {
 }
 
 static bool field_text(const char* p, size_t len) {
+  unsigned char or_all = 0;
   for (size_t i = 0; i < len; i++) {
-    if ((unsigned char)p[i] < 32 || p[i] == 127) return false;
+    unsigned char c = (unsigned char)p[i];
+    if (c < 32u || c == 127u) return false;
+    or_all |= c;
   }
-  return utf8(p, len);
+  return (or_all & 0x80u) == 0u || utf8(p, len);
 }
 
 static char lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
 
-static bool named(const char* p, size_t n, const char* name) {
-  if (n != strlen(name)) return false;
-  for (size_t i = 0; i < n; i++) if (lower(p[i]) != name[i]) return false;
+static bool named_len(const char* p, size_t n, const char* lower_lit) {
+  for (size_t i = 0; i < n; i++) {
+    if (lower(p[i]) != lower_lit[i]) return false;
+  }
   return true;
 }
 
+static bool named(const char* p, size_t n, const char* name) {
+  return n == strlen(name) && named_len(p, n, name);
+}
+
+#define HTTP_CH_TOKEN  1u
+#define HTTP_CH_TARGET 2u
+#define HTTP_CH_HEX    4u
+
+#define T   HTTP_CH_TOKEN
+#define U   HTTP_CH_TARGET
+#define TU  (T | U)
+#define TUH (T | U | HTTP_CH_HEX)
+
+static const uint8_t k_http_char[256] = {
+  /* 0x00 */ 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+  /* 0x10 */ 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+  /* 0x20 */ 0,TU,0,T,TU,T,TU,TU, U,U,TU,TU,U,TU,TU,U,
+  /* 0x30 */ TUH,TUH,TUH,TUH,TUH,TUH,TUH,TUH, TUH,TUH,U,U,0,U,0,U,
+  /* 0x40 */ U,TUH,TUH,TUH,TUH,TUH,TUH,TU, TU,TU,TU,TU,TU,TU,TU,TU,
+  /* 0x50 */ TU,TU,TU,TU,TU,TU,TU,TU, TU,TU,TU,0,0,0,T,TU,
+  /* 0x60 */ T,TUH,TUH,TUH,TUH,TUH,TUH,TU, TU,TU,TU,TU,TU,TU,TU,TU,
+  /* 0x70 */ TU,TU,TU,TU,TU,TU,TU,TU, TU,TU,TU,0,T,0,TU,0
+};
+
+#undef TUH
+#undef TU
+#undef U
+#undef T
+
 static bool digit(char c) { return c >= '0' && c <= '9'; }
 static bool alnum_ascii(char c) { return digit(c) || (lower(c) >= 'a' && lower(c) <= 'z'); }
-static bool http_hex_digit(char c) { return digit(c) || (lower(c) >= 'a' && lower(c) <= 'f'); }
 
 static bool token(const char* p, size_t n) {
   for (size_t i = 0; i < n; i++) {
-    if (!alnum_ascii(p[i]) && (!p[i] || !strchr("!#$%&'*+-.^_~|`", p[i]))) return false;
+    if (!(k_http_char[(unsigned char)p[i]] & HTTP_CH_TOKEN)) return false;
   }
   return n != 0;
 }
@@ -62,10 +94,13 @@ static bool authority(const char* p, size_t n) {
 static bool target(const char* p, size_t n) {
   if (!n || *p != '/') return false;
   for (size_t i = 1; i < n; i++) {
-    if (p[i] == '%') {
-      if (i + 2 >= n || !http_hex_digit(p[i + 1]) || !http_hex_digit(p[i + 2])) return false;
+    unsigned char c = (unsigned char)p[i];
+    if (c == '%') {
+      if (i + 2 >= n ||
+          !(k_http_char[(unsigned char)p[i + 1]] & HTTP_CH_HEX) ||
+          !(k_http_char[(unsigned char)p[i + 2]] & HTTP_CH_HEX)) return false;
       i += 2;
-    } else if (!alnum_ascii(p[i]) && (!p[i] || !strchr("-._~!$&'()*+,;=:@/?", p[i]))) return false;
+    } else if (!(k_http_char[c] & HTTP_CH_TARGET)) return false;
   }
   return true;
 }
@@ -144,10 +179,16 @@ static bool format_headers(char* block, size_t* size, const char* host, size_t h
     const char* name = pino_str_data(&headers[i].name);
     const char* value = pino_str_data(&headers[i].value);
     size_t n = (size_t)pino_str_len(&headers[i].name), v = (size_t)pino_str_len(&headers[i].value);
-    if (n > HEADER_LIMIT || v > HEADER_LIMIT || !token(name, n) || !field_text(value, v) ||
-        named(name, n, "host") || named(name, n, "connection") || named(name, n, "content-length") ||
-        named(name, n, "transfer-encoding") || !append(block, &used, name, n) ||
-        !append(block, &used, ": ", 2) || !append(block, &used, value, v) || !append(block, &used, "\r\n", 2)) return false;
+    if (n > HEADER_LIMIT || v > HEADER_LIMIT || !token(name, n) || !field_text(value, v)) return false;
+    switch (n) {
+      case 4:  if (named_len(name, 4, "host")) return false; break;
+      case 10: if (named_len(name, 10, "connection")) return false; break;
+      case 14: if (named_len(name, 14, "content-length")) return false; break;
+      case 17: if (named_len(name, 17, "transfer-encoding")) return false; break;
+      default: break;
+    }
+    if (!append(block, &used, name, n) || !append(block, &used, ": ", 2) ||
+        !append(block, &used, value, v) || !append(block, &used, "\r\n", 2)) return false;
   }
   if (!append(block, &used, "\r\n", 2)) return false;
   *size = used;
@@ -342,29 +383,39 @@ static bool header(PinoHttpMessage* msg, char* p, size_t n, HttpFrame frame, boo
   while (value < end && end[-1] == ' ') end--;
   size_t v = (size_t)(end - value);
   if (!field_text(value, v)) return false;
-  if (named(p, k, "transfer-encoding")) {
-    *rejection = 501;
-    return false;
-  }
-  if (frame == HTTP_REQUEST && named(p, k, "host")) {
-    if (*host || !authority(value, v)) return false;
-    *host = true;
-  }
-  if (named(p, k, "content-length")) {
-    if (*length >= 0 || !v) return false;
-    uint64_t bytes = 0;
-    for (size_t i = 0; i < v; i++) {
-      if (!digit(value[i])) return false;
-      unsigned d = (unsigned)(value[i] - '0');
-      if (bytes > (UINT64_MAX - d) / 10) return false;
-      bytes = bytes * 10 + d;
-      if (frame != HTTP_HEAD_RESPONSE && bytes > BODY_LIMIT) {
-        *rejection = 413;
+  switch (k) {
+    case 4:
+      if (frame == HTTP_REQUEST && !memcmp(p, "host", 4)) {
+        if (*host || !authority(value, v)) return false;
+        *host = true;
+      }
+      break;
+    case 14:
+      if (!memcmp(p, "content-length", 14)) {
+        if (*length >= 0 || !v) return false;
+        uint64_t bytes = 0;
+        for (size_t i = 0; i < v; i++) {
+          if (!digit(value[i])) return false;
+          unsigned d = (unsigned)(value[i] - '0');
+          if (bytes > (UINT64_MAX - d) / 10) return false;
+          bytes = bytes * 10 + d;
+          if (frame != HTTP_HEAD_RESPONSE && bytes > BODY_LIMIT) {
+            *rejection = 413;
+            return false;
+          }
+        }
+        /* HEAD advertises representation size, not bytes to allocate or read. */
+        *length = frame == HTTP_HEAD_RESPONSE ? 0 : (int)bytes;
+      }
+      break;
+    case 17:
+      if (!memcmp(p, "transfer-encoding", 17)) {
+        *rejection = 501;
         return false;
       }
-    }
-    /* HEAD advertises representation size, not bytes to allocate or read. */
-    *length = frame == HTTP_HEAD_RESPONSE ? 0 : (int)bytes;
+      break;
+    default:
+      break;
   }
   PinoHttpHeader* h = &msg->headers[msg->count++];
   h->name = pino_str_from_bytes(p, (int64_t)k);
@@ -453,6 +504,29 @@ static PinoNetResult decode(HttpReader* in, HttpFrame frame, PinoHttpMessage* ms
       PinoNetResult r = refill(in);
       if (r.err_kind) return r;
       if (!in->end) return invalid;
+    }
+    if (!cr) {
+      size_t avail = in->end - in->pos;
+      size_t room = first ? (LINE_LIMIT - n) : (HEADER_LIMIT - total);
+      size_t scan = avail < room ? avail : room;
+      if (scan > 1) {
+        const uint8_t* start = in->bytes + in->pos;
+        const uint8_t* r_ptr = memchr(start, '\r', scan);
+        size_t copy_len = r_ptr ? (size_t)(r_ptr - start) : scan;
+        if (copy_len > 0) {
+          if (memchr(start, '\n', copy_len)) return invalid;
+          memcpy(line + n, start, copy_len);
+          n += copy_len;
+          in->pos += copy_len;
+          if (!first) total += copy_len;
+        }
+        if (r_ptr) {
+          in->pos++;
+          if (!first) total++;
+          cr = true;
+        }
+        continue;
+      }
     }
     char c = (char)in->bytes[in->pos++];
     if (!first && ++total > HEADER_LIMIT) {
