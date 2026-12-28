@@ -8,16 +8,23 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Perf Opportunities (Open — Active Native Pino)
 
-- **Ticket `163` / `181` — Workspace parse cache & mtime-aware directory export cache in LSP** (`self-host/modules/{Modules,LSP/imports}.pino`): avoid reparsing shared dependencies and rereading unchanged disk members on repeated LSP completions/edits.
-- **Ticket `199` — Ryū/Dragonbox `pino_format_f64_buf`** (`runtime-re/str/str_format.inc`): replace the 17-iteration `snprintf`/`strtod` loop with Ryū/Dragonbox.
-- **Ticket `206b` — Boxed map `sh_compact` equal-size bucket reuse (`CEmitter/runtime.pino`) & zero-extra-copy `sh_tls_text` (`CEmitter/tls.pino`)**: saves 1 alloc/free per boxed-map compaction and 1 buffer copy per full TLS text read.
+- **Ticket `163` / `181` / `213` — Workspace parse cache, shared LSP project snapshot (`LSP/{imports,server}.pino`), once-per-source path normalization (`Modules.pino`) & mtime-aware directory export cache**: avoid reparsing shared dependencies and repeated workspace manifest walks per LSP edit.
+- **Ticket `206b` — Zero-extra-copy `sh_tls_text` (`CEmitter/tls.pino`)**: saves 1 buffer copy per full TLS text read.
 - **Ticket `202e` — Separate flat-JSON cursor/error frame in `json_flat.pino` (`self-host/modules/CEmitter/`)**: shrinks flat decoder stack in mixed flat+nested programs.
-- **Ticket `207b` / `209a` — Switch `STD::Redis` & `STD::WS` onto new native `bytes_to_string` + `write_frame` prealloc (`stdlib/{Redis,WS}`)**: now unblocked by `202e`!
-- **Ticket `201o` — SWAR ASCII fast-skip in `read_body()` (`http_wire.inc`), inline buffered chunk-extension & trailing `\r\n` check (`http_client.inc`), and zero-copy `tls_posix_fill()` BIO (`tls_posix.inc`)**: next Runtime Perf Pass (`201p`).
+- **Ticket `218c` — `STD::Redis` `RespReader:payload` per-block `reserve` (`stdlib/Redis/resp.pino`) & zero-copy UTF-8 validation predicate for `STD::WS` `send_text`**.
+- **Ticket `218e` — `ryu_write_digits` caller-scratch pointer (skip 17-byte copy) & `pino_json_write_string` immediate next-byte check after escape (`str_ryu.inc`, `json_write.inc`)**.
+- **Ticket `201o` — Zero-copy `tls_posix_fill()` BIO (`tls_posix.inc`)**: remaining POSIX TLS optimization.
+- **Ticket `218b` (`self-host/modules/CEmitter/` — Next Perf Pass `218f`):**
+  - Scalarize `row$head` fields in `loops.pino` (recovers `nbody` FTLC `2.29 -> 1.57 ms`!),
+  - Direct scalar `str(float)` / `str(bool)` / `str(rune)` in `intrinsics.pino` (calls `73 ns/op` Ryū directly with 0 `SV` boxing!),
+  - Skip `PINO_FRAME_PUSH`/`POP` in leaf/no-panic pure functions (`body.pino`),
+  - Read-only `Role::Param` vector BCE (`energy`) & `Role::Local` hoisted vectors (`loops.pino`),
+  - Extend `plan_strings` to struct fields/globals/vector slots (`strings.pino`) and `emit_union_variant` move-on-last-use to `Op::Struct`/`Tuple`/`Vector` (`unions.pino`),
+  - Wire `SSE`/`AI`/`Jobs`/`Gzip` suites into `tools/bootstrap-selfhost.ps1`!
 
 ## Open (Active Native Pino)
 
-- **Ticket `201o` / Workflow:** `tools/verify.ps1 -CRuntime` runs all 62 compile checks + all 3.41M runtime assertions (~55–85 s); adding a fast `-CRuntimeFilter` / area-only iteration switch (while keeping full `-CRuntime` as the final pre-commit gate) will give ~5 s edit-test loops for `runtime-re/` workers.
+- **Ticket `218e` / Workflow:** `tools/verify.ps1 -CRuntime` requires `tooling\tcc\tcc.exe` inside a fresh T3 worktree instead of auto-falling back to `$env:USERPROFILE\.pino\tooling\tcc\tcc.exe` when absent.
 - **Ticket `205`:** `Checker/http_pool.pino` rejects `Channel:recv`/`try_recv` inside HTTP pool workers (`PN3605`), forcing concurrent services with shared channel-backed DB/Redis pools to split into an edge + core process (`env(...)` in HTTP pool resolved in `202c`).
 - **Tickets `200b` / `207b` / `209a`:** `Checker/concurrency.pino` rejects `Channel` inside captured structs/requests (3× recurring `PN3603` pre-join loop friction resolved in `202c`!).
 - **Ticket `136`:** `pino check` writes diagnostics to `stdout` while `pino run` writes diagnostics to `stderr` (inconsistent stream convention across CLI subcommands).
@@ -26,6 +33,23 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 - **Ticket `159`:** FTLC 0.4.26 on Windows returns `ENOSYS` from POSIX `fork()` in `pino_io.c`; worked around in `self-host` FTLC unity output via `posix_spawnp`.
 
 ## Resolved (recent — 0.6 Sprint)
+
+- **`self-host/` Core Perf Pass 12 — Operation 10/10 Sweep Over Rust & Go (`pino_str_append_owned` `16.7×`, Unboxed Slab Recursive Unions `11.4×` / `6.3×` Rust & Loop-Hoisted `PINO_RESTRICT` `mut []Struct`)** → `218b` (`41c54629`, `self-host/`, `301/301` across 36 suites in `59.9 s`, Stage 3 in `4.80 s`, `0` warnings/leaks, Stage 0 promoted; Pino-GCC compute geomean `0.72×` of Rust 1.92!).
+
+- **Runtime C99 Core Perf Pass 28 (O(1) Bump-Carved Slab `1.32×`, `__thread` TLS Cache `0` `TlsGetValue`, Single-Pass Ryū + TCC Fast `div10`/`div5` `1.34×` & Chunk-Reserve JSON)** → `218e` (`9f36ddba`, `runtime-re/`, `65` files UTF-8/LF, `62/62` checks, `3,432,123` checks, `allocs=56,359 == frees=56,359`, `0` warnings/leaks).
+
+- **Pure-Pino `STD::Gzip` (RFC 1951 DEFLATE, RFC 1952 Gzip, RFC 1950 Zlib, CRC-32 & Adler-32 — 440 LOC lib, 0 C FFI)** → `215b` (`e5e5d066`, `stdlib/Gzip/`, `12/12` FTLC/TCC/strict GCC `0` warnings/leaks, Python bidirectional interop, `Friction: None`, `~/.pino/stdlib/Gzip/` synced — **19 `STD::` modules**).
+
+- **Normative Spec `D-207` (Pino Workspaces `pino.toml`) & `spec/rules.json`** → `214` (`9e80c651`, `spec/`, `755` → `786` rules, `7/7` `SpecLintTests`, `Friction: None`).
+
+- **Runtime C99 Core Perf Pass 27 (2-Mul Ryū + Exact-Int Fast Path, 2-Digit LUT `str_write_i64`, Direct `json_write`, Zero-Rescan `read_body()` & SWAR `;chunk-ext`)** → `218d` (`a1c74781`, `runtime-re/`, `65` files UTF-8/LF, `62/62` checks, `3,431,566` checks, `allocs=55,337 == frees=55,337`, `0` warnings/leaks).
+
+- **Pure-Pino Stdlib Perf Pass 4 (`STD::Redis`/`STD::WS` Native `bytes_to_string`, Direct `SSEParser` Line Scan, Index-Only `JobQueue` Outcomes & Impossible-Cron `0–1 ms`)** → `218c` (`0624550a`, `stdlib/{Redis,WS,SSE,Jobs}/`, `+105/-105` LOC, `32/32` FTLC/TCC/strict GCC `0` warnings/leaks, `Friction: None`, `~/.pino/stdlib/` synced).
+- **Pino Workspaces (`pino.toml` Monorepos, Cross-Package Imports, `--workspace` CLI, Workspace LSP, Boxed-Map `sh_compact` Reuse & `Postgres` in Bootstrap)** → `213` (`b2024827`, `self-host/` + `tools/bootstrap-selfhost.ps1`, `297/297` across 36 suites in `74.5 s`, byte-identical Stage 2/3, `0` warnings/leaks, Stage 0 promoted).
+
+- **Runtime C99 Core Perf Pass 26 (Portable Strict-C99 Ryū `f64` `95.3×` GCC / `24.9×` TCC, SWAR `read_body()`, Buffered Chunked Paths & `-CRuntimeFilter` `7.3 s`)** → `218a` (`b6ae4a88`, `runtime-re/` + `tools/verify.ps1`, `65` files UTF-8/LF, `62/62` checks, `3,427,948` checks, `allocs=55,283 == frees=55,283`, `0` warnings/leaks).
+
+- **Pure-Pino AutoReiv (`STD::SSE`, `STD::AI`) & ProxyOne (`STD::Jobs` + 5-Field Cron)** → `215a` (`6f65a1a1`, `stdlib/{SSE,AI,Jobs}/`, max `174` LOC lib, zero C FFI, `17/17` FTLC/TCC/strict GCC `0` warnings/leaks, `~/.pino/stdlib/` synced — **18 `STD::` modules**).
 
 - **Runtime C99 Perf Pass 25 (SWAR `field_text()` & Chunked Parsing, `tls_posix` Retry + Zero-Copy BIO & Balanced `<= 644` LOC Tests)** → `201o` (`70a3ff06`, `runtime-re/`, `64` files UTF-8/LF, `3,414,410` checks, `allocs=55,267 == frees=55,267`, `0` warnings/leaks).
 - **Normative Spec `D-206` (Opt-In TLS/HTTPS/Chunked), `bytes_to_string`, HTTP Client Conformance & `spec/rules.json`** → `206c` (`c5238b08`, `755` rules, `17/17` `SpecLintTests|HttpClientTests` + native `client.pino` exact match).
