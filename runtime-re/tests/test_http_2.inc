@@ -632,6 +632,50 @@ static void test_http_perf25_swar(void) {
   CHECK(pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0);
 }
 
+static void test_http_perf26_swar_chunked(void) {
+  uint64_t a0 = pino_stat_alloc_count, f0 = pino_stat_dealloc_count;
+  /* 1. SWAR read_body() pure-ASCII fast skip + invalid UTF-8 across inline/heap/alignment lanes. */
+  const int clens[] = {1, 7, 8, 15, 22, 23, 31, 32, 39};
+  char rbuf[128];
+  for (size_t ci = 0; ci < sizeof clens / sizeof clens[0]; ci++) {
+    int n = clens[ci];
+    int hl = snprintf(rbuf, sizeof rbuf, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n", n);
+    memset(rbuf + hl, 'a', (size_t)n);
+    for (int fi = 0; fi < 2; fi++) {
+      HttpFixture fx = {rbuf, (size_t)(hl + n), fi ? 8192u : (size_t)(hl + 2), 0};
+      PinoHttpMessage msg; int rej = 0;
+      PinoNetResult r = pino_http_decode(http_fragment, &fx, true, &msg, &rej);
+      CHECK(!r.err_kind && pino_str_len(&msg.body) == n && pino_str_is_ascii(&msg.body));
+      pino_http_release(&msg);
+    }
+    rbuf[hl + n - 1] = (char)0xff;
+    HttpFixture fbad = {rbuf, (size_t)(hl + n), 8192u, 0};
+    PinoHttpMessage msg; int rej = 0;
+    PinoNetResult r = pino_http_decode(http_fragment, &fbad, true, &msg, &rej);
+    CHECK(r.err_kind == PINO_IOERR_GREMLIN);
+    pino_str_release(r.err_msg);
+  }
+  /* 2. Buffered ;chunk-ext and trailing \r\n fast paths across refill boundaries. */
+  static const char ext_wire[] =
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "5;ext=a\tb;k=v\r\nhello\r\n6;z=1\r\n world\r\n0;last=ok\r\n\r\n";
+  const size_t efrags[] = {1u, 2u, 3u, 7u, 16u, 8192u};
+  for (size_t i = 0; i < sizeof efrags / sizeof efrags[0]; i++) {
+    HttpFixture fx = {ext_wire, sizeof ext_wire - 1u, efrags[i], 0};
+    PinoHttpMessage msg; int rej = 0;
+    PinoNetResult r = pino_http_decode(http_fragment, &fx, false, &msg, &rej);
+    CHECK(!r.err_kind && str_is(msg.body, "hello world"));
+    pino_http_release(&msg);
+  }
+  static const char bad_ext_nul[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;a\0b\r\nx\r\n0\r\n\r\n";
+  static const char bad_ext_del[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;a\x7f" "b\r\nx\r\n0\r\n\r\n";
+  static const char bad_trail[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\rX0\r\n\r\n";
+  http_response(0, bad_ext_nul, sizeof bad_ext_nul - 1u, "", "");
+  http_response(0, bad_ext_del, sizeof bad_ext_del - 1u, "", "");
+  http_response(0, bad_trail, sizeof bad_trail - 1u, "", "");
+  CHECK(pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0);
+}
+
 static void test_http_2(void) {
   test_http_perf20_sso_status();
   test_http_chunked_sso();
@@ -640,4 +684,5 @@ static void test_http_2(void) {
   test_http_split_line_fallback();
   test_http_perf24_buffers_intern_swar();
   test_http_perf25_swar();
+  test_http_perf26_swar_chunked();
 }

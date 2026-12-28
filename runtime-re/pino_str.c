@@ -13,4 +13,5 @@
 
 #include "str/str_core.inc"
 #include "str/str_search.inc"
+#include "str/str_ryu.inc"
 #include "str/str_format.inc"

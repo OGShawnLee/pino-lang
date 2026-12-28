@@ -418,13 +418,35 @@ static bool header(PinoHttpMessage* msg, char* p, size_t n, HttpFrame frame,
   return true;
 }
 
+static bool body_utf8_ok(const char* p, size_t len, bool* ascii) {
+  size_t i = 0;
+  while (i + 8u <= len) {
+    uint64_t w;
+    memcpy(&w, p + i, 8u);
+    if (w & UINT64_C(0x8080808080808080)) {
+      *ascii = false;
+      return utf8(p + i, len - i);
+    }
+    i += 8u;
+  }
+  for (; i < len; i++) {
+    if ((unsigned char)p[i] & 0x80u) {
+      *ascii = false;
+      return utf8(p + i, len - i);
+    }
+  }
+  *ascii = true;
+  return true;
+}
+
 static PinoNetResult read_body(HttpReader* in, int length, PinoHttpMessage* msg, PinoNetResult invalid) {
+  bool ascii = false;
   if (length > 0) {
     size_t want = (size_t)length;
     size_t avail = in->end - in->pos;
     if (want <= avail) {
       const char* data = (const char*)(in->bytes + in->pos);
-      if (!utf8(data, want)) return invalid;
+      if (!body_utf8_ok(data, want, &ascii)) return invalid;
       msg->body = pino_str_from_bytes(data, (int64_t)want);
       in->pos += want;
       return OK;
@@ -444,7 +466,7 @@ static PinoNetResult read_body(HttpReader* in, int length, PinoHttpMessage* msg,
         used += n;
         in->pos += n;
       }
-      if (!utf8(small, used)) return invalid;
+      if (!body_utf8_ok(small, used, &ascii)) return invalid;
       msg->body = pino_str_from_bytes(small, (int64_t)used);
       return OK;
     }
@@ -479,11 +501,11 @@ static PinoNetResult read_body(HttpReader* in, int length, PinoHttpMessage* msg,
     used += n;
     in->pos += n;
   }
-  if ((length >= 0 && used != cap) || !utf8(buf->data, used)) {
+  if ((length >= 0 && used != cap) || !body_utf8_ok(buf->data, used, &ascii)) {
     pino_str_free_buf(buf);
     return invalid;
   }
-  msg->body = pino_strbuf_seal(buf, (int64_t)used);
+  msg->body = ascii ? pino_strbuf_seal_ascii(buf, (int64_t)used) : pino_strbuf_seal(buf, (int64_t)used);
   return OK;
 }
 

@@ -12,6 +12,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
   - `PinoStringBuilder` handles reserve a total byte capacity and snapshots own independent bytes.
   - `str/str_core.inc`: `PinoStrBuf` alloc/seal/free, UTF-8/SWAR helpers, slicing, copies, and concatenation (`pino_str_append_owned`).
   - `str/str_search.inc`: case mapping, trimming, substring search, replace, compare, and `pino_str_hash_long`.
+  - `str/str_ryu.inc`: portable strict-C99 Ryū shortest-roundtrip IEEE-754 `f64` formatter (`ryu_format_f64_buf`).
   - `str/str_format.inc`: int/float/bool/rune/handle formatting, `PinoStringBuilder`, int/float parsing, `PinoVec_string`, and `pino_str_split`.
 - `pino_io.c`: thin hub (`51` LOC) compiling `io/*.inc` for panics, console/binary stdio, streaming files, processes, lexical paths, clocks, PRNG, and sleep.
   - For binary framing, `pino_read_stdin_bytes` reads up to the requested count through EOF and `pino_write_stdout_raw` flushes exact bytes. On Windows use these before text I/O on the same stream because each switches its stream to binary mode once.

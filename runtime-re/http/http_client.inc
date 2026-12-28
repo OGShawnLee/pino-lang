@@ -226,20 +226,33 @@ static PinoNetResult read_chunked_body(HttpReader* in, PinoHttpMessage* msg, Pin
     if (c == ';') {
       size_t ext_len = 0;
       for (;;) {
-        res = read_byte(in, &c, &eof);
-        if (res.err_kind) goto done;
-        if (eof) { res = invalid; goto done; }
-        if (c == '\r') break;
-        if (c == '\n' || c == 0u || c == 127u || (c < 32u && c != '\t') || ++ext_len > LINE_LIMIT) {
-          res = invalid;
-          goto done;
+        if (in->pos == in->end) {
+          res = refill(in);
+          if (res.err_kind) goto done;
+          if (!in->end) { res = invalid; goto done; }
         }
+        size_t p = in->pos, end = in->end;
+        while (p < end) {
+          c = in->bytes[p++];
+          if (c == '\r') { in->pos = p; goto ext_done; }
+          if (c == '\n' || c == 0u || c == 127u || (c < 32u && c != '\t') || ++ext_len > LINE_LIMIT) {
+            res = invalid;
+            goto done;
+          }
+        }
+        in->pos = p;
       }
     }
+  ext_done:
     if (c != '\r') { res = invalid; goto done; }
-    res = read_byte(in, &c, &eof);
-    if (res.err_kind) goto done;
-    if (eof || c != '\n') { res = invalid; goto done; }
+    if (in->pos < in->end) {
+      c = in->bytes[in->pos++];
+    } else {
+      res = read_byte(in, &c, &eof);
+      if (res.err_kind) goto done;
+      if (eof) { res = invalid; goto done; }
+    }
+    if (c != '\n') { res = invalid; goto done; }
 
     if (chunk_size == 0u) {
       if (in->end - in->pos >= 2u && in->bytes[in->pos] == '\r' && in->bytes[in->pos + 1] == '\n') {
@@ -305,12 +318,16 @@ static PinoNetResult read_chunked_body(HttpReader* in, PinoHttpMessage* msg, Pin
     }
     used += chunk_size;
 
-    res = read_byte(in, &c, &eof);
-    if (res.err_kind) goto done;
-    if (eof || c != '\r') { res = invalid; goto done; }
-    res = read_byte(in, &c, &eof);
-    if (res.err_kind) goto done;
-    if (eof || c != '\n') { res = invalid; goto done; }
+    if (in->end - in->pos >= 2u && in->bytes[in->pos] == '\r' && in->bytes[in->pos + 1u] == '\n') {
+      in->pos += 2u;
+    } else {
+      res = read_byte(in, &c, &eof);
+      if (res.err_kind) goto done;
+      if (eof || c != '\r') { res = invalid; goto done; }
+      res = read_byte(in, &c, &eof);
+      if (res.err_kind) goto done;
+      if (eof || c != '\n') { res = invalid; goto done; }
+    }
   }
 
   bool non_ascii = (high_bits & UINT64_C(0x8080808080808080)) != 0u;

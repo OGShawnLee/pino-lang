@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
   [switch]$CRuntime,
+  [string]$CRuntimeFilter = '',
   [switch]$Format,
   [switch]$ChangedOnly,
   [switch]$Gate,
@@ -12,11 +13,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-if (-not ($CRuntime -or $Format -or $Gate -or $Quick -or $All)) {
-  Write-Host 'Usage: .\tools\verify.ps1 [-CRuntime] [-Format [-ChangedOnly]] [-Gate [-ChangedOnly]] [-Quick [-Filter <pattern>]] [-All]'
+if (-not ($CRuntime -or ($CRuntimeFilter -ne '') -or $Format -or $Gate -or $Quick -or $All)) {
+  Write-Host 'Usage: .\tools\verify.ps1 [-CRuntime] [-CRuntimeFilter <pattern>] [-Format [-ChangedOnly]] [-Gate [-ChangedOnly]] [-Quick [-Filter <pattern>]] [-All]'
   Write-Host ''
   Write-Host 'Switches:'
   Write-Host '  -CRuntime            Check runtime-re/ encoding/LF, GCC 4-mode syntax, TCC -c, and parallel 4x test_runtime.c modes.'
+  Write-Host '  -CRuntimeFilter <p>  Fast C runtime iteration: syntax-check matching runtime-re/*.c files and run TCC default test_runtime only.'
   Write-Host '  -Format              Run dotnet format whitespace --verify-no-changes on pino-csharp-re/Pino.sln.'
   Write-Host '  -ChangedOnly         Scope -Format (or -Gate format step) to changed/untracked *.cs files under pino-csharp-re/.'
   Write-Host '  -Gate                Run dotnet format whitespace, dotnet build -warnaserror -m:1 -nr:false, build-server shutdown, and full dotnet vstest.'
@@ -196,11 +198,24 @@ try {
   }
 
   function Invoke-CRuntimeVerify {
-    Write-Host '--- C Runtime Verification ---'
+    param([string]$CFilter = '')
+    $fastMode = ($CFilter -ne '')
+    if ($fastMode) {
+      Write-Host "--- C Runtime Fast Verification (filter='$CFilter') ---"
+    } else {
+      Write-Host '--- C Runtime Verification ---'
+    }
 
     $runtimeFiles = @(Get-ChildItem -Path 'runtime-re' -File | Where-Object { $_.Extension -in @('.c', '.h', '.def') } | Sort-Object Name)
     $allFiles = @(Get-ChildItem -Path 'runtime-re' -Recurse -File | Where-Object { $_.Extension -in @('.c', '.h', '.def', '.inc') } | Sort-Object FullName)
     $cFiles = @($runtimeFiles | Where-Object { $_.Extension -eq '.c' })
+    $checkCFiles = $cFiles
+    if ($fastMode) {
+      $checkCFiles = @($cFiles | Where-Object { $_.BaseName -like "*$CFilter*" })
+      if ($checkCFiles.Count -eq 0) {
+        throw "No runtime-re/*.c files matched -CRuntimeFilter '$CFilter'."
+      }
+    }
 
     # 1. UTF-8 without BOM and LF line endings check.
     Write-Host '==> Checking UTF-8 (no BOM) and LF line endings in runtime-re/'
@@ -269,7 +284,7 @@ try {
       )
       $compileJobs = New-Object 'System.Collections.Generic.List[object]'
       foreach ($mode in $modes) {
-        foreach ($cf in $cFiles) {
+        foreach ($cf in $checkCFiles) {
           $relC = "runtime-re/$($cf.Name)"
           $extra = if ($mode.Flag -ne '') { "$($mode.Flag) " } else { '' }
           [void]$compileJobs.Add([pscustomobject]@{
@@ -280,7 +295,7 @@ try {
         }
       }
       $tccJobIdx = 0
-      foreach ($cf in $cFiles) {
+      foreach ($cf in $checkCFiles) {
         $relC = "runtime-re/$($cf.Name)"
         $objOut = Join-Path $tmpDir "tcc_${tccJobIdx}_$($cf.BaseName).o"
         $tccJobIdx++
@@ -291,7 +306,11 @@ try {
         })
       }
       if (Test-Path 'runtime-re\pino_tls.c') {
-        foreach ($tlsCf in @('pino_tls.c', 'pino_http.c')) {
+        $tlsTargets = @('pino_tls.c', 'pino_http.c')
+        if ($fastMode) {
+          $tlsTargets = @($tlsTargets | Where-Object { ($_ -replace '\.c$', '') -like "*$CFilter*" })
+        }
+        foreach ($tlsCf in $tlsTargets) {
           $relC = "runtime-re/$tlsCf"
           $objOut = Join-Path $tmpDir "tcc_tls_${tccJobIdx}_$($tlsCf -replace '\.c$','').o"
           $tccJobIdx++
@@ -304,7 +323,7 @@ try {
       }
       Invoke-ParallelProcesses -Jobs $compileJobs.ToArray() -Label 'compile check(s)'
 
-      # 4. Build and run runtime-re/tests/test_runtime.c in all 4 modes concurrently.
+      # 4. Build and run runtime-re/tests/test_runtime.c (TCC default only when -CRuntimeFilter is set).
       $allCArgs = (@('runtime-re/tests/test_runtime.c') + ($cFiles | ForEach-Object { "runtime-re/$($_.Name)" })) -join ' '
       $testFlags = if (Test-Path 'runtime-re\pino_json.c') { '-DPINO_TEST_JSON ' } else { '' }
       $testFlags += '-DPINO_THREADS -DPINO_TEST_THREADS -DPINO_TEST_ENCODING '
@@ -319,6 +338,26 @@ try {
       }
 
       $exe1 = Join-Path $tmpDir 'test_runtime_tcc.exe'
+      if ($fastMode) {
+        $fastBuild = @(
+          [pscustomobject]@{
+            FileName = $tcc
+            Arguments = "${testFlags}-Iruntime-re $allCArgs$tccLink -o `"$exe1`""
+            Description = 'Build test_runtime (TCC default, fast)'
+          }
+        )
+        Invoke-ParallelProcesses -Jobs $fastBuild -MaxConcurrency 1 -Label 'test_runtime build(s)'
+        $fastRun = @(
+          [pscustomobject]@{
+            FileName = $exe1
+            Arguments = ''
+            Description = 'Run test_runtime (TCC default, fast)'
+          }
+        )
+        [void](Invoke-ParallelProcesses -Jobs $fastRun -MaxConcurrency 1 -Label 'test_runtime run(s)' -ReturnResults)
+        Write-Host '    OK (fast mode; run full -CRuntime before committing).'
+        return
+      }
       $exe2 = Join-Path $tmpDir 'test_runtime_tcc_debug.exe'
       $exe3 = Join-Path $tmpDir 'test_runtime_gcc_debug.exe'
       $exe4 = Join-Path $tmpDir 'test_runtime_gcc_stats.exe'
@@ -529,11 +568,11 @@ try {
   }
 
   if ($All) {
-    Invoke-CRuntimeVerify
+    Invoke-CRuntimeVerify -CFilter $CRuntimeFilter
     Invoke-DotNetGate -OnlyChanged:$ChangedOnly
   } else {
-    if ($CRuntime) {
-      Invoke-CRuntimeVerify
+    if ($CRuntime -or ($CRuntimeFilter -ne '')) {
+      Invoke-CRuntimeVerify -CFilter $CRuntimeFilter
     }
     if ($Format -and -not $Gate) {
       Invoke-DotNetFormat -OnlyChanged:$ChangedOnly

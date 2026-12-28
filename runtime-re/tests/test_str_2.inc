@@ -364,6 +364,8 @@ static void test_string_hash(void) {
   free(hashes);
 }
 
+static void test_f64_ryu_parity(void);
+
 static void test_formatting(void) {
   PinoString s;
   s = pino_i64_to_str(0);
@@ -474,6 +476,136 @@ static void test_formatting(void) {
 
   CHECK(pino_str_first_rune(LIT("\xF0\x9F\x8C\xB2yz")) == 0x1F332);
   CHECK(pino_str_first_rune(LIT("A")) == 'A');
+  test_f64_ryu_parity();
+}
+
+#if !defined(__TINYC__)
+static size_t ref_snprintf_f64(double v, char out[64]) {
+  uint64_t bits = 0u;
+  memcpy(&bits, &v, sizeof bits);
+  bool neg = (bits >> 63) != 0u;
+  double av = neg ? -v : v;
+  if (av == 0.0) { memcpy(out, neg ? "-0.0" : "0.0", neg ? 4u : 3u); return neg ? 4u : 3u; }
+  char ebuf[64];
+  int e_len = 0;
+  for (int prec = 1; prec <= 17; prec++) {
+    e_len = snprintf(ebuf, sizeof ebuf, "%.*e", prec - 1, av);
+    if (prec == 17 || strtod(ebuf, NULL) == av) break;
+  }
+  char digits[32];
+  int nd = 0, i = 0;
+  while (i < e_len && ebuf[i] != 'e' && ebuf[i] != 'E') {
+    if (ebuf[i] >= '0' && ebuf[i] <= '9') digits[nd++] = ebuf[i];
+    i++;
+  }
+  while (nd > 1 && digits[nd - 1] == '0') nd--;
+  int exp10 = atoi(ebuf + i + 1);
+  size_t pos = 0u;
+  if (neg) out[pos++] = '-';
+  if (exp10 < -4 || exp10 >= 17) {
+    out[pos++] = digits[0];
+    if (nd > 1) { out[pos++] = '.'; memcpy(out + pos, digits + 1, (size_t)(nd - 1)); pos += (size_t)(nd - 1); }
+    out[pos++] = 'E'; out[pos++] = exp10 < 0 ? '-' : '+';
+    int ae = exp10 < 0 ? -exp10 : exp10;
+    if (ae >= 100) { out[pos++] = (char)('0' + ae / 100); ae %= 100; }
+    out[pos++] = (char)('0' + ae / 10); out[pos++] = (char)('0' + ae % 10);
+  } else if (exp10 < 0) {
+    out[pos++] = '0'; out[pos++] = '.';
+    for (int z = 0; z < -exp10 - 1; z++) out[pos++] = '0';
+    memcpy(out + pos, digits, (size_t)nd); pos += (size_t)nd;
+  } else {
+    int id = exp10 + 1;
+    if (nd <= id) {
+      memcpy(out + pos, digits, (size_t)nd); pos += (size_t)nd;
+      for (int z = nd; z < id; z++) out[pos++] = '0';
+      out[pos++] = '.'; out[pos++] = '0';
+    } else {
+      memcpy(out + pos, digits, (size_t)id); pos += (size_t)id;
+      out[pos++] = '.'; memcpy(out + pos, digits + id, (size_t)(nd - id)); pos += (size_t)(nd - id);
+    }
+  }
+  return pos;
+}
+#endif
+
+static void check_f64_one(double v) {
+  uint64_t bits = 0u;
+  memcpy(&bits, &v, sizeof bits);
+  uint32_t ie = (uint32_t)((bits >> 52) & 0x7FFu);
+  uint64_t im = bits & ((UINT64_C(1) << 52) - 1u);
+  char buf[64];
+  size_t n = pino_format_f64_buf(v, buf);
+  CHECK(n > 0u && n < sizeof buf);
+  buf[n] = '\0';
+  if (ie == 0x7FFu) {
+    if (im != 0u) CHECK(strcmp(buf, "NaN") == 0);
+    else CHECK(strcmp(buf, (bits >> 63) ? "-Infinity" : "Infinity") == 0);
+    return;
+  }
+  char* end = NULL;
+  double rt = strtod(buf, &end);
+  uint64_t rt_bits = 0u;
+  memcpy(&rt_bits, &rt, sizeof rt_bits);
+  CHECK(end == buf + n);
+#if !defined(__TINYC__)
+  CHECK(rt_bits == bits);
+  if (im != 0u || ie == 0u) {
+    char ref[64];
+    size_t rn = ref_snprintf_f64(v, ref);
+    ref[rn] = '\0';
+    CHECK(n == rn && memcmp(buf, ref, n) == 0);
+  }
+#else
+  /* MSVCRT strtod() mis-rounds some subnormals/extreme exponents; check normals in [1e-300, 1e300]. */
+  if (ie >= 27u && ie <= 2019u) CHECK(rt_bits == bits);
+#endif
+}
+
+static void test_f64_ryu_parity(void) {
+  const struct { uint64_t bits; const char* expect; } exact[] = {
+    {UINT64_C(0x0000000000000000), "0.0"},
+    {UINT64_C(0x8000000000000000), "-0.0"},
+    {UINT64_C(0x7ff0000000000000), "Infinity"},
+    {UINT64_C(0xfff0000000000000), "-Infinity"},
+    {UINT64_C(0x7ff8000000000000), "NaN"},
+    {UINT64_C(0x0000000000000001), "5E-324"},
+    {UINT64_C(0x0010000000000000), "2.2250738585072014E-308"},
+    {UINT64_C(0x7fefffffffffffff), "1.7976931348623157E+308"},
+    {UINT64_C(0x0060000000000000), "7.120236347223045E-307"}, /* shorter than snprintf 17-digit */
+    {UINT64_C(0x3fb999999999999a), "0.1"},
+    {UINT64_C(0x3fc999999999999a), "0.2"},
+    {UINT64_C(0x3fd3333333333333), "0.3"},
+    {UINT64_C(0xc0fe240c9fbe76c9), "-123456.789"},
+  };
+  for (size_t i = 0; i < sizeof exact / sizeof exact[0]; i++) {
+    double v = 0.0;
+    memcpy(&v, &exact[i].bits, sizeof v);
+    char buf[64];
+    size_t n = pino_format_f64_buf(v, buf);
+    buf[n] = '\0';
+    CHECK(strcmp(buf, exact[i].expect) == 0);
+  }
+  const double ties[] = {0.5, 1.5, 2.5, 3.5, 4.5, -0.5, -2.5, 1e-4, 1e-5, 1e14, 1e15, 1e16, 1e17};
+  for (size_t i = 0; i < sizeof ties / sizeof ties[0]; i++) check_f64_one(ties[i]);
+  for (int e = -323; e <= 308; e++) {
+    char pbuf[24];
+    snprintf(pbuf, sizeof pbuf, "1e%d", e);
+    check_f64_one(strtod(pbuf, NULL));
+  }
+  for (uint64_t m = 1u; m <= 64u; m++) {
+    double v = 0.0;
+    memcpy(&v, &m, sizeof v);
+    check_f64_one(v);
+    check_f64_one(-v);
+  }
+  uint64_t rng = UINT64_C(0x9e3779b97f4a7c15);
+  for (int i = 0; i < 2500; i++) {
+    rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+    uint64_t bits = rng * UINT64_C(0x2545f4914f6cdd1d);
+    double v = 0.0;
+    memcpy(&v, &bits, sizeof v);
+    check_f64_one(v);
+  }
 }
 
 static void test_string_builder(void) {
