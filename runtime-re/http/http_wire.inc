@@ -30,37 +30,45 @@ static bool named_len(const char* p, size_t n, const char* lower_lit) {
   return true;
 }
 
+#ifdef PINO_THREADS
 static bool named(const char* p, size_t n, const char* name) {
   return n == strlen(name) && named_len(p, n, name);
 }
+#endif
 
 #define HTTP_CH_TOKEN  1u
 #define HTTP_CH_TARGET 2u
 #define HTTP_CH_HEX    4u
+#define HTTP_CH_DIGIT  8u
+#define HTTP_CH_ALPHA  16u
+#define HTTP_CH_ALNUM  (HTTP_CH_DIGIT | HTTP_CH_ALPHA)
 
-#define T   HTTP_CH_TOKEN
-#define U   HTTP_CH_TARGET
-#define TU  (T | U)
-#define TUH (T | U | HTTP_CH_HEX)
+#define T    HTTP_CH_TOKEN
+#define U    HTTP_CH_TARGET
+#define TU   (T | U)
+#define TUD  (T | U | HTTP_CH_HEX | HTTP_CH_DIGIT)
+#define TUAH (T | U | HTTP_CH_HEX | HTTP_CH_ALPHA)
+#define TUA  (T | U | HTTP_CH_ALPHA)
 
 static const uint8_t k_http_char[256] = {
   /* 0x00 */ 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
   /* 0x10 */ 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
   /* 0x20 */ 0,TU,0,T,TU,T,TU,TU, U,U,TU,TU,U,TU,TU,U,
-  /* 0x30 */ TUH,TUH,TUH,TUH,TUH,TUH,TUH,TUH, TUH,TUH,U,U,0,U,0,U,
-  /* 0x40 */ U,TUH,TUH,TUH,TUH,TUH,TUH,TU, TU,TU,TU,TU,TU,TU,TU,TU,
-  /* 0x50 */ TU,TU,TU,TU,TU,TU,TU,TU, TU,TU,TU,0,0,0,T,TU,
-  /* 0x60 */ T,TUH,TUH,TUH,TUH,TUH,TUH,TU, TU,TU,TU,TU,TU,TU,TU,TU,
-  /* 0x70 */ TU,TU,TU,TU,TU,TU,TU,TU, TU,TU,TU,0,T,0,TU,0
+  /* 0x30 */ TUD,TUD,TUD,TUD,TUD,TUD,TUD,TUD, TUD,TUD,U,U,0,U,0,U,
+  /* 0x40 */ U,TUAH,TUAH,TUAH,TUAH,TUAH,TUAH,TUA, TUA,TUA,TUA,TUA,TUA,TUA,TUA,TUA,
+  /* 0x50 */ TUA,TUA,TUA,TUA,TUA,TUA,TUA,TUA, TUA,TUA,TUA,0,0,0,T,TU,
+  /* 0x60 */ T,TUAH,TUAH,TUAH,TUAH,TUAH,TUAH,TUA, TUA,TUA,TUA,TUA,TUA,TUA,TUA,TUA,
+  /* 0x70 */ TUA,TUA,TUA,TUA,TUA,TUA,TUA,TUA, TUA,TUA,TUA,0,T,0,TU,0
 };
 
-#undef TUH
+#undef TUA
+#undef TUAH
+#undef TUD
 #undef TU
 #undef U
 #undef T
 
 static bool digit(char c) { return c >= '0' && c <= '9'; }
-static bool alnum_ascii(char c) { return digit(c) || (lower(c) >= 'a' && lower(c) <= 'z'); }
 
 static bool token(const char* p, size_t n) {
   for (size_t i = 0; i < n; i++) {
@@ -73,8 +81,9 @@ static bool authority(const char* p, size_t n) {
   size_t i = 0;
   while (i < n && p[i] != ':') {
     size_t start = i;
-    if (!alnum_ascii(p[i])) return false;
-    while (i < n && (alnum_ascii(p[i]) || p[i] == '-')) i++;
+    if (!(k_http_char[(unsigned char)p[i]] & HTTP_CH_ALNUM)) return false;
+    i++;
+    while (i < n && ((k_http_char[(unsigned char)p[i]] & HTTP_CH_ALNUM) || p[i] == '-')) i++;
     if (i - start > 63 || p[i - 1] == '-') return false;
     if (i < n && p[i] == '.') i++;
     else break;
@@ -84,7 +93,7 @@ static bool authority(const char* p, size_t n) {
   if (p[i++] != ':') return false;
   int port = 0;
   for (; i < n; i++) {
-    if (!digit(p[i])) return false;
+    if (!(k_http_char[(unsigned char)p[i]] & HTTP_CH_DIGIT)) return false;
     port = port * 10 + p[i] - '0';
     if (port > 65535) return false;
   }
@@ -187,8 +196,18 @@ static bool format_headers(char* block, size_t* size, const char* host, size_t h
       case 17: if (named_len(name, 17, "transfer-encoding")) return false; break;
       default: break;
     }
-    if (!append(block, &used, name, n) || !append(block, &used, ": ", 2) ||
-        !append(block, &used, value, v) || !append(block, &used, "\r\n", 2)) return false;
+    if (n + v + 4 > HEADER_LIMIT - used) return false;
+    char* dst = block + used;
+    memcpy(dst, name, n);
+    dst += n;
+    dst[0] = ':';
+    dst[1] = ' ';
+    dst += 2;
+    if (v) memcpy(dst, value, v);
+    dst += v;
+    dst[0] = '\r';
+    dst[1] = '\n';
+    used += n + v + 4;
   }
   if (!append(block, &used, "\r\n", 2)) return false;
   *size = used;
@@ -213,7 +232,7 @@ PinoNetResult pino_http_encode_request(PinoString method, PinoString url, const 
   const char* p = pino_str_data(&url);
   const char* verb = pino_str_data(&method);
   size_t n = (size_t)pino_str_len(&url), m = (size_t)pino_str_len(&method);
-  if (n < 8 || n > HEADER_LIMIT + LINE_LIMIT || !named(p, 7, "http://") || !method_ok(verb, m)) return FAIL(INVALID_REQUEST);
+  if (n < 8 || n > HEADER_LIMIT + LINE_LIMIT || !named_len(p, 7, "http://") || !method_ok(verb, m)) return FAIL(INVALID_REQUEST);
   if (head_request(method) && pino_str_len(&body)) return FAIL(INVALID_REQUEST);
   size_t k = 7;
   while (k < n && p[k] != '/' && p[k] != '?') k++;
@@ -376,7 +395,10 @@ static bool header(PinoHttpMessage* msg, char* p, size_t n, HttpFrame frame, boo
   char* colon = memchr(p, ':', n);
   if (!colon || !token(p, (size_t)(colon - p))) return false;
   size_t k = (size_t)(colon - p);
-  for (size_t i = 0; i < k; i++) p[i] = lower(p[i]);
+  for (size_t i = 0; i < k; i++) {
+    unsigned char ch = (unsigned char)p[i];
+    if ((unsigned)(ch - 'A') < 26u) p[i] = (char)(ch + 32u);
+  }
   const char* value = colon + 1;
   const char* end = p + n;
   while (value < end && *value == ' ') value++;
@@ -492,6 +514,20 @@ static PinoNetResult read_body(HttpReader* in, int length, PinoHttpMessage* msg,
   return OK;
 }
 
+static size_t scan_eol(const uint8_t* start, size_t len, bool* bad_lf) {
+  for (size_t i = 0; i < len; i++) {
+    uint8_t c = start[i];
+    if (c <= '\r') {
+      if (c == '\r') return i;
+      if (c == '\n') {
+        *bad_lf = true;
+        return i;
+      }
+    }
+  }
+  return len;
+}
+
 static PinoNetResult decode(HttpReader* in, HttpFrame frame, PinoHttpMessage* msg, int* rejection) {
   bool request = frame == HTTP_REQUEST;
   PinoNetResult invalid = request ? FAIL(INVALID_REQUEST) : FAIL(INVALID_RESPONSE);
@@ -510,17 +546,31 @@ static PinoNetResult decode(HttpReader* in, HttpFrame frame, PinoHttpMessage* ms
       size_t room = first ? (LINE_LIMIT - n) : (HEADER_LIMIT - total);
       size_t scan = avail < room ? avail : room;
       if (scan > 1) {
-        const uint8_t* start = in->bytes + in->pos;
-        const uint8_t* r_ptr = memchr(start, '\r', scan);
-        size_t copy_len = r_ptr ? (size_t)(r_ptr - start) : scan;
-        if (copy_len > 0) {
-          if (memchr(start, '\n', copy_len)) return invalid;
-          memcpy(line + n, start, copy_len);
-          n += copy_len;
-          in->pos += copy_len;
-          if (!first) total += copy_len;
+        uint8_t* start = in->bytes + in->pos;
+        bool bad_lf = false;
+        size_t pos = scan_eol(start, scan, &bad_lf);
+        if (bad_lf) return invalid;
+        if (n == 0 && pos + 1 < scan) {
+          if (start[pos + 1] != '\n') return invalid;
+          in->pos += pos + 2;
+          if (!first) total += pos + 2;
+          if (first) {
+            if (!start_line(msg, request, (const char*)start, pos, rejection)) return invalid;
+            first = false;
+          } else if (!pos) break;
+          else if (msg->count == PINO_HTTP_MAX_HEADERS) {
+            *rejection = 431;
+            return invalid;
+          } else if (!header(msg, (char*)start, pos, frame, &host, &length, rejection)) return invalid;
+          continue;
         }
-        if (r_ptr) {
+        if (pos > 0) {
+          memcpy(line + n, start, pos);
+          n += pos;
+          in->pos += pos;
+          if (!first) total += pos;
+        }
+        if (pos < scan) {
           in->pos++;
           if (!first) total++;
           cr = true;
@@ -603,12 +653,12 @@ void pino_http_write_response(PinoTcpStream* stream, int64_t status, const PinoH
   hdr->flags &= ~HTTP_PENDING_HEAD;
   PinoNetResult r = encode_response(status, headers, count, body, head, &wire);
   if (r.err_kind) {
+    static const char err500[] =
+        "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
     pino_str_release(r.err_msg);
-    r = pino_http_encode_response(500, NULL, 0, PINO_STR_EMPTY, &wire);
-    if (r.err_kind) {
-      pino_str_release(r.err_msg);
-      return;
-    }
+    r = pino_tcp_stream_write(stream, (const uint8_t*)err500, (int64_t)(sizeof err500 - 1u));
+    pino_str_release(r.err_msg);
+    return;
   }
   r = pino_tcp_stream_write(stream, (const uint8_t*)pino_str_data(&wire), pino_str_len(&wire));
   pino_str_release(wire);
