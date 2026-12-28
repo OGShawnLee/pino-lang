@@ -283,6 +283,33 @@ static void test_encoding(void) {
       pino_str_release(br.err);
     }
     CHECK(pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0);
+
+    /* Large (> 384 B decoded / > 512 chars) round-trip and validate-before-alloc coverage. */
+    uint8_t big_bytes[600];
+    for (size_t i = 0; i < sizeof big_bytes; i++) big_bytes[i] = (uint8_t)(i * 37u + 13u);
+    PinoString big_b64 = pino_base64_encode(big_bytes, (int64_t)sizeof big_bytes);
+    PinoString big_b64u = pino_base64url_encode(big_bytes, (int64_t)sizeof big_bytes);
+    check_bytes(pino_base64_decode(big_b64), big_bytes, sizeof big_bytes);
+    PinoStrResult big_dec_u = pino_base64url_decode(big_b64u);
+    CHECK(big_dec_u.ok && pino_str_len(&big_dec_u.value) == (int64_t)sizeof big_bytes &&
+          memcmp(pino_str_data(&big_dec_u.value), big_bytes, sizeof big_bytes) == 0);
+    pino_str_release(big_dec_u.value);
+    pino_str_release(big_dec_u.err);
+    pino_str_release(big_b64);
+    pino_str_release(big_b64u);
+
+    char huge_bad[520];
+    memset(huge_bad, 'A', sizeof huge_bad);
+    huge_bad[260] = '!';
+    uint64_t ha0 = pino_stat_alloc_count, hf0 = pino_stat_dealloc_count;
+    PinoBytesResult hbr = pino_base64_decode(PINO_STR_STATIC(huge_bad, sizeof huge_bad));
+    CHECK(!hbr.ok && hbr.data == NULL && str_is(hbr.err_msg, "Invalid Base64 input."));
+    pino_str_release(hbr.err_msg);
+    PinoStrResult hbu = pino_base64url_decode(PINO_STR_STATIC(huge_bad, sizeof huge_bad));
+    CHECK(!hbu.ok && str_is(hbu.err, "Invalid Base64url input."));
+    pino_str_release(hbu.value);
+    pino_str_release(hbu.err);
+    CHECK(pino_stat_alloc_count == ha0 && pino_stat_dealloc_count == hf0);
   }
 
   /* RFC 4231 HMAC-SHA256 test vectors (cases 1, 2, 3, 4, 6, 7) */

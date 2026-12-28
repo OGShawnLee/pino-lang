@@ -197,25 +197,46 @@ bool pino_constant_time_eq(const uint8_t* a, int64_t a_len,
 typedef BOOLEAN (WINAPI *PinoRtlGenRandomFn)(PVOID, ULONG);
 typedef char pino_assert_rtlgenrandom_size[(sizeof(FARPROC) == sizeof(PinoRtlGenRandomFn)) ? 1 : -1];
 
-static PinoRtlGenRandomFn enc_get_rtl_gen_random(void) {
-  static PinoRtlGenRandomFn cached = NULL;
-#if defined(__GNUC__) || defined(__clang__)
-  PinoRtlGenRandomFn fn = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
-#else
-  PinoRtlGenRandomFn fn = cached;
-#endif
-  if (fn != NULL) return fn;
+static PinoRtlGenRandomFn enc_load_rtl_gen_random(void) {
   HMODULE mod = LoadLibraryA("advapi32.dll");
   if (mod == NULL) return NULL;
   FARPROC proc = GetProcAddress(mod, "SystemFunction036");
   if (proc == NULL) return NULL;
+  PinoRtlGenRandomFn fn = NULL;
   memcpy(&fn, &proc, sizeof fn);
-#if defined(__GNUC__) || defined(__clang__)
-  __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);
-#else
-  cached = fn;
-#endif
   return fn;
+}
+
+static PinoRtlGenRandomFn enc_get_rtl_gen_random(void) {
+  static PinoRtlGenRandomFn cached = NULL;
+#if defined(__GNUC__) || defined(__clang__)
+  PinoRtlGenRandomFn fn = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+  if (fn != NULL) return fn;
+  fn = enc_load_rtl_gen_random();
+  if (fn != NULL) __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);
+  return fn;
+#elif defined(__TINYC__) && defined(PINO_THREADS)
+  static volatile long state = 0; /* 0=uninit, 1=initializing, 2=ready */
+  for (;;) {
+    long cur = InterlockedCompareExchange(&state, 0, 0);
+    if (cur == 2) return cached;
+    if (cur == 0 && InterlockedCompareExchange(&state, 1, 0) == 0) {
+      PinoRtlGenRandomFn fn = enc_load_rtl_gen_random();
+      if (fn != NULL) {
+        cached = fn;
+        InterlockedExchange(&state, 2);
+      } else {
+        InterlockedExchange(&state, 0);
+      }
+      return fn;
+    }
+    Sleep(0);
+  }
+#else
+  if (cached != NULL) return cached;
+  cached = enc_load_rtl_gen_random();
+  return cached;
+#endif
 }
 
 static bool enc_csprng_fill(uint8_t* out, size_t n) {

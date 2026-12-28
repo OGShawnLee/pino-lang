@@ -44,6 +44,13 @@ typedef struct PinoNetReadResult {
   int64_t len;   /* On success, NULL data and zero length mean orderly EOF. */
 } PinoNetReadResult;
 
+typedef struct PinoReadIntoResult {
+  bool ok;
+  int64_t n;         /* Bytes read into dst; 0 on orderly EOF. */
+  int32_t err_tag;   /* 0 on success; PINO_IOERR_PERMISSION_DENIED or PINO_IOERR_GREMLIN on failure. */
+  PinoString err_msg;
+} PinoReadIntoResult;
+
 PinoTcpListenerResult pino_net_listen(PinoString addr);
 PinoTcpStreamResult pino_net_connect(PinoString addr);
 
@@ -54,6 +61,9 @@ PinoTcpListener* pino_tcp_listener_retain(PinoTcpListener* listener);
 void pino_tcp_listener_release(PinoTcpListener* listener);
 
 PinoNetReadResult pino_tcp_stream_read(PinoTcpStream* stream, int64_t max_bytes);
+/* Read directly into caller-owned dst[0..cap) with zero intermediate heap allocation.
+ * On success ok is true, err_tag is 0, and n == 0 means orderly EOF. */
+PinoReadIntoResult pino_tcp_stream_read_into(PinoTcpStream* stream, uint8_t* dst, int64_t cap);
 PinoNetResult pino_tcp_stream_write(PinoTcpStream* stream, const uint8_t* data, int64_t len);
 void pino_tcp_stream_close(PinoTcpStream* stream);
 PinoTcpStream* pino_tcp_stream_retain(PinoTcpStream* stream);

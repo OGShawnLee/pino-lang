@@ -99,11 +99,11 @@ PinoBytesResult pino_hex_decode(PinoString s) {
   PinoBytesResult r = enc_bytes(n / 2);
   for (int64_t i = 0; i < n; i += 2) {
     int hi = enc_nibble(p[i]), lo = enc_nibble(p[i + 1]);
-    if (hi < 0 || lo < 0) {
+    if ((hi | lo) < 0) {
       pino_dealloc(pino_cur_alloc, r.data, (size_t)r.len);
       return enc_invalid("Invalid hexadecimal input.");
     }
-    r.data[i / 2] = (uint8_t)(hi * 16 + lo);
+    r.data[i / 2] = (uint8_t)((hi << 4) | lo);
   }
   return r;
 }
@@ -137,12 +137,6 @@ PinoBytesResult pino_base64_decode(PinoString s) {
   if (n % 4) return enc_invalid("Invalid Base64 input.");
   int pad = p[n - 1] == '=' ? (p[n - 2] == '=' ? 2 : 1) : 0;
   int64_t body = n - 4;
-  /* Validate before allocating so invalid inputs never hit the heap. */
-  for (int64_t i = 0; i < body; i += 4) {
-    if ((enc_sextet(p[i]) | enc_sextet(p[i + 1]) | enc_sextet(p[i + 2]) | enc_sextet(p[i + 3])) < 0) {
-      return enc_invalid("Invalid Base64 input.");
-    }
-  }
   /* Only the final quantum can have padding. Its unused bits must be zero. */
   int la = enc_sextet(p[body]), lb = enc_sextet(p[body + 1]);
   int lc = pad == 2 ? 0 : enc_sextet(p[body + 2]);
@@ -150,7 +144,33 @@ PinoBytesResult pino_base64_decode(PinoString s) {
   if ((la | lb | lc | ld) < 0 || (pad == 2 && (lb & 15)) || (pad == 1 && (lc & 3))) {
     return enc_invalid("Invalid Base64 input.");
   }
-  PinoBytesResult r = enc_bytes(n / 4 * 3 - pad);
+  int64_t out_len = n / 4 * 3 - pad;
+  uint8_t stack[384];
+  if (out_len <= (int64_t)sizeof stack) {
+    /* Single-pass decode into stack storage so invalid payloads never hit the heap. */
+    uint8_t* w = stack;
+    for (int64_t i = 0; i < body; i += 4) {
+      int a = enc_sextet(p[i]), b = enc_sextet(p[i + 1]);
+      int c = enc_sextet(p[i + 2]), d = enc_sextet(p[i + 3]);
+      if ((a | b | c | d) < 0) return enc_invalid("Invalid Base64 input.");
+      *w++ = (uint8_t)((a << 2) | (b >> 4));
+      *w++ = (uint8_t)((b << 4) | (c >> 2));
+      *w++ = (uint8_t)((c << 6) | d);
+    }
+    *w++ = (uint8_t)((la << 2) | (lb >> 4));
+    if (pad < 2) *w++ = (uint8_t)((lb << 4) | (lc >> 2));
+    if (!pad) *w++ = (uint8_t)((lc << 6) | ld);
+    PinoBytesResult r = enc_bytes(out_len);
+    memcpy(r.data, stack, (size_t)out_len);
+    return r;
+  }
+  /* Large payloads: validate before allocating so invalid inputs never hit the heap. */
+  for (int64_t i = 0; i < body; i += 4) {
+    if ((enc_sextet(p[i]) | enc_sextet(p[i + 1]) | enc_sextet(p[i + 2]) | enc_sextet(p[i + 3])) < 0) {
+      return enc_invalid("Invalid Base64 input.");
+    }
+  }
+  PinoBytesResult r = enc_bytes(out_len);
   uint8_t* out = r.data;
   for (int64_t i = 0; i < body; i += 4) {
     int a = enc_sextet(p[i]), b = enc_sextet(p[i + 1]);
@@ -205,13 +225,6 @@ PinoStrResult pino_base64url_decode(PinoString input) {
   int64_t rem = n % 4;
   if (rem == 1) return enc_base64url_invalid();
   int64_t full = (n / 4) * 4;
-  /* Validate before allocating so invalid inputs never hit the heap. */
-  for (int64_t i = 0; i < full; i += 4) {
-    if ((enc_sextet_url(p[i]) | enc_sextet_url(p[i + 1]) |
-         enc_sextet_url(p[i + 2]) | enc_sextet_url(p[i + 3])) < 0) {
-      return enc_base64url_invalid();
-    }
-  }
   int ta = 0, tb = 0, tc = 0;
   if (rem == 2) {
     ta = enc_sextet_url(p[full]);
@@ -224,10 +237,41 @@ PinoStrResult pino_base64url_decode(PinoString input) {
     if ((ta | tb | tc) < 0 || (tc & 3)) return enc_base64url_invalid();
   }
   int64_t out_len = (n / 4) * 3 + (rem == 0 ? 0 : rem - 1);
-  char small[PINO_STR_INLINE_CAP];
-  bool is_small = (uint64_t)out_len <= PINO_STR_INLINE_MAX;
-  PinoStrBuf* buf = is_small ? NULL : pino_strbuf_alloc(out_len);
-  char* out = is_small ? small : buf->data;
+  char stack[384];
+  if (out_len <= (int64_t)sizeof stack) {
+    /* Single-pass decode into stack storage so invalid payloads never hit the heap. */
+    char* w = stack;
+    for (int64_t i = 0; i < full; i += 4) {
+      int a = enc_sextet_url(p[i]), b = enc_sextet_url(p[i + 1]);
+      int c = enc_sextet_url(p[i + 2]), d = enc_sextet_url(p[i + 3]);
+      if ((a | b | c | d) < 0) return enc_base64url_invalid();
+      *w++ = (char)(uint8_t)((a << 2) | (b >> 4));
+      *w++ = (char)(uint8_t)((b << 4) | (c >> 2));
+      *w++ = (char)(uint8_t)((c << 6) | d);
+    }
+    if (rem >= 2) {
+      *w++ = (char)(uint8_t)((ta << 2) | (tb >> 4));
+      if (rem == 3) *w++ = (char)(uint8_t)((tb << 4) | (tc >> 2));
+    }
+    r.ok = true;
+    if ((uint64_t)out_len <= PINO_STR_INLINE_MAX) {
+      r.value = pino_str_make_inline(stack, (size_t)out_len);
+    } else {
+      PinoStrBuf* buf = pino_strbuf_alloc(out_len);
+      memcpy(buf->data, stack, (size_t)out_len);
+      r.value = pino_strbuf_seal(buf, out_len);
+    }
+    return r;
+  }
+  /* Large payloads: validate before allocating so invalid inputs never hit the heap. */
+  for (int64_t i = 0; i < full; i += 4) {
+    if ((enc_sextet_url(p[i]) | enc_sextet_url(p[i + 1]) |
+         enc_sextet_url(p[i + 2]) | enc_sextet_url(p[i + 3])) < 0) {
+      return enc_base64url_invalid();
+    }
+  }
+  PinoStrBuf* buf = pino_strbuf_alloc(out_len);
+  char* out = buf->data;
   for (int64_t i = 0; i < full; i += 4) {
     int a = enc_sextet_url(p[i]), b = enc_sextet_url(p[i + 1]);
     int c = enc_sextet_url(p[i + 2]), d = enc_sextet_url(p[i + 3]);
@@ -240,7 +284,7 @@ PinoStrResult pino_base64url_decode(PinoString input) {
     if (rem == 3) *out++ = (char)(uint8_t)((tb << 4) | (tc >> 2));
   }
   r.ok = true;
-  r.value = is_small ? pino_str_make_inline(small, (size_t)out_len) : pino_strbuf_seal(buf, out_len);
+  r.value = pino_strbuf_seal(buf, out_len);
   return r;
 }
 

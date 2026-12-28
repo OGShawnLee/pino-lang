@@ -57,10 +57,59 @@ static void check_stream_io(PinoTcpStream* client, PinoTcpStream* peer) {
   CHECK(received == sizeof bytes);
   pino_str_release(sent.err_msg);
 
+  /* Direct-to-buffer pino_tcp_stream_read_into: invalid args, binary partial reads, 0 allocs. */
+  uint8_t dst[16];
+  PinoReadIntoResult ri_zero = pino_tcp_stream_read_into(peer, dst, 0);
+  PinoReadIntoResult ri_neg = pino_tcp_stream_read_into(peer, dst, -1);
+  PinoReadIntoResult ri_big = pino_tcp_stream_read_into(peer, dst, 1048577);
+  PinoReadIntoResult ri_null = pino_tcp_stream_read_into(peer, NULL, 4);
+  PinoReadIntoResult ri_null_s = pino_tcp_stream_read_into(NULL, dst, 1);
+  CHECK(!ri_zero.ok && ri_zero.n == 0 && ri_zero.err_tag == PINO_IOERR_GREMLIN);
+  CHECK(!ri_neg.ok && ri_neg.n == 0 && ri_neg.err_tag == PINO_IOERR_GREMLIN);
+  CHECK(!ri_big.ok && ri_big.n == 0 && ri_big.err_tag == PINO_IOERR_GREMLIN);
+  CHECK(!ri_null.ok && ri_null.n == 0 && ri_null.err_tag == PINO_IOERR_GREMLIN);
+  CHECK(!ri_null_s.ok && ri_null_s.n == 0 && ri_null_s.err_tag == PINO_IOERR_GREMLIN &&
+        str_is(ri_null_s.err_msg, "This socket is closed."));
+  pino_str_release(ri_zero.err_msg);
+  pino_str_release(ri_neg.err_msg);
+  pino_str_release(ri_big.err_msg);
+  pino_str_release(ri_null.err_msg);
+  pino_str_release(ri_null_s.err_msg);
+
+  const uint8_t bin_payload[] = {0x00, 0x41, 0xff, 0x7f, 0x80, 0x00, 0xfe};
+  sent = pino_tcp_stream_write(client, bin_payload, sizeof bin_payload);
+  CHECK(sent.err_kind == 0);
+  pino_str_release(sent.err_msg);
+  memset(dst, 0xaa, sizeof dst);
+  uint64_t ri_allocs = pino_stat_alloc_count;
+  uint64_t ri_frees = pino_stat_dealloc_count;
+  size_t ri_got = 0;
+  while (ri_got < sizeof bin_payload) {
+    size_t want = sizeof bin_payload - ri_got;
+    if (want > 2) want = 2;
+    PinoReadIntoResult ri = pino_tcp_stream_read_into(peer, dst + ri_got, (int64_t)want);
+    CHECK(ri.ok && ri.err_tag == 0 && ri.n >= 1 && ri.n <= (int64_t)want);
+    if (!ri.ok || ri.n <= 0) {
+      pino_str_release(ri.err_msg);
+      break;
+    }
+    ri_got += (size_t)ri.n;
+  }
+  CHECK(ri_got == sizeof bin_payload && memcmp(dst, bin_payload, sizeof bin_payload) == 0);
+  CHECK(pino_stat_alloc_count == ri_allocs && pino_stat_dealloc_count == ri_frees);
+
   PinoTcpStream* alias = pino_tcp_stream_retain(client);
   pino_tcp_stream_close(alias);
   pino_tcp_stream_release(alias);
+  uint64_t eof_allocs = pino_stat_alloc_count;
+  uint64_t eof_frees = pino_stat_dealloc_count;
+  PinoReadIntoResult ri_eof = pino_tcp_stream_read_into(peer, dst, sizeof dst);
+  CHECK(ri_eof.ok && ri_eof.n == 0 && ri_eof.err_tag == 0);
+  CHECK(pino_stat_alloc_count == eof_allocs && pino_stat_dealloc_count == eof_frees);
   check_eof(peer);
+  PinoReadIntoResult ri_closed = pino_tcp_stream_read_into(client, dst, 1);
+  CHECK(!ri_closed.ok && ri_closed.n == 0);
+  check_net_error(ri_closed.err_tag, ri_closed.err_msg, "This socket is closed.");
   PinoNetReadResult closed_read = pino_tcp_stream_read(client, 1);
   check_net_error(closed_read.err_kind, closed_read.err_msg, "This socket is closed.");
   PinoNetResult closed_write = pino_tcp_stream_write(client, bytes, sizeof bytes);

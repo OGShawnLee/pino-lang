@@ -69,31 +69,8 @@ static int net_start(void) {
 
 int64_t pino_net_now_ms(void) {
 #ifdef __TINYC__
-  /* The bundled kernel32.def predates GetTickCount64. */
-  typedef ULONGLONG (WINAPI *TickFn)(void);
-#ifdef PINO_THREADS
-  static volatile long state = 0;
-  static TickFn ticks;
-  for (;;) {
-    long cur = InterlockedCompareExchange(&state, 0, 0);
-    if (cur == 2) break;
-    if (cur == 0 && InterlockedCompareExchange(&state, 1, 0) == 0) {
-      ticks = (TickFn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetTickCount64");
-      InterlockedExchange(&state, 2);
-      break;
-    }
-    Sleep(0);
-  }
-  if (ticks == NULL) pino_panic_cstr_at("The monotonic clock is unavailable.", PINO_HERE);
-  return (int64_t)ticks();
-#else
-  static TickFn ticks;
-  if (ticks == NULL) {
-    ticks = (TickFn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetTickCount64");
-    if (ticks == NULL) pino_panic_cstr_at("The monotonic clock is unavailable.", PINO_HERE);
-  }
-  return (int64_t)ticks();
-#endif
+  /* Reuse pino_io.c's atomic/thread-safe GetTickCount64 lookup. */
+  return pino_monotonic_ms();
 #else
   return (int64_t)GetTickCount64();
 #endif
@@ -549,6 +526,24 @@ PinoNetResult pino_tcp_stream_receive(PinoTcpStream* stream, uint8_t* data, size
 
 PinoNetReadResult pino_tcp_stream_read(PinoTcpStream* stream, int64_t max_bytes) {
   return pino_tcp_stream_read_deadline(stream, max_bytes, pino_net_now_ms() + PINO_NET_TIMEOUT_MS);
+}
+
+PinoReadIntoResult pino_tcp_stream_read_into(PinoTcpStream* stream, uint8_t* dst, int64_t cap) {
+  if (stream == NULL || stream->fd == NET_INVALID) {
+    PinoNetResult e = failure(0, CLOSED_SOCKET);
+    return (PinoReadIntoResult){false, 0, e.err_kind, e.err_msg};
+  }
+  if (cap < 1 || cap > 1048576) {
+    PinoNetResult e = failure(0, "The read size must be between 1 and 1048576 bytes.");
+    return (PinoReadIntoResult){false, 0, e.err_kind, e.err_msg};
+  }
+  size_t count = 0;
+  PinoNetResult r = pino_tcp_stream_receive(stream, dst, (size_t)cap,
+                                            pino_net_now_ms() + PINO_NET_TIMEOUT_MS, &count);
+  if (r.err_kind != 0) {
+    return (PinoReadIntoResult){false, 0, r.err_kind, r.err_msg};
+  }
+  return (PinoReadIntoResult){true, (int64_t)count, 0, PINO_STR_EMPTY};
 }
 
 #ifdef PINO_THREADS
