@@ -203,6 +203,11 @@ static void debug_fatal(const char* what, const void* payload, const char* op) {
 #endif
 }
 
+/* GCC 16 diagnoses a prefix before static singletons after unity inlining,
+ * even though the immortal guard below excludes those objects. */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline))
+#endif
 void pino_debug_check_rc(const PinoRcHeader* h, const char* op) {
   /* Immortal singletons and arena objects are not tracked here. */
   if (h->rc == PINO_RC_IMMORTAL || h->rc == PINO_RC_ARENA) {

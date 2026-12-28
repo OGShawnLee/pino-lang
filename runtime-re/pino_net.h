@@ -95,6 +95,12 @@ PinoTcpStream* pino_net_adopt_raw(PinoNetRaw* raw);
 void pino_net_close_raw(PinoNetRaw* raw);
 /* Updates the unsent suffix even on timeout so polling cannot resend bytes. */
 PinoNetResult pino_net_write_progress(PinoTcpStream* stream, const uint8_t** data, int64_t* len, int64_t deadline_ms);
+/* Relative budget starts on the first short or blocked send. */
+PinoNetResult pino_net_write_progress_timeout(PinoTcpStream* stream, const uint8_t** data, size_t* left,
+                                              int64_t timeout_ms);
+/* Also report the lazy start time so subsequent polls keep the original budget. */
+PinoNetResult pino_net_write_progress_poll(PinoTcpStream* stream, const uint8_t** data, size_t* left,
+                                           int64_t timeout_ms, int64_t* started_ms);
 #ifdef PINO_TEST_HTTP
 int32_t pino_net_test_accept_count(void);
 int32_t pino_net_test_open_sockets(void);

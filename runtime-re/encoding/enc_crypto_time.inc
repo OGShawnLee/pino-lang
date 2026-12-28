@@ -121,6 +121,21 @@ static void enc_sha256_update(EncSha256Ctx* ctx, const uint8_t* data, int64_t le
   }
 }
 
+static void enc_store_be32(uint8_t* p, uint32_t v) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  v = __builtin_bswap32(v);
+  memcpy(p, &v, sizeof v);
+#elif defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__))
+  __asm__("bswap %0" : "+r"(v));
+  memcpy(p, &v, sizeof v);
+#else
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+#endif
+}
+
 static void enc_sha256_final(EncSha256Ctx* ctx, uint8_t out[32]) {
   uint8_t tail[128] = {0};
   if (ctx->buf_len > 0) memcpy(tail, ctx->buf, ctx->buf_len);
@@ -129,7 +144,7 @@ static void enc_sha256_final(EncSha256Ctx* ctx, uint8_t out[32]) {
   for (int i = 0; i < 8; i++) tail[end - 1 - i] = (uint8_t)(ctx->total_bits >> (8 * i));
   enc_sha256_block(ctx->state, tail);
   if (end == 128) enc_sha256_block(ctx->state, tail + 64);
-  for (int i = 0; i < 32; i++) out[i] = (uint8_t)(ctx->state[i / 4] >> (24 - 8 * (i % 4)));
+  for (int i = 0; i < 8; i++) enc_store_be32(out + 4 * i, ctx->state[i]);
 }
 
 static void enc_sha256_raw(const uint8_t* data, int64_t len, uint8_t out[32]) {

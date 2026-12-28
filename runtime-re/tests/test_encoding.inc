@@ -39,10 +39,17 @@ static void test_encoding(void) {
       CHECK(!pino_str_is_inline(&b) && (b.u.heap.owner->hdr.flags & PINO_FLAG_ASCII) != 0);
     }
     check_bytes(pino_base64_decode(a), bytes, (size_t)i);
+    if (i > 0) {
+      const char* pair = pino_str_data(&b) + 2 * (i - 1);
+      CHECK(pair[0] == "0123456789abcdef"[(i - 1) >> 4]);
+      CHECK(pair[1] == "0123456789abcdef"[(i - 1) & 15]);
+    }
     check_bytes(pino_hex_decode(b), bytes, (size_t)i);
     pino_str_release(a);
     pino_str_release(b);
   }
+  check_owned_string(pino_sha256_bytes(bytes, 64),
+                     "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108");
   check_owned_string(pino_sha256_bytes(NULL, 0),
                      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
   check_owned_string(pino_sha256_str(LIT("abc")),

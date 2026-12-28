@@ -1,6 +1,17 @@
 /* Hexadecimal, Base64, Base64url, and RFC 3986 URL percent-encoding. */
 /* Included from pino_encoding.c as a single C99 translation unit. */
 
+#define ENC_HEX_ROW(c) \
+  c,'0', c,'1', c,'2', c,'3', c,'4', c,'5', c,'6', c,'7', \
+  c,'8', c,'9', c,'a', c,'b', c,'c', c,'d', c,'e', c,'f'
+static const char k_hex_pairs[512] = {
+  ENC_HEX_ROW('0'), ENC_HEX_ROW('1'), ENC_HEX_ROW('2'), ENC_HEX_ROW('3'),
+  ENC_HEX_ROW('4'), ENC_HEX_ROW('5'), ENC_HEX_ROW('6'), ENC_HEX_ROW('7'),
+  ENC_HEX_ROW('8'), ENC_HEX_ROW('9'), ENC_HEX_ROW('a'), ENC_HEX_ROW('b'),
+  ENC_HEX_ROW('c'), ENC_HEX_ROW('d'), ENC_HEX_ROW('e'), ENC_HEX_ROW('f')
+};
+#undef ENC_HEX_ROW
+
 PinoString pino_hex_encode(const uint8_t* data, int64_t len) {
   enc_check(data, len, PINO_STR_MAX_BYTES / 2);
   int64_t n = len * 2;
@@ -9,8 +20,7 @@ PinoString pino_hex_encode(const uint8_t* data, int64_t len) {
   PinoStrBuf* buf = is_small ? NULL : pino_strbuf_alloc(n);
   char* out = is_small ? small : buf->data;
   for (int64_t i = 0; i < len; i++) {
-    out[2 * i] = enc_hex[data[i] >> 4];
-    out[2 * i + 1] = enc_hex[data[i] & 15];
+    memcpy(out + 2 * i, k_hex_pairs + 2 * data[i], 2);
   }
   return is_small ? pino_str_make_inline_ascii(small, (size_t)n) : pino_strbuf_seal_ascii(buf, n);
 }

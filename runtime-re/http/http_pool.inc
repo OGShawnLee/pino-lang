@@ -20,19 +20,24 @@ static bool http_timeout(PinoNetResult r) {
   return r.err_kind && pino_str_eq(r.err_msg, PINO_STR_LIT("The connection timed out."));
 }
 
-static PinoNetResult conn_read(void* ctx, uint8_t* data, size_t cap, int64_t deadline, size_t* count) {
-  PinoHttpConn* conn = ctx;
+static PinoNetResult conn_read_from(PinoHttpConn* conn, uint8_t* data, size_t cap, int64_t deadline,
+                                    size_t* count, int64_t now) {
   for (;;) {
     if (http_stopped(conn->stop)) {
       *count = 0;
       return OK;
     }
-    int64_t until = pino_net_now_ms() + conn->poll_ms;
+    int64_t until = now + conn->poll_ms;
     if (!conn->stop || until > deadline) until = deadline;
     PinoNetResult r = pino_tcp_stream_receive(conn->stream, data, cap, until, count);
     if (until == deadline || !http_timeout(r)) return r;
     pino_str_release(r.err_msg);
+    now = pino_net_now_ms();
   }
+}
+
+static PinoNetResult conn_read(void* ctx, uint8_t* data, size_t cap, int64_t deadline, size_t* count) {
+  return conn_read_from(ctx, data, cap, deadline, count, pino_net_now_ms());
 }
 
 static PinoNetResult conn_read_idle(PinoHttpConn* conn, uint8_t* data, size_t cap,
@@ -53,8 +58,8 @@ static PinoNetResult conn_read_idle(PinoHttpConn* conn, uint8_t* data, size_t ca
     *count = 0;
     return OK;
   }
-  int64_t deadline = pino_net_now_ms() + (idle_ms - first_ms);
-  return conn_read(conn, data, cap, deadline, count);
+  int64_t now = pino_net_now_ms();
+  return conn_read_from(conn, data, cap, now + (idle_ms - first_ms), count, now);
 }
 
 void pino_http_conn_init(PinoHttpConn* conn, PinoTcpStream* stream, int64_t accepted_ms) {
@@ -141,8 +146,27 @@ typedef struct HttpDrain {
 } HttpDrain;
 
 static bool http_send(PinoTcpStream* stream, const char* bytes, int64_t len, int64_t deadline,
-                      const HttpDrain* drain) {
+                      const HttpDrain* drain, int64_t timeout_ms) {
   const uint8_t* data = (const uint8_t*)bytes;
+  /* A complete pool response can defer the clock until send stalls. After
+   * the first poll only the unsent suffix and remaining budget survive. */
+  if (timeout_ms > 0) {
+    if (http_stopped(&drain->active)) {
+      deadline = pino_net_now_ms() + timeout_ms;
+    } else {
+      int64_t started = 0;
+      size_t left = (size_t)len;
+      PinoNetResult r = timeout_ms <= HTTP_POLL_MS
+          ? pino_net_write_progress_timeout(stream, &data, &left, timeout_ms)
+          : pino_net_write_progress_poll(stream, &data, &left, HTTP_POLL_MS, &started);
+      if (!r.err_kind) return true;
+      bool retry = timeout_ms > HTTP_POLL_MS && http_timeout(r);
+      pino_str_release(r.err_msg);
+      if (!retry) return false;
+      len = (int64_t)left;
+      deadline = started + timeout_ms;
+    }
+  }
   while (len) {
     int64_t until = deadline;
     if (drain) {
@@ -166,7 +190,7 @@ static bool http_send(PinoTcpStream* stream, const char* bytes, int64_t len, int
 /* Validate everything before the first write. A failed send may have sent
  * a prefix, so only validation failures can be replaced with a 500. */
 static bool write_borrowed(PinoTcpStream* stream, const PinoHttpResponse* resp, bool head,
-                           bool keep_alive, int64_t deadline, const HttpDrain* drain) {
+                           bool keep_alive, int64_t deadline, const HttpDrain* drain, int64_t timeout_ms) {
   char block[64 + HEADER_LIMIT];
   size_t used;
   int n = -1;
@@ -178,7 +202,7 @@ static bool write_borrowed(PinoTcpStream* stream, const PinoHttpResponse* resp, 
     PinoString wire;
     PinoNetResult r = pino_http_encode_response(500, NULL, 0, PINO_STR_EMPTY, &wire);
     if (!r.err_kind) {
-      http_send(stream, pino_str_data(&wire), pino_str_len(&wire), deadline, drain);
+      http_send(stream, pino_str_data(&wire), pino_str_len(&wire), deadline, drain, timeout_ms);
       pino_str_release(wire);
     }
     pino_str_release(r.err_msg);
@@ -192,13 +216,18 @@ static bool write_borrowed(PinoTcpStream* stream, const PinoHttpResponse* resp, 
     used += (size_t)body_len;
     body_len = 0;
   }
-  if (!http_send(stream, block, (int64_t)used, deadline, drain)) return false;
-  return !body_len || http_send(stream, pino_str_data(&resp->body), body_len, deadline, drain);
+  /* Split writes must share one absolute deadline across both pieces. */
+  if (body_len && timeout_ms) {
+    deadline = pino_net_now_ms() + timeout_ms;
+    timeout_ms = 0;
+  }
+  if (!http_send(stream, block, (int64_t)used, deadline, drain, timeout_ms)) return false;
+  return !body_len || http_send(stream, pino_str_data(&resp->body), body_len, deadline, drain, 0);
 }
 
 bool pino_http_write_response_ex(PinoTcpStream* stream, const PinoHttpResponse* response, bool head,
                                  bool keep_alive, int64_t deadline_ms) {
-  return write_borrowed(stream, response, head, keep_alive, deadline_ms, NULL);
+  return write_borrowed(stream, response, head, keep_alive, deadline_ms, NULL, 0);
 }
 
 /* Handler state has process lifetime. A late console callback must never
@@ -299,7 +328,7 @@ static void serve_peer(HttpPool* pool, void* ctx, PinoNetRaw* raw) {
                                 &pool->drain.active, &req, &reuse, &rejection)) {
       if (rejection && !pool_stopping(pool)) {
         PinoHttpResponse error = {rejection, NULL, 0, PINO_STR_EMPTY};
-        write_borrowed(stream, &error, false, false, pino_net_now_ms() + o->write_timeout_ms, &pool->drain);
+        write_borrowed(stream, &error, false, false, 0, &pool->drain, o->write_timeout_ms);
       }
       break;
     }
@@ -314,7 +343,7 @@ static void serve_peer(HttpPool* pool, void* ctx, PinoNetRaw* raw) {
     reuse = reuse && left > 1 && !pool_stopping(pool) &&
             (!http_stopped(&pool->queue_full) || pino_chan_wait_space(pool->queue, 0));
     bool sent = write_borrowed(stream, &resp, head_request(req.method), reuse,
-                               pino_net_now_ms() + o->write_timeout_ms, &pool->drain);
+                               0, &pool->drain, o->write_timeout_ms);
     if (pool->callbacks.finish) pool->callbacks.finish(ctx);
     pino_http_release(&req);
     if (!sent || !reuse) break;

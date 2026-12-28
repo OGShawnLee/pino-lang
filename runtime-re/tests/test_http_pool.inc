@@ -297,7 +297,16 @@ static void pool_test_receive_timeout(void) {
   CHECK(r.err_kind && n == 0 && str_is(r.err_msg, "The connection timed out."));
   pino_str_release(r.err_msg);
 
-  pool_send(c.value, "ok");
+  const uint8_t* msg = (const uint8_t*)"ok";
+  const uint8_t* cursor = msg;
+  size_t left = 2;
+  r = pino_net_write_progress_timeout(c.value, &cursor, &left, 0);
+  CHECK(r.err_kind && str_is(r.err_msg, "The connection timed out."));
+  CHECK(cursor == msg && left == 2);
+  pino_str_release(r.err_msg);
+  r = pino_net_write_progress_timeout(c.value, &cursor, &left, 200);
+  CHECK(!r.err_kind && cursor == msg + 2 && left == 0);
+  pino_str_release(r.err_msg);
   int64_t deadline = pino_net_now_ms() + 1000;
   int64_t got = 0;
   while (got < 2 && pino_net_now_ms() < deadline) {
@@ -317,6 +326,23 @@ static void pool_test_receive_timeout(void) {
   r = pino_tcp_stream_receive_timeout(s.value, buf, sizeof buf, 50, NULL);
   CHECK(r.err_kind);
   pino_str_release(r.err_msg);
+
+  /* Stop reading and fill the loopback buffers to force a real timed wait. */
+  static const uint8_t block[65536] = {0};
+  for (int poll = 0; poll < 2; poll++) {
+    int64_t started = -1;
+    for (int i = 0; i < 1024; i++) {
+      cursor = block;
+      left = sizeof block;
+      r = poll ? pino_net_write_progress_poll(c.value, &cursor, &left, 25, &started)
+               : pino_net_write_progress_timeout(c.value, &cursor, &left, 25);
+      if (r.err_kind || left || cursor != block + sizeof block) break;
+    }
+    CHECK(r.err_kind && str_is(r.err_msg, "The connection timed out."));
+    CHECK(left > 0 && left <= sizeof block && cursor == block + (sizeof block - left));
+    if (poll) CHECK(started >= 0 && pino_net_now_ms() - started >= 25);
+    pino_str_release(r.err_msg);
+  }
 
   pino_tcp_stream_release(s.value);
   pino_tcp_stream_release(c.value);
