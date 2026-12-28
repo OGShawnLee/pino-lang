@@ -1,0 +1,151 @@
+module Gzip
+
+struct Reader {
+  src []byte
+  mut bit int
+  end int
+  mut failed bool = false
+
+  # Zero padding is only for the prefix lookup. Charge the actual width.
+  fn peek() int {
+    val p = self:bit >> 3
+    if p >= self:end { return 0 }
+    var v = int(self:src[p])
+    if p + 1 < self:end { v |= int(self:src[p + 1]) << 8 }
+    if p + 2 < self:end { v |= int(self:src[p + 2]) << 16 }
+    return v >> (self:bit & 7)
+  }
+
+  mut fn take(n int) int {
+    if self:bit + n > self:end * 8 {
+      self:failed = true
+      return 0
+    }
+    val value = self:peek() & ((1 << n) - 1)
+    self:bit += n
+    return value
+  }
+
+  mut fn decode(h Huffman) int {
+    val bits = self:peek()
+    val entry = h:fast[bits & 511]
+    if entry != 0 {
+      self:bit += entry & 15
+      if self:bit > self:end * 8 { return -1 }
+      return entry >> 4
+    }
+    var code = reverse_bits(bits, 9)
+    for i in 6 {
+      val w = 10 + i
+      code = (code << 1) | ((bits >> (w - 1)) & 1)
+      val delta = code - h:first[w]
+      if delta >= 0 and delta < h:count[w] {
+        self:bit += w
+        if self:bit > self:end * 8 { return -1 }
+        return h:symbols[h:offset[w] + delta]
+      }
+    }
+    return -1
+  }
+
+  mut fn dynamic() Result[Trees, string] {
+    val nl = self:take(5) + 257
+    val nd = self:take(5) + 1
+    val nc = self:take(4) + 4
+    if nl > 286 { return Result::Failure("Invalid literal count.") }
+    val order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    var alphabet = []int { len: 19, init: 0 }
+    for i in nc { alphabet[order[i]] = self:take(3) }
+    val h = tree(alphabet, true)?
+    var widths = []int
+    for widths:len < nl + nd {
+      val sym = self:decode(h)
+      if sym < 0 { return Result::Failure("Invalid code length.") }
+      var w = sym
+      var copies = 1
+      if sym == 16 {
+        if widths:len == 0 { return Result::Failure("Missing previous code length.") }
+        w = widths[widths:len - 1]
+        copies = self:take(2) + 3
+      } else if sym == 17 {
+        w = 0
+        copies = self:take(3) + 3
+      } else if sym == 18 {
+        w = 0
+        copies = self:take(7) + 11
+      }
+      if self:failed or widths:len + copies > nl + nd { return Result::Failure("Invalid code length repeat.") }
+      for _ in copies { widths:push(w) }
+    }
+    if widths[256] == 0 { return Result::Failure("Missing end-of-block code.") }
+    var lits = []int
+    var dists = []int
+    for i in nl { lits:push(widths[i]) }
+    for i in nd { dists:push(widths[nl + i]) }
+    val l = tree(lits, false)?
+    val d = tree(dists, false)?
+    return Result::Success(Trees { literals: l, distances: d })
+  }
+
+  mut fn compressed(mut out []byte, limit int, tables Trees, codes Codes, window int) Result[void, string] {
+    for {
+      val sym = self:decode(tables:literals)
+      if sym < 0 or sym > 285 { return Result::Failure("Invalid literal or length.") }
+      if sym == 256 { return Result::Success }
+      if sym < 256 {
+        if out:len >= limit { return Result::Failure("Output limit exceeded.") }
+        out:push(byte(sym))
+        continue
+      }
+      val idx = sym - 257
+      val n = codes:lengths[idx] + self:take(codes:length_bits[idx])
+      val d = self:decode(tables:distances)
+      if d < 0 or d >= 30 { return Result::Failure("Invalid distance code.") }
+      val distance = codes:distances[d] + self:take(codes:distance_bits[d])
+      if self:failed or distance > out:len or distance > window { return Result::Failure("Invalid back-reference.") }
+      if n > limit - out:len { return Result::Failure("Output limit exceeded.") }
+      # Read relative to the growing output so a match can copy itself.
+      for _ in n {
+        val b = out[out:len - distance]
+        out:push(b)
+      }
+    }
+  }
+}
+
+fn unpack(src []byte, start int, end int, limit int, window int) Result[[]byte, string] {
+  if limit < 0 or start >= end { return Result::Failure("Invalid limit or empty stream.") }
+  var r = Reader { src: src, bit: start * 8, end: end }
+  var out = []byte
+  val codes = Codes {}
+  val fixed = fixed_trees()
+  for {
+    val last = r:take(1)
+    val kind = r:take(2)
+    if r:failed or kind == 3 { return Result::Failure("Invalid block header.") }
+    if kind == 0 {
+      r:bit = (r:bit + 7) & -8
+      val n = r:take(16)
+      val inverse = r:take(16)
+      val p = r:bit >> 3
+      if r:failed or (n ^ inverse) != 65535 or p + n > end { return Result::Failure("Invalid stored block.") }
+      if n > limit - out:len { return Result::Failure("Output limit exceeded.") }
+      for i in n { out:push(src[p + i]) }
+      r:bit += n * 8
+    } else if kind == 1 {
+      r:compressed(mut out, limit, fixed, codes, window)?
+    } else {
+      val tables = r:dynamic()?
+      r:compressed(mut out, limit, tables, codes, window)?
+    }
+    if last == 1 { break }
+  }
+  if (r:bit + 7) // 8 != end { return Result::Failure("Trailing DEFLATE data.") }
+  return Result::Success(out)
+}
+
+pub fn inflate_limited(src []byte, max_bytes int) Result[[]byte, string] {
+  return unpack(src, 0, src:len, max_bytes, 32768)
+}
+
+pub fn inflate(src []byte) Result[[]byte, string] { return inflate_limited(src, 16 * 1024 * 1024) }

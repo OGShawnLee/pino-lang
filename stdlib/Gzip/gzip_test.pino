@@ -1,0 +1,142 @@
+from STD::Gzip import crc32, crc32_update, adler32, adler32_update, deflate, deflate_stored, inflate, inflate_limited, gzip_compress, gzip_decompress, gzip_decompress_limited, gzip_compress_string, gzip_decompress_string, zlib_compress, zlib_decompress, zlib_decompress_limited
+
+fn hex(s string) []byte { return hex_decode(s):unwrap() }
+
+fn repeated(s string, n int) []byte {
+  var out = []byte
+  val data = s:bytes()
+  for _ in n { for b in data { out:push(b) } }
+  return out
+}
+
+fn binary() []byte {
+  var out = []byte
+  for i in 256 { out:push(byte(i)) }
+  return out
+}
+
+test "standard and incremental checksums" {
+  assert crc32([]byte) == 0 and adler32([]byte) == 1
+  val data = "123456789":bytes()
+  assert crc32(data) == 0xcbf43926 and adler32(data) == 0x091e01de
+  assert crc32_update(crc32("1234":bytes()), "56789":bytes()) == crc32(data)
+  assert adler32_update(adler32("1234":bytes()), "56789":bytes()) == adler32(data)
+  assert crc32(binary()) == 0x29058c73 and adler32(binary()) == 0xadf67f81
+}
+
+fn roundtrip(data []byte) {
+  assert inflate(deflate(data)):unwrap() == data
+  assert inflate(deflate_stored(data)):unwrap() == data
+  assert gzip_decompress(gzip_compress(data)):unwrap() == data
+  assert zlib_decompress(zlib_compress(data)):unwrap() == data
+}
+
+test "binary, text, empty and stored fallback" {
+  roundtrip([]byte)
+  roundtrip("x":bytes())
+  roundtrip("hello":bytes())
+  val s = "café 東京 🌊"
+  roundtrip(s:bytes())
+  assert gzip_decompress_string(gzip_compress_string(s)):unwrap() == s
+  assert not gzip_decompress_string(gzip_compress(hex("ff"))):is_success()
+  roundtrip(binary())
+  assert deflate(binary()) == deflate_stored(binary())
+  assert deflate([]byte) == deflate_stored([]byte)
+}
+
+test "JSON and HTML compress below forty percent" {
+  val json = repeated("{\"id\":42,\"active\":true}\n", 200)
+  val html = repeated("<html><body>Hello Pino</body></html>", 200)
+  for data in [json, html] {
+    roundtrip(data)
+    assert deflate(data):len * 10 < data:len * 4
+    assert gzip_compress(data):len * 10 < data:len * 4
+    assert zlib_compress(data):len * 10 < data:len * 4
+  }
+}
+
+test "multiple stored blocks and sliding window wrap" {
+  roundtrip(repeated("0123456789abcdef", 4200))
+}
+
+# Python zlib.compress(wbits=-15), level 0 for stored, default for fixed.
+test "Python stored, fixed and overlapping distance one" {
+  assert inflate(hex("010500faff68656c6c6f")):unwrap() == "hello":bytes()
+  assert inflate(hex("cb48cdc9c90700")):unwrap() == "hello":bytes()
+  assert inflate(hex("73741c05a360140c770000")):unwrap() == repeated("A", 1000)
+}
+
+test "Python zlib.compress and gzip.compress dynamic blocks" {
+  val data = repeated("the quick brown fox jumps over the lazy dog. ", 100)
+  val raw = "edcadb1540301405d1564e057a2282785d22f1aa9ea505bff3396b76eabcd61cdca02ada31abb1537d9e964db6fba8f4eeb1bc2fd5d6165f81c16030180c0683c16030180c06837fe307"
+  assert((int(hex(raw)[0]) >> 1) & 3) == 2
+  assert inflate(hex(raw)):unwrap() == data
+  assert zlib_decompress(hex("789c" + raw + "1a895c17")):unwrap() == data
+  assert gzip_decompress(hex("1f8b08000000000002ff" + raw + "3169914394110000")):unwrap() == data
+}
+
+test "Python gzip with extra subfield, name, comment and header CRC" {
+  val data = hex("1f8b081e0000000000ff040041420000612e747874006e6f7465002266cb48cdc9c9070086a6103605000000")
+  assert gzip_decompress_string(data):unwrap() == "hello"
+}
+
+test "limits before literal, stored and match expansion" {
+  val data = repeated("A", 1000)
+  val raw = deflate(data)
+  assert inflate_limited(raw, 1000):unwrap() == data
+  assert not inflate_limited(raw, 999):is_success()
+  assert not inflate_limited(raw, 0):is_success()
+  assert not inflate_limited(deflate_stored(data), 999):is_success()
+  assert not gzip_decompress_limited(gzip_compress(data), 999):is_success()
+  assert not zlib_decompress_limited(zlib_compress(data), 999):is_success()
+  assert not inflate_limited(hex("0300"), -1):is_success()
+  assert inflate_limited(hex("0300"), 0):unwrap() == []byte
+}
+
+test "reserved block, invalid stored length, truncation, bad distance and malformed trees" {
+  for s in ["", "07", "010100000041", "010100feff", "cb48cdc9c907", "030200", "05000000", "05ffffff", "030000"] {
+    assert not inflate(hex(s)):is_success()
+  }
+}
+
+fn changed(data []byte, i int, value int) []byte {
+  var out = data
+  out[i] = byte(value)
+  return out
+}
+
+test "reject damaged headers, trailers and dictionary requests" {
+  val g = gzip_compress_string("hello")
+  for i in [0, 2, 3, g:len - 8, g:len - 4] {
+    assert not gzip_decompress(changed(g, i, 255)):is_success()
+  }
+  assert not gzip_decompress(hex("1f8b08")):is_success()
+  assert not gzip_decompress(hex("1f8b08040000000000ffffff0000000000000000")):is_success()
+  assert not gzip_decompress(hex("1f8b08080000000000ff41410000000000000000")):is_success()
+  val z = zlib_compress("hello":bytes())
+  assert not zlib_decompress(changed(z, 1, 32)):is_success()
+  assert not zlib_decompress(changed(z, 1, 0)):is_success()
+  assert not zlib_decompress(changed(z, z:len - 1, 0)):is_success()
+  assert not zlib_decompress(hex("7801")):is_success()
+}
+
+test "Python Z_HUFFMAN_ONLY with skewed symbol frequencies" {
+  var expected = []byte
+  var a = 1
+  var b = 1
+  for i in 12 {
+    for _ in a { expected:push(byte(i)) }
+    val next = a + b
+    a = b
+    b = next
+  }
+  val raw = hex("05c18101c3300cc3b0b54d6c89fcffdf01bfe77dbfef3be79c73efbdf7de3b333333333333bbbbbbbbbbbbbbbbbbbb9b244992244992244992244992b46ddbb66ddbb66ddbb66ddbb66ddbb66ddbb66d5b00000000000000000000000000000000000000000000545555555555555555555555555555555555555555555555555555555555555555555555ff")
+  assert inflate(raw):unwrap() == expected
+}
+
+test "match across the full 32 KiB window" {
+  var data = binary()
+  for _ in 32512 { data:push(byte(0)) }
+  for b in binary() { data:push(b) }
+  roundtrip(data)
+}

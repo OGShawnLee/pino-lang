@@ -1,0 +1,79 @@
+module Gzip
+
+fn little(src []byte, p int, n int) int {
+  var v = 0
+  for i in n { v |= int(src[p + i]) << (8 * i) }
+  return v
+}
+
+pub fn gzip_compress(src []byte) []byte {
+  var out = []byte
+  put_le(mut out, 0x088b1f, 4)
+  put_le(mut out, 0, 4)
+  put_le(mut out, 0xff00, 2)
+  for b in deflate(src) { out:push(b) }
+  put_le(mut out, crc32(src), 4)
+  put_le(mut out, src:len & 0xffffffff, 4)
+  return out
+}
+
+pub fn gzip_decompress_limited(src []byte, max_bytes int) Result[[]byte, string] {
+  val end = src:len - 8
+  if end < 10 or little(src, 0, 2) != 0x8b1f or int(src[2]) != 8 { return Result::Failure("Invalid gzip header.") }
+  val flags = int(src[3])
+  if (flags & 224) != 0 { return Result::Failure("Reserved gzip flags.") }
+  var p = 10
+  if (flags & 4) != 0 {
+    if p + 2 > end { return Result::Failure("Missing gzip extra length.") }
+    p += 2 + little(src, p, 2)
+    if p > end { return Result::Failure("Truncated gzip extra field.") }
+  }
+  for flag in [8, 16] {
+    if (flags & flag) != 0 {
+      for p < end and int(src[p]) != 0 { p += 1 }
+      if p == end { return Result::Failure("Unterminated gzip header string.") }
+      p += 1
+    }
+  }
+  if (flags & 2) != 0 {
+    if p + 2 > end { return Result::Failure("Truncated gzip header checksum.") }
+    p += 2
+  }
+  val out = unpack(src, p, end, max_bytes, 32768)?
+  if little(src, end, 4) != crc32(out) { return Result::Failure("Invalid gzip CRC-32.") }
+  if little(src, end + 4, 4) != (out:len & 0xffffffff) { return Result::Failure("Invalid gzip size.") }
+  return Result::Success(out)
+}
+
+pub fn gzip_decompress(src []byte) Result[[]byte, string] { return gzip_decompress_limited(src, 16 * 1024 * 1024) }
+
+pub fn gzip_compress_string(s string) []byte { return gzip_compress(s:bytes()) }
+
+pub fn gzip_decompress_string(src []byte) Result[string, string] {
+  val data = gzip_decompress(src)?
+  return bytes_to_string(data)
+}
+
+pub fn zlib_compress(src []byte) []byte {
+  var out = [byte(120), byte(1)]
+  for b in deflate(src) { out:push(b) }
+  val sum = adler32(src)
+  for i in 4 { out:push(byte(sum >> (24 - 8 * i))) }
+  return out
+}
+
+pub fn zlib_decompress_limited(src []byte, max_bytes int) Result[[]byte, string] {
+  if src:len < 6 { return Result::Failure("Truncated zlib stream.") }
+  val cmf = int(src[0])
+  val flg = int(src[1])
+  if (cmf & 15) != 8 or cmf > 120 or (cmf * 256 + flg) % 31 != 0 { return Result::Failure("Invalid zlib header.") }
+  if (flg & 32) != 0 { return Result::Failure("Preset dictionaries are unsupported.") }
+  val end = src:len - 4
+  val out = unpack(src, 2, end, max_bytes, 1 << (8 + (cmf >> 4)))?
+  var sum = 0
+  for i in 4 { sum = (sum << 8) | int(src[end + i]) }
+  if sum != adler32(out) { return Result::Failure("Invalid zlib Adler-32.") }
+  return Result::Success(out)
+}
+
+pub fn zlib_decompress(src []byte) Result[[]byte, string] { return zlib_decompress_limited(src, 16 * 1024 * 1024) }

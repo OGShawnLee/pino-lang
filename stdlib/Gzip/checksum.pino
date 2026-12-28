@@ -1,0 +1,30 @@
+module Gzip
+
+# Accept and return the finalized CRC so callers can chain chunks.
+pub fn crc32_update(crc int, data []byte) int {
+  var table = []int { len: 256, init: 0 }
+  for i in 256 {
+    var c = i
+    for _ in 8 {
+      c = (c >> 1) ^ (if (c & 1) == 1 then 0xedb88320 else 0)
+    }
+    table[i] = c
+  }
+  var state = (crc & 0xffffffff) ^ 0xffffffff
+  for b in data { state = table[(state ^ int(b)) & 255] ^ (state >> 8) }
+  return state ^ 0xffffffff
+}
+
+pub fn crc32(data []byte) int { return crc32_update(0, data) }
+
+pub fn adler32_update(sum int, data []byte) int {
+  var a = sum & 65535
+  var b = (sum >> 16) & 65535
+  for value in data {
+    a = (a + int(value)) % 65521
+    b = (b + a) % 65521
+  }
+  return (b << 16) | a
+}
+
+pub fn adler32(data []byte) int { return adler32_update(1, data) }

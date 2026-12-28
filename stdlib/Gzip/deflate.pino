@@ -1,0 +1,110 @@
+module Gzip
+
+fn put_le(mut out []byte, value int, width int) {
+  for i in width { out:push(byte(value >> (8 * i))) }
+}
+
+pub fn deflate_stored(src []byte) []byte {
+  var out = []byte
+  var p = 0
+  for {
+    val remaining = src:len - p
+    val n = if remaining > 65535 then 65535 else remaining
+    out:push(byte(if n == remaining then 1 else 0))
+    put_le(mut out, n, 2)
+    put_le(mut out, n ^ 65535, 2)
+    for i in n { out:push(src[p + i]) }
+    p += n
+    if p == src:len { break }
+  }
+  return out
+}
+
+struct Writer {
+  mut data []byte = []byte
+  mut bits int = 0
+  mut used int = 0
+
+  mut fn put(value int, width int) {
+    self:bits |= value << self:used
+    self:used += width
+    for self:used >= 8 {
+      self:data:push(byte(self:bits))
+      self:bits >>= 8
+      self:used -= 8
+    }
+  }
+
+  # Fixed canonical ranges from RFC 1951 section 3.2.6.
+  mut fn symbol(s int) {
+    if s < 144 { self:put(reverse_bits(48 + s, 8), 8) }
+    else if s < 256 { self:put(reverse_bits(400 + s - 144, 9), 9) }
+    else if s < 280 { self:put(reverse_bits(s - 256, 7), 7) }
+    else { self:put(reverse_bits(192 + s - 280, 8), 8) }
+  }
+
+  mut fn reference(n int, distance int, codes Codes) {
+    var l = 28
+    for codes:lengths[l] > n { l -= 1 }
+    self:symbol(257 + l)
+    self:put(n - codes:lengths[l], codes:length_bits[l])
+    var d = 29
+    for codes:distances[d] > distance { d -= 1 }
+    self:put(reverse_bits(d, 5), 5)
+    self:put(distance - codes:distances[d], codes:distance_bits[d])
+  }
+}
+
+fn hash3(src []byte, p int, mask int) int {
+  return ((int(src[p]) * 251 + int(src[p + 1])) * 251 + int(src[p + 2])) & mask
+}
+
+pub fn deflate(src []byte) []byte {
+  if src:len == 0 { return deflate_stored(src) }
+  var size = 64
+  for size < src:len and size < 32768 { size *= 2 }
+  var head = []int { len: size, init: -1 }
+  var prev = []int { len: size, init: -1 }
+  val codes = Codes {}
+  var writer = Writer {}
+  writer:put(3, 3)
+  var p = 0
+  for p < src:len {
+    var best = 2
+    var distance = 0
+    if p + 2 < src:len {
+      var q = head[hash3(src, p, size - 1)]
+      val cap = if src:len - p < 258 then src:len - p else 258
+      for _ in 64 {
+        if q < 0 or p - q > 32768 { break }
+        var n = 0
+        for n < cap and src[q + n] == src[p + n] { n += 1 }
+        if n > best {
+          best = n
+          distance = p - q
+          if n == cap { break }
+        }
+        q = prev[q & (size - 1)]
+      }
+    }
+    if distance == 0 {
+      writer:symbol(int(src[p]))
+      best = 1
+    } else {
+      writer:reference(best, distance, codes)
+    }
+    # Index every position in a match. The links wrap after one window.
+    for i in best {
+      val pos = p + i
+      if pos + 2 >= src:len { break }
+      val h = hash3(src, pos, size - 1)
+      prev[pos & (size - 1)] = head[h]
+      head[h] = pos
+    }
+    p += best
+  }
+  writer:symbol(256)
+  if writer:used > 0 { writer:data:push(byte(writer:bits)) }
+  if writer:data:len >= src:len + 5 * ((src:len + 65534) // 65535) { return deflate_stored(src) }
+  return writer:data
+}

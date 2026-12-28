@@ -1,0 +1,70 @@
+module Gzip
+
+struct Codes {
+  lengths []int = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+  length_bits []int = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+  distances []int = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+  distance_bits []int = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+}
+
+fn reverse_bits(value int, width int) int {
+  var out = 0
+  for i in width { out = (out << 1) | ((value >> i) & 1) }
+  return out
+}
+
+struct Huffman {
+  fast []int
+  first []int
+  count []int
+  offset []int
+  symbols []int
+}
+
+# Canonical codes of each width occupy a contiguous range starting at first.
+# Cache short codes in wire order, packing the width in the low four bits.
+fn tree(widths []int, alphabet bool) Result[Huffman, string] {
+  var count = []int { len: 16, init: 0 }
+  for w in widths { if w > 0 { count[w] += 1 } }
+  var first = []int { len: 16, init: 0 }
+  var offset = []int { len: 16, init: 0 }
+  var total = 0
+  for i in 15 {
+    val w = i + 1
+    first[w] = (first[i] + count[i]) << 1
+    if first[w] + count[w] > (1 << w) { return Result::Failure("Oversubscribed Huffman tree.") }
+    offset[w] = total
+    total += count[w]
+  }
+  # A distance tree may be empty. A single symbol still needs one bit.
+  if first[15] + count[15] != 32768 and (alphabet or total != count[1] or total > 1) {
+    return Result::Failure("Incomplete Huffman tree.")
+  }
+  var next = offset
+  var symbols = []int { len: total, init: 0 }
+  var fast = []int { len: 512, init: 0 }
+  for sym in widths:len {
+    val w = widths[sym]
+    if w == 0 { continue }
+    val index = next[w]
+    next[w] += 1
+    symbols[index] = sym
+    if w <= 9 {
+      val code = reverse_bits(first[w] + index - offset[w], w)
+      for j in (1 << (9 - w)) { fast[code | (j << w)] = (sym << 4) | w }
+    }
+  }
+  return Result::Success(Huffman { fast: fast, first: first, count: count, offset: offset, symbols: symbols })
+}
+
+struct Trees {
+  literals Huffman
+  distances Huffman
+}
+
+fn fixed_trees() Trees {
+  var widths = []int { len: 288, init: 8 }
+  for i in 112 { widths[144 + i] = 9 }
+  for i in 24 { widths[256 + i] = 7 }
+  return Trees { literals: tree(widths, false):unwrap(), distances: tree([]int { len: 32, init: 5 }, false):unwrap() }
+}
