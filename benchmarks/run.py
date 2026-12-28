@@ -38,13 +38,11 @@ ALL_BENCHMARKS = [
     "lexer",
 ]
 
-PINO_NATIVE = {"pino-c": "low", "pino-medium": "medium", "pino-gcc": "high"}
+PINO_NATIVE = {"pino-c": "low", "pino-ftlc": "medium", "pino-medium": "medium", "pino-gcc": "high"}
 
 ALL_LANGS = [
     "pino-vm",
-    "pino-c",
-    "pino-medium",
-    "pino-gcc",
+    *PINO_NATIVE,
     "go",
     "rust",
     "csharp",
@@ -314,7 +312,16 @@ def find_c_compiler() -> str | None:
     return None
 
 
-def detect_available_langs(requested: list[str]) -> tuple[list[str], dict[str, str]]:
+def has_driver_tool(name: str) -> bool:
+    exe = name + exe_suffix()
+    for root in (REPO_ROOT, Path.home() / ".pino"):
+        tooling = root / "tooling"
+        if (tooling / name / exe).is_file() or (name == "ftlc" and (tooling / exe).is_file()):
+            return True
+    return bool(shutil.which(name) or (name == "ftlc" and shutil.which("ftlc-x64-windows.exe")))
+
+
+def detect_available_langs(requested: list[str], compiler: str) -> tuple[list[str], dict[str, str]]:
     available: list[str] = []
     skipped: dict[str, str] = {}
 
@@ -324,25 +331,19 @@ def detect_available_langs(requested: list[str]) -> tuple[list[str], dict[str, s
     has_bun = shutil.which("bun") is not None
     has_python = shutil.which("python") is not None or shutil.which("python3") is not None
     has_gcc = find_c_compiler() is not None
-    has_tcc = (REPO_ROOT / "tooling" / "tcc" / "tcc.exe").exists() if is_windows() else has_gcc
+    has_tcc = has_driver_tool("tcc") if compiler == "selfhost" else (REPO_ROOT / "tooling/tcc/tcc.exe").is_file()
 
     for lang in requested:
-        if lang == "pino-vm":
-            if has_dotnet:
-                available.append(lang)
-            else:
+        if lang == "pino-vm" or lang in PINO_NATIVE:
+            if lang == "pino-ftlc" and compiler == "csharp":
+                skipped[lang] = "FTLC requires --compiler selfhost"
+            elif (lang == "pino-vm" or compiler == "csharp") and not has_dotnet:
                 skipped[lang] = "'dotnet' not found on PATH"
-        elif lang == "pino-c":
-            if not has_dotnet:
-                skipped[lang] = "'dotnet' not found on PATH"
-            elif not has_tcc:
-                skipped[lang] = "TinyCC (tooling/tcc/tcc.exe) not found"
-            else:
-                available.append(lang)
-        elif lang in ("pino-medium", "pino-gcc"):
-            if not has_dotnet:
-                skipped[lang] = "'dotnet' not found on PATH"
-            elif not has_gcc:
+            elif lang == "pino-ftlc" and not has_driver_tool("ftlc"):
+                skipped[lang] = "FTLC not found in tooling or on PATH"
+            elif lang == "pino-c" and not has_tcc and (is_windows() or not has_gcc):
+                skipped[lang] = "TinyCC or a supported low optimization compiler is required"
+            elif lang in ("pino-medium", "pino-gcc") and not has_gcc:
                 skipped[lang] = "neither 'gcc' nor 'clang' found on PATH"
             else:
                 available.append(lang)
@@ -526,14 +527,35 @@ def build_go_one(bench: str) -> tuple[Path | None, float, str | None]:
     return out_bin, elapsed_ms, None
 
 
-def build_pino_native_one(pino_exe: Path, bench: str, opt: str) -> tuple[Path | None, float, str | None]:
-    sub = next(lang for lang, level in PINO_NATIVE.items() if level == opt)
-    out_dir = BUILD_DIR / sub
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_bin = out_dir / f"{bench}{exe_suffix()}"
-    src = BENCH_ROOT / bench / "main.pino"
+def build_selfhost(no_rebuild: bool) -> tuple[Path | None, float, str | None]:
+    exe = BUILD_DIR / "pino-selfhost" / f"pino{exe_suffix()}"
+    if no_rebuild and exe.is_file():
+        return exe, 0.0, None
+    bootstrap = Path(shutil.which("pino") or Path.home() / ".pino" / exe.name)
+    if not bootstrap.is_file():
+        return None, 0.0, "install native pino on PATH or in ~/.pino"
+    if no_rebuild:
+        return bootstrap, 0.0, None
+
+    cc = find_c_compiler()
+    if has_driver_tool("ftlc"):
+        cc, opt = "ftlc", "medium"
+    elif cc:
+        opt = "high"
+    elif has_driver_tool("tcc"):
+        cc, opt = "tcc", "low"
+    else:
+        return None, 0.0, "no C compiler available to bootstrap Pino"
+    return build_pino(bootstrap, REPO_ROOT / "self-host/main.pino", exe, opt, cc)
+
+
+def build_pino(pino_exe: Path, src: Path, out_bin: Path, opt: str, cc: str | None) -> tuple[Path | None, float, str | None]:
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
     cmd = [str(pino_exe), "build"]
-    cmd.extend(["--opt", opt])
+    if cc:
+        cmd.extend(["--cc", cc, "--opt", opt, "--unity"])
+    else:
+        cmd.extend(["--opt", opt])
     cmd.extend(["-o", str(out_bin), str(src)])
     t0 = time.perf_counter()
     p = subprocess.run(
@@ -780,21 +802,25 @@ def parse_pino_stats(stderr: str) -> dict[str, Any] | None:
     return None
 
 
-def collect_pino_stats(pino_exe: Path, benchmarks: list[str], quick: bool, timeout_s: float) -> dict[str, Any]:
+def collect_pino_stats(pino_exe: Path, compiler: str, benchmarks: list[str], quick: bool, timeout_s: float) -> dict[str, Any]:
     cc = find_c_compiler()
     if cc is None:
         return {}
     out_dir = BUILD_DIR / "pino-gcc-stats"
     out_dir.mkdir(parents=True, exist_ok=True)
     runtime_re = REPO_ROOT / "runtime-re"
-    runtime_sources = sorted(str(p) for p in runtime_re.glob("*.c"))
+    runtime_sources = [] if compiler == "selfhost" else sorted(str(p) for p in runtime_re.glob("*.c"))
     stats_by_bench: dict[str, Any] = {}
     for b in benchmarks:
         src = BENCH_ROOT / b / "main.pino"
         c_path = out_dir / f"{b}.c"
         bin_path = out_dir / f"{b}{exe_suffix()}"
+        if compiler == "selfhost":
+            emit = [str(pino_exe), "emit-c", "--unity", "-o", str(c_path), str(src)]
+        else:
+            emit = [str(pino_exe), "compile", str(src), str(c_path)]
         p_emit = subprocess.run(
-            [str(pino_exe), "compile", str(src), str(c_path)],
+            emit,
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
@@ -814,6 +840,7 @@ def collect_pino_stats(pino_exe: Path, benchmarks: list[str], quick: bool, timeo
             str(c_path),
             *runtime_sources,
             "-lm",
+            *(["-lws2_32"] if is_windows() else []),
             "-o",
             str(bin_path),
         ]
@@ -930,6 +957,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(f"# Pino Benchmark Results ({report['date']})")
     lines.append("")
     lines.append(f"- **Pino commit:** `{report['pino_commit']}`")
+    lines.append(f"- **Pino compiler:** `{report['pino_compiler']}`")
     lines.append(f"- **Mode:** `{report['mode']}` ({report['runs']} timed runs + 1 warm-up, timeout {report['timeout_s']}s)")
     lines.append(f"- **Machine:** {m['cpu']} ({m['cores']} logical cores, {m['ram_gb']} GB RAM) — {m['os']} ({m['arch']})")
     lines.append("- **Tool versions:**")
@@ -983,7 +1011,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     # Build time table
     lines.append("## Build / Compile Time (ms)")
     lines.append("")
-    lines.append("Measured separately from execution time. Rust and C# build their shared project once; Go, `pino-c`, `pino-medium`, and `pino-gcc` compile per benchmark.")
+    lines.append("Measured separately from execution time. Rust and C# build their shared project once; Go and native Pino targets compile per benchmark.")
     lines.append("")
     build_langs = [l for l in langs if l in (*PINO_NATIVE, "go", "rust", "csharp")]
     if build_langs:
@@ -1075,8 +1103,9 @@ def main() -> int:
     parser.add_argument("--quick", action="store_true", help="Use smaller input sizes for a fast smoke test.")
     parser.add_argument("--timeout", type=float, default=60.0, help="Timeout per run in seconds (default: 60).")
     parser.add_argument("--save", action="store_true", help="Force writing JSON/Markdown results even with --quick or filters.")
+    parser.add_argument("--compiler", choices=("selfhost", "csharp"), default="selfhost", help="Native Pino compiler (default: selfhost).")
     parser.add_argument("--no-aot", action="store_true", help="Build Pino.Cli as regular Release JIT instead of NativeAOT.")
-    parser.add_argument("--no-rebuild", action="store_true", help="Reuse an existing pre-built Pino.Cli binary without running dotnet publish/build.")
+    parser.add_argument("--no-rebuild", action="store_true", help="Reuse the Pino compiler. Benchmark programs are still rebuilt.")
     parser.add_argument("--stats", action="store_true", help="Also compile pino-gcc benchmarks with -DPINO_STATS and report RC/allocation counters.")
     args = parser.parse_args()
     if args.runs is None:
@@ -1098,9 +1127,9 @@ def main() -> int:
             print(f"Error: unknown language(s): {', '.join(unknown)}", file=sys.stderr)
             return 2
     else:
-        requested_langs = list(ALL_LANGS)
+        requested_langs = [lang for lang in ALL_LANGS if lang != "pino-vm"]
 
-    langs, skipped = detect_available_langs(requested_langs)
+    langs, skipped = detect_available_langs(requested_langs, args.compiler)
     for lang, reason in skipped.items():
         print(f"Skipping {lang}: {reason}")
     if not langs:
@@ -1118,14 +1147,25 @@ def main() -> int:
     native_bins: dict[tuple[str, str], Path | None] = {}
     build_errors: dict[tuple[str, str], str] = {}
 
-    if any(l in langs for l in ("pino-vm", *PINO_NATIVE)):
+    native = any(lang in PINO_NATIVE for lang in langs)
+    vm_exe = None
+    if native and args.compiler == "selfhost":
+        print("Reusing native Pino..." if args.no_rebuild else "Building native Pino from self-host/main.pino...")
+        pino_exe, ms, err = build_selfhost(args.no_rebuild)
+        builds["pino-cli"] = {"project_ms": round(ms, 2), "error": err}
+        if err:
+            print(f"  ERROR building native Pino: {err}", file=sys.stderr)
+
+    if "pino-vm" in langs or (native and args.compiler == "csharp"):
         mode_label = "Release" if args.no_aot else "NativeAOT"
         if args.no_rebuild:
             print(f"Reusing existing Pino.Cli ({mode_label})...")
         else:
             print(f"Building Pino.Cli ({mode_label})...")
-        pino_exe, ms, err = build_pino_cli(no_aot=args.no_aot, no_rebuild=args.no_rebuild)
-        builds["pino-cli"] = {"project_ms": round(ms, 2), "error": err}
+        vm_exe, ms, err = build_pino_cli(no_aot=args.no_aot, no_rebuild=args.no_rebuild)
+        builds["pino-vm" if args.compiler == "selfhost" else "pino-cli"] = {"project_ms": round(ms, 2), "error": err}
+        if args.compiler == "csharp":
+            pino_exe = vm_exe
         if err:
             print(f"  ERROR building Pino.Cli: {err}", file=sys.stderr)
 
@@ -1159,8 +1199,17 @@ def main() -> int:
         if lang not in langs or pino_exe is None:
             continue
         builds[lang] = {"per_benchmark_ms": {}, "binary_kb": {}}
+        cc = None
+        if args.compiler == "selfhost":
+            if lang == "pino-ftlc":
+                cc = "ftlc"
+            elif lang == "pino-c" and has_driver_tool("tcc"):
+                cc = "tcc"
+            else:
+                cc = find_c_compiler()
         for b in benchmarks:
-            bin_path, ms, err = build_pino_native_one(pino_exe, b, opt)
+            out_bin = BUILD_DIR / lang / f"{b}{exe_suffix()}"
+            bin_path, ms, err = build_pino(pino_exe, BENCH_ROOT / b / "main.pino", out_bin, opt, cc)
             builds[lang]["per_benchmark_ms"][b] = round(ms, 2)
             native_bins[b, lang] = bin_path
             if bin_path is not None and bin_path.exists():
@@ -1189,12 +1238,12 @@ def main() -> int:
 
             cmd: list[str] | None = None
             if lang == "pino-vm":
-                if pino_exe is None:
+                if vm_exe is None:
                     entry = {"status": "BUILD_ERR", "error": "Pino.Cli build failed"}
                     results[b][lang] = entry
                     any_failure = True
                     continue
-                cmd = [str(pino_exe), "run", str(BENCH_ROOT / b / "main.pino")]
+                cmd = [str(vm_exe), "run", str(BENCH_ROOT / b / "main.pino")]
             elif lang in PINO_NATIVE:
                 bin_path = native_bins.get((b, lang))
                 if bin_path is None:
@@ -1259,16 +1308,16 @@ def main() -> int:
             print("WARNING: --stats skipped because neither 'gcc' nor 'clang' was found on PATH.", file=sys.stderr)
         else:
             print("\nCollecting -DPINO_STATS runtime counters (pino-gcc)...")
-            pino_stats = collect_pino_stats(pino_exe, benchmarks, args.quick, args.timeout)
+            pino_stats = collect_pino_stats(pino_exe, args.compiler, benchmarks, args.quick, args.timeout)
             for b, st in pino_stats.items():
                 if st.get("status") != "ok":
                     any_failure = True
 
     tool_versions = {
-        "pino": run_version_cmd([str(pino_exe), "--version"]) if pino_exe else None,
+        "pino": run_version_cmd([str(pino_exe), "version" if args.compiler == "selfhost" else "--version"]) if pino_exe else None,
         "go": run_version_cmd(["go", "version"]) if shutil.which("go") else None,
         "rust": run_version_cmd(["rustc", "--version"]) if shutil.which("rustc") else None,
-        "csharp": run_version_cmd(["dotnet", "--version"]) if shutil.which("dotnet") else None,
+        "csharp": run_version_cmd(["dotnet", "--version"]) if "csharp" in langs or vm_exe else None,
         "bun": run_version_cmd(["bun", "--version"]) if shutil.which("bun") else None,
         "python": run_version_cmd([python_exe, "--version"]),
         "c_compiler": run_version_cmd([find_c_compiler(), "--version"]) if find_c_compiler() else None,
@@ -1281,6 +1330,7 @@ def main() -> int:
         "runs": args.runs,
         "timeout_s": args.timeout,
         "pino_commit": get_git_commit(),
+        "pino_compiler": args.compiler,
         "machine": {
             "cpu": get_cpu_model(),
             "cores": os.cpu_count(),

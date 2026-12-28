@@ -1,6 +1,6 @@
 # Pino Benchmarks
 
-Cross-language benchmark suite comparing **Pino** (`pino-vm`, `pino-c` with TinyCC, `pino-medium` with `gcc`/`clang -O2`, and `pino-gcc` with `gcc`/`clang -O3 -flto`) against **Go**, **Rust**, **C# (.NET)**, **TypeScript (Bun)**, and **Python**.
+Cross-language benchmark suite comparing **Pino** (native and optional VM) against **Go**, **Rust**, **C# (.NET)**, **TypeScript (Bun)**, and **Python**.
 
 Every benchmark uses the same algorithm, the same deterministic input data, and produces bit-for-bit identical output across all six languages.
 
@@ -52,10 +52,12 @@ Text inputs are generated once per run mode into `benchmarks/data/` (gitignored)
 
 ## How to Run
 
-Requires Python 3 (standard library only). Any language whose toolchain is not on `PATH` is skipped with a note.
+Requires Python 3.10+ (standard library only). Native Pino targets default to `--compiler selfhost` and need no .NET SDK. The runner uses `pino` on `PATH` or in `~/.pino` to build `self-host/main.pino` into `benchmarks/build/pino-selfhost/`. It prefers FTLC, then GCC or Clang, then TinyCC. Use `--no-rebuild` to reuse that compiler or the installed one. The benchmark programs still rebuild.
+
+Use `--compiler csharp` for the historical .NET compiler. The VM always uses that compiler and runs only when explicitly selected with `--lang pino-vm`. The separate `csharp` language benchmarks C# programs.
 
 ```bash
-# Quick smoke test across all benchmarks and languages
+# Quick smoke test across all benchmarks and default languages
 python benchmarks/run.py --quick
 
 # Full benchmark suite (default 5 timed runs + 1 warm-up per cell)
@@ -64,7 +66,8 @@ python benchmarks/run.py
 # Filter benchmarks, languages, run count, or timeout
 python benchmarks/run.py --only fib,nbody --lang pino-c,pino-gcc,go,rust --runs 3
 python benchmarks/run.py --quick --only fib --lang go,pino-vm --runs 2
-python benchmarks/run.py --quick --stats --lang pino-gcc,rust,go,python
+python benchmarks/run.py --quick --stats --lang pino-c,pino-ftlc,pino-medium,pino-gcc
+python benchmarks/run.py --compiler csharp --quick --lang pino-gcc
 python benchmarks/run.py --timeout 60
 python benchmarks/run.py --no-rebuild --only fib --lang pino-gcc
 ```
@@ -74,8 +77,9 @@ python benchmarks/run.py --no-rebuild --only fib --lang pino-gcc
 Build and compile time is measured separately from execution time:
 
 - **`pino-vm`**: `pino run <file>` (Pino IR VM, after publishing `Pino.Cli` with NativeAOT by default, or `dotnet build -c Release` with `--no-aot`; pass `--no-rebuild` to reuse an existing pre-built `Pino.Cli` binary)
-- **`pino-c`**: `pino build -o <out> <file>` (native C99 via bundled TinyCC on Windows)
-- **`pino-gcc`**: `pino build --release -o <out> <file>` (native C99 via `gcc`/`clang -O3 -flto`)
+- **`pino-c`** uses `--cc tcc --opt low --unity` (GCC or Clang if TinyCC is unavailable outside Windows).
+- **`pino-ftlc`** uses `--cc ftlc --opt medium --unity`. The runner looks in `tooling/` and `tooling/ftlc/` under the repository and `~/.pino`, then on `PATH`. It skips this target if FTLC is missing or the C# compiler is selected.
+- **`pino-medium`** and **`pino-gcc`** use GCC or Clang with `--unity` and `--opt medium` or `--opt high`, respectively.
 - **`go`**: `go build -o <out> <file>`
 - **`rust`**: `cargo build --release` (single Cargo workspace in `benchmarks/rust/`)
 - **`csharp`**: `dotnet build -c Release` (single .NET project in `benchmarks/csharp/`, invoked as the built executable)
@@ -84,7 +88,7 @@ Build and compile time is measured separately from execution time:
 
 ## How to Read the Results
 
-Each run writes two files to `benchmarks/results/`:
+Full unfiltered runs and runs with `--save` write two files to `benchmarks/results/`:
 
 - `<YYYY-MM-DD>-<os>-<arch>.json`: machine details (CPU model, logical cores, RAM, OS), toolchain versions, Pino git commit, raw timings (`median_ms`, `min_ms`, `max_ms`, `samples_ms`, plus `work_median_ms`, `work_min_ms`, `work_max_ms`, `work_samples_ms` for compute benchmarks), `peak_rss_mb`, `builds[lang]["binary_kb"]`, `build_ms`, status, and optional `pino_stats` (`--stats`).
 - `<YYYY-MM-DD>-<os>-<arch>.md`: summary tables with wall-clock `## Execution Time (ms)`, in-process `## In-Process Work Time (ms)` (parsed from `PINO_BENCH_MS=<ms>`), ratios **relative to Rust**, `## Build / Compile Time (ms)`, `## Peak Memory (RSS, MB)`, `## Binary Size (KB)`, and (with `--stats`) `## Runtime Counters (-DPINO_STATS, pino-gcc)` (`allocs`, `reallocs`, `frees`, `peak_live_kb`, `rc_inc`, `rc_dec`).
