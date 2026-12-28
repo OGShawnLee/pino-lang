@@ -1,0 +1,122 @@
+module Metrics
+
+pub struct Counter {
+  pub name string
+  pub help string = ""
+}
+
+pub struct Gauge {
+  pub name string
+  pub help string = ""
+}
+
+pub struct Histogram {
+  pub name string
+  pub help string = ""
+  pub buckets []float = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+}
+
+struct Sample {
+  mut value float = 0.0
+  mut count int = 0
+  mut counts []int = []int
+}
+
+struct Family {
+  kind string
+  help string
+  bounds []float
+  mut samples map[string, Sample] = map[string, Sample]
+}
+
+fn valid_name(name string, metric bool) bool {
+  if name == "" or (not metric and name:starts_with("__")) { return false }
+  for i, b in name:bytes() {
+    val n = int(b)
+    if (65 <= n and n <= 90) or (97 <= n and n <= 122) or n == 95 or (metric and n == 58) { continue }
+    if i == 0 or n < 48 or n > 57 { return false }
+  }
+  return true
+}
+
+fn finite(x float) bool { return x - x == 0.0 }
+
+pub struct MetricsRegistry {
+  mut families map[string, Family] = map[string, Family]
+  mut reserved map[string, bool] = map[string, bool]
+
+  mut fn add(name string, kind string, help string, bounds []float) bool {
+    if not valid_name(name, true) or name in self:reserved { return false }
+    if kind == "histogram" {
+      for i, bound in bounds {
+        if not finite(bound) or (i > 0 and bound <= bounds[i - 1]) { return false }
+      }
+      for suffix in ["_bucket", "_count", "_sum"] {
+        if name + suffix in self:reserved { return false }
+      }
+      for suffix in ["_bucket", "_count", "_sum"] { self:reserved[name + suffix] = true }
+    }
+    self:reserved[name] = true
+    self:families[name] = Family { kind: kind, help: help, bounds: bounds }
+    return true
+  }
+
+  pub mut fn counter(spec Counter) bool { return self:add(spec:name, "counter", spec:help, []float) }
+  pub mut fn gauge(spec Gauge) bool { return self:add(spec:name, "gauge", spec:help, []float) }
+  pub mut fn histogram(spec Histogram) bool { return self:add(spec:name, "histogram", spec:help, spec:buckets) }
+
+  mut fn update(name string, labels map[string, string], op string, value float) bool {
+    if not finite(value) { return false }
+    var kind = "gauge"
+    if op == "observe" { kind = "histogram" }
+    if op == "inc" {
+      kind = "counter"
+      if name in self:families and self:families[name]:kind == "gauge" { kind = "gauge" }
+    }
+    if kind == "counter" and value < 0.0 { return false }
+    for key in labels:keys() {
+      if not valid_name(key, false) or (kind == "histogram" and key == "le") { return false }
+    }
+    if not (name in self:families) {
+      if kind == "histogram" {
+        if not self:histogram(Histogram { name: name }) { return false }
+      } else if not self:add(name, kind, "", []float) { return false }
+    }
+    if self:families[name]:kind != kind { return false }
+    val id = label_text(labels)
+    var sample = Sample {}
+    if id in self:families[name]:samples {
+      sample = self:families[name]:samples[id]
+    } else {
+      for i in self:families[name]:bounds:len { sample:counts:push(0) }
+    }
+    if op == "set" { sample:value = value } else { sample:value += value }
+    if not finite(sample:value) { return false }
+    if kind == "histogram" {
+      sample:count += 1
+      for i, bound in self:families[name]:bounds {
+        if value <= bound { sample:counts[i] += 1 }
+      }
+    }
+    self:families[name]:samples[id] = sample
+    return true
+  }
+
+  pub mut fn inc(name string, labels map[string, string], delta float) bool {
+    return self:update(name, labels, "inc", delta)
+  }
+
+  pub mut fn dec(name string, labels map[string, string], delta float) bool {
+    return self:update(name, labels, "dec", -delta)
+  }
+
+  pub mut fn set(name string, labels map[string, string], value float) bool {
+    return self:update(name, labels, "set", value)
+  }
+
+  pub mut fn observe(name string, labels map[string, string], value float) bool {
+    return self:update(name, labels, "observe", value)
+  }
+
+  pub fn render() string { return exposition(self:families) }
+}

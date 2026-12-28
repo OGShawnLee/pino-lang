@@ -1,0 +1,106 @@
+module CLI
+
+fn valid_value(f CLIFlag, value string) bool {
+  if f:kind == "bool" { return value == "true" or value == "false" }
+  if f:kind == "int" { return int(value) is Result::Success }
+  return true
+}
+
+fn validate(flags []CLIFlag) string {
+  var seen = map[string, bool] { "--help" -> true, "--version" -> true, "-h" -> true, "-V" -> true }
+  for f in flags {
+    if f:name == "" or f:name:starts_with("-") or f:name:contains("=") or f:short:len > 1 or f:short == "-" {
+      return "Invalid flag name '$(f:name)'."
+    }
+    if f:kind != "bool" and f:kind != "int" and f:kind != "string" and f:kind != "list" {
+      return "Unknown type for --$(f:name)."
+    }
+    if f:default_value != "" and not valid_value(f, f:default_value) { return "Invalid default for --$(f:name)." }
+    var names = ["--" + f:name]
+    if f:short != "" { names:push("-" + f:short) }
+    if f:kind == "bool" { names:push("--no-" + f:name) }
+    for name in names {
+      if name in seen { return "Duplicate or reserved flag '$name'." }
+      seen[name] = true
+    }
+  }
+  return ""
+}
+
+fn resolve(flags []CLIFlag, token string) Option[CLIFlag] {
+  for f in flags {
+    if token == "--" + f:name or (f:short != "" and token == "-" + f:short) or (f:kind == "bool" and token == "--no-" + f:name) {
+      return Option::Some(f)
+    }
+  }
+  return Option::None
+}
+
+pub fn parse(app CLIApp, argv []string) Result[CLIMatch, string] {
+  return parse_args(app, argv)
+}
+
+fn parse_args(app CLIApp, argv []string) Result[CLIMatch, string] {
+  var flags = app:flags
+  val problem = validate(flags)
+  if problem != "" { return Result::Failure(problem) }
+  var command = ""
+  var values = map[string, []string]
+  var operands = []string
+  var literal = false
+  var i = 0
+  for i < argv:len {
+    val arg = argv[i]
+    i += 1
+    if literal { operands:push(arg) continue }
+    if arg == "--" { literal = true continue }
+    if arg == "--help" or arg == "-h" {
+      return Result::Success(CLIMatch { command: command, output: usage(app, command, flags) })
+    }
+    if arg == "--version" or arg == "-V" {
+      return Result::Success(CLIMatch { output: (app:name + " " + app:version):trim() })
+    }
+    if arg == "-" or not arg:starts_with("-") {
+      if command == "" and app:commands:len > 0 {
+        for cmd in app:commands {
+          if cmd:name == arg {
+            command = arg
+            for flag in cmd:flags { flags:push(flag) }
+            break
+          }
+        }
+        if command == "" { return Result::Failure("Unknown command '$arg'. Try --help.") }
+        val conflict = validate(flags)
+        if conflict != "" { return Result::Failure(conflict) }
+      } else { operands:push(arg) }
+      continue
+    }
+    val token = arg:split("=")[0]
+    val attached = token != arg
+    val flag = resolve(flags, token) or { return Result::Failure("Unknown flag '$token'. Try --help.") }
+    var value = ""
+    if attached {
+      if token == "--no-" + flag:name { return Result::Failure("Unexpected value for '$token'.") }
+      value = arg:byte_slice(token:byte_len + 1, arg:byte_len)
+    } else if flag:kind == "bool" {
+      value = if token == "--no-" + flag:name then "false" else "true"
+    } else {
+      if i >= argv:len or (argv[i]:starts_with("-") and argv[i] != "-" and not (int(argv[i]) is Result::Success)) {
+        return Result::Failure("Missing value for '$token'.")
+      }
+      value = argv[i]
+      i += 1
+    }
+    if not valid_value(flag, value) { return Result::Failure("Expected $(flag:kind) for '$token', got '$value'.") }
+    var items = []string
+    if flag:name in values { items = values[flag:name] }
+    items:push(value)
+    values[flag:name] = items
+  }
+  for flag in flags {
+    if flag:name in values { continue }
+    if flag:required { return Result::Failure("Missing required flag '--$(flag:name)'.") }
+    if flag:default_value != "" { values[flag:name] = [flag:default_value] }
+  }
+  return Result::Success(CLIMatch { command: command, values: values, operands: operands })
+}

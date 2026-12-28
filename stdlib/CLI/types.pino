@@ -1,0 +1,81 @@
+module CLI
+
+pub struct CLIFlag {
+  pub name string
+  pub short string = ""
+  pub help string = ""
+  pub kind string = "string"
+  pub default_value string = ""
+  pub required bool = false
+}
+
+pub struct CLICommand {
+  pub name string
+  pub help string = ""
+  pub flags []CLIFlag = []CLIFlag
+}
+
+pub struct CLIApp {
+  pub name string
+  pub version string = ""
+  pub help string = ""
+  pub flags []CLIFlag = []CLIFlag
+  pub commands []CLICommand = []CLICommand
+
+  pub fn parse(argv []string) Result[CLIMatch, string] { return parse_args(self, argv) }
+}
+
+pub struct CLIMatch {
+  pub output string = ""
+  command string = ""
+  values map[string, []string] = map[string, []string]
+  operands []string = []string
+
+  pub fn subcommand() string { return self:command }
+  pub fn positionals() []string { return self:operands }
+
+  pub fn get_list(name string) []string {
+    if name in self:values { return self:values[name] }
+    return []string
+  }
+
+  pub fn get_string(name string) string {
+    val items = self:get_list(name)
+    if items:len == 0 { return "" }
+    return items[items:len - 1]
+  }
+
+  pub fn get_int(name string) int { return int(self:get_string(name)):unwrap_or(0) }
+  pub fn get_bool(name string) bool { return self:get_string(name) == "true" }
+}
+
+fn usage(app CLIApp, command string, flags []CLIFlag) string {
+  var title = app:name
+  var description = app:help
+  if command != "" {
+    title += " " + command
+    for cmd in app:commands {
+      if cmd:name == command { description = cmd:help }
+    }
+  } else if app:commands:len > 0 { title += " <command>" }
+  var lines = ["Usage: $title [options] [--] [args...]"]
+  if description != "" { lines:push(description) }
+  if command == "" and app:commands:len > 0 {
+    lines:push("\nCommands:")
+    for cmd in app:commands { lines:push("  $(cmd:name)  $(cmd:help)") }
+  }
+  lines:push("\nOptions:")
+  for f in flags {
+    var line = "  "
+    if f:short != "" { line += "-$(f:short), " }
+    line += "--$(f:name)"
+    if f:kind == "bool" { line += " / --no-$(f:name)" } else { line += " <$(f:kind)>" }
+    if f:help != "" { line += "  " + f:help }
+    if f:default_value != "" { line += " (default: $(f:default_value))" }
+    if f:required { line += " (required)" }
+    lines:push(line)
+  }
+  lines:push("  -h, --help  Show help")
+  lines:push("  -V, --version  Show version")
+  return lines:join("\n")
+}

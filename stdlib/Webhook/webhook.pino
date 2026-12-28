@@ -1,0 +1,73 @@
+module Webhook
+
+pub fn sign_timestamped(secret string, payload string, unix_sec int) string {
+  val mac = hmac_sha256_hex(secret, "$(unix_sec).$payload")
+  return "t=$unix_sec,v1=$mac"
+}
+
+pub fn sign_github(secret string, payload string) string {
+  return "sha256=" + hmac_sha256_hex(secret, payload)
+}
+
+pub fn sign_slack(secret string, payload string, unix_sec int) string {
+  return "v0=" + hmac_sha256_hex(secret, "v0:$(unix_sec):$payload")
+}
+
+fn valid_hex(s string) bool {
+  if s:byte_len != 64 { return false }
+  for b in s:bytes() {
+    val n = int(b)
+    if not ((48 <= n and n <= 57) or (97 <= n and n <= 102)) { return false }
+  }
+  return true
+}
+
+pub struct WebhookVerifier {
+  pub secret string
+  pub tolerance_sec int = 300
+
+  # Subtract only nonnegative times in descending order to avoid overflow.
+  fn fresh(t int, now int) bool {
+    if t < 0 or now < 0 or self:tolerance_sec < 0 { return false }
+    return max(t, now) - min(t, now) <= self:tolerance_sec
+  }
+
+  pub fn verify_github(payload string, header string) bool {
+    if self:secret == "" or header:byte_len != 71 { return false }
+    return constant_time_eq(sign_github(self:secret, payload):bytes(), header:bytes())
+  }
+
+  pub fn verify_slack(payload string, header string, unix_sec int, now_sec int) bool {
+    if self:secret == "" or header:byte_len != 67 or not self:fresh(unix_sec, now_sec) { return false }
+    return constant_time_eq(sign_slack(self:secret, payload, unix_sec):bytes(), header:bytes())
+  }
+
+  pub fn verify_timestamped(payload string, header string, now_sec int) bool {
+    if self:secret == "" or header == "" or header:starts_with(",") or header:ends_with(",") { return false }
+    var timestamp = -1
+    var signatures = []string
+    for field in header:split(",") {
+      val part = field:trim()
+      if part:starts_with("t=") {
+        if timestamp != -1 { return false }
+        val token = part:byte_slice(2, part:byte_len)
+        val t = int(token) or { return false }
+        if t < 0 or token != str(t) { return false }
+        timestamp = t
+      } else if part:starts_with("v1=") {
+        val sig = part:byte_slice(3, part:byte_len)
+        if not valid_hex(sig) { return false }
+        signatures:push(sig)
+      } else { return false }
+    }
+    if signatures:len == 0 or not self:fresh(timestamp, now_sec) { return false }
+    val expected = hmac_sha256_hex(self:secret, "$(timestamp).$payload"):bytes()
+    var accepted = false
+    for sig in signatures {
+      # Evaluate every candidate even when a previous signature matched.
+      val equal = constant_time_eq(expected, sig:bytes())
+      accepted = equal or accepted
+    }
+    return accepted
+  }
+}

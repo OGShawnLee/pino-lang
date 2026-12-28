@@ -1,0 +1,49 @@
+from STD::CLI import CLIApp, CLICommand, CLIFlag, parse
+
+fn app() CLIApp {
+  val build = CLICommand {
+    name: "build", help: "Build a package",
+    flags: [
+      CLIFlag { name: "out", short: "o", required: true },
+      CLIFlag { name: "jobs", short: "j", kind: "int", default_value: "4" },
+      CLIFlag { name: "tag", kind: "list" }
+    ]
+  }
+  return CLIApp {
+    name: "tool", version: "1.0", help: "Package tools", commands: [build],
+    flags: [CLIFlag { name: "verbose", short: "v", kind: "bool" }, CLIFlag { name: "color", kind: "bool", default_value: "true" }]
+  }
+}
+
+test "subcommands, typed flags, repeat order and separator" {
+  val m = parse(app(), ["-v", "build", "--out=a=b", "--tag", "x", "file", "--tag=y", "-j", "-2", "--no-color", "--", "-v", "--help"]):unwrap()
+  assert m:subcommand() == "build"
+  assert m:get_string("out") == "a=b"
+  assert m:get_list("tag") == ["x", "y"]
+  assert m:get_int("jobs") == -2
+  assert m:get_bool("verbose") and not m:get_bool("color")
+  assert m:positionals() == ["file", "-v", "--help"]
+  val defaults = app():parse(["build", "-o", "dst", "--verbose=false"]):unwrap()
+  assert defaults:get_int("jobs") == 4 and defaults:get_bool("color")
+  assert not defaults:get_bool("verbose") and defaults:get_list("tag"):len == 0
+}
+
+test "help and version bypass required flags" {
+  assert app():parse(["-h"]):unwrap():output:contains("build  Build a package")
+  val help = app():parse(["build", "--help"]):unwrap():output
+  assert help:contains("Usage: tool build") and help:contains("(required)") and help:contains("(default: 4)")
+  for arg in ["-V", "--version"] { assert app():parse([arg]):unwrap():output == "tool 1.0" }
+}
+
+test "errors identify the bad input" {
+  for argv in [["buld"], ["--verbse"], ["build"], ["build", "-o"], ["build", "--out", "--verbose"], ["build", "--jobs=x"], ["--color=yes"], ["--no-color=true"]] {
+    match app():parse(argv) {
+      when Result::Failure(msg) { assert msg:len > 10 }
+      else { assert false }
+    }
+  }
+  val root = CLIApp { name: "cat" }
+  assert root:parse(["-", "file", "--", "-x"]):unwrap():positionals() == ["-", "file", "-x"]
+  val bad = CLIApp { name: "bad", flags: [CLIFlag { name: "help" }] }
+  assert bad:parse([]string) is Result::Failure
+}

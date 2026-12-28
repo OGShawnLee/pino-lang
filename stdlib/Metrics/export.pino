@@ -1,0 +1,81 @@
+module Metrics
+
+fn less(a string, b string) bool {
+  for i in min(a:byte_len, b:byte_len) {
+    val x = int(a:byte_at(i))
+    val y = int(b:byte_at(i))
+    if x != y { return x < y }
+  }
+  return a:byte_len < b:byte_len
+}
+
+fn sorted(items []string) []string {
+  var out = items
+  for i, name in items {
+    var j = i
+    for j > 0 and less(name, out[j - 1]) {
+      out[j] = out[j - 1]
+      j -= 1
+    }
+    out[j] = name
+  }
+  return out
+}
+
+fn escape(text string) string {
+  return text:replace("\\", "\\\\"):replace("\n", "\\n")
+}
+
+fn label_text(labels map[string, string]) string {
+  var parts = []string
+  for k in sorted(labels:keys()) {
+    val v = escape(labels[k]):replace("\"", "\\\"")
+    parts:push("$k=\"$v\"")
+  }
+  return parts:join(",")
+}
+
+fn braces(id string) string {
+  if id == "" { return "" }
+  return "{" + id + "}"
+}
+
+fn number(x float) string {
+  val s = str(x)
+  if s:ends_with(".0") { return s:byte_slice(0, s:byte_len - 2) }
+  return s
+}
+
+fn exposition(families map[string, Family]) string {
+  val out = string_builder(512)
+  for name in sorted(families:keys()) {
+    val family = families[name]
+    val help = if family:help == "" then name else escape(family:help)
+    out:write_str("# HELP $name $help\n# TYPE $name $(family:kind)\n")
+    for id in sorted(family:samples:keys()) {
+      val sample = family:samples[id]
+      val labels = braces(id)
+      if family:kind == "histogram" {
+        val prefix = if id == "" then "" else id + ","
+        for i, bound in family:bounds {
+          val bucket = braces(prefix + "le=\"" + number(bound) + "\"")
+          out:write_str("$(name)_bucket$bucket $(sample:counts[i])\n")
+        }
+        val inf = braces(prefix + "le=\"+Inf\"")
+        out:write_str("$(name)_bucket$inf $(sample:count)\n")
+        out:write_str("$(name)_sum$labels $(number(sample:value))\n")
+        out:write_str("$(name)_count$labels $(sample:count)\n")
+      } else {
+        out:write_str("$name$labels $(number(sample:value))\n")
+      }
+    }
+  }
+  return out:to_string()
+}
+
+pub fn content_type() string { return "text/plain; version=0.0.4; charset=utf-8" }
+
+pub fn http_response(reg MetricsRegistry) HTTPResponse {
+  val header = HTTPHeader { name: "content-type", value: content_type() }
+  return HTTPResponse { status: 200, headers: [header], body: reg:render() }
+}

@@ -1,0 +1,48 @@
+from STD::Metrics import MetricsRegistry, Counter, Gauge, Histogram, http_response, content_type
+
+test "counters and gauges reject conflicting writes" {
+  var reg = MetricsRegistry {}
+  val labels = map[string, string]
+  assert reg:render() == ""
+  assert reg:counter(Counter { name: "requests_total", help: "HTTP requests" })
+  assert reg:inc("requests_total", labels, 2.0)
+  assert not reg:inc("requests_total", labels, -1.0)
+  assert not reg:dec("requests_total", labels, 1.0)
+  assert not reg:set("requests_total", labels, 0.0)
+  assert reg:gauge(Gauge { name: "active" })
+  assert reg:set("active", labels, 2.0)
+  assert reg:inc("active", labels, 0.5)
+  assert reg:dec("active", labels, 4.0)
+  val text = "# HELP active active\n# TYPE active gauge\nactive -1.5\n# HELP requests_total HTTP requests\n# TYPE requests_total counter\nrequests_total 2\n"
+  assert reg:render() == text
+  val response = http_response(reg)
+  assert response:status == 200 and response:body == text
+  assert response:headers[0]:value == content_type()
+  assert content_type() == "text/plain; version=0.0.4; charset=utf-8"
+}
+
+test "cumulative histograms and inclusive boundaries" {
+  var reg = MetricsRegistry {}
+  val labels = map[string, string] { "a" -> "b" }
+  assert reg:histogram(Histogram { name: "seconds", buckets: [0.5, 1.0] })
+  for x in [1.0, 2.0, 0.5] { assert reg:observe("seconds", labels, x) }
+  assert reg:render() == "# HELP seconds seconds\n# TYPE seconds histogram\nseconds_bucket{a=\"b\",le=\"0.5\"} 1\nseconds_bucket{a=\"b\",le=\"1\"} 2\nseconds_bucket{a=\"b\",le=\"+Inf\"} 3\nseconds_sum{a=\"b\"} 3.5\nseconds_count{a=\"b\"} 3\n"
+  assert not reg:inc("seconds_sum", labels, 1.0)
+  assert not reg:histogram(Histogram { name: "bad", buckets: [1.0, 1.0] })
+  assert not reg:observe("seconds", map[string, string] { "le" -> "x" }, 0.0)
+}
+
+test "stable sorting, escaping, invalid names and default buckets" {
+  var reg = MetricsRegistry {}
+  assert reg:counter(Counter { name: "api", help: "a\\b\nc" })
+  assert reg:inc("api", map[string, string] { "z" -> "a\"\\\n", "a" -> "z" }, 1.0)
+  assert reg:inc("api", map[string, string] { "a" -> "z", "z" -> "a\"\\\n" }, 2.0)
+  assert reg:inc("api", map[string, string] { "a" -> "a" }, 4.0)
+  assert reg:render() == "# HELP api a\\\\b\\nc\n# TYPE api counter\napi{a=\"a\"} 4\napi{a=\"z\",z=\"a\\\"\\\\\\n\"} 3\n"
+  assert not reg:inc("1bad", map[string, string], 1.0)
+  assert not reg:inc("api", map[string, string] { "x-y" -> "" }, 1.0)
+  assert reg:observe("latency", map[string, string], 0.01)
+  val text = reg:render()
+  assert text:contains("latency_bucket{le=\"0.005\"} 0\nlatency_bucket{le=\"0.01\"} 1")
+  assert text:contains("latency_bucket{le=\"10\"} 1\nlatency_bucket{le=\"+Inf\"} 1")
+}
