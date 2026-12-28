@@ -113,6 +113,10 @@ bool pino_json_write_number(PinoJsonWriter* w, double value) {
   if (!json_is_finite(value)) {
     return false;
   }
+  if (w->buf != NULL && (size_t)w->buf->cap - w->len >= 64u) {
+    w->len += pino_format_f64_buf(value, w->buf->data + w->len);
+    return true;
+  }
   char buf[64];
   size_t n = pino_format_f64_buf(value, buf);
   return writer_append_bytes(w, buf, n);
@@ -135,28 +139,42 @@ bool pino_json_write_string(PinoJsonWriter* w, const char* utf8, size_t len) {
   if (len > 0u && utf8 == NULL) {
     return false;
   }
-  if (!pino_json_write_char(w, '"')) {
+  if (len > SIZE_MAX - 2u || !writer_reserve(w, len + 2u)) {
     return false;
   }
-
-  size_t run_start = 0u;
   size_t i = 0u;
+  while (i + 8u <= len) {
+    uint64_t word = 0u;
+    memcpy(&word, utf8 + i, 8u);
+    if (json_word_needs_escape(word)) {
+      break;
+    }
+    i += 8u;
+  }
+  while (i < len) {
+    unsigned char c = (unsigned char)utf8[i];
+    if (c < 0x20u || c == '"' || c == '\\') {
+      break;
+    }
+    i++;
+  }
+  if (i == len) {
+    char* dst = (w->buf != NULL ? w->buf->data : w->inline_buf) + w->len;
+    dst[0] = '"';
+    if (len > 0u) memcpy(dst + 1u, utf8, len);
+    dst[len + 1u] = '"';
+    w->len += len + 2u;
+    return true;
+  }
+
+  char* dst = w->buf != NULL ? w->buf->data : w->inline_buf;
+  dst[w->len++] = '"';
+  if (i > 0u) {
+    memcpy(dst + w->len, utf8, i);
+    w->len += i;
+  }
+  size_t run_start = i;
   for (;;) {
-    while (i + 8u <= len) {
-      uint64_t word = 0u;
-      memcpy(&word, utf8 + i, 8u);
-      if (json_word_needs_escape(word)) {
-        break;
-      }
-      i += 8u;
-    }
-    while (i < len) {
-      unsigned char c = (unsigned char)utf8[i];
-      if (c < 0x20u || c == '"' || c == '\\') {
-        break;
-      }
-      i++;
-    }
     if (i > run_start) {
       if (!writer_append_bytes(w, utf8 + run_start, i - run_start)) {
         return false;
@@ -202,6 +220,21 @@ bool pino_json_write_string(PinoJsonWriter* w, const char* utf8, size_t len) {
     }
     i++;
     run_start = i;
+    while (i + 8u <= len) {
+      uint64_t word = 0u;
+      memcpy(&word, utf8 + i, 8u);
+      if (json_word_needs_escape(word)) {
+        break;
+      }
+      i += 8u;
+    }
+    while (i < len) {
+      unsigned char ch = (unsigned char)utf8[i];
+      if (ch < 0x20u || ch == '"' || ch == '\\') {
+        break;
+      }
+      i++;
+    }
   }
 
   return pino_json_write_char(w, '"');

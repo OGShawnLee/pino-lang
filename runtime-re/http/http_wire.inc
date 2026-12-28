@@ -447,7 +447,13 @@ static PinoNetResult read_body(HttpReader* in, int length, PinoHttpMessage* msg,
     if (want <= avail) {
       const char* data = (const char*)(in->bytes + in->pos);
       if (!body_utf8_ok(data, want, &ascii)) return invalid;
-      msg->body = pino_str_from_bytes(data, (int64_t)want);
+      if (ascii && want > PINO_STR_INLINE_MAX) {
+        PinoStrBuf* b = pino_strbuf_alloc((int64_t)want);
+        memcpy(b->data, data, want);
+        msg->body = pino_strbuf_seal_ascii(b, (int64_t)want);
+      } else {
+        msg->body = pino_str_from_bytes(data, (int64_t)want);
+      }
       in->pos += want;
       return OK;
     }
@@ -474,6 +480,7 @@ static PinoNetResult read_body(HttpReader* in, int length, PinoHttpMessage* msg,
   size_t used = 0, cap = length < 0 ? sizeof in->bytes : (size_t)length;
   if (!cap) return OK;
   PinoStrBuf* buf = pino_strbuf_alloc((int64_t)cap);
+  uint64_t high_bits = 0u;
   while (length < 0 || used < cap) {
     if (in->pos == in->end) {
       PinoNetResult r = refill(in);
@@ -497,15 +504,29 @@ static PinoNetResult read_body(HttpReader* in, int length, PinoHttpMessage* msg,
       cap = next;
       buf->cap = (int64_t)cap;
     }
-    memcpy(buf->data + used, in->bytes + in->pos, n);
+    const uint8_t* src = in->bytes + in->pos;
+    if ((high_bits & UINT64_C(0x8080808080808080)) == 0u) {
+      uint64_t hb = 0u;
+      size_t i = 0u;
+      while (i + 8u <= n) {
+        uint64_t w;
+        memcpy(&w, src + i, 8u);
+        hb |= w;
+        i += 8u;
+      }
+      for (; i < n; i++) hb |= (uint64_t)src[i];
+      high_bits |= hb;
+    }
+    memcpy(buf->data + used, src, n);
     used += n;
     in->pos += n;
   }
-  if ((length >= 0 && used != cap) || !body_utf8_ok(buf->data, used, &ascii)) {
+  bool non_ascii = (high_bits & UINT64_C(0x8080808080808080)) != 0u;
+  if ((length >= 0 && used != cap) || (non_ascii && !utf8(buf->data, used))) {
     pino_str_free_buf(buf);
     return invalid;
   }
-  msg->body = ascii ? pino_strbuf_seal_ascii(buf, (int64_t)used) : pino_strbuf_seal(buf, (int64_t)used);
+  msg->body = non_ascii ? pino_strbuf_seal(buf, (int64_t)used) : pino_strbuf_seal_ascii(buf, (int64_t)used);
   return OK;
 }
 

@@ -673,6 +673,41 @@ static void test_http_perf26_swar_chunked(void) {
   http_response(0, bad_ext_nul, sizeof bad_ext_nul - 1u, "", "");
   http_response(0, bad_ext_del, sizeof bad_ext_del - 1u, "", "");
   http_response(0, bad_trail, sizeof bad_trail - 1u, "", "");
+  /* 3. Zero-rescan buffered >22B pure-ASCII read_body, large multi-chunk ASCII/non-ASCII read_body,
+   * and long SWAR ;chunk-ext boundaries (valid printable, tab, NUL, 0x7F, >LINE_LIMIT). */
+  {
+    char big[400];
+    int hl = snprintf(big, sizeof big, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 300\r\n\r\n");
+    memset(big + hl, 'A', 300u);
+    for (int fi = 0; fi < 2; fi++) {
+      HttpFixture fx = {big, (size_t)(hl + 300), fi ? 8192u : (size_t)(hl + 50), 0};
+      PinoHttpMessage msg; int rej = 0;
+      PinoNetResult r = pino_http_decode(http_fragment, &fx, true, &msg, &rej);
+      CHECK(!r.err_kind && pino_str_len(&msg.body) == 300 && pino_str_is_ascii(&msg.body));
+      pino_http_release(&msg);
+    }
+    big[hl + 299] = (char)0xff;
+    HttpFixture fbad = {big, (size_t)(hl + 300), (size_t)(hl + 50), 0};
+    PinoHttpMessage msg; int rej = 0;
+    PinoNetResult r = pino_http_decode(http_fragment, &fbad, true, &msg, &rej);
+    CHECK(r.err_kind == PINO_IOERR_GREMLIN);
+    pino_str_release(r.err_msg);
+  }
+  for (size_t pos = 0u; pos < 16u; pos++) {
+    char lext[128];
+    const char* pre = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;";
+    size_t pl = strlen(pre);
+    memcpy(lext, pre, pl);
+    memset(lext + pl, 'e', 32u);
+    memcpy(lext + pl + 32u, "\r\nx\r\n0\r\n\r\n", 10u);
+    size_t total = pl + 42u;
+    lext[pl + pos] = '\t';
+    http_response(200, lext, total, "x", "transfer-encoding=chunked|");
+    lext[pl + pos] = '\0';
+    http_response(0, lext, total, "", "");
+    lext[pl + pos] = (char)0x7Fu;
+    http_response(0, lext, total, "", "");
+  }
   CHECK(pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0);
 }
 

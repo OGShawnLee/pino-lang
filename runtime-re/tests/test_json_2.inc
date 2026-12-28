@@ -100,6 +100,35 @@ static void test_json_writer(void) {
 #endif
     pino_json_writer_free(&w);
 
+    /* Direct-buffer pino_json_write_number near 64B boundary (both direct and fallback paths). */
+    pino_json_writer_init(&w);
+    CHECK(pino_json_write_string(&w, k_pad_160, 160u)); /* cap=256, len=162 -> avail=94 >= 64 (direct) */
+    CHECK(pino_json_write_number(&w, 12345.0));         /* direct small-int fast path */
+    CHECK(pino_json_write_number(&w, -1.7976931348623157e308)); /* direct 24B float */
+    CHECK(pino_json_write_number(&w, 0.5));             /* now avail < 64 -> fallback path */
+    PinoString dir_out = pino_json_writer_finish(&w);
+    CHECK(strstr(pino_str_data(&dir_out), "12345.0-1.7976931348623157E+3080.5") != NULL);
+    pino_str_release(dir_out);
+
+    /* Unescaped single-reserve fast path: empty, inline SSO boundary (20B -> 22B), heap (21B -> 23B, 100B). */
+    const size_t fast_lens[] = {0u, 1u, 20u, 21u, 100u};
+    for (size_t i = 0; i < sizeof fast_lens / sizeof fast_lens[0]; i++) {
+      size_t n = fast_lens[i];
+      char raw[128], exp[132];
+      memset(raw, 'q', n);
+      exp[0] = '"';
+      if (n) memcpy(exp + 1u, raw, n);
+      exp[n + 1u] = '"';
+      exp[n + 2u] = '\0';
+      uint64_t fa0 = pino_stat_alloc_count;
+      pino_json_writer_init(&w);
+      CHECK(pino_json_write_string(&w, raw, n));
+      PinoString fo = pino_json_writer_finish(&w);
+      CHECK(str_is(fo, exp));
+      if (n <= 20u) CHECK(pino_stat_alloc_count == fa0 && pino_str_is_inline(&fo));
+      pino_str_release(fo);
+    }
+
     /* Non-finite NaN / +Inf / -Inf return false cleanly without leaking (inline & heap). */
     const double bad_nums[3] = {
         f64_from_bits(0x7FF8000000000000ULL), /* NaN */

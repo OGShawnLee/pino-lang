@@ -246,22 +246,36 @@ static uint64_t ryu_umul128(uint64_t a, uint64_t b, uint64_t* product_hi) {
 #endif
 }
 
-/* Shift distance j - 64 is strictly in [54, 61] for all finite binary64 inputs. */
-static uint64_t ryu_mul_shift64(uint64_t m, const uint64_t mul[2], uint32_t j) {
-  uint64_t b0_hi = 0u, b2_hi = 0u;
-  (void)ryu_umul128(m, mul[0], &b0_hi);
-  uint64_t b2_lo = ryu_umul128(m, mul[1], &b2_hi);
-  uint64_t sum = b0_hi + b2_lo;
-  uint64_t hi = b2_hi + (sum < b0_hi ? 1u : 0u);
-  uint32_t dist = j - 64u;
-  return (sum >> dist) | (hi << (64u - dist));
-}
-
+/* Shift distance j - 64 is strictly in [54, 61] for all finite binary64 inputs.
+ * Computes exact 192-bit (4*m) * mul ONCE (2 umul128 calls instead of 6) and
+ * derives vp = (4*m + 2) * mul and vm = (4*m - 1 - mm_shift) * mul via add/sub. */
 static uint64_t ryu_mul_shift_all64(uint64_t m, const uint64_t mul[2], uint32_t j,
                                     uint64_t* vp, uint64_t* vm, uint32_t mm_shift) {
-  *vp = ryu_mul_shift64(4u * m + 2u, mul, j);
-  *vm = ryu_mul_shift64(4u * m - 1u - mm_shift, mul, j);
-  return ryu_mul_shift64(4u * m, mul, j);
+  uint64_t m_v = 4u * m;
+  uint64_t r1 = 0u, r2 = 0u;
+  uint64_t r0 = ryu_umul128(m_v, mul[0], &r1);
+  uint64_t b2_lo = ryu_umul128(m_v, mul[1], &r2);
+  r1 += b2_lo;
+  if (r1 < b2_lo) r2++;
+  uint32_t dist = j - 64u;
+  uint32_t lshift = 64u - dist;
+  uint64_t vr = (r1 >> dist) | (r2 << lshift);
+
+  uint64_t d0 = mul[0] << 1;
+  uint64_t d1 = (mul[1] << 1) | (mul[0] >> 63);
+  uint64_t p0 = r0 + d0;
+  uint64_t c0 = p0 < r0 ? 1u : 0u;
+  uint64_t p1 = r1 + d1 + c0;
+  uint64_t p2 = r2 + ((p1 < r1 || (c0 && p1 == r1)) ? 1u : 0u);
+  *vp = (p1 >> dist) | (p2 << lshift);
+
+  uint64_t s0 = mm_shift ? d0 : mul[0];
+  uint64_t s1 = mm_shift ? d1 : mul[1];
+  uint64_t b0 = r0 < s0 ? 1u : 0u;
+  uint64_t m1 = r1 - s1 - b0;
+  uint64_t m2 = r2 - ((r1 < s1 || (b0 && r1 == s1)) ? 1u : 0u);
+  *vm = (m1 >> dist) | (m2 << lshift);
+  return vr;
 }
 
 static uint32_t ryu_pow5_factor(uint64_t value) {
@@ -431,6 +445,20 @@ static size_t ryu_format_f64_buf(double v, char out[64]) {
   if (ieee_exp == 0u && ieee_mant == 0u) {
     if (neg) { memcpy(out, "-0.0", 4u); return 4u; }
     memcpy(out, "0.0", 3u); return 3u;
+  }
+  /* Fast path: exact integers in [1, 2^53 - 1] (always fixed notation "<digits>.0", <= 16 digits). */
+  if (ieee_exp >= 1023u && ieee_exp <= 1075u) {
+    uint32_t frac_bits = 1075u - ieee_exp;
+    uint64_t frac_mask = (UINT64_C(1) << frac_bits) - 1u;
+    if ((ieee_mant & frac_mask) == 0u) {
+      uint64_t iv = ((UINT64_C(1) << 52) | ieee_mant) >> frac_bits;
+      size_t pos = 0u;
+      if (neg) out[pos++] = '-';
+      pos += (size_t)ryu_write_digits(iv, out + pos);
+      out[pos++] = '.';
+      out[pos++] = '0';
+      return pos;
+    }
   }
   RyuDecimal64 dec = ryu_d2d(ieee_mant, ieee_exp);
   char digits[20];

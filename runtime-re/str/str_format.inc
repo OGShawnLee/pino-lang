@@ -5,14 +5,23 @@
 /* Formatting and parsing                                                     */
 /* ------------------------------------------------------------------------- */
 
-/* Write backwards into caller storage, including the sign of INT64_MIN. */
+/* Write backwards into caller storage, including the sign of INT64_MIN (2 digits/iter via LUT). */
 static char* str_write_i64(char* end, int64_t v) {
   char* p = end;
   uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
-  do {
-    *--p = (char)('0' + (int)(u % 10u));
-    u /= 10u;
-  } while (u != 0);
+  while (u >= 100u) {
+    uint64_t q = u / 100u;
+    uint32_t c = (uint32_t)(u - q * 100u) * 2u;
+    u = q;
+    p -= 2;
+    memcpy(p, k_ryu_digits2 + c, 2u);
+  }
+  if (u >= 10u) {
+    p -= 2;
+    memcpy(p, k_ryu_digits2 + (uint32_t)u * 2u, 2u);
+  } else {
+    *--p = (char)('0' + (int)u);
+  }
   if (v < 0) {
     *--p = '-';
   }

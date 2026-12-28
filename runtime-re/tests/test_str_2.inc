@@ -576,7 +576,25 @@ static void test_f64_ryu_parity(void) {
     {UINT64_C(0x3fc999999999999a), "0.2"},
     {UINT64_C(0x3fd3333333333333), "0.3"},
     {UINT64_C(0xc0fe240c9fbe76c9), "-123456.789"},
+    {UINT64_C(0x433fffffffffffff), "9007199254740991.0"}, /* 2^53 - 1 exact int fast path */
+    {UINT64_C(0xc33fffffffffffff), "-9007199254740991.0"},
+    {UINT64_C(0x4340000000000000), "9007199254740992.0"}, /* 2^53 */
+    {UINT64_C(0xc340000000000000), "-9007199254740992.0"},
+    {UINT64_C(0x4341c37937e08000), "10000000000000000.0"}, /* 1e16 */
+    {UINT64_C(0x4376345785d8a000), "1E+17"},               /* 1e17 */
   };
+  /* Exact 2-digit LUT str_write_i64 edge values across pino_i64_to_str and pino_sb_write_int. */
+  const struct { int64_t v; const char* s; } ivs[] = {
+    {0, "0"}, {9, "9"}, {10, "10"}, {99, "99"}, {100, "100"}, {999, "999"},
+    {-1, "-1"}, {-9, "-9"}, {-10, "-10"}, {-99, "-99"}, {-100, "-100"},
+    {1234567890123456789, "1234567890123456789"},
+    {INT64_MAX, "9223372036854775807"}, {INT64_MIN, "-9223372036854775808"},
+  };
+  for (size_t i = 0; i < sizeof ivs / sizeof ivs[0]; i++) {
+    PinoString is = pino_i64_to_str(ivs[i].v);
+    CHECK(str_is(is, ivs[i].s));
+    pino_str_release(is);
+  }
   for (size_t i = 0; i < sizeof exact / sizeof exact[0]; i++) {
     double v = 0.0;
     memcpy(&v, &exact[i].bits, sizeof v);

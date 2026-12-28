@@ -232,6 +232,15 @@ static PinoNetResult read_chunked_body(HttpReader* in, PinoHttpMessage* msg, Pin
           if (!in->end) { res = invalid; goto done; }
         }
         size_t p = in->pos, end = in->end;
+        while (p + 8u <= end && ext_len + 8u <= LINE_LIMIT) {
+          uint64_t w;
+          memcpy(&w, in->bytes + p, 8u);
+          if (((w - UINT64_C(0x2020202020202020)) |
+               (w + UINT64_C(0x0101010101010101)) | w) &
+              UINT64_C(0x8080808080808080)) break;
+          p += 8u;
+          ext_len += 8u;
+        }
         while (p < end) {
           c = in->bytes[p++];
           if (c == '\r') { in->pos = p; goto ext_done; }
