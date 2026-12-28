@@ -128,7 +128,8 @@ bool pino_http_conn_receive(PinoHttpConn* conn, int64_t idle_ms, int64_t read_ms
   }
   conn->first = false;
   int rejection;
-  PinoNetResult r = read_frame(in, HTTP_REQUEST, req, &rejection);
+  bool has_conn = false;
+  PinoNetResult r = read_frame(in, HTTP_REQUEST, req, &rejection, &has_conn);
   if (r.err_kind) {
     if (!http_stopped(stop_flag)) *status = rejection;
     pino_str_release(r.err_msg);
@@ -138,7 +139,7 @@ bool pino_http_conn_receive(PinoHttpConn* conn, int64_t idle_ms, int64_t read_ms
     pino_http_release(req);
     return false;
   }
-  *keep_alive = !connection_close(req);
+  *keep_alive = has_conn ? !connection_close(req) : true;
   return true;
 }
 

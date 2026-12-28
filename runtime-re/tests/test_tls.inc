@@ -270,15 +270,30 @@ static void test_tls(void) {
     } else {
       pino_str_release(tls.err_msg);
     }
-    /* 6b. pino_http_get("https://example.com/") completes TLS (http_wire rejects chunked responses). */
+    /* 6b. pino_http_get("https://example.com/") decodes chunked HTTPS response -> HTTP 200. */
     PinoHttpMessage resp;
     memset(&resp, 0, sizeof resp);
     PinoNetResult lr = pino_http_get(LIT("https://example.com/"), &resp);
+    if (lr.err_kind != 0) {
+      fprintf(stderr, "PINO_TEST_TLS_LIVE pino_http_get failed: %.*s\n",
+              (int)pino_str_len(&lr.err_msg), pino_str_data(&lr.err_msg));
+    }
+    CHECK(lr.err_kind == 0);
     if (lr.err_kind == 0) {
-      CHECK(resp.status == 200 && pino_str_len(&resp.body) > 0);
+      size_t blen = (size_t)pino_str_len(&resp.body);
+      const char* bp = pino_str_data(&resp.body);
+      bool has_example = false;
+      for (size_t i = 0; i + 14u <= blen; i++) {
+        if (!memcmp(bp + i, "Example Domain", 14u)) {
+          has_example = true;
+          break;
+        }
+      }
+      printf("PINO_TEST_TLS_LIVE http_get: status=%d body_len=%zu has_example=%d\n",
+             resp.status, blen, has_example);
+      CHECK(resp.status == 200 && blen > 0u && has_example);
       pino_http_release(&resp);
     } else {
-      CHECK(str_is(lr.err_msg, "Invalid HTTP response."));
       pino_str_release(lr.err_msg);
     }
   }

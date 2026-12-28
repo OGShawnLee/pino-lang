@@ -60,6 +60,7 @@
 #endif
 #ifdef PINO_TEST_HTTP
 #include "test_http.inc"
+#include "test_http_2.inc"
 #if defined(PINO_THREADS)
 #include "test_http_pool.inc"
 #endif
@@ -197,6 +198,7 @@ int main(int argc, char** argv) {
 #endif
 #ifdef PINO_TEST_HTTP
   test_http();
+  test_http_2();
 #ifdef PINO_THREADS
   test_http_pool();
 #endif

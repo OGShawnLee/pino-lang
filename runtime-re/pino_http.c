@@ -36,6 +36,7 @@
 #define OK ((PinoNetResult){0, PINO_STR_EMPTY})
 
 #include "http/http_wire.inc"
+#include "http/http_client.inc"
 #include "http/http_pool.inc"
 
 #undef LINE_LIMIT

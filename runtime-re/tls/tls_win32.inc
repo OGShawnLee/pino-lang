@@ -193,7 +193,9 @@ struct PinoTlsStream {
   PinoSecStreamSizes sizes;
   char server_name[256];
   TlsBuf in_buf;
+  size_t in_pos;
   TlsBuf plain_buf;
+  size_t plain_pos;
   TlsBuf write_buf;
   bool has_cred;
   bool has_ctx;
@@ -205,6 +207,39 @@ static PinoNetResult tls_status_fail(const char* prefix, PINO_SEC_STATUS st) {
   char msg[96];
   snprintf(msg, sizeof msg, "%s (0x%08lx).", prefix, (unsigned long)st);
   return tls_fail(msg);
+}
+
+static void tls_win_consume(TlsBuf* b, size_t* pos, size_t n) {
+  if (n >= b->len - *pos) {
+    b->len = 0u;
+    *pos = 0u;
+    return;
+  }
+  *pos += n;
+  if (*pos >= b->cap / 2u) {
+    tls_buf_consume(b, *pos);
+    *pos = 0u;
+  }
+}
+
+static PinoNetResult tls_win_recv_into_inbuf(PinoTlsStream* s, int64_t deadline_ms, size_t* got) {
+  size_t rem = s->in_buf.len - s->in_pos;
+  if (rem == 0u) {
+    s->in_buf.len = 0u;
+    s->in_pos = 0u;
+  } else if (s->in_pos > 0u && s->in_buf.cap - s->in_buf.len < TLS_WIRE_CHUNK) {
+    tls_buf_consume(&s->in_buf, s->in_pos);
+    s->in_pos = 0u;
+  }
+  tls_buf_reserve(&s->in_buf, s->in_buf.len + TLS_WIRE_CHUNK);
+  size_t room = s->in_buf.cap - s->in_buf.len;
+  if (room > TLS_WIRE_CHUNK) room = TLS_WIRE_CHUNK;
+  size_t n = 0;
+  PinoNetResult rr = pino_tcp_stream_receive(
+      s->tcp, s->in_buf.data + s->in_buf.len, room, deadline_ms, &n);
+  if (rr.err_kind == 0) s->in_buf.len += n;
+  *got = n;
+  return rr;
 }
 
 static PinoNetResult tls_win32_handshake(PinoTlsStream* s, int64_t deadline_ms, bool initial) {
@@ -235,19 +270,18 @@ static PinoNetResult tls_win32_handshake(PinoTlsStream* s, int64_t deadline_ms, 
   }
 
   while (st == PINO_SEC_I_CONTINUE_NEEDED || st == PINO_SEC_E_INCOMPLETE_MESSAGE) {
-    if (s->in_buf.len == 0u || need_more) {
-      uint8_t tmp[TLS_WIRE_CHUNK];
+    if (s->in_buf.len == s->in_pos || need_more) {
       size_t got = 0;
-      PinoNetResult rr = pino_tcp_stream_receive(s->tcp, tmp, sizeof tmp, deadline_ms, &got);
+      PinoNetResult rr = tls_win_recv_into_inbuf(s, deadline_ms, &got);
       if (rr.err_kind != 0) return rr;
       if (got == 0u) return tls_fail("The TLS connection closed during handshake.");
-      tls_buf_append(&s->in_buf, tmp, got);
       need_more = false;
     }
+    size_t avail = s->in_buf.len - s->in_pos;
     PinoSecBuffer in_bufs[2];
-    in_bufs[0].cbBuffer = (unsigned long)s->in_buf.len;
+    in_bufs[0].cbBuffer = (unsigned long)avail;
     in_bufs[0].BufferType = PINO_SECBUFFER_TOKEN;
-    in_bufs[0].pvBuffer = s->in_buf.data;
+    in_bufs[0].pvBuffer = s->in_buf.data + s->in_pos;
     in_bufs[1].cbBuffer = 0u;
     in_bufs[1].BufferType = PINO_SECBUFFER_EMPTY;
     in_bufs[1].pvBuffer = NULL;
@@ -275,12 +309,13 @@ static PinoNetResult tls_win32_handshake(PinoTlsStream* s, int64_t deadline_ms, 
     if (st == PINO_SEC_E_OK || st == PINO_SEC_I_CONTINUE_NEEDED) {
       s->has_ctx = true;
       if (in_bufs[1].BufferType == PINO_SECBUFFER_EXTRA && in_bufs[1].cbBuffer > 0u &&
-          in_bufs[1].cbBuffer <= s->in_buf.len) {
-        tls_buf_consume(&s->in_buf, s->in_buf.len - in_bufs[1].cbBuffer);
+          in_bufs[1].cbBuffer <= avail) {
+        tls_win_consume(&s->in_buf, &s->in_pos, avail - in_bufs[1].cbBuffer);
       } else {
         s->in_buf.len = 0u;
+        s->in_pos = 0u;
       }
-      need_more = (s->in_buf.len == 0u);
+      need_more = (s->in_buf.len == s->in_pos);
       continue;
     }
     return tls_status_fail("TLS handshake failed", st);
@@ -313,23 +348,25 @@ static PinoNetResult tls_backend_open(PinoTlsStream* s, const char* host, int64_
 
 static PinoNetResult tls_backend_receive(PinoTlsStream* s, uint8_t* data, size_t cap,
                                          int64_t deadline_ms, size_t* count) {
-  if (s->plain_buf.len > 0u) {
-    size_t n = s->plain_buf.len < cap ? s->plain_buf.len : cap;
-    memcpy(data, s->plain_buf.data, n);
-    tls_buf_consume(&s->plain_buf, n);
+  if (s->plain_buf.len > s->plain_pos) {
+    size_t avail = s->plain_buf.len - s->plain_pos;
+    size_t n = avail < cap ? avail : cap;
+    memcpy(data, s->plain_buf.data + s->plain_pos, n);
+    tls_win_consume(&s->plain_buf, &s->plain_pos, n);
     *count = n;
     return tls_ok();
   }
   if (s->eof) return tls_ok();
 
-  bool need_more = (s->in_buf.len == 0u);
+  bool need_more = (s->in_buf.len == s->in_pos);
   for (;;) {
-    if (s->in_buf.len > 0u && !need_more) {
+    size_t avail = s->in_buf.len - s->in_pos;
+    if (avail > 0u && !need_more) {
       PinoSecBuffer bufs[4];
       memset(bufs, 0, sizeof bufs);
-      bufs[0].cbBuffer = (unsigned long)s->in_buf.len;
+      bufs[0].cbBuffer = (unsigned long)avail;
       bufs[0].BufferType = PINO_SECBUFFER_DATA;
-      bufs[0].pvBuffer = s->in_buf.data;
+      bufs[0].pvBuffer = s->in_buf.data + s->in_pos;
       PinoSecBufferDesc desc = {PINO_SECBUFFER_VERSION, 4u, bufs};
       PINO_SEC_STATUS st = s->api->decrypt_msg(&s->ctx, &desc, 0u, NULL);
       if (st == PINO_SEC_E_OK) {
@@ -346,23 +383,29 @@ static PinoNetResult tls_backend_receive(PinoTlsStream* s, uint8_t* data, size_t
               memcpy(data + out_n, src, take);
               out_n += take;
             }
-            if (len > take) tls_buf_append(&s->plain_buf, src + take, len - take);
+            if (len > take) {
+              if (s->plain_buf.len == s->plain_pos) {
+                s->plain_buf.len = 0u;
+                s->plain_pos = 0u;
+              }
+              tls_buf_append(&s->plain_buf, src + take, len - take);
+            }
           } else if (bufs[i].BufferType == PINO_SECBUFFER_EXTRA && bufs[i].cbBuffer > 0u) {
             extra_ptr = (const uint8_t*)bufs[i].pvBuffer;
             extra_len = bufs[i].cbBuffer;
           }
         }
-        if (extra_ptr != NULL && extra_len > 0u && extra_len <= s->in_buf.len) {
-          memmove(s->in_buf.data, extra_ptr, extra_len);
-          s->in_buf.len = extra_len;
+        if (extra_ptr != NULL && extra_len > 0u && extra_len <= avail) {
+          tls_win_consume(&s->in_buf, &s->in_pos, avail - extra_len);
         } else {
           s->in_buf.len = 0u;
+          s->in_pos = 0u;
         }
         if (out_n > 0u) {
           *count = out_n;
           return tls_ok();
         }
-        need_more = (s->in_buf.len == 0u);
+        need_more = (s->in_buf.len == s->in_pos);
         continue;
       }
       if (st == PINO_SEC_E_INCOMPLETE_MESSAGE) {
@@ -370,6 +413,7 @@ static PinoNetResult tls_backend_receive(PinoTlsStream* s, uint8_t* data, size_t
       } else if (st == PINO_SEC_I_CONTEXT_EXPIRED) {
         s->eof = true;
         s->in_buf.len = 0u;
+        s->in_pos = 0u;
         *count = 0u;
         return tls_ok();
       } else if (st == PINO_SEC_I_RENEGOTIATE) {
@@ -381,32 +425,30 @@ static PinoNetResult tls_backend_receive(PinoTlsStream* s, uint8_t* data, size_t
             extra_len = bufs[i].cbBuffer;
           }
         }
-        if (extra_ptr != NULL && extra_len <= s->in_buf.len) {
-          memmove(s->in_buf.data, extra_ptr, extra_len);
-          s->in_buf.len = extra_len;
+        if (extra_ptr != NULL && extra_len > 0u && extra_len <= avail) {
+          tls_win_consume(&s->in_buf, &s->in_pos, avail - extra_len);
         } else {
           s->in_buf.len = 0u;
+          s->in_pos = 0u;
         }
         PinoNetResult hr = tls_win32_handshake(s, deadline_ms, false);
         if (hr.err_kind != 0) return hr;
-        need_more = (s->in_buf.len == 0u);
+        need_more = (s->in_buf.len == s->in_pos);
         continue;
       } else {
         return tls_status_fail("Could not decrypt TLS data", st);
       }
     }
 
-    uint8_t tmp[TLS_WIRE_CHUNK];
     size_t got = 0;
-    PinoNetResult rr = pino_tcp_stream_receive(s->tcp, tmp, sizeof tmp, deadline_ms, &got);
+    PinoNetResult rr = tls_win_recv_into_inbuf(s, deadline_ms, &got);
     if (rr.err_kind != 0) return rr;
     if (got == 0u) {
-      if (s->in_buf.len > 0u) return tls_fail("Unexpected EOF in TLS record.");
+      if (s->in_buf.len > s->in_pos) return tls_fail("Unexpected EOF in TLS record.");
       s->eof = true;
       *count = 0u;
       return tls_ok();
     }
-    tls_buf_append(&s->in_buf, tmp, got);
     need_more = false;
   }
 }
@@ -477,6 +519,8 @@ static void tls_backend_close(PinoTlsStream* s, bool notify) {
     s->has_cred = false;
   }
   tls_buf_free(&s->in_buf);
+  s->in_pos = 0u;
   tls_buf_free(&s->plain_buf);
+  s->plain_pos = 0u;
   tls_buf_free(&s->write_buf);
 }

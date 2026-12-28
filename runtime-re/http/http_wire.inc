@@ -1,4 +1,4 @@
-/* HTTP/1.1 validation, header/body framing, and sequential client/server exchanges. */
+/* HTTP/1.1 validation, header/body framing, and core wire codec. */
 /* Included from pino_http.c as a single C99 translation unit. */
 
 static bool utf8(const char* p, size_t len) {
@@ -170,19 +170,34 @@ static bool format_headers(char* block, size_t* size, const char* host, size_t h
   int reserved = 1 + (host != NULL) + !omit_length;
   if (count < 0 || count > PINO_HTTP_MAX_HEADERS - reserved || len > BODY_LIMIT ||
       (omit_length && len) || (!pino_str_is_ascii(&body) && !utf8(pino_str_data(&body), len))) return false;
-  if (host && (!append(block, &used, "Host: ", 6) || !append(block, &used, host, host_len) ||
-               !append(block, &used, "\r\n", 2))) return false;
   const char* connection = "Connection: close\r\n";
-  size_t connection_len = 19;
+  size_t connection_len = 19u;
 #ifdef PINO_THREADS
   if (keep_alive) {
     connection = "Connection: keep-alive\r\n";
-    connection_len = 24;
+    connection_len = 24u;
   }
 #else
   (void)keep_alive;
 #endif
-  if (!append(block, &used, connection, connection_len)) return false;
+  /* Single bounds check covering both Host and Connection lines. */
+  if (host && host_len > HEADER_LIMIT - 8u) return false;
+  size_t preamble = (host ? host_len + 8u : 0u) + connection_len;
+  if (preamble > HEADER_LIMIT - used) return false;
+  {
+    char* dst = block + used;
+    if (host) {
+      memcpy(dst, "Host: ", 6u);
+      dst += 6u;
+      memcpy(dst, host, host_len);
+      dst += host_len;
+      dst[0] = '\r';
+      dst[1] = '\n';
+      dst += 2u;
+    }
+    memcpy(dst, connection, connection_len);
+    used += preamble;
+  }
   if (!omit_length && !format_content_length(block, &used, len)) return false;
   for (int i = 0; i < count; i++) {
     const char* name = pino_str_data(&headers[i].name);
@@ -227,145 +242,6 @@ static bool encode(const char* line, size_t line_len, const char* host, size_t h
   return true;
 }
 
-PinoNetResult pino_http_encode_request(PinoString method, PinoString url, const PinoHttpHeader* headers,
-                                       int64_t count, PinoString body, PinoString* address, PinoString* wire) {
-  const char* p = pino_str_data(&url);
-  const char* verb = pino_str_data(&method);
-  size_t n = (size_t)pino_str_len(&url), m = (size_t)pino_str_len(&method);
-  bool is_https = false;
-  size_t scheme_len = 7;
-#ifdef PINO_TLS
-  if (n >= 9 && named_len(p, 8, "https://")) {
-    is_https = true;
-    scheme_len = 8;
-  } else
-#endif
-  if (n < 8 || !named_len(p, 7, "http://")) return FAIL(INVALID_REQUEST);
-  if (n > HEADER_LIMIT + LINE_LIMIT || !method_ok(verb, m)) return FAIL(INVALID_REQUEST);
-  if (head_request(method) && pino_str_len(&body)) return FAIL(INVALID_REQUEST);
-  size_t k = scheme_len;
-  while (k < n && p[k] != '/' && p[k] != '?') k++;
-  const char* host = p + scheme_len;
-  size_t h = k - scheme_len;
-  if (!authority(host, h)) return FAIL(INVALID_REQUEST);
-  size_t host_hdr_len = h;
-#ifdef PINO_TLS
-  if (is_https && h > 4 && !memcmp(host + h - 4, ":443", 4)) host_hdr_len = h - 4;
-#endif
-  char line[LINE_LIMIT + 2];
-  size_t path = m + 1, slash = k == n || p[k] == '?', t = slash + n - k;
-  if (path + t + 9 > LINE_LIMIT) return FAIL(INVALID_REQUEST);
-  memcpy(line, verb, m);
-  line[m] = ' ';
-  if (slash) line[path] = '/';
-  memcpy(line + path + slash, p + k, n - k);
-  if (!target(line + path, t)) return FAIL(INVALID_REQUEST);
-  memcpy(line + path + t, " HTTP/1.1\r\n", 11);
-  if (!encode(line, path + t + 11, host, host_hdr_len, false, false, headers, count, body, wire)) return FAIL(INVALID_REQUEST);
-  if (memchr(host, ':', h)) *address = pino_str_from_bytes(host, (int64_t)h);
-  else {
-    char addr[259];
-    size_t plen = is_https ? 4u : 3u;
-    memcpy(addr, host, h);
-    memcpy(addr + h, is_https ? ":443" : ":80", plen);
-    *address = pino_str_from_bytes(addr, (int64_t)(h + plen));
-  }
-  return OK;
-}
-
-static const char* reason_phrase(int status) {
-  switch (status) {
-    case 200: return "OK";
-    case 201: return "Created";
-    case 202: return "Accepted";
-    case 204: return "No Content";
-    case 301: return "Moved Permanently";
-    case 302: return "Found";
-    case 304: return "Not Modified";
-    case 307: return "Temporary Redirect";
-    case 308: return "Permanent Redirect";
-    case 400: return "Bad Request";
-    case 401: return "Unauthorized";
-    case 403: return "Forbidden";
-    case 404: return "Not Found";
-    case 405: return "Method Not Allowed";
-    case 408: return "Request Timeout";
-    case 409: return "Conflict";
-    case 413: return "Payload Too Large";
-    case 415: return "Unsupported Media Type";
-    case 422: return "Unprocessable Entity";
-    case 429: return "Too Many Requests";
-    case 431: return "Request Header Fields Too Large";
-    case 500: return "Internal Server Error";
-    case 501: return "Not Implemented";
-    case 502: return "Bad Gateway";
-    case 503: return "Service Unavailable";
-    case 504: return "Gateway Timeout";
-    default: return "";
-  }
-}
-
-static int write_status_line(char* dst, size_t cap, int status) {
-#define STATUS_LINE(code, reason) \
-  case code: { \
-    static const char lit[] = "HTTP/1.1 " #code " " reason "\r\n"; \
-    if (sizeof lit - 1u >= cap) return -1; \
-    memcpy(dst, lit, sizeof lit - 1u); \
-    dst[sizeof lit - 1u] = '\0'; \
-    return (int)(sizeof lit - 1u); \
-  }
-  switch (status) {
-    STATUS_LINE(200, "OK")
-    STATUS_LINE(201, "Created")
-    STATUS_LINE(202, "Accepted")
-    STATUS_LINE(204, "No Content")
-    STATUS_LINE(304, "Not Modified")
-    STATUS_LINE(400, "Bad Request")
-    STATUS_LINE(401, "Unauthorized")
-    STATUS_LINE(403, "Forbidden")
-    STATUS_LINE(404, "Not Found")
-    STATUS_LINE(405, "Method Not Allowed")
-    STATUS_LINE(409, "Conflict")
-    STATUS_LINE(422, "Unprocessable Entity")
-    STATUS_LINE(429, "Too Many Requests")
-    STATUS_LINE(500, "Internal Server Error")
-    STATUS_LINE(503, "Service Unavailable")
-  }
-#undef STATUS_LINE
-  int n = snprintf(dst, cap, "HTTP/1.1 %d %s\r\n", status, reason_phrase(status));
-  return (n < 0 || (size_t)n >= cap) ? -1 : n;
-}
-
-static PinoNetResult encode_response(int64_t status, const PinoHttpHeader* headers, int64_t count,
-                                     PinoString body, bool head, PinoString* wire) {
-  if (status < 200 || status > 599) return FAIL(INVALID_RESPONSE);
-  if (!count && !pino_str_len(&body)) {
-#define EMPTY_REPLY(code, reason) \
-    case code: \
-      *wire = PINO_STR_LIT("HTTP/1.1 " #code " " reason "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); \
-      return OK
-    switch ((int)status) {
-      EMPTY_REPLY(400, "Bad Request");
-      EMPTY_REPLY(408, "Request Timeout");
-      EMPTY_REPLY(413, "Payload Too Large");
-      EMPTY_REPLY(431, "Request Header Fields Too Large");
-      EMPTY_REPLY(500, "Internal Server Error");
-      EMPTY_REPLY(501, "Not Implemented");
-    }
-#undef EMPTY_REPLY
-  }
-  char line[64];
-  int n = write_status_line(line, sizeof line, (int)status);
-  if (n < 0 || !encode(line, (size_t)n, NULL, 0, no_body(status), head, headers, count, body, wire))
-    return FAIL(INVALID_RESPONSE);
-  return OK;
-}
-
-PinoNetResult pino_http_encode_response(int64_t status, const PinoHttpHeader* headers, int64_t count,
-                                        PinoString body, PinoString* wire) {
-  return encode_response(status, headers, count, body, false, wire);
-}
-
 void pino_http_release(PinoHttpMessage* msg) {
   pino_str_release(msg->method);
   pino_str_release(msg->target);
@@ -381,6 +257,25 @@ typedef PinoHttpReader HttpReader;
 static PinoNetResult refill(HttpReader* in) {
   in->pos = 0;
   return in->read(in->context, in->bytes, sizeof in->bytes, in->deadline, &in->end);
+}
+
+static char* ensure_line(char** line, size_t* cap, size_t need) {
+  if (need <= *cap) return *line;
+  size_t next = *cap ? *cap : 256u;
+  while (next < need) {
+    if (next > HEADER_LIMIT / 2u) {
+      next = HEADER_LIMIT;
+      break;
+    }
+    next *= 2u;
+  }
+  if (*line == NULL) {
+    *line = (char*)PINO_ALLOC(pino_cur_alloc, next, "HTTP line buffer");
+  } else {
+    *line = (char*)PINO_REALLOC(pino_cur_alloc, *line, *cap, next, "HTTP line buffer");
+  }
+  *cap = next;
+  return *line;
 }
 
 static bool start_line(PinoHttpMessage* msg, bool request, const char* p, size_t n, int* rejection) {
@@ -405,15 +300,18 @@ static bool start_line(PinoHttpMessage* msg, bool request, const char* p, size_t
 
 typedef enum HttpFrame { HTTP_REQUEST, HTTP_RESPONSE, HTTP_HEAD_RESPONSE } HttpFrame;
 
-static bool header(PinoHttpMessage* msg, char* p, size_t n, HttpFrame frame, bool* host, int* length, int* rejection) {
-  char* colon = memchr(p, ':', n);
-  if (!colon || !token(p, (size_t)(colon - p))) return false;
-  size_t k = (size_t)(colon - p);
-  for (size_t i = 0; i < k; i++) {
-    unsigned char ch = (unsigned char)p[i];
-    if ((unsigned)(ch - 'A') < 26u) p[i] = (char)(ch + 32u);
+static bool header(PinoHttpMessage* msg, char* p, size_t n, HttpFrame frame,
+                   bool* host, int* length, bool* chunked, bool* has_conn, int* rejection) {
+  /* Single pass: locate ':', validate token bytes, and lowercase A-Z in place. */
+  size_t k = 0;
+  for (; k < n; k++) {
+    unsigned char ch = (unsigned char)p[k];
+    if (ch == ':') break;
+    if (!(k_http_char[ch] & HTTP_CH_TOKEN)) return false;
+    if ((unsigned)(ch - 'A') < 26u) p[k] = (char)(ch + 32u);
   }
-  const char* value = colon + 1;
+  if (k == 0 || k == n) return false;
+  const char* value = p + k + 1;
   const char* end = p + n;
   while (value < end && *value == ' ') value++;
   while (value < end && end[-1] == ' ') end--;
@@ -426,9 +324,12 @@ static bool header(PinoHttpMessage* msg, char* p, size_t n, HttpFrame frame, boo
         *host = true;
       }
       break;
+    case 10:
+      if (!memcmp(p, "connection", 10)) *has_conn = true;
+      break;
     case 14:
       if (!memcmp(p, "content-length", 14)) {
-        if (*length >= 0 || !v) return false;
+        if (*length >= 0 || *chunked || !v) return false;
         uint64_t bytes = 0;
         for (size_t i = 0; i < v; i++) {
           if (!digit(value[i])) return false;
@@ -446,8 +347,12 @@ static bool header(PinoHttpMessage* msg, char* p, size_t n, HttpFrame frame, boo
       break;
     case 17:
       if (!memcmp(p, "transfer-encoding", 17)) {
-        *rejection = 501;
-        return false;
+        if (frame == HTTP_REQUEST) {
+          *rejection = 501;
+          return false;
+        }
+        if (*chunked || *length >= 0 || v != 7 || !named_len(value, 7, "chunked")) return false;
+        *chunked = true;
       }
       break;
     default:
@@ -542,12 +447,14 @@ static size_t scan_eol(const uint8_t* start, size_t len, bool* bad_lf) {
   return len;
 }
 
-static PinoNetResult decode(HttpReader* in, HttpFrame frame, PinoHttpMessage* msg, int* rejection) {
+static PinoNetResult read_chunked_body(HttpReader* in, PinoHttpMessage* msg, PinoNetResult invalid);
+
+static PinoNetResult decode_inner(HttpReader* in, HttpFrame frame, PinoHttpMessage* msg,
+                                  int* rejection, bool* has_conn, char** line, size_t* line_cap) {
   bool request = frame == HTTP_REQUEST;
   PinoNetResult invalid = request ? FAIL(INVALID_REQUEST) : FAIL(INVALID_RESPONSE);
-  char line[HEADER_LIMIT];
   int length = -1;
-  bool first = true, host = false, cr = false;
+  bool first = true, host = false, chunked = false, cr = false;
   size_t n = 0, total = 0;
   for (;;) {
     if (in->pos == in->end) {
@@ -575,11 +482,14 @@ static PinoNetResult decode(HttpReader* in, HttpFrame frame, PinoHttpMessage* ms
           else if (msg->count == PINO_HTTP_MAX_HEADERS) {
             *rejection = 431;
             return invalid;
-          } else if (!header(msg, (char*)start, pos, frame, &host, &length, rejection)) return invalid;
+          } else if (!header(msg, (char*)start, pos, frame, &host, &length, &chunked, has_conn, rejection)) {
+            return invalid;
+          }
           continue;
         }
         if (pos > 0) {
-          memcpy(line + n, start, pos);
+          char* dst = ensure_line(line, line_cap, n + pos);
+          memcpy(dst + n, start, pos);
           n += pos;
           in->pos += pos;
           if (!first) total += pos;
@@ -601,31 +511,46 @@ static PinoNetResult decode(HttpReader* in, HttpFrame frame, PinoHttpMessage* ms
       if (c == '\r') cr = true;
       else {
         if (c == '\n' || (first && n == LINE_LIMIT)) return invalid;
-        line[n++] = c;
+        char* dst = ensure_line(line, line_cap, n + 1u);
+        dst[n++] = c;
       }
       continue;
     }
     if (c != '\n') return invalid;
     if (first) {
-      if (!start_line(msg, request, line, n, rejection)) return invalid;
+      if (!start_line(msg, request, *line, n, rejection)) return invalid;
       first = false;
     } else if (!n) break;
     else if (msg->count == PINO_HTTP_MAX_HEADERS) {
       *rejection = 431;
       return invalid;
-    } else if (!header(msg, line, n, frame, &host, &length, rejection)) return invalid;
+    } else if (!header(msg, *line, n, frame, &host, &length, &chunked, has_conn, rejection)) {
+      return invalid;
+    }
     n = 0;
     cr = false;
   }
   if (request && !host) return invalid;
   if (frame == HTTP_HEAD_RESPONSE || (request && length < 0) || no_body(msg->status)) return OK;
+  if (chunked) return read_chunked_body(in, msg, invalid);
   return read_body(in, length, msg, invalid);
 }
 
-static PinoNetResult read_frame(HttpReader* in, HttpFrame frame, PinoHttpMessage* msg, int* rejection) {
+static PinoNetResult decode(HttpReader* in, HttpFrame frame, PinoHttpMessage* msg,
+                            int* rejection, bool* has_conn) {
+  char* line = NULL;
+  size_t line_cap = 0;
+  PinoNetResult r = decode_inner(in, frame, msg, rejection, has_conn, &line, &line_cap);
+  if (line != NULL) pino_dealloc(pino_cur_alloc, line, line_cap);
+  return r;
+}
+
+static PinoNetResult read_frame(HttpReader* in, HttpFrame frame, PinoHttpMessage* msg,
+                                int* rejection, bool* has_conn) {
   *rejection = 400;
+  *has_conn = false;
   memset(msg, 0, sizeof *msg);
-  PinoNetResult r = decode(in, frame, msg, rejection);
+  PinoNetResult r = decode(in, frame, msg, rejection, has_conn);
   if (r.err_kind) {
     pino_http_release(msg);
     if (pino_str_eq(r.err_msg, PINO_STR_LIT("The connection timed out."))) *rejection = 408;
@@ -633,109 +558,14 @@ static PinoNetResult read_frame(HttpReader* in, HttpFrame frame, PinoHttpMessage
   return r;
 }
 
-static PinoNetResult decode_frame(PinoHttpRead read, void* context, HttpFrame frame, PinoHttpMessage* msg, int* rejection) {
+static PinoNetResult decode_frame(PinoHttpRead read, void* context, HttpFrame frame,
+                                  PinoHttpMessage* msg, int* rejection) {
   HttpReader in = {read, context, pino_net_now_ms() + PINO_NET_TIMEOUT_MS, {0}, 0, 0};
-  return read_frame(&in, frame, msg, rejection);
+  bool ignored = false;
+  return read_frame(&in, frame, msg, rejection, &ignored);
 }
 
-PinoNetResult pino_http_decode(PinoHttpRead read, void* context, bool request, PinoHttpMessage* msg, int* rejection) {
+PinoNetResult pino_http_decode(PinoHttpRead read, void* context, bool request,
+                               PinoHttpMessage* msg, int* rejection) {
   return decode_frame(read, context, request ? HTTP_REQUEST : HTTP_RESPONSE, msg, rejection);
-}
-
-static PinoNetResult receive(void* stream, uint8_t* data, size_t cap, int64_t deadline, size_t* count) {
-  return pino_tcp_stream_receive(stream, data, cap, deadline, count);
-}
-
-/* PinoRcHeader is the first member of PinoTcpStream (pino_net.c). Reserve a
- * stream-local flag for the pending reply: generated writers receive only
- * the stream and response fields, and handlers can nest other exchanges. */
-#define HTTP_PENDING_HEAD (1u << 15)
-
-PinoNetResult pino_http_read_request(PinoTcpStream* stream, PinoHttpMessage* msg, int* rejection) {
-  PinoRcHeader* hdr = (PinoRcHeader*)stream;
-  hdr->flags &= ~HTTP_PENDING_HEAD;
-  PinoNetResult r = pino_http_decode(receive, stream, true, msg, rejection);
-  if (!r.err_kind && head_request(msg->method)) hdr->flags |= HTTP_PENDING_HEAD;
-  return r;
-}
-
-void pino_http_write_response(PinoTcpStream* stream, int64_t status, const PinoHttpHeader* headers,
-                              int64_t count, PinoString body) {
-  PinoString wire;
-  PinoRcHeader* hdr = (PinoRcHeader*)stream;
-  bool head = (hdr->flags & HTTP_PENDING_HEAD) != 0;
-  hdr->flags &= ~HTTP_PENDING_HEAD;
-  PinoNetResult r = encode_response(status, headers, count, body, head, &wire);
-  if (r.err_kind) {
-    static const char err500[] =
-        "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-    pino_str_release(r.err_msg);
-    r = pino_tcp_stream_write(stream, (const uint8_t*)err500, (int64_t)(sizeof err500 - 1u));
-    pino_str_release(r.err_msg);
-    return;
-  }
-  r = pino_tcp_stream_write(stream, (const uint8_t*)pino_str_data(&wire), pino_str_len(&wire));
-  pino_str_release(wire);
-  pino_str_release(r.err_msg);
-}
-
-bool pino_http_receive_request(PinoTcpStream* stream, PinoHttpMessage* msg) {
-  int rejection;
-  PinoNetResult r = pino_http_read_request(stream, msg, &rejection);
-  if (!r.err_kind) return true;
-  pino_str_release(r.err_msg);
-  pino_http_write_response(stream, rejection, NULL, 0, PINO_STR_EMPTY);
-  return false;
-}
-
-#ifdef PINO_TLS
-static PinoNetResult tls_receive(void* stream, uint8_t* data, size_t cap, int64_t deadline, size_t* count) {
-  return pino_tls_stream_receive(stream, data, cap, deadline, count);
-}
-#endif
-
-PinoNetResult pino_http_request(PinoString method, PinoString url, const PinoHttpHeader* headers,
-                                int64_t count, PinoString body, PinoHttpMessage* response) {
-  PinoString addr, wire;
-  PinoNetResult r = pino_http_encode_request(method, url, headers, count, body, &addr, &wire);
-  if (r.err_kind) return r;
-#ifdef PINO_TLS
-  if (pino_str_len(&url) >= 8 && named_len(pino_str_data(&url), 8, "https://")) {
-    const char* hp = pino_str_data(&addr);
-    size_t hn = (size_t)pino_str_len(&addr);
-    const char* colon = memchr(hp, ':', hn);
-    PinoString sni = pino_str_from_bytes(hp, colon ? (int64_t)(colon - hp) : (int64_t)hn);
-    PinoTlsStreamResult tls = pino_tls_connect(addr, sni);
-    pino_str_release(sni);
-    pino_str_release(addr);
-    if (tls.err_kind) { pino_str_release(wire); return (PinoNetResult){tls.err_kind, tls.err_msg}; }
-    r = pino_tls_stream_write(tls.value, (const uint8_t*)pino_str_data(&wire), pino_str_len(&wire));
-    pino_str_release(wire);
-    if (!r.err_kind) {
-      int ignored;
-      r = decode_frame(tls_receive, tls.value, head_request(method) ? HTTP_HEAD_RESPONSE : HTTP_RESPONSE, response, &ignored);
-    }
-    pino_tls_stream_release(tls.value);
-    return r;
-  }
-#endif
-  PinoTcpStreamResult conn = pino_net_connect(addr);
-  pino_str_release(addr);
-  if (conn.err_kind) {
-    pino_str_release(wire);
-    return (PinoNetResult){conn.err_kind, conn.err_msg};
-  }
-  r = pino_tcp_stream_write(conn.value, (const uint8_t*)pino_str_data(&wire), pino_str_len(&wire));
-  pino_str_release(wire);
-  if (!r.err_kind) {
-    int ignored;
-    HttpFrame frame = head_request(method) ? HTTP_HEAD_RESPONSE : HTTP_RESPONSE;
-    r = decode_frame(receive, conn.value, frame, response, &ignored);
-  }
-  pino_tcp_stream_release(conn.value);
-  return r;
-}
-
-PinoNetResult pino_http_get(PinoString url, PinoHttpMessage* response) {
-  return pino_http_request(PINO_STR_LIT("GET"), url, NULL, 0, PINO_STR_EMPTY, response);
 }
