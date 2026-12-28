@@ -23,7 +23,7 @@ fn empty_loops() LoopPlan {
 # Trace a counted loop's byte length through local copies in its
 # preheader. HasNext's ordinal is a zero-based compiler cursor. Only its
 # true edge binds the user's index, and only that exact value is safe.
-fn plan_bytes(mut w Writer, f IRFunc, head int, pre int, blocks []int, uses []int, preds [][]int) {
+fn plan_bytes(mut w Writer, f IRFunc, head int, pre int, blocks []int, uses []int, preds [][]int, addr_escaped []bool, store_count []int) {
   val exit = f:blocks[head]:exit
   if exit:kind != End::Branch or preds[exit:yes]:len != 1 { return }
   val guard = f:insts[exit:value]
@@ -48,12 +48,11 @@ fn plan_bytes(mut w Writer, f IRFunc, head int, pre int, blocks []int, uses []in
   if f:slots[s]:role == Role::Inout or f:slots[s]:typ != text_type { return }
   # An address can be consumed much later. Reject any escape, and any
   # reassignment of the source or length between definition and use.
-  var stores = 0
-  for x in f:insts {
-    if x:op == Op::Addr and (x:aux == s or x:aux in slots) { return }
-    if x:aux == s and x:op == Op::Store { stores += 1 }
+  if addr_escaped[s] { return }
+  for slot, _ in slots {
+    if addr_escaped[slot] { return }
   }
-  if stores > (if f:slots[s]:role == Role::Local then 1 else 0) { return }
+  if store_count[s] > (if f:slots[s]:role == Role::Local then 1 else 0) { return }
   for b in blocks {
     for id in f:blocks[b]:code {
       val x = f:insts[id]
@@ -183,6 +182,16 @@ fn plan_loops(mut w Writer, f IRFunc, uses []int) {
       if dst <= i and dst > 0 { heads:add(dst) }
     }
   }
+  if heads:len == 0 { return }
+  var addr_escaped = []bool { len: f:slots:len, init: false }
+  var store_count = []int { len: f:slots:len, init: 0 }
+  for x in f:insts {
+    if x:op == Op::Addr {
+      if x:aux >= 0 and x:aux < f:slots:len { addr_escaped[x:aux] = true }
+    } else if x:op == Op::Store {
+      if x:aux >= 0 and x:aux < f:slots:len { store_count[x:aux] += 1 }
+    }
+  }
   for head in f:blocks:len {
     if head not in heads { continue }
     # Reverse closure of the latch back to the header. Reject multiple
@@ -201,7 +210,7 @@ fn plan_loops(mut w Writer, f IRFunc, uses []int) {
       pos += 1
     }
     if 0 in seen or pre in seen { continue }
-    plan_bytes(mut w, f, head, pre, blocks, uses, preds)
+    plan_bytes(mut w, f, head, pre, blocks, uses, preds, addr_escaped, store_count)
     plan_vectors(mut w, f, head, pre, blocks)
   }
 }

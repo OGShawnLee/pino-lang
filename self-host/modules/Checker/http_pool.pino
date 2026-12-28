@@ -122,10 +122,34 @@ fn collect_return_stmts(idx FileReturnIndex, a ASTArena, first int, end int) []i
   return result
 }
 
+fn is_uncalled_method(c State, idx HttpPoolIndex, sym int) bool {
+  if sym < 0 or sym in idx:calls_by_callee { return false }
+  val s = c:symbols[sym]
+  return s:kind == Binding::Function and s:scope in idx:owner_by_scope
+}
+
+fn enclosing_fn_of_token(c State, unit CompiledUnit, file int, token int) int {
+  val a = unit:files[file]:tree:arena
+  var best = -1
+  var best_span = 0
+  for id, s in c:symbols {
+    if s:kind != Binding::Function or s:file != file or s:decl < 0 { continue }
+    val d = a:decls[s:decl]
+    if token >= d:first and token <= d:end {
+      val span = d:end - d:first
+      if best < 0 or span < best_span {
+        best = id
+        best_span = span
+      }
+    }
+  }
+  return best
+}
+
 # Trace immutable factory origins through vals, parameters, struct fields
 # and function returns. Only named, capture-free module-level or static
 # functions may cross the HTTP pool startup boundary.
-fn trace_factory(c State, unit CompiledUnit, idx HttpPoolIndex, file int, expr_id int, mut out []int, mut visiting set[string]) bool {
+fn trace_factory(c State, unit CompiledUnit, idx HttpPoolIndex, file int, expr_id int, mut out []int, mut visiting set[string], skip_uncalled bool) bool {
   if expr_id < 0 { return false }
   val key = "e/$file/$expr_id"
   if key in visiting { return true }
@@ -136,13 +160,13 @@ fn trace_factory(c State, unit CompiledUnit, idx HttpPoolIndex, file int, expr_i
   val e = a:exprs[expr_id]
   match e:kind {
     when ExprKind::Group, ExprKind::Generic {
-      return trace_factory(c, unit, idx, file, e:left, mut out, mut visiting)
+      return trace_factory(c, unit, idx, file, e:left, mut out, mut visiting, skip_uncalled)
     }
     when ExprKind::Lambda { return false }
     when ExprKind::Name {
       val sym = checked:resolved_syms[expr_id]
       if sym < 0 { return false }
-      return trace_factory_sym(c, unit, idx, sym, mut out, mut visiting)
+      return trace_factory_sym(c, unit, idx, sym, mut out, mut visiting, skip_uncalled)
     }
     when ExprKind::StaticMember {
       val sym = checked:resolved_syms[expr_id]
@@ -153,7 +177,7 @@ fn trace_factory(c State, unit CompiledUnit, idx HttpPoolIndex, file int, expr_i
     when ExprKind::Member {
       val sym = checked:resolved_syms[expr_id]
       if sym < 0 or c:symbols[sym]:kind != Binding::Field { return false }
-      return trace_factory_field(c, unit, idx, sym, mut out, mut visiting)
+      return trace_factory_field(c, unit, idx, sym, mut out, mut visiting, skip_uncalled)
     }
     when ExprKind::Call {
       val callee = checked:resolved_syms[e:left]
@@ -167,7 +191,7 @@ fn trace_factory(c State, unit CompiledUnit, idx HttpPoolIndex, file int, expr_i
       if s:file in idx:returns_by_file {
         for sti in collect_return_stmts(idx:returns_by_file[s:file], target_a, d:first, d:end) {
           found = true
-          if not trace_factory(c, unit, idx, s:file, target_a:stmts[sti]:value, mut out, mut visiting) { return false }
+          if not trace_factory(c, unit, idx, s:file, target_a:stmts[sti]:value, mut out, mut visiting, skip_uncalled) { return false }
         }
       }
       return found
@@ -176,7 +200,7 @@ fn trace_factory(c State, unit CompiledUnit, idx HttpPoolIndex, file int, expr_i
   }
 }
 
-fn trace_factory_sym(c State, unit CompiledUnit, idx HttpPoolIndex, sym int, mut out []int, mut visiting set[string]) bool {
+fn trace_factory_sym(c State, unit CompiledUnit, idx HttpPoolIndex, sym int, mut out []int, mut visiting set[string], skip_uncalled bool) bool {
   val key = "s/$sym"
   if key in visiting { return true }
   visiting:add(key)
@@ -189,17 +213,17 @@ fn trace_factory_sym(c State, unit CompiledUnit, idx HttpPoolIndex, sym int, mut
   if s:kind == Binding::Variable {
     if s:assignable or s:mods:mutable or s:file < 0 or s:decl < 0 { return false }
     val d = unit:files[s:file]:tree:arena:decls[s:decl]
-    return trace_factory(c, unit, idx, s:file, d:value, mut out, mut visiting)
+    return trace_factory(c, unit, idx, s:file, d:value, mut out, mut visiting, skip_uncalled)
   }
-  if s:kind == Binding::Field { return trace_factory_field(c, unit, idx, sym, mut out, mut visiting) }
+  if s:kind == Binding::Field { return trace_factory_field(c, unit, idx, sym, mut out, mut visiting, skip_uncalled) }
   if s:kind == Binding::Argument {
     if s:mods:mutable or s:file < 0 { return false }
-    return trace_factory_param(c, unit, idx, sym, mut out, mut visiting)
+    return trace_factory_param(c, unit, idx, sym, mut out, mut visiting, skip_uncalled)
   }
   return false
 }
 
-fn trace_factory_field(c State, unit CompiledUnit, idx HttpPoolIndex, field_sym int, mut out []int, mut visiting set[string]) bool {
+fn trace_factory_field(c State, unit CompiledUnit, idx HttpPoolIndex, field_sym int, mut out []int, mut visiting set[string], skip_uncalled bool) bool {
   val field = c:symbols[field_sym]
   if field:mods:mutable { return false }
   val key = "f/$field_sym"
@@ -208,7 +232,7 @@ fn trace_factory_field(c State, unit CompiledUnit, idx HttpPoolIndex, field_sym 
   var found = false
   if field:initial >= 0 and field:file >= 0 {
     found = true
-    if not trace_factory(c, unit, idx, field:file, field:initial, mut out, mut visiting) { return false }
+    if not trace_factory(c, unit, idx, field:file, field:initial, mut out, mut visiting, skip_uncalled) { return false }
   }
   if field:scope in idx:owner_by_scope {
     val owner = idx:owner_by_scope[field:scope]
@@ -221,11 +245,12 @@ fn trace_factory_field(c State, unit CompiledUnit, idx HttpPoolIndex, field_sym 
           val sf = a:struct_fields[e:items:start + j]
           if a:spelling(sf:name) != field:name { continue }
           found = true
-          if not trace_factory(c, unit, idx, site:file, sf:value, mut out, mut visiting) { return false }
+          if not trace_factory(c, unit, idx, site:file, sf:value, mut out, mut visiting, skip_uncalled) { return false }
         }
       }
     }
   }
+  if not found and skip_uncalled { return true }
   return found
 }
 
@@ -247,12 +272,15 @@ fn enclosing_param_index(c State, unit CompiledUnit, idx HttpPoolIndex, param_sy
   return ParamSite { owner: -1, index: -1 }
 }
 
-fn trace_factory_param(c State, unit CompiledUnit, idx HttpPoolIndex, param_sym int, mut out []int, mut visiting set[string]) bool {
+fn trace_factory_param(c State, unit CompiledUnit, idx HttpPoolIndex, param_sym int, mut out []int, mut visiting set[string], skip_uncalled bool) bool {
   val key = "p/$param_sym"
   if key in visiting { return true }
   visiting:add(key)
   val info = enclosing_param_index(c, unit, idx, param_sym)
-  if info:owner < 0 or info:index < 0 or info:owner not in idx:calls_by_callee { return false }
+  if info:owner < 0 or info:index < 0 { return false }
+  if info:owner not in idx:calls_by_callee {
+    return skip_uncalled and is_uncalled_method(c, idx, info:owner)
+  }
   var found = false
   for site in idx:calls_by_callee[info:owner] {
     val a = unit:files[site:file]:tree:arena
@@ -260,7 +288,7 @@ fn trace_factory_param(c State, unit CompiledUnit, idx HttpPoolIndex, param_sym 
     if e:items:count <= info:index { continue }
     found = true
     val arg = a:args[e:items:start + info:index]:value
-    if not trace_factory(c, unit, idx, site:file, arg, mut out, mut visiting) { return false }
+    if not trace_factory(c, unit, idx, site:file, arg, mut out, mut visiting, skip_uncalled) { return false }
   }
   return found
 }
@@ -348,7 +376,10 @@ fn resolve_worker_targets(c State, unit CompiledUnit, idx HttpPoolIndex, body Ht
       if s:kind == Binding::Argument {
         if s:mods:mutable or s:file < 0 { return false }
         val info = enclosing_param_index(c, unit, idx, sym)
-        if info:owner < 0 or info:index < 0 or info:owner not in idx:calls_by_callee { return false }
+        if info:owner < 0 or info:index < 0 { return false }
+        if info:owner not in idx:calls_by_callee {
+          return is_uncalled_method(c, idx, info:owner)
+        }
         var found = false
         for site in idx:calls_by_callee[info:owner] {
           val ca = unit:files[site:file]:tree:arena
@@ -582,9 +613,12 @@ fn validate_http_pools(mut c State, unit CompiledUnit) {
   for use in c:http_pools {
     c:file = use:file
     c:a = unit:files[use:file]:tree:arena
+    val skip_uncalled = is_uncalled_method(c, idx, enclosing_fn_of_token(c, unit, use:file, use:token))
     var factories = []int
     var visiting = set[string]
-    if not trace_factory(c, unit, idx, use:file, use:make, mut factories, mut visiting) or factories:len == 0 {
+    val ok = trace_factory(c, unit, idx, use:file, use:make, mut factories, mut visiting, skip_uncalled)
+    if ok and factories:len == 0 and skip_uncalled { continue }
+    if not ok or factories:len == 0 {
       c:error(use:token, "PN3605", "Use a named HTTP factory without captures.")
       continue
     }

@@ -1,4 +1,5 @@
-from Checker import check
+from Checker import check, check_unit
+from Modules import load_with
 from Source import SourceFile, Severity
 
 struct PoolReq { name string }
@@ -204,6 +205,172 @@ fn main() Result[void, IOError] {
   })
 }
 """)
+}
+
+test "HTTP pool skips uncalled builder methods and unused Server listen wrappers" {
+  accepts("""
+struct Req { path string }
+struct LayerNode {
+  layer fn (Req, fn (Req) -> HTTPResponse) -> HTTPResponse
+  prev []LayerNode
+}
+struct Chain {
+  has_layer bool
+  layer fn (Req, fn (Req) -> HTTPResponse) -> HTTPResponse
+  handler fn (Req) -> HTTPResponse
+  next []Chain
+  fn call(c Req) HTTPResponse {
+    if not self:has_layer { return self:handler(c) }
+    return self:layer(c, self:invoke_next)
+  }
+  fn invoke_next(c Req) HTTPResponse {
+    val nxt = self:next[0]
+    return nxt:call(c)
+  }
+}
+fn empty_layer(c Req, next fn (Req) -> HTTPResponse) HTTPResponse {
+  return HTTPResponse { status: 500, headers: []HTTPHeader, body: "" }
+}
+fn fold_chain(layers []LayerNode, h fn (Req) -> HTTPResponse) Chain {
+  var cur = Chain { has_layer: false, layer: empty_layer, handler: h, next: []Chain }
+  var node = layers
+  for node:len > 0 {
+    val head = node[0]
+    cur = Chain { has_layer: true, layer: head:layer, handler: h, next: [cur] }
+    node = head:prev
+  }
+  return cur
+}
+struct Compiled {
+  chains []Chain
+  fn handle(req HTTPRequest) HTTPResponse {
+    val c = Req { path: req:target }
+    return self:chains[0]:call(c)
+  }
+}
+struct Builder {
+  mut layers []LayerNode
+  mut chains []Chain
+  static fn new() Builder { return Builder { layers: []LayerNode, chains: []Chain } }
+  mut fn use(layer fn (Req, fn (Req) -> HTTPResponse) -> HTTPResponse) {
+    self:layers = [LayerNode { layer: layer, prev: self:layers }]
+  }
+  mut fn register(h fn (Req) -> HTTPResponse) {
+    self:chains:push(fold_chain(self:layers, h))
+  }
+  mut fn get(h fn (Req) -> HTTPResponse) { self:register(h) }
+  mut fn post(h fn (Req) -> HTTPResponse) { self:register(h) }
+  mut fn put(h fn (Req) -> HTTPResponse) { self:register(h) }
+  mut fn delete(h fn (Req) -> HTTPResponse) { self:register(h) }
+  fn freeze() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+    val compiled = Compiled { chains: self:chains }
+    return Result::Success(compiled:handle)
+  }
+}
+fn ok_handler(c Req) HTTPResponse {
+  return HTTPResponse { status: 200, headers: []HTTPHeader, body: c:path }
+}
+fn routes() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  var b = Builder::new()
+  b:get(ok_handler)
+  return b:freeze()
+}
+fn main() Result[void, IOError] {
+  return http_serve_pool("127.0.0.1:0", HTTPServerOptions {}, routes)
+}
+""")
+
+  rejects("""
+struct Req { path string }
+struct Chain {
+  handler fn (Req) -> HTTPResponse
+  fn call(c Req) HTTPResponse { return self:handler(c) }
+}
+struct Builder {
+  mut chains []Chain
+  static fn new() Builder { return Builder { chains: []Chain } }
+  mut fn get(h fn (Req) -> HTTPResponse) { self:chains:push(Chain { handler: h }) }
+  mut fn post(h fn (Req) -> HTTPResponse) { self:chains:push(Chain { handler: h }) }
+  fn freeze() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+    val c = self:chains[0]
+    return Result::Success(fn (r HTTPRequest) HTTPResponse { return c:call(Req { path: r:target }) })
+  }
+}
+fn ok_handler(c Req) HTTPResponse {
+  return HTTPResponse { status: 200, headers: []HTTPHeader, body: c:path }
+}
+fn routes() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  var b = Builder::new()
+  var dyn = ok_handler
+  b:post(dyn)
+  return b:freeze()
+}
+fn main() Result[void, IOError] {
+  return http_serve_pool("127.0.0.1:0", HTTPServerOptions {}, routes)
+}
+""", "PN3605", "unresolved indirect call")
+
+  val lib = SourceFile::new("app/modules/Lib.pino", """
+module Lib
+pub fn helper() int { return 42 }
+pub struct Server {
+  factory fn () -> Result[fn (HTTPRequest) -> HTTPResponse, IOError]
+  options HTTPServerOptions
+  pub static fn new(f fn () -> Result[fn (HTTPRequest) -> HTTPResponse, IOError]) Server {
+    return Server { factory: f, options: HTTPServerOptions {} }
+  }
+  pub fn with_options(options HTTPServerOptions) Server {
+    return Server { factory: self:factory, options: options }
+  }
+  pub fn listen(addr string) Result[void, IOError] {
+    return http_serve_pool(addr, self:options, self:factory)
+  }
+}
+""")
+  val unused_app = SourceFile::new("app/app.pino", """
+from Lib import helper
+fn main() int { return helper() }
+""")
+  val unused_res = check_unit(load_with(unused_app, [lib]))
+  for d in unused_res:diagnostics {
+    if d:severity == Severity::Error { panic("Unexpected $(d:code): $(d:message) when importing unused Server:listen") }
+  }
+
+  val bad_app = SourceFile::new("app/bad_app.pino", """
+from Lib import Server
+fn main() Result[void, IOError] {
+  val x = 1
+  val s = Server::new(fn () Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+    val _ = x
+    return Result::Success(fn (r HTTPRequest) HTTPResponse { return HTTPResponse { status: 200, headers: []HTTPHeader, body: "" } })
+  })
+  return s:listen("127.0.0.1:0")
+}
+""")
+  val bad_res = check_unit(load_with(bad_app, [lib]))
+  var found_err = false
+  for d in bad_res:diagnostics {
+    if d:severity == Severity::Error and d:code == "PN3605" { found_err = true }
+  }
+  assert found_err
+
+  val bad_uncalled_listen_app = SourceFile::new("app/bad_new.pino", """
+from Lib import Server
+fn main() int {
+  val x = 1
+  val _ = Server::new(fn () Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+    val _ = x
+    return Result::Success(fn (r HTTPRequest) HTTPResponse { return HTTPResponse { status: 200, headers: []HTTPHeader, body: "" } })
+  })
+  return 0
+}
+""")
+  val bad_new_res = check_unit(load_with(bad_uncalled_listen_app, [lib]))
+  var found_new_err = false
+  for d in bad_new_res:diagnostics {
+    if d:severity == Severity::Error and d:code == "PN3605" { found_new_err = true }
+  }
+  assert found_new_err
 }
 
 test "HTTPServerOptions defaults and factory error propagation" {

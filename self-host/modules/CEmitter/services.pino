@@ -1,5 +1,7 @@
 module CEmitter
 
+from IR import IRModule, MemberKind
+
 fn json_helpers() string {
   return """
 #include "pino_json.h"
@@ -73,7 +75,71 @@ SV sh_stringify(SV v,PinoLoc loc) {
 """
 }
 
-fn http_helpers() string {
+fn http_helpers(m IRModule, a ABI) string {
+  var headers_t = -1
+  for id, info in m:types:types {
+    if info:name == "HTTPResponse" {
+      for member in m:defs[id]:members {
+        if member:kind == MemberKind::Field and member:name == "headers" { headers_t = member:typ }
+      }
+    }
+  }
+  val hdr_t = if headers_t >= 0 then m:types:arg(headers_t, 0) else -1
+  val hdr_native = headers_t >= 0 and hdr_t >= 0 and headers_t in a:used and a:records[hdr_t] and m:types:types[hdr_t]:name == "HTTPHeader"
+  val h_name = if hdr_native then offset(m, hdr_t, "name") else 0
+  val h_val = if hdr_native then offset(m, hdr_t, "value") else 1
+  val read_client_hdrs = if hdr_native then """    if (headers->len>0) {
+      const ShRec$hdr_t *src=(const ShRec$hdr_t *)headers->a;
+      for (int64_t i=0;i<headers->len && i<PINO_HTTP_MAX_HEADERS;i++) {
+        input[i].name=src[i].f$h_name;
+        input[i].value=src[i].f$h_val;
+      }
+    }""" else """    for (int64_t i=0;i<headers->len && i<PINO_HTTP_MAX_HEADERS;i++) {
+      SV h=sh_get(headers,i);
+      SV *fields=h.u.o->a;
+      input[i].name=fields[0].u.s;
+      input[i].value=fields[1].u.s;
+      sh_drop(h);
+    }"""
+  val write_client_hdrs = if hdr_native then """  if (msg.count>0) {
+    ShRec$hdr_t *dst=(ShRec$hdr_t *)out.u.o->a;
+    for (int i=0;i<msg.count;i++) {
+      dst[i].f$h_name=msg.headers[i].name;
+      dst[i].f$h_val=msg.headers[i].value;
+    }
+    out.u.o->len=msg.count;
+  }""" else """  for (int i=0;i<msg.count;i++) {
+    SV h=sh_new(sh_types[SH_HTTP_HEADERS].first,0,2);
+    sh_push(h.u.o,sh_str(msg.headers[i].name));
+    sh_push(h.u.o,sh_str(msg.headers[i].value));
+    sh_push(out.u.o,h);
+  }"""
+  val write_srv_req_hdrs = if hdr_native then """      if (req.count>0) {
+        ShRec$hdr_t *dst=(ShRec$hdr_t *)headers.u.o->a;
+        for (int i=0;i<req.count;i++) {
+          dst[i].f$h_name=req.headers[i].name;
+          dst[i].f$h_val=req.headers[i].value;
+        }
+        headers.u.o->len=req.count;
+      }""" else """      for (int i=0;i<req.count;i++) {
+        SV h=sh_new(sh_types[SH_HTTP_HEADERS].first,0,2);
+        sh_push(h.u.o,sh_str(req.headers[i].name));
+        sh_push(h.u.o,sh_str(req.headers[i].value));
+        sh_push(headers.u.o,h);
+      }"""
+  val read_srv_resp_hdrs = if hdr_native then """      if (rh->len>0) {
+        const ShRec$hdr_t *src=(const ShRec$hdr_t *)rh->a;
+        for (int64_t i=0;i<rh->len && i<PINO_HTTP_MAX_HEADERS;i++) {
+          out_headers[i].name=src[i].f$h_name;
+          out_headers[i].value=src[i].f$h_val;
+        }
+      }""" else """      for (int64_t i=0;i<rh->len && i<PINO_HTTP_MAX_HEADERS;i++) {
+        SV h=sh_get(rh,i);
+        SV *hf=h.u.o->a;
+        out_headers[i].name=hf[0].u.s;
+        out_headers[i].value=hf[1].u.s;
+        sh_drop(h);
+      }"""
   return """
 SV sh_http(int t,int n,SV **a) {
   PinoHttpMessage msg;
@@ -85,24 +151,13 @@ SV sh_http(int t,int n,SV **a) {
        it rejects oversized requests instead of silently truncating them. */
     ShObj *headers=a[2]->u.o;
     PinoHttpHeader input[PINO_HTTP_MAX_HEADERS];
-    for (int64_t i=0;i<headers->len && i<PINO_HTTP_MAX_HEADERS;i++) {
-      SV h=sh_get(headers,i);
-      SV *fields=h.u.o->a;
-      input[i].name=fields[0].u.s;
-      input[i].value=fields[1].u.s;
-      sh_drop(h);
-    }
+$read_client_hdrs
     r=pino_http_request(a[0]->u.s,a[1]->u.s,input,headers->len,a[3]->u.s,&msg);
   }
   if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
   /* Move the owned response strings into ordinary PIR records. */
   SV out=sh_new(SH_HTTP_HEADERS,0,msg.count);
-  for (int i=0;i<msg.count;i++) {
-    SV h=sh_new(sh_types[SH_HTTP_HEADERS].first,0,2);
-    sh_push(h.u.o,sh_str(msg.headers[i].name));
-    sh_push(h.u.o,sh_str(msg.headers[i].value));
-    sh_push(out.u.o,h);
-  }
+$write_client_hdrs
   SV response=sh_new(sh_types[t].first,0,3);
   sh_push(response.u.o,sh_int(3,msg.status));
   sh_push(response.u.o,out);
@@ -123,12 +178,7 @@ SV sh_http_serve(int t,SV addr,SV handler,PinoLoc loc) {
     PinoHttpMessage req;
     if (pino_http_receive_request(cr.value,&req)) {
       SV headers=sh_new(SH_HTTP_HEADERS,0,req.count);
-      for (int i=0;i<req.count;i++) {
-        SV h=sh_new(sh_types[SH_HTTP_HEADERS].first,0,2);
-        sh_push(h.u.o,sh_str(req.headers[i].name));
-        sh_push(h.u.o,sh_str(req.headers[i].value));
-        sh_push(headers.u.o,h);
-      }
+$write_srv_req_hdrs
       SV r=sh_new(req_t,0,4);
       sh_push(r.u.o,sh_str(req.method));
       sh_push(r.u.o,sh_str(req.target));
@@ -140,13 +190,7 @@ SV sh_http_serve(int t,SV addr,SV handler,PinoLoc loc) {
       SV *rf=resp.u.o->a;
       ShObj *rh=rf[1].u.o;
       PinoHttpHeader out_headers[PINO_HTTP_MAX_HEADERS];
-      for (int64_t i=0;i<rh->len && i<PINO_HTTP_MAX_HEADERS;i++) {
-        SV h=sh_get(rh,i);
-        SV *hf=h.u.o->a;
-        out_headers[i].name=hf[0].u.s;
-        out_headers[i].value=hf[1].u.s;
-        sh_drop(h);
-      }
+$read_srv_resp_hdrs
       pino_http_write_response(cr.value,rf[0].u.i,out_headers,rh->len,rf[2].u.s);
       sh_drop(resp);
     }

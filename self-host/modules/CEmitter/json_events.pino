@@ -60,6 +60,19 @@ bool sj_number(void *ctx,double v) {
     e->u.num.i=0;
     e->u.num.integral=false;
   } else {
+    const char *q=start;
+    bool neg=false;
+    if (q<p && *q=='-') { neg=true; q++; }
+    size_t digits=(size_t)(p-q);
+    if (digits>0 && digits<=18) {
+      int64_t acc=0;
+      for (;q<p && *q>='0' && *q<='9';q++) acc=acc*10+(int64_t)(*q-'0');
+      if (q==p) {
+        e->u.num.i=neg ? -acc : acc;
+        e->u.num.integral=true;
+        return true;
+      }
+    }
     PinoString raw=pino_str_from_bytes(start,(int64_t)(p-start));
     e->u.num.integral=pino_parse_int(raw,&e->u.num.i);
     pino_str_release(raw);

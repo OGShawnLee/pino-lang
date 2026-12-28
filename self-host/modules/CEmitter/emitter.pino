@@ -48,7 +48,7 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
   if options:json { w:add(json_helpers()) }
   w:add("SV sh_error(int t,int tag,PinoString msg);")
   if options:net { w:add(network_helpers()) }
-  if options:http { w:add(http_helpers()) }
+  if options:http { w:add(http_helpers(m, types)) }
   if options:threads { w:add(snapshot_helpers()) }
   w:add(operations(options:threads))
   w:add(natives(options:threads))
