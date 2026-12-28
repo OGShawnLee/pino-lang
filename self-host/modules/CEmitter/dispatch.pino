@@ -1,25 +1,30 @@
 module CEmitter
 
 from IR import IRModule, IRFunc, IRInst, Op, End
+from Tokens import integer_value
 from Types import TypeTag, integer, octet, character, text_type
 
 # Follow false edges only through single-predecessor, side-effect-free
 # tests of the same SSA value. Guards and payload bindings keep their edges.
 struct Chain {
   subject int
+  mut field string
   mut blocks []int
   mut cases []string
   mut fallback int
   mut skip int
 }
 
-fn chain(m IRModule, f IRFunc, start int, preds []int) Chain {
+fn chain(m IRModule, a ABI, f IRFunc, start int, preds []int) Chain {
   val first = f:insts[f:blocks[start]:exit:value]
   val obj = if first:args:len > 0 then first:args[0] else -1
-  var result = Chain { subject: obj, blocks: []int, cases: []string, fallback: start, skip: 0 }
+  var result = Chain { subject: obj, field: "", blocks: []int, cases: []string, fallback: start, skip: 0 }
   if obj < 0 { return result }
   val typ = f:insts[obj]:typ
-  val tags = m:types:types[typ]:kind == TypeTag::Enum
+  val is_enum = m:types:types[typ]:kind == TypeTag::Enum
+  val is_vu = a:value_union(typ)
+  val tags = is_enum or is_vu
+  if is_vu { result:field = ".tag" }
   if not tags and typ != integer and typ != character and typ != octet { return result }
   var seen = set[string]
   var id = start
@@ -144,6 +149,14 @@ fn emit_str_chain(f IRFunc, sc StrChain, plan Layout) string {
   }
   parts:push("}goto b$(sc:fallback);}")
   return parts:join("\n")
+}
+
+fn positive_int_div(f IRFunc, x IRInst) int {
+  if x:op != Op::Binary or (x:text != "//" and x:text != "%") or x:typ != integer or x:args:len != 2 { return -1 }
+  val rhs = f:insts[x:args[1]]
+  if rhs:op != Op::Literal or rhs:typ != integer or rhs:text:starts_with("-") { return -1 }
+  val d = integer_value(rhs:text)
+  return if d >= 1 then d else -1
 }
 
 fn pure_scalar_intrinsic(f IRFunc, x IRInst) bool {

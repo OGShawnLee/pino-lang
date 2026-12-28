@@ -11,9 +11,13 @@ struct LoopPlan {
   mut row_load map[int, string]
   mut row_store map[int, string]
   mut row_elems map[int, string]
+  mut row_scalar map[int, string]
+  mut row_field_expr map[int, string]
   mut len_exprs map[int, string]
   mut views map[int, string]
   mut unchecked_views set[int]
+  mut swap_i_unchecked set[int]
+  mut swap_j_unchecked set[int]
   mut bytes map[int, string]
   mut elements map[int, int]
   mut active int
@@ -24,9 +28,11 @@ fn empty_loops() LoopPlan {
     splits: map[int, int],
     before: map[int, string], hoisted: map[int, string],
     row_decls: map[int, string], row_load: map[int, string], row_store: map[int, string],
-    row_elems: map[int, string], len_exprs: map[int, string],
+    row_elems: map[int, string], row_scalar: map[int, string], row_field_expr: map[int, string],
+    len_exprs: map[int, string],
     views: map[int, string],
     unchecked_views: set[int],
+    swap_i_unchecked: set[int], swap_j_unchecked: set[int],
     bytes: map[int, string], elements: map[int, int], active: -1
   }
 }
@@ -100,7 +106,7 @@ fn plan_bytes(mut w Writer, f IRFunc, head int, pre int, blocks []int, uses []in
 
 # Accept only direct borrowed projections, element updates and swaps.
 # No callback, publication, resize, or replacement may invalidate data.
-fn plan_vectors(mut w Writer, f IRFunc, head int, pre int, blocks []int) {
+fn plan_vectors(mut w Writer, f IRFunc, preds [][]int, head int, pre int, blocks []int) {
   var slots = []int
   var seen_slots = set[int]
   var bad = set[int]
@@ -164,6 +170,7 @@ fn plan_vectors(mut w Writer, f IRFunc, head int, pre int, blocks []int) {
     if only_slot >= 0 and slot != only_slot { continue }
     if slot in bad { continue }
     val s = f:slots[slot]
+    if s:role == Role::Param and slot in writes { continue }
     val item = w:m:types:arg(s:typ, 0)
     if s:cell or w:types:managed[item] { continue }
     if slot not in reads or reads[slot]:len == 0 { continue }
@@ -180,280 +187,8 @@ fn plan_vectors(mut w Writer, f IRFunc, head int, pre int, blocks []int) {
     if pre in w:loops:before { w:loops:before[pre] += init }
     else { w:loops:before[pre] = init }
     for id in slot_reads { w:loops:views[id] = name }
-  }
-}
-
-# Hoist a single sh_mut + PINO_RESTRICT pointer per mut vector across all
-# loops in a function when the vector's length and identity are invariant
-# throughout the entire function (no calls, resizes, stores, or escapes).
-# Also prove 0 <= idx < vec->len for counted `for idx < n` loops (including
-# nested `var j = i + 1; for j < n`) so inner loops drop redundant sh_bound.
-fn plan_hoisted_vectors(mut w Writer, f IRFunc, preds [][]int, loops_list [][]int, loop_heads []int, loop_pres []int) {
-  var writes = set[int]
-  var reads = map[int, []int]
-  var len_slots = map[int, int]
-  var len_slot_count = map[int, int]
-  var seen_slots = set[int]
-  var slots = []int
-  for b, block in f:blocks {
-    for id in block:code {
-      val x = f:insts[id]
-      match x:op {
-        when Op::Call, Op::Invoke, Op::Dispatch, Op::Closure, Op::Spawn, Op::VectorInit, Op::GlobalAddr, Op::Global, Op::SetGlobal, Op::Inc, Op::Move, Op::DropSlot { return }
-        when Op::Intrinsic { if not pure_scalar_intrinsic(f, x) { return } }
-        when Op::Method {
-          if x:text != "swap" { return }
-          val base = f:insts[x:args[0]]
-          if base:op != Op::Addr { return }
-          val slot = base:aux
-          if not w:types:vector(base:typ) { return }
-          if slot not in seen_slots { seen_slots:add(slot) slots:push(slot) }
-          if slot not in reads { reads[slot] = []int }
-          reads[slot]:push(id)
-          writes:add(slot)
-        }
-        when Op::Load, Op::Borrow {
-          if w:types:vector(x:typ) and not w:plan:borrowed[id] { return }
-        }
-        when Op::Field {
-          if x:text == "len" and w:types:vector(f:insts[x:args[0]]:typ) {
-            val s = key_slot_of(f, x:args[0])
-            if s >= 0 {
-              len_slots[id] = s
-              # Track local slot assigned from this len read in the same block.
-              for other in block:code {
-                val ox = f:insts[other]
-                if ox:op == Op::Store and ox:args[0] == id {
-                  val ls = ox:aux
-                  len_slot_count[ls] = (if ls in len_slot_count then len_slot_count[ls] else 0) + 1
-                  len_slots[-1 - ls] = s
-                }
-              }
-            }
-          }
-        }
-        when Op::Index {
-          val base = f:insts[x:args[0]]
-          if w:types:vector(base:typ) {
-            if base:op != Op::Load and base:op != Op::Borrow and base:op != Op::Addr { return }
-            if base:aux not in seen_slots { seen_slots:add(base:aux) slots:push(base:aux) }
-            val slot = base:aux
-            if slot not in reads { reads[slot] = []int }
-            reads[slot]:push(id)
-          }
-        }
-        when Op::IndexAddr {
-          val base = f:insts[x:args[0]]
-          if base:op != Op::Addr or not w:types:vector(base:typ) { return }
-          val slot = base:aux
-          if slot not in seen_slots { seen_slots:add(slot) slots:push(slot) }
-          if slot not in reads { reads[slot] = []int }
-          reads[slot]:push(id)
-          writes:add(slot)
-        }
-        when Op::Read, Op::Write {
-          val ptr = f:insts[x:args[0]]
-          if ptr:op == Op::Addr and not w:types:scalar(ptr:typ) { return }
-          if ptr:op == Op::FieldAddr and f:insts[ptr:args[0]]:op != Op::IndexAddr { return }
-        }
-        when Op::Store {
-          if w:types:vector(f:insts[x:args[0]]:typ) { return }
-          if (-1 - x:aux) in len_slots {
-            val prev = if x:aux in len_slot_count then len_slot_count[x:aux] else 0
-            if prev > 1 { len_slots:remove(-1 - x:aux) }
-          }
-        }
-        else {}
-      }
-    }
-  }
-  if slots:len != 1 { return }
-  val slot = slots[0]
-  val s = f:slots[slot]
-  if s:cell or s:role != Role::Inout { return }
-  val item = w:m:types:arg(s:typ, 0)
-  if w:types:managed[item] { return }
-  if slot not in reads or reads[slot]:len == 0 { return }
-  val name = "vec_$slot"
-  val value = local(f, slot, w:types, w:plan:heap)
-  val typ = w:types:names[item]
-  val obj = if slot in writes then "sh_mut($(s:typ),&$value)" else value
-  val restrict = if slot in writes then " PINO_RESTRICT" else ""
-  w:loops:hoisted[0] = "ShObj *$name=$obj;$typ *$restrict $(name)d=($typ *)$name->a;int64_t $(name)n=$name->len;(void)$(name)d;(void)$(name)n;"
-  for id in reads[slot] { w:loops:views[id] = name }
-  # Prove non-negative monotonic indices bounded by slot's invariant len.
-  for id, ls in len_slots {
-    if id >= 0 and ls == slot { w:loops:len_exprs[id] = "$(name)n" }
-  }
-  var nonneg_slots = set[int]
-  var loop_idx = []int
-  var li = 0
-  for li < loop_heads:len {
-    val head = loop_heads[li]
-    val pre = loop_pres[li]
-    val blocks = loops_list[li]
-    li += 1
-    val exit = f:blocks[head]:exit
-    if exit:kind != End::Branch or preds[exit:yes]:len != 1 { loop_idx:push(-1) continue }
-    val cond = f:insts[exit:value]
-    if cond:op != Op::Binary or cond:text != "<" or cond:args:len != 2 { loop_idx:push(-1) continue }
-    val idx_slot = key_slot_of(f, cond:args[0])
-    if idx_slot < 0 or f:slots[idx_slot]:typ != integer or f:slots[idx_slot]:cell { loop_idx:push(-1) continue }
-    val bval = cond:args[1]
-    val bx = f:insts[bval]
-    var matches_len = bval in len_slots and len_slots[bval] == slot
-    if not matches_len and (bx:op == Op::Load or bx:op == Op::Borrow) and (-1 - bx:aux) in len_slots and len_slots[-1 - bx:aux] == slot {
-      matches_len = true
-    }
-    if not matches_len { loop_idx:push(-1) continue }
-    # Verify initialization in preheader is >= 0 or outer_nonneg + 1.
-    var init_ok = false
-    for pid in f:blocks[pre]:code {
-      val px = f:insts[pid]
-      if px:op == Op::Store and px:aux == idx_slot {
-        val src = f:insts[px:args[0]]
-        if src:op == Op::Literal and src:typ == integer and not src:text:starts_with("-") {
-          init_ok = true
-        } else if src:op == Op::Binary and src:text == "+" {
-          val la = key_slot_of(f, src:args[0])
-          val rb = f:insts[src:args[1]]
-          if la >= 0 and la in nonneg_slots and rb:op == Op::Literal and rb:typ == integer and rb:text == "1" {
-            init_ok = true
-          }
-        }
-      }
-    }
-    if not init_ok { loop_idx:push(-1) continue }
-    # Verify every mutation of idx_slot inside the loop body is idx_slot += 1
-    # in a block that exits directly to head (so reads after it cannot occur).
-    var mono_ok = true
-    var mut_pos = map[int, int]
-    for b in blocks {
-      val bcode = f:blocks[b]:code
-      for ci, id in bcode {
-        val x = f:insts[id]
-        if x:op == Op::Store and x:aux == idx_slot { mono_ok = false break }
-        if x:op == Op::Move and x:aux == idx_slot { mono_ok = false break }
-        if x:op == Op::Write and f:insts[x:args[0]]:op == Op::Addr and f:insts[x:args[0]]:aux == idx_slot {
-          val exit_b = f:blocks[b]:exit
-          if exit_b:kind != End::Jump or exit_b:yes != head { mono_ok = false break }
-          val rhs = f:insts[x:args[1]]
-          if rhs:op != Op::Binary or rhs:text != "+" { mono_ok = false break }
-          val ra = f:insts[rhs:args[0]]
-          val rb = f:insts[rhs:args[1]]
-          val ra_ok = (ra:op == Op::Read and f:insts[ra:args[0]]:op == Op::Addr and f:insts[ra:args[0]]:aux == idx_slot) or key_slot_of(f, rhs:args[0]) == idx_slot
-          if not ra_ok or rb:op != Op::Literal or rb:typ != integer or rb:text != "1" {
-            mono_ok = false break
-          }
-          if b not in mut_pos { mut_pos[b] = ci }
-        }
-      }
-      if not mono_ok { break }
-    }
-    if not mono_ok { loop_idx:push(-1) continue }
-    loop_idx:push(idx_slot)
-    nonneg_slots:add(idx_slot)
-    for b in blocks {
-      if b == head { continue }
-      val limit = if b in mut_pos then mut_pos[b] else f:blocks[b]:code:len
-      for ci in limit {
-        val id = f:blocks[b]:code[ci]
-        val x = f:insts[id]
-        if (x:op == Op::Index or x:op == Op::IndexAddr) and id in w:loops:views {
-          val kslot = key_slot_of(f, x:args[1])
-          if kslot == idx_slot { w:loops:unchecked_views:add(id) }
-        }
-      }
-    }
-  }
-  # Register-promote outer element vec[i] across triangular inner loops
-  # (`var j = i + 1; for j < n`) where `j > i` proves vec[i] and vec[j]
-  # cannot alias inside the inner loop body.
-  if not w:types:records[item] { return }
-  var oi = 0
-  for oi < loop_heads:len {
-    val o_head = loop_heads[oi]
-    val o_idx = loop_idx[oi]
-    val o_blocks = loops_list[oi]
-    oi += 1
-    if o_idx < 0 { continue }
-    val o_yes = f:blocks[o_head]:exit:yes
-    var ii = 0
-    for ii < loop_heads:len {
-      val i_head = loop_heads[ii]
-      val i_pre = loop_pres[ii]
-      val i_idx = loop_idx[ii]
-      val i_blocks = loops_list[ii]
-      ii += 1
-      if ii - 1 == oi - 1 or i_idx < 0 or i_pre != o_yes { continue }
-      val i_done = f:blocks[i_head]:exit:no
-      if i_done not in o_blocks or i_done == o_head or preds[i_done]:len != 1 { continue }
-      var in_outer = true
-      for b in i_blocks { if b not in o_blocks { in_outer = false break } }
-      if not in_outer { continue }
-      var is_tri = false
-      for pid in f:blocks[i_pre]:code {
-        val px = f:insts[pid]
-        if px:op == Op::Store and px:aux == i_idx {
-          val src = f:insts[px:args[0]]
-          if src:op == Op::Binary and src:text == "+" and key_slot_of(f, src:args[0]) == o_idx {
-            val rb = f:insts[src:args[1]]
-            if rb:op == Op::Literal and rb:typ == integer and rb:text == "1" { is_tri = true }
-          }
-        }
-      }
-      if not is_tri { continue }
-      var row_ok = true
-      var row_reads = []int
-      var written_fields = set[string]
-      for b in i_blocks {
-        if b == i_head { continue }
-        for id in f:blocks[b]:code {
-          val x = f:insts[id]
-          if x:op == Op::Index or x:op == Op::IndexAddr {
-            if id not in w:loops:views or id not in w:loops:unchecked_views { row_ok = false break }
-            val kslot = key_slot_of(f, x:args[1])
-            if kslot == o_idx {
-              row_reads:push(id)
-            } else if kslot != i_idx {
-              row_ok = false break
-            }
-          } else if x:op == Op::Write {
-            val ptr = f:insts[x:args[0]]
-            if ptr:op == Op::IndexAddr and key_slot_of(f, ptr:args[1]) == o_idx {
-              row_ok = false break
-            }
-            if ptr:op == Op::FieldAddr {
-              val ix = f:insts[ptr:args[0]]
-              if ix:op == Op::IndexAddr and key_slot_of(f, ix:args[1]) == o_idx {
-                written_fields:add(ptr:text)
-              }
-            }
-          }
-        }
-        if not row_ok { break }
-      }
-      if row_reads:len == 0 or not row_ok { continue }
-      var done_ok = true
-      for id in f:blocks[i_done]:code {
-        val x = f:insts[id]
-        if x:op == Op::Index or x:op == Op::IndexAddr { done_ok = false break }
-      }
-      val o_done_exit = f:blocks[i_done]:exit
-      if not done_ok or o_done_exit:kind != End::Jump or o_done_exit:yes != o_head { continue }
-      val row_name = "row$o_head"
-      val i_expr = local(f, o_idx, w:types, w:plan:heap)
-      w:loops:row_decls[0] = "$typ $row_name={0};(void)$row_name;"
-      w:loops:row_load[i_pre] = "$row_name=$(name)d[$i_expr];"
-      var wb = []string
-      for fname in written_fields {
-        val off = offset(w:m, item, fname)
-        wb:push("$(name)d[$i_expr].f$off=$row_name.f$off;")
-      }
-      if wb:len > 0 { w:loops:row_store[i_done] = wb:join("") }
-      for id in row_reads { w:loops:row_elems[id] = row_name }
-      break
-    }
+    plan_loop_local_bce(mut w, f, preds, head, pre, blocks, slot, name)
+    plan_dominating_bounds(mut w, f, preds, head, blocks, name)
   }
 }
 
@@ -509,7 +244,7 @@ fn plan_loops(mut w Writer, f IRFunc, uses []int) {
     if 0 not in w:loops:hoisted {
       var li = 0
       for li < loop_heads:len {
-        plan_vectors(mut w, f, loop_heads[li], loop_pres[li], loops_list[li])
+        plan_vectors(mut w, f, preds, loop_heads[li], loop_pres[li], loops_list[li])
         li += 1
       }
     }
@@ -531,7 +266,7 @@ fn plan_elements(mut w Writer, f IRFunc) {
         val field = f:insts[x:args[0]]
         if field:op == Op::FieldAddr {
           val index = f:insts[field:args[0]]
-          if index:op == Op::IndexAddr and w:types:records[index:typ] and not w:types:managed[index:typ] {
+          if index:op == Op::IndexAddr and field:args[0] not in w:loops:row_scalar and w:types:records[index:typ] and not w:types:managed[index:typ] {
             val base = f:insts[index:args[0]]
             val k = index:args[1]
             val slot = key_slot_of(f, k)

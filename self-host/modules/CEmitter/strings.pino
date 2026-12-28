@@ -256,3 +256,142 @@ fn emit_concat_n(mut w Writer, f IRFunc, id int, dst string) {
   }
   w:add("}")
 }
+
+# Direct unboxed []string helpers eliminating PinoVec_string <-> boxed SV double copy.
+fn string_split_helper() string {
+  return """
+static const char *sh_find_bytes(const char *h,int64_t hl,const char *n,int64_t nl) {
+  if (nl==0) return h;
+  if (hl<nl) return NULL;
+  unsigned char first=(unsigned char)n[0];
+  if (nl==1) return (const char *)memchr(h,first,(size_t)hl);
+  unsigned char last=(unsigned char)n[nl-1];
+  const char *limit=h+(hl-nl),*p=h;
+  while (p<=limit) {
+    const char *hit=(const char *)memchr(p,first,(size_t)(limit-p+1));
+    if (!hit) return NULL;
+    if ((unsigned char)hit[nl-1]==last && (nl==2 || memcmp(hit+1,n+1,(size_t)(nl-2))==0)) return hit;
+    p=hit+1;
+  }
+  return NULL;
+}
+static inline PinoString sh_split_piece(const PinoString *s,bool ascii,const char *p,int64_t n) {
+  if (n<=0) return PINO_STR_EMPTY;
+  if ((uint64_t)n<=PINO_STR_INLINE_MAX)
+    return ascii ? pino_str_make_inline_ascii(p,(size_t)n) : pino_str_make_inline(p,(size_t)n);
+  return pino_str_retain(pino_str_make_heap(s->u.heap.owner,p,n));
+}
+static ShObj *sh_split_vec(int t,PinoString s,PinoString sep) {
+  int64_t slen=pino_str_len(&s);
+  if (slen==0) return &sh_empty;
+  const char *base=pino_str_data(&s);
+  int64_t seplen=pino_str_len(&sep);
+  bool ascii=pino_str_is_ascii(&s);
+  if (seplen==0) {
+    ShObj *o=sh_new(t,0,slen<16 ? slen : 16).u.o;
+    PinoString *dst=(PinoString *)o->a;
+    int64_t len=0,cap=o->cap,i=0;
+    while (i<slen) {
+      int64_t next=i+1;
+      while (next<slen && (((unsigned char)base[next])&0xC0u)==0x80u) next++;
+      if (PINO_UNLIKELY(len==cap)) {
+        o->len=len; sh_reserve(o,cap ? cap*2 : 4);
+        dst=(PinoString *)o->a; cap=o->cap;
+      }
+      int64_t n=next-i;
+      dst[len++]=(n==1 && (unsigned char)base[i]<0x80u) ? pino_str_make_inline_ascii(base+i,1) : pino_str_make_inline(base+i,(size_t)n);
+      i=next;
+    }
+    o->len=len;
+    return o;
+  }
+  const char *sepdata=pino_str_data(&sep);
+  const char *cur=base,*end=base+slen;
+  const char *pos=seplen==1 ? (const char *)memchr(cur,(unsigned char)sepdata[0],(size_t)slen) : sh_find_bytes(cur,slen,sepdata,seplen);
+  if (!pos) {
+    ShObj *o=sh_new(t,0,1).u.o;
+    ((PinoString *)o->a)[0]=pino_str_retain(s);
+    o->len=1;
+    return o;
+  }
+  ShObj *o=sh_new(t,0,8).u.o;
+  PinoString *dst=(PinoString *)o->a;
+  int64_t len=0,cap=o->cap;
+  unsigned char delim=(unsigned char)sepdata[0];
+  for (;;) {
+    if (PINO_UNLIKELY(len==cap)) {
+      o->len=len; sh_reserve(o,cap ? cap*2 : 8);
+      dst=(PinoString *)o->a; cap=o->cap;
+    }
+    dst[len++]=sh_split_piece(&s,ascii,cur,pos-cur);
+    cur=pos+seplen;
+    int64_t rem=end-cur;
+    pos=seplen==1 ? (rem>0 ? (const char *)memchr(cur,delim,(size_t)rem) : NULL) : sh_find_bytes(cur,rem,sepdata,seplen);
+    if (!pos) break;
+  }
+  if (PINO_UNLIKELY(len==cap)) {
+    o->len=len; sh_reserve(o,cap ? cap*2 : 8);
+    dst=(PinoString *)o->a;
+  }
+  dst[len++]=sh_split_piece(&s,ascii,cur,end-cur);
+  o->len=len;
+  return o;
+}
+"""
+}
+
+fn string_join_helper() string {
+  return """
+static PinoString sh_join_strings(const ShObj *o,PinoString sep) {
+  int64_t count=o->len;
+  if (count<=0) return PINO_STR_EMPTY;
+  const PinoString *items=(const PinoString *)o->a;
+  if (count==1) return pino_str_retain(items[0]);
+  int64_t seplen=pino_str_len(&sep);
+  const char *sepdata=pino_str_data(&sep);
+  bool all_ascii=pino_str_is_ascii(&sep);
+  if (!all_ascii && seplen>0 && seplen<=22) {
+    all_ascii=true;
+    for (int64_t k=0;k<seplen;k++) if ((unsigned char)sepdata[k]>=0x80u) { all_ascii=false; break; }
+  }
+  int64_t total=0;
+  if (seplen>0) {
+    if (PINO_UNLIKELY(seplen>PINO_STR_MAX_BYTES/(count-1))) pino_panic_cstr_at("The string is too long.",PINO_HERE);
+    total=seplen*(count-1);
+  }
+  for (int64_t i=0;i<count;i++) {
+    int64_t plen=pino_str_len(&items[i]);
+    if (PINO_UNLIKELY(plen>PINO_STR_MAX_BYTES-total)) pino_panic_cstr_at("The string is too long.",PINO_HERE);
+    total+=plen;
+    if (all_ascii && !pino_str_is_ascii(&items[i])) all_ascii=false;
+  }
+  if (total==0) return PINO_STR_EMPTY;
+  char tmp[PINO_STR_INLINE_CAP];
+  PinoStrBuf *buf=NULL;
+  char *dst;
+  if ((uint64_t)total<=PINO_STR_INLINE_MAX) dst=tmp;
+  else { buf=pino_strbuf_alloc(total); dst=buf->data; }
+  if (seplen==0) {
+    for (int64_t i=0;i<count;i++) {
+      int64_t plen=pino_str_len(&items[i]);
+      if (plen>0) { memcpy(dst,pino_str_data(&items[i]),(size_t)plen); dst+=plen; }
+    }
+  } else if (seplen==1) {
+    char d=sepdata[0];
+    for (int64_t i=0;i<count;i++) {
+      if (i>0) *dst++=d;
+      int64_t plen=pino_str_len(&items[i]);
+      if (plen>0) { memcpy(dst,pino_str_data(&items[i]),(size_t)plen); dst+=plen; }
+    }
+  } else {
+    for (int64_t i=0;i<count;i++) {
+      if (i>0) { memcpy(dst,sepdata,(size_t)seplen); dst+=seplen; }
+      int64_t plen=pino_str_len(&items[i]);
+      if (plen>0) { memcpy(dst,pino_str_data(&items[i]),(size_t)plen); dst+=plen; }
+    }
+  }
+  if (!buf) return all_ascii ? pino_str_make_inline_ascii(tmp,(size_t)total) : pino_str_make_inline(tmp,(size_t)total);
+  return all_ascii ? pino_strbuf_seal_ascii(buf,total) : pino_strbuf_seal(buf,total);
+}
+"""
+}

@@ -61,6 +61,8 @@ pub fn emit_with_features(m IRModule, unity bool, tests bool, options Features) 
   if options:threads { w:add(snapshot_helpers(has_unions)) }
   w:add(operations(options:threads, has_unions))
   if options:bytes_to_string { w:add(bytes_helper()) }
+  if options:str_split { w:add(string_split_helper()) }
+  if options:str_join { w:add(string_join_helper()) }
   w:add(natives(options:threads, options:bytes_to_string, options:uses_tls))
   for i, g in m:globals { w:add("$(types:names[g:typ]) g$i;") }
   var indirect = set[int]
@@ -86,9 +88,10 @@ pub fn emit_with_features(m IRModule, unity bool, tests bool, options Features) 
   if options:http_pool { w:add(http_pool_helpers(m, types)) }
   # Compact each body before starting the next. Only the current body
   # needs individual lines and their backing allocations.
+  val panic_fns = may_panic(m, types)
   var chunks = []string
   for i, f in m:funcs {
-    emit_body(mut w, i, f)
+    emit_body(mut w, i, f, panic_fns[i])
     chunks:push(w:lines:join("\n"))
     w:lines:clear()
   }

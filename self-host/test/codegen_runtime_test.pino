@@ -178,7 +178,7 @@ test "UTF-8 conversion helper is conditional for byte vectors" {
   val plain = emit_c(lower_source("println(1)"), true, false)
   assert not plain:contains("sh_bytes_to_string")
   val code = emit_c(lower_source("println(bytes_to_string([]byte))"), true, false)
-  assert code:contains("=sh_bytes_to_string(") and code:contains("pino_utf8_decode(")
+  assert code:contains("sh_bytes_to_string(") and code:contains("pino_utf8_decode(")
 }
 
 test "map membership reuses direct reads only while the operands stay unchanged" {
@@ -393,4 +393,225 @@ fn main {
   assert code:contains("PINO_RESTRICT vec_")
   val expected = "0 3.0 4.0 1.0 0.0 4.5 3.5 6\n"
   for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+}
+
+test "unboxed flat value unions preserve match, eq, str, containers, Option, Result, and JSON" {
+  val m = lower_source("""
+enum TokKind { Alpha, Digit, Punct }
+union Tok {
+  Kw(int)
+  Num(float)
+  Flag(bool)
+  Mark(TokKind)
+  Pair(int, string)
+  End
+}
+struct Wrap {
+  line int
+  tok Tok
+}
+struct JOpt {
+  a Option[int]
+  b Option[string]
+}
+fn describe(t Tok) string {
+  return match t {
+    when Tok::Kw(n) -> "kw:\$n"
+    when Tok::Num(f) -> "num:\$(str(f))"
+    when Tok::Flag(b) -> "flag:\$(str(b))"
+    when Tok::Mark(k) -> "mark:\$(str(k))"
+    when Tok::Pair(n, s) -> "pair:\$n:\$s"
+    when Tok::End -> "end"
+  }
+}
+fn main {
+  val long = "a flat value union payload longer than twenty two bytes"
+  val kw = Tok::Kw(7)
+  val num = Tok::Num(2.5)
+  val fl = Tok::Flag(true)
+  val mk = Tok::Mark(TokKind::Punct)
+  val pr = Tok::Pair(3, long)
+  val w1 = Wrap { line: 10, tok: pr }
+  val w2 = Wrap { line: 10, tok: Tok::Pair(3, long) }
+  var vec = [w1, Wrap { line: 11, tok: Tok::End }]
+  var seen = set[Tok] { kw, pr, Tok::End }
+  var lut = map[Tok, int] { kw -> 1, pr -> 2, Tok::End -> 3 }
+  val oi Option[int] = Option::Some(42)
+  var on Option[int] = Option::None
+  val os Option[string] = Option::Some(long)
+  var osn Option[string] = Option::None
+  val r_ok Result[int, string] = Result::Success(9)
+  val r_err Result[int, string] = Result::Failure(long)
+  val ow Option[Wrap] = Option::Some(w1)
+  val j1 = json_encode(JOpt { a: oi, b: os })
+  val j2 = json_encode(JOpt { a: on, b: osn })
+  println(describe(kw), describe(num), describe(fl), describe(mk), describe(Tok::End))
+  println(w1 == w2, pr == Tok::Pair(3, long), pr != kw, kw in seen, lut[pr], vec:len, type(kw))
+  println(str(kw), str(Tok::End), oi:is_some(), on:is_none(), oi:unwrap(), on:unwrap_or(99))
+  println(os:unwrap():len, osn:unwrap_or("fb"), r_ok:is_success(), r_err:is_failure(), r_ok:unwrap(), r_err:unwrap_or(5))
+  println(ow:unwrap() == w2, j1, j2)
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("typedef struct { int32_t tag;") and code:contains("sh_eq_vu") and code:contains("sh_pack_vu")
+  assert not code:contains("ShVariant")
+  val expected = "kw:7 num:2.5 flag:true mark:TokKind::Punct end\ntrue true true true 2 2 union\nTok::Kw(7) Tok::End true true 42 99\n55 fb true true 9 5\ntrue {\"a\":42,\"b\":\"a flat value union payload longer than twenty two bytes\"} {\"a\":null,\"b\":null}\n"
+  for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+}
+
+test "per-loop PINO_RESTRICT qsort swap, Param/Local BCE, scalar rows, and pos const div" {
+  val m = lower_source("""
+struct Item {
+  mut x float
+  mut y float
+  m float
+}
+fn qsort(mut arr []int, lo int, hi int) {
+  if lo >= hi { return }
+  val pivot = arr[lo + (hi - lo) // 2]
+  var i = lo
+  var j = hi
+  for i <= j {
+    for arr[i] < pivot { i += 1 }
+    for arr[j] > pivot { j -= 1 }
+    if i <= j {
+      arr:swap(i, j)
+      i += 1
+      j -= 1
+    }
+  }
+  if lo < j { qsort(mut arr, lo, j) }
+  if i < hi { qsort(mut arr, i, hi) }
+}
+fn sum_pairs(xs []int) int {
+  var total = 0
+  val n = xs:len
+  var i = 0
+  for i < n {
+    var j = i + 1
+    for j < n {
+      total += xs[i] + xs[j]
+      j += 1
+    }
+    i += 1
+  }
+  return total
+}
+fn step_items(mut items []Item, dt float) {
+  val n = items:len
+  var i = 0
+  for i < n {
+    var j = i + 1
+    for j < n {
+      val dx = items[j]:x - items[i]:x
+      items[i]:y += dx * items[j]:m * dt
+      items[j]:y -= dx * items[i]:m * dt
+      j += 1
+    }
+    i += 1
+  }
+}
+fn main {
+  var xs = [9, 1, 7, 3, 5, 2, 8, 4, 6]
+  val snap = xs
+  qsort(mut xs, 0, xs:len - 1)
+  var local = [1, 2, 3]
+  val ln = local:len
+  var li = 0
+  for li < ln {
+    local[li] += 10
+    li += 1
+  }
+  var items = [Item { x: 1.0, y: 0.0, m: 2.0 }, Item { x: 4.0, y: 0.0, m: 3.0 }]
+  step_items(mut items, 0.5)
+  println(snap[0], snap[8], xs[0], xs[4], xs[8], sum_pairs(xs), local[0], local[2])
+  println(items[0]:y, items[1]:y, -1 % 8, -3 // 2, -1 % 1000, -1000 % 1000, 7 // 1, 7 % 1)
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("PINO_RESTRICT loop") and code:contains("int64_t i=x") and code:contains("row1_f0")
+  val expected = "9 6 1 5 9 360 11 13\n4.5 -3.0 7 -2 999 0 7 0\n"
+  for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+  val oob = lower_source("""
+fn bad_swap(mut xs []int) {
+  var i = 0
+  for i < 1 {
+    xs:swap(0, 5)
+    i += 1
+  }
+}
+fn main {
+  var xs = [1, 2]
+  bad_swap(mut xs)
+}
+""")
+  var opts = defaults()
+  opts:cc = "tcc"
+  opts:memory = true
+  val res = execute(oob, "run", opts)
+  assert res:code == 101 and res:stderr:contains("out of range") and res:stderr:contains("bad_swap")
+}
+
+test "direct unboxed split/join and direct scalar str preserve ASCII and UTF-8 edge cases" {
+  val m = lower_source("""
+fn main {
+  val empty_parts = "":split(",")
+  val single = "alpha":split(",")
+  val trailing = "a,,":split(",")
+  val leading = ",a":split(",")
+  val multi = "x::y::z":split("::")
+  val utf = "café🌲x":split("é")
+  val runes = "aé🌲":split("")
+  val long_src = "012345678901234567890123456789,tail_longer_than_twenty_two_bytes"
+  val long_parts = long_src:split(",")
+  val empty_vec = []string
+  val one_vec = ["solo"]
+  val joined_empty = empty_vec:join(",")
+  val joined_one = one_vec:join(",")
+  val joined_ascii = trailing:join(":")
+  val joined_multi = multi:join("->")
+  val joined_utf = utf:join("★")
+  val joined_long = long_parts:join("|")
+  val joined_zero = ["a", "b", "c"]:join("")
+  println(empty_parts:len, single[0], trailing:len, leading[0]:len, leading[1], multi:len, utf[0], utf[1], runes:len, runes[1], runes[2])
+  println(long_parts[0]:len, long_parts[1]:len, joined_empty:len, joined_one, joined_ascii, joined_multi, joined_utf, joined_long:len, joined_zero)
+  println(str(3.5), str(2.0), str(-0.25), str(true), str(false), str('A'), str('é'), str('🌲'), str(byte(65)))
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("sh_split_vec(") and code:contains("sh_join_strings(")
+  assert code:contains("pino_f64_to_str(") and code:contains("pino_bool_to_str(") and code:contains("pino_rune_to_str(")
+  assert not code:contains("sh_method(\"split\"") and not code:contains("sh_method(\"join\"")
+  val expected = "0 alpha 3 0 a 3 caf 🌲x 3 é 🌲\n30 33 0 solo a:: x->y->z caf★🌲x 64 abc\n3.5 2.0 -0.25 true false A é 🌲 65\n"
+  for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+}
+
+test "panic-free leaf functions omit frame push while panicking chains keep exact backtraces" {
+  val pure = lower_source("""
+fn fib(n int) int {
+  if n < 2 { return n }
+  return fib(n - 1) + fib(n - 2)
+}
+fn main { println(fib(10)) }
+""")
+  val pure_code = emit_c(pure, true, false)
+  assert not pure_code:contains("PINO_FRAME_PUSH(\"fib\")")
+  assert pure_code:contains("PINO_FRAME_PUSH(\"main\")")
+  assert pure_code:contains("PINO_UNLIKELY(")
+  expect(run(pure, "run", "tcc", true, []string), "55\n")
+  val bt = lower_source("""
+fn boom(x int) int {
+  var opt Option[int] = Option::None
+  if x == 0 { return opt:unwrap() }
+  return x
+}
+fn mid(x int) int { return boom(x) }
+fn outer(x int) int { return mid(x) }
+fn main { println(outer(0)) }
+""")
+  var opts = defaults()
+  opts:cc = "tcc"
+  opts:memory = true
+  val res = execute(bt, "run", opts)
+  assert res:code == 101 and res:stderr:contains("boom") and res:stderr:contains("mid") and res:stderr:contains("outer")
 }

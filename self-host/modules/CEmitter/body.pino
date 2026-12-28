@@ -1,11 +1,94 @@
 module CEmitter
 
-from IR import IRModule, IRFunc, Op, End, Role
-from Types import TypeTag, unit_type, text_type
+from IR import IRModule, IRFunc, Op, End, Role, successors
+from Types import TypeTag, unit_type, integer, decimal, octet, character, text_type, regex_type
 
-fn emit_body(mut w Writer, id int, f IRFunc) {
+fn direct_may_panic(m IRModule, a ABI, f IRFunc) bool {
+  var seen = []bool { len: f:blocks:len, init: false }
+  var todo = [0]
+  seen[0] = true
+  var head = 0
+  for head < todo:len {
+    val bi = todo[head]
+    head += 1
+    val block = f:blocks[bi]
+    val ek = block:exit:kind
+    if ek != End::Return and ek != End::Branch and ek != End::Jump { return true }
+    for dst in successors(block:exit) {
+      if dst >= 0 and not seen[dst] { seen[dst] = true todo:push(dst) }
+    }
+    for id in block:code {
+      val x = f:insts[id]
+      match x:op {
+        when Op::Invoke, Op::Dispatch, Op::Assert, Op::VectorInit, Op::IterKey, Op::IterValue { return true }
+        when Op::Literal { if x:typ == regex_type { return true } }
+        when Op::Binary {
+          if x:text == "/" or x:text == "<<" or x:text == ">>" { return true }
+          if (x:text == "//" or x:text == "%") and positive_int_div(f, x) < 1 { return true }
+        }
+        when Op::Index, Op::IndexAddr {
+          if not (x:unchecked and x:args:len > 0 and a:vector(f:insts[x:args[0]]:typ)) { return true }
+        }
+        when Op::FieldAddr {
+          if x:args:len == 0 or not a:records[f:insts[x:args[0]]:typ] { return true }
+        }
+        when Op::Field {
+          if x:args:len == 0 { return true }
+          val ft = f:insts[x:args[0]]:typ
+          if not a:records[ft] and not a:vector(ft) and not string_int_map(m, ft) and ft != text_type { return true }
+        }
+        when Op::Convert {
+          if x:args:len == 0 { return true }
+          val lt = f:insts[x:args[0]]:typ
+          if not (x:typ >= integer and x:typ <= character and lt >= integer and lt <= character) { return true }
+        }
+        when Op::Method {
+          if x:args:len != 2 or f:insts[x:args[0]]:typ != text_type or f:insts[x:args[1]]:typ != text_type { return true }
+          val query = match x:text {
+            when "starts_with", "ends_with", "contains", "index_of", "last_index_of", "split" -> true
+            else -> false
+          }
+          if not query { return true }
+        }
+        when Op::Intrinsic {
+          val pure_str = x:text == "str" and x:args:len == 1 and f:insts[x:args[0]]:typ >= integer and f:insts[x:args[0]]:typ <= character
+          if not pure_scalar_intrinsic(f, x) and not pure_str { return true }
+        }
+        else {}
+      }
+    }
+  }
+  return false
+}
+
+# Fixed-point propagation of functions that may raise a panic or assertion
+# with a backtrace. Functions proven panic-free omit PINO_FRAME_PUSH / POP.
+fn may_panic(m IRModule, a ABI) []bool {
+  var callers = [][]int { len: m:funcs:len, init: []int }
+  var dirty = []bool { len: m:funcs:len, init: false }
+  var work = []int
+  for i, f in m:funcs {
+    if direct_may_panic(m, a, f) {
+      dirty[i] = true
+      work:push(i)
+    }
+    for x in f:insts {
+      if x:op == Op::Call { callers[x:aux]:push(i) }
+    }
+  }
+  var pos = 0
+  for pos < work:len {
+    for i in callers[work[pos]] {
+      if not dirty[i] { dirty[i] = true work:push(i) }
+    }
+    pos += 1
+  }
+  return dirty
+}
+
+fn emit_body(mut w Writer, id int, f IRFunc, framed bool) {
   w:plan = layout(w:m, f, w:types)
-  emit_frame(mut w, id, f)
+  emit_frame(mut w, id, f, framed)
   var preds = []int { len: f:blocks:len, init: 0 }
   for block in f:blocks {
     if block:exit:yes >= 0 { preds[block:exit:yes] += 1 }
@@ -29,8 +112,8 @@ fn emit_body(mut w Writer, id int, f IRFunc) {
   plan_strings(mut w, f, ptr_uses)
   plan_map_lookups(mut w, f, preds, ptr_uses)
   plan_compound_reads(mut w, f, ptr_uses)
-  val switches = plan_switches(w:m, f, preds, w:plan)
-  emit_blocks(mut w, f, switches)
+  val switches = plan_switches(w:m, w:types, f, preds, w:plan)
+  emit_blocks(mut w, f, switches, framed)
   w:add("}")
 }
 
@@ -55,10 +138,10 @@ fn plan_parses(mut w Writer, f IRFunc) {
   }
 }
 
-fn emit_frame(mut w Writer, id int, f IRFunc) {
+fn emit_frame(mut w Writer, id int, f IRFunc, framed bool) {
   val width = w:plan:width
   w:add(signature(id, f, w:types) + "{")
-  w:add("PINO_FRAME_PUSH($(quote(f:name)));")
+  if framed { w:add("PINO_FRAME_PUSH($(quote(f:name)));") }
   # Separate automatic variables let the C compiler keep scalar values
   # in registers. Spill bulky records together to bound recursive frames.
   var fields = []string
@@ -180,6 +263,9 @@ fn plan_compound_reads(mut w Writer, f IRFunc, ptr_uses []int) {
       if x:op != Op::Read { continue }
       val ptr_id = x:args[0]
       if ptr_uses[ptr_id] != 2 or ptr_id in declared_rp or ptr_id in w:strings:append_ptrs { continue }
+      val ptr_inst = f:insts[ptr_id]
+      if ptr_inst:op == Op::Addr and not f:slots[ptr_inst:aux]:cell and w:types:scalar(f:slots[ptr_inst:aux]:typ) { continue }
+      if ptr_inst:op == Op::FieldAddr and ptr_inst:args[0] in w:loops:row_scalar { continue }
       val root = place_root(w:m, f, ptr_id, w:types, true)
       if not root:ok { continue }
       var wi = ri + 1
@@ -206,16 +292,16 @@ struct SwitchPlan {
   targets []int
 }
 
-fn plan_switches(m IRModule, f IRFunc, preds []int, plan Layout) map[int, SwitchPlan] {
+fn plan_switches(m IRModule, a ABI, f IRFunc, preds []int, plan Layout) map[int, SwitchPlan] {
   var switches = map[int, SwitchPlan]
   var skip = set[int]
   for i, block in f:blocks {
     if i in skip or block:exit:kind != End::Branch { continue }
-    val cases = chain(m, f, i, preds)
+    val cases = chain(m, a, f, i, preds)
     if cases:blocks:len >= 3 {
       var targets = [cases:fallback]
       for b in cases:blocks { skip:add(b) targets:push(f:blocks[b]:exit:yes) }
-      val code = "switch($(plan:values[cases:subject])){\n$(cases:cases:join("\n"))\ndefault:goto b$(cases:fallback);}"
+      val code = "switch($(plan:values[cases:subject])$(cases:field)){\n$(cases:cases:join("\n"))\ndefault:goto b$(cases:fallback);}"
       switches[i] = SwitchPlan { skip: cases:skip, code: code, targets: targets }
       continue
     }
@@ -232,7 +318,7 @@ fn plan_switches(m IRModule, f IRFunc, preds []int, plan Layout) map[int, Switch
 
 # Walk the rewritten edges. Duplicate string arms can strand whole
 # subgraphs, including other switches. Keep shared targets and backedges.
-fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan]) {
+fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan], framed bool) {
   var labels = []bool { len: f:blocks:len, init: false }
   var todo = [0]
   var head = 0
@@ -278,7 +364,8 @@ fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan]) {
       when End::Return {
         if f:result != unit_type { w:add("{$(w:types:names[f:result]) result=$(w:plan:values[exit:value]);") }
         if w:plan:heap { w:add("SH_FREE(v,sizeof *v);") }
-        w:add(if f:result == unit_type then "PINO_FRAME_POP();return;" else "PINO_FRAME_POP();return result;}")
+        val pop = if framed then "PINO_FRAME_POP();" else ""
+        w:add(if f:result == unit_type then "$(pop)return;" else "$(pop)return result;}")
       }
       when End::Branch { w:add("if($(w:plan:values[exit:value])){goto b$(exit:yes);}goto b$(exit:no);") }
       when End::Jump { w:add("goto b$(exit:yes);") }

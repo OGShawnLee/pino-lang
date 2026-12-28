@@ -77,8 +77,13 @@ SV sh_convert(SV v,int t) {
 static inline int64_t sh_signed_bits(uint64_t bits) {
   return bits<=INT64_MAX ? (int64_t)bits : -1-(int64_t)(~bits);
 }
+static inline int64_t sh_floordiv_pow2_i64(int64_t a,int k) {
+  uint64_t q=(uint64_t)a>>k;
+  if (a<0) q|=UINT64_MAX<<(64-k);
+  return sh_signed_bits(q);
+}
 static inline int64_t sh_shift(uint64_t bits,int64_t count,int width,bool right,PinoLoc loc) {
-  if (count<0 || count>=width) {
+  if (PINO_UNLIKELY(count<0 || count>=width)) {
     pino_panic_cstr_at("Shift count is outside the operand width.",loc);
     return 0;
   }
@@ -114,9 +119,9 @@ SV sh_binary(const char *name,int t,SV a,SV b,PinoLoc loc) {
     if (SH_IS("+")) return sh_float(x+y);
     if (SH_IS("-")) return sh_float(x-y);
     if (SH_IS("*")) return sh_float(x*y);
-    if (SH_IS("/")) return sh_float(pino_div_f64(x,y,loc));
-    if (SH_IS("//")) return sh_float(pino_floordiv_f64(x,y,loc));
-    return sh_float(pino_floormod_f64(x,y,loc));
+    if (SH_IS("/")) return sh_float(sh_div_f64(x,y,loc));
+    if (SH_IS("//")) return sh_float(sh_floordiv_f64(x,y,loc));
+    return sh_float(sh_floormod_f64(x,y,loc));
   }
   int64_t x=a.u.i,y=b.u.i,z;
   if (SH_IS("..") || SH_IS("..=")) {
@@ -128,8 +133,8 @@ SV sh_binary(const char *name,int t,SV a,SV b,PinoLoc loc) {
   if (SH_IS("+")) z=(int64_t)((uint64_t)x+(uint64_t)y);
   else if (SH_IS("-")) z=(int64_t)((uint64_t)x-(uint64_t)y);
   else if (SH_IS("*")) z=(int64_t)((uint64_t)x*(uint64_t)y);
-  else if (SH_IS("//")) z=pino_floordiv_i64(x,y,loc);
-  else z=pino_floormod_i64(x,y,loc);
+  else if (SH_IS("//")) z=sh_floordiv_i64(x,y,loc);
+  else z=sh_floormod_i64(x,y,loc);
   return sh_int(t,t==6 ? (int64_t)(uint8_t)z : z);
 }
 SV sh_strings(int t,PinoVec_string *list) {

@@ -34,7 +34,10 @@ fn emit_instruction(mut w Writer, f IRFunc, code []int, ci int, id int) {
   if id in w:loops:views and op == Op::Method {
     val view = w:loops:views[id]
     val typ = w:types:names[w:m:types:arg(left, 0)]
-    w:add("{int64_t i=sh_bound($(view)n,$b,loc),j=sh_bound($(view)n,$(w:plan:values[x:args[2]]),loc);")
+    val ib = if id in w:loops:swap_i_unchecked then b else "sh_bound($(view)n,$b,loc)"
+    val jb_raw = w:plan:values[x:args[2]]
+    val jb = if id in w:loops:swap_j_unchecked then jb_raw else "sh_bound($(view)n,$jb_raw,loc)"
+    w:add("{int64_t i=$ib,j=$jb;")
     w:add("$typ tmp=$(view)d[i];$(view)d[i]=$(view)d[j];$(view)d[j]=tmp;}")
     return
   }
@@ -63,7 +66,7 @@ fn emit_instruction(mut w Writer, f IRFunc, code []int, ci int, id int) {
     when Op::Inc { w:assign(t, dst, a, true) }
     when Op::Box {
       rhs = w:types:box(left, a)
-      if not w:types:records[left] and not w:types:inline_union(left) { rhs = "sh_copy($rhs)" }
+      if not w:types:owned_box(left) { rhs = "sh_copy($rhs)" }
     }
     when Op::Dec {
       val target = x:args[0]
@@ -74,7 +77,10 @@ fn emit_instruction(mut w Writer, f IRFunc, code []int, ci int, id int) {
     when Op::Read { emit_read(mut w, f, id, x, dst) }
     when Op::Write { emit_write(mut w, f, id, x, right, b) }
     when Op::Field {
-      if w:types:records[left] {
+      if id in w:loops:row_field_expr {
+        val src = w:loops:row_field_expr[id]
+        if dst != src { w:assign(t, dst, src, not w:plan:borrowed[id]) }
+      } else if w:types:records[left] {
         val src = "$a.f$(offset(w:m, left, x:text))"
         if dst != src { w:assign(t, dst, src, not w:plan:borrowed[id]) }
       } else if w:types:vector(left) {
@@ -87,6 +93,7 @@ fn emit_instruction(mut w Writer, f IRFunc, code []int, ci int, id int) {
     }
     when Op::Index {
       if w:types:vector(left) {
+        if id in w:loops:row_scalar { return }
         val index = if x:unchecked then b else "sh_check($a,$b,loc)"
         var item = "(($(w:types:names[t]) *)$a->a)[$index]"
         if id in w:loops:row_elems {
@@ -126,7 +133,7 @@ fn emit_instruction(mut w Writer, f IRFunc, code []int, ci int, id int) {
         val literal = spelling(f:insts[x:args[1]])
         val negate = if x:text == "!=" then "!" else ""
         rhs = "$(negate)sh_literal_eq($a,$(quote(literal)),$(literal:byte_len))"
-      } else { rhs = emit_binary(mut w, id, x, left, right, a, b) }
+      } else { rhs = emit_binary(mut w, f, id, x, left, right, a, b) }
     }
     when Op::Convert {
       if (t == decimal or t == octet) and left >= integer and left <= character { rhs = "($(w:types:names[t]))$a" }
@@ -137,12 +144,16 @@ fn emit_instruction(mut w Writer, f IRFunc, code []int, ci int, id int) {
     }
     when Op::Tag {
       val tag = offset(w:m, left, x:text)
-      if w:types:inline_union(left) { rhs = "$a.tag==$tag" }
+      if w:types:value_union(left) { rhs = "$a.tag==$tag" }
       else if w:types:unboxed_union(left) { rhs = union_tag_expr(w:m, w:types, left, x:text, a) }
       else { rhs = if w:m:types:types[left]:kind == TypeTag::Enum then "$a==$tag" else "sh_tag($a)==$tag" }
     }
     when Op::Payload {
-      if w:types:inline_union(left) { w:add("$dst=$a.value;") return }
+      if w:types:value_union(left) {
+        val tag = offset(w:m, left, x:text)
+        w:assign(t, dst, "$a.u.v$tag.f$k", true)
+        return
+      }
       if w:types:unboxed_union(left) {
         val src = union_payload_expr(w:m, w:types, left, x:text, k, a)
         w:assign(t, dst, src, id not in w:unions:borrowed_vals)
@@ -180,10 +191,7 @@ fn emit_instruction(mut w Writer, f IRFunc, code []int, ci int, id int) {
     }
     when Op::Variant {
       if w:m:types:types[t]:kind == TypeTag::Enum { rhs = str(offset(w:m, t, x:text)) }
-      else if w:types:inline_union(t) {
-        val value = if n == 0 then "0" else a
-        rhs = "(ShVariant){$(offset(w:m, t, x:text)),$left,$value}"
-      }
+      else if w:types:value_union(t) { emit_value_union_variant(mut w, f, code, ci, x, dst) return }
       else if w:types:unboxed_union(t) { emit_union_variant(mut w, f, code, ci, id, x, dst) return }
       else { w:call(f, x, dst) }
     }
@@ -238,7 +246,7 @@ fn emit_slot(mut w Writer, f IRFunc, id int, x IRInst, dst string, left int, a s
         val typ = w:m:types:types[f:slots[k]:typ]:display:replace("fn(", "fn (")
         val label = quote("captured variable ($typ)")
         w:add("sh_store(&$target,sh_cell($(w:types:box(left, a)),$label));")
-        if w:types:records[left] { w:add(w:types:ref(left, a, false)) }
+        if w:types:owned_box(left) { w:add(w:types:ref(left, a, false)) }
       } else if id in w:strings:append_writes {
         w:add("$target=$a;")
       } else {
@@ -315,7 +323,7 @@ fn emit_write(mut w Writer, f IRFunc, id int, x IRInst, right int, b string) {
     val key_id = idx:args[1]
     val key_box = w:boxed(f:insts[key_id]:typ, w:plan:values[key_id])
     w:add("{ShObj *mo=sh_unique(&$base);sh_map_room(mo);int64_t mp=mo->len;SV mk=$key_box;sh_push(mo,sh_copy(mk));sh_push(mo,SH_ZERO);sh_store(&mo->a[mp+1],$(w:types:box(right, b)));")
-    if w:types:records[right] { w:add(w:types:ref(right, b, false)) }
+    if w:types:owned_box(right) { w:add(w:types:ref(right, b, false)) }
     w:add("}")
   } else {
     val p = w:place(f, ptr_id, false, true)
@@ -323,8 +331,20 @@ fn emit_write(mut w Writer, f IRFunc, id int, x IRInst, right int, b string) {
   }
 }
 
-fn emit_binary(mut w Writer, id int, x IRInst, left int, right int, a string, b string) string {
+fn emit_binary(mut w Writer, f IRFunc, id int, x IRInst, left int, right int, a string, b string) string {
   val t = x:typ
+  val div = positive_int_div(f, x)
+  if div >= 1 {
+    if div == 1 { return if x:text == "//" then a else "((int64_t)0ULL)" }
+    if (div & (div - 1)) == 0 {
+      if x:text == "%" { return "((int64_t)((uint64_t)$a&(uint64_t)$(div - 1)ULL))" }
+      var k = 0
+      var p = div
+      for p > 1 { p = p // 2 k += 1 }
+      return "sh_floordiv_pow2_i64($a,$k)"
+    }
+    return if x:text == "//" then "sh_floordiv_pos_i64($a,((int64_t)$(div)ULL))" else "sh_floormod_pos_i64($a,((int64_t)$(div)ULL))"
+  }
   val rhs = binary(x:text, t, left, right, a, b, w:types)
   if rhs != "" { return rhs }
   if (x:text == "in" or x:text == "not in") and string_int_map(w:m, right) {

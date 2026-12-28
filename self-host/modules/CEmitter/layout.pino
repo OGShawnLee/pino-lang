@@ -112,7 +112,8 @@ fn layout(m IRModule, f IRFunc, a ABI) Layout {
           val bumps = a:effects[x:aux] or has_addr_arg(f, x)
           if bumps {
             for ai, arg_id in x:args {
-              if ai < callee:slots:len and by_pointer(callee, ai, a) and roots[arg_id] == epoch and
+              val is_borrowed_str = ai < callee:slots:len and callee:slots[ai]:typ == text_type and callee:slots[ai]:borrowed and not callee:slots[ai]:cell and callee:slots[ai]:role != Role::Inout
+              if ai < callee:slots:len and (by_pointer(callee, ai, a) or is_borrowed_str) and roots[arg_id] == epoch and
                 safe_by_ptr_arg(f, x, ai, arg_id, a:effects[x:aux], a) and
                 immediate_dec_after(block:code, ci, arg_id, f) {
                   plan:borrowed[arg_id] = true
@@ -126,10 +127,10 @@ fn layout(m IRModule, f IRFunc, a ABI) Layout {
         }
         when Op::Method {
           val query = match x:text {
-            when "byte_at", "starts_with", "ends_with", "index_of", "last_index_of", "contains" -> true
+            when "byte_at", "substring", "starts_with", "ends_with", "index_of", "last_index_of", "contains" -> true
             else -> false
           }
-          if not query or x:args:len != 2 or f:insts[x:args[0]]:typ != text_type {
+          if not query or x:args:len < 2 or f:insts[x:args[0]]:typ != text_type {
             epoch += 1
           }
         }
@@ -254,9 +255,9 @@ fn binary(op string, t int, left int, right int, a string, b string, types ABI) 
     }
     if t == boolean and (op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=") { return "$a$op$b" }
     if t == decimal {
-      if op == "/" { return "pino_div_f64($a,$b,loc)" }
-      if op == "//" { return "pino_floordiv_f64($a,$b,loc)" }
-      if op == "%" { return "pino_floormod_f64($a,$b,loc)" }
+      if op == "/" { return "sh_div_f64($a,$b,loc)" }
+      if op == "//" { return "sh_floordiv_f64($a,$b,loc)" }
+      if op == "%" { return "sh_floormod_f64($a,$b,loc)" }
       if op == "+" or op == "-" or op == "*" { return "(double)$a$op$b" }
     }
     if t == integer or t == octet {
@@ -270,14 +271,18 @@ fn binary(op string, t int, left int, right int, a string, b string, types ABI) 
         return if t == octet then "(uint8_t)($bits)" else "sh_signed_bits($bits)"
       }
       if op == "+" or op == "-" or op == "*" { return "($cast)((uint64_t)$a$op(uint64_t)$b)" }
-      if op == "//" { return "($cast)pino_floordiv_i64($a,$b,loc)" }
-      if op == "%" { return "($cast)pino_floormod_i64($a,$b,loc)" }
+      if op == "//" { return "($cast)sh_floordiv_i64($a,$b,loc)" }
+      if op == "%" { return "($cast)sh_floormod_i64($a,$b,loc)" }
     }
   }
   if left == text_type and right == text_type {
     if op == "==" { return "pino_str_eq($a,$b)" }
     if op == "!=" { return "!pino_str_eq($a,$b)" }
     if op == "+" { return "pino_str_concat($a,$b)" }
+  }
+  if left == right and types:value_union(left) {
+    if op == "==" { return "sh_eq_vu$left($a,$b)" }
+    if op == "!=" { return "!sh_eq_vu$left($a,$b)" }
   }
   if left == right and types:unboxed_union(left) {
     if op == "==" { return "sh_eq_u$left($a,$b)" }

@@ -35,6 +35,11 @@ fn prelude(threads bool, uses_tls bool, has_unions bool) string {
 #else
 #define PINO_RESTRICT
 #endif
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+#define PINO_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define PINO_UNLIKELY(x) (x)
+#endif
 #ifdef SH_NET
 #include "pino_net.h"
 #endif
@@ -109,7 +114,7 @@ SV sh_named_new(int t, int tag, int64_t cap, const char *label) {
   (void)label;
   SV v = {0};
   int elem=sh_element(t);
-  if (cap<0 || (uint64_t)cap>(SIZE_MAX-sizeof(ShObj))/sh_width(elem)) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
+  if (PINO_UNLIKELY(cap<0 || (uint64_t)cap>(SIZE_MAX-sizeof(ShObj))/sh_width(elem))) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
   int kind=sh_kind(t);
   size_t bytes=(size_t)cap*sh_width(elem);
   /* Fixed-layout records and closure environments cannot grow. */
@@ -182,13 +187,13 @@ ShObj *sh_unique(SV *p) {
 void sh_reserve(ShObj *o,int64_t cap) {
   if (cap<=o->cap) return;
   size_t width=sh_width(o->elem);
-  if ((uint64_t)cap>SIZE_MAX/width) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
+  if (PINO_UNLIKELY((uint64_t)cap>SIZE_MAX/width)) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
   size_t bytes=(size_t)cap*width;
   o->a=o->a ? PINO_REALLOC(pino_cur_alloc,o->a,(size_t)o->cap*width,bytes,"PIR items") : SH_ALLOC(bytes);
   o->cap=cap;
 }
 int64_t sh_grow(ShObj *o) {
-  if (o->len==o->cap) sh_reserve(o,o->cap ? 2*o->cap : 4);
+  if (PINO_UNLIKELY(o->len==o->cap)) sh_reserve(o,o->cap ? 2*o->cap : 4);
   return o->len++;
 }
 void sh_push(ShObj *o, SV v) { sh_put(o,sh_grow(o),v); }
@@ -196,14 +201,14 @@ SV sh_obj(int t,ShObj *o) { SV v={0}; v.t=t; v.u.o=o; return v; }
 void sh_retain_vec(ShObj *o) { if (o && o!=&sh_empty) pino_rc_inc(&o->hdr); }
 void sh_release_vec(int t,ShObj *o) { if (o && o!=&sh_empty) sh_drop(sh_obj(t,o)); }
 static inline ShObj *sh_mut(int t,ShObj **p) {
-  if ((*p)->hdr.rc!=1) {
+  if (PINO_UNLIKELY((*p)->hdr.rc!=1)) {
     SV v=sh_obj(t,*p);
     *p=sh_unique(&v);
   }
   return *p;
 }
 static inline int64_t sh_bound(int64_t len,int64_t i,PinoLoc loc) {
-  if ((uint64_t)i>=(uint64_t)len) pino_panic_vec_index(i,len,loc);
+  if (PINO_UNLIKELY((uint64_t)i>=(uint64_t)len)) pino_panic_vec_index(i,len,loc);
   return i;
 }
 static inline int64_t sh_check(ShObj *o,int64_t i,PinoLoc loc) {
@@ -213,21 +218,53 @@ static inline void *sh_slot(int t,ShObj **p,int64_t i,PinoLoc loc,size_t width) 
   ShObj *o=sh_mut(t,p);
   return (char *)o->a+(size_t)sh_check(o,i,loc)*width;
 }
+static inline int64_t sh_floordiv_i64(int64_t a,int64_t b,PinoLoc loc) {
+  if (PINO_UNLIKELY(b==0)) pino_panic_div_zero(loc);
+  if (PINO_UNLIKELY(b==-1)) {
+    if (PINO_UNLIKELY(a==INT64_MIN)) pino_panic_div_overflow(loc);
+    return -a;
+  }
+  int64_t q=a/b;
+  if ((a%b!=0) && ((a<0)!=(b<0))) q--;
+  return q;
+}
+static inline int64_t sh_floormod_i64(int64_t a,int64_t b,PinoLoc loc) {
+  if (PINO_UNLIKELY(b==0)) pino_panic_div_zero(loc);
+  if (PINO_UNLIKELY(b==-1)) {
+    if (PINO_UNLIKELY(a==INT64_MIN)) pino_panic_div_overflow(loc);
+    return 0;
+  }
+  int64_t r=a%b;
+  if (r!=0 && ((r<0)!=(b<0))) r+=b;
+  return r;
+}
+static inline int64_t sh_floordiv_pos_i64(int64_t a,int64_t b) {
+  int64_t q=a/b;
+  if (a%b!=0 && a<0) q--;
+  return q;
+}
+static inline int64_t sh_floormod_pos_i64(int64_t a,int64_t b) {
+  int64_t r=a%b;
+  return r<0 ? r+b : r;
+}
+static inline double sh_div_f64(double a,double b,PinoLoc loc) {
+  if (PINO_UNLIKELY(b==0.0)) pino_panic_div_zero(loc);
+  return a/b;
+}
+static inline double sh_floordiv_f64(double a,double b,PinoLoc loc) {
+  if (PINO_UNLIKELY(b==0.0)) pino_panic_div_zero(loc);
+  return pino_floor_f64(a/b);
+}
+static inline double sh_floormod_f64(double a,double b,PinoLoc loc) {
+  if (PINO_UNLIKELY(b==0.0)) pino_panic_div_zero(loc);
+  double r=pino_fmod_f64(a,b);
+  if (r!=0.0 && ((r<0.0)!=(b<0.0))) r+=b;
+  return r;
+}
 SV sh_wrap(int t,int tag,SV value) {
   SV v=sh_new(t,tag,1);
   if (value.t!=0) sh_push(v.u.o,value);
   return v;
-}
-typedef struct { int tag, type; int64_t value; } ShVariant;
-SV sh_box_variant(int t,ShVariant x) {
-  return sh_wrap(t,x.tag,sh_int(x.type,x.value));
-}
-ShVariant sh_variant(SV v,bool take) {
-  ShObj *o=v.u.o;
-  ShVariant x={o->tag,0,0};
-  if (o->len) { x.type=o->a[0].t; x.value=o->a[0].u.i; }
-  if (take) sh_drop(v);
-  return x;
 }
 int sh_tag(SV v) { """ + u_tag + """return sh_kind(v.t)==SH_ENUM ? (int)v.u.i : v.u.o->tag; }
 int sh_field_id(int t,const char *name) {
@@ -420,13 +457,13 @@ static int64_t *sh_insert(SV *v,PinoString key,ShProbe p) {
 SV sh_show(SV v,bool nested);
 static inline int64_t sh_map_read(ShObj *o,PinoString key,PinoLoc loc) {
   ShProbe p=sh_probe(o,key);
-  if (p.pos<0) pino_panic_map_key(sh_show(sh_str(key),true).u.s,loc);
+  if (PINO_UNLIKELY(p.pos<0)) pino_panic_map_key(sh_show(sh_str(key),true).u.s,loc);
   return sh_entries(o)[p.pos].value;
 }
 static inline int64_t *sh_map_at(SV *v,PinoString key,bool add,PinoLoc loc) {
   ShProbe p=sh_probe(v->u.o,key);
   if (p.pos>=0) return sh_hit(v,p.pos);
-  if (!add) pino_panic_map_key(sh_show(sh_str(key),true).u.s,loc);
+  if (PINO_UNLIKELY(!add)) pino_panic_map_key(sh_show(sh_str(key),true).u.s,loc);
   return sh_insert(v,key,p);
 }
 int64_t sh_lookup(ShObj *o,SV key,int stride) {

@@ -1,11 +1,14 @@
 module CEmitter
 
 from IR import IRFunc, IRInst
-from Types import integer, character, text_type, tcp_stream, tls_stream, file_type, string_builder_type
+from Types import integer, decimal, boolean, octet, character, text_type, tcp_stream, tls_stream, file_type, string_builder_type
 
 fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int, a string, b string) bool {
   val n = x:args:len
   val t = x:typ
+  if w:types:value_union(left) and emit_value_union_method(mut w, x, dst, left, a, b) {
+    return true
+  }
   if w:m:types:types[left]:name == "Task" and x:text == "join" {
     w:add("$dst=$(w:types:unbox(t, "sh_join($a)", true));")
     return true
@@ -16,15 +19,19 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
         val item = w:boxed(right, b)
         w:add("$dst=sh_send($a,$item);")
       }
-      when "recv" { w:add("$dst=sh_recv($a,$t);") }
-      when "try_recv" { w:add("$dst=sh_poll($a,$t,false,0);") }
-      when "recv_timeout" { w:add("$dst=sh_poll($a,$t,true,$b);") }
+      when "recv" { w:add("$dst=$(w:types:unbox(t, "sh_recv($a,$t)", true));") }
+      when "try_recv" { w:add("$dst=$(w:types:unbox(t, "sh_poll($a,$t,false,0)", true));") }
+      when "recv_timeout" { w:add("$dst=$(w:types:unbox(t, "sh_poll($a,$t,true,$b)", true));") }
       when "close" { w:add("$(chan_prefix())close($a.u.ptr);") }
       else { return false }
     }
     return true
   }
   if left == text_type and n == 2 and right == text_type {
+    if x:text == "split" {
+      w:add("$dst=sh_split_vec($t,$a,$b);")
+      return true
+    }
     match x:text {
       when "starts_with", "ends_with", "contains", "index_of", "last_index_of" {
         w:add("$dst=pino_str_$(x:text)($a,$b);")
@@ -32,6 +39,10 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
       }
       else {}
     }
+  }
+  if x:text == "join" and n == 2 and right == text_type and w:types:vector(left) and w:m:types:arg(left, 0) == text_type {
+    w:add("$dst=sh_join_strings($a,$b);")
+    return true
   }
   if x:text == "byte_at" and n == 2 and left == text_type {
     w:add("$dst=sh_byte($a,$b,loc);")
@@ -61,32 +72,32 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
   }
   if left == tls_stream {
     match x:text {
-      when "read" { w:add("$dst=sh_tls_text($t,$a.u.ptr,$b);") return true }
-      when "read_bytes" { w:add("$dst=sh_tls_read($t,$a.u.ptr,$b);") return true }
-      when "write" { w:add("$dst=sh_tls_write_text($t,$a.u.ptr,$b);") return true }
-      when "write_bytes" { w:add("$dst=sh_tls_write($t,$a.u.ptr,$b);") return true }
+      when "read" { w:add("$dst=$(w:types:unbox(t, "sh_tls_text($t,$a.u.ptr,$b)", true));") return true }
+      when "read_bytes" { w:add("$dst=$(w:types:unbox(t, "sh_tls_read($t,$a.u.ptr,$b)", true));") return true }
+      when "write" { w:add("$dst=$(w:types:unbox(t, "sh_tls_write_text($t,$a.u.ptr,$b)", true));") return true }
+      when "write_bytes" { w:add("$dst=$(w:types:unbox(t, "sh_tls_write($t,$a.u.ptr,$b)", true));") return true }
       when "close" { w:add("$(tls_prefix())stream_close($a.u.ptr);") return true }
       else {}
     }
   }
   if left == tcp_stream {
     match x:text {
-      when "read", "read_bytes" { w:add("$dst=sh_tcp_read($t,$a.u.ptr,$b);") return true }
-      when "write", "write_bytes" { w:add("$dst=sh_tcp_write($t,$a.u.ptr,$b);") return true }
+      when "read", "read_bytes" { w:add("$dst=$(w:types:unbox(t, "sh_tcp_read($t,$a.u.ptr,$b)", true));") return true }
+      when "write", "write_bytes" { w:add("$dst=$(w:types:unbox(t, "sh_tcp_write($t,$a.u.ptr,$b)", true));") return true }
       else {}
     }
   }
   if left == file_type {
     match x:text {
       when "close" { w:add("pino_file_close($a.u.ptr);") return true }
-      when "read" { w:add("$dst=sh_bytes($t,pino_file_read($a.u.ptr,$b));") return true }
+      when "read" { w:add("$dst=$(w:types:unbox(t, "sh_bytes($t,pino_file_read($a.u.ptr,$b))", true));") return true }
       when "read_line" {
-        w:add("{PinoFileLineResult sh_lr=pino_file_read_line($a.u.ptr);if(!sh_lr.ok)$dst=sh_error($t,sh_lr.err_tag,sh_lr.value);else{SV sh_opt=sh_lr.has_line?sh_wrap(sh_types[$t].first,0,sh_str(sh_lr.value)):sh_new(sh_types[$t].first,1,0);$dst=sh_wrap($t,0,sh_opt);}}")
+        w:add("{PinoFileLineResult sh_lr=pino_file_read_line($a.u.ptr);SV sh_rv;if(!sh_lr.ok)sh_rv=sh_error($t,sh_lr.err_tag,sh_lr.value);else{SV sh_opt=sh_lr.has_line?sh_wrap(sh_types[$t].first,0,sh_str(sh_lr.value)):sh_new(sh_types[$t].first,1,0);sh_rv=sh_wrap($t,0,sh_opt);}$dst=$(w:types:unbox(t, "sh_rv", true));}")
         return true
       }
-      when "write" { w:add("$dst=sh_file_void($t,pino_file_write($a.u.ptr,(const uint8_t *)$b->a,$b->len));") return true }
-      when "write_str" { w:add("$dst=sh_file_void($t,pino_file_write_str($a.u.ptr,$b));") return true }
-      when "flush" { w:add("$dst=sh_file_void($t,pino_file_flush($a.u.ptr));") return true }
+      when "write" { w:add("$dst=$(w:types:unbox(t, "sh_file_void($t,pino_file_write($a.u.ptr,(const uint8_t *)$b->a,$b->len))", true));") return true }
+      when "write_str" { w:add("$dst=$(w:types:unbox(t, "sh_file_void($t,pino_file_write_str($a.u.ptr,$b))", true));") return true }
+      when "flush" { w:add("$dst=$(w:types:unbox(t, "sh_file_void($t,pino_file_flush($a.u.ptr))", true));") return true }
       else {}
     }
   }
@@ -123,7 +134,7 @@ fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right 
     when "http_serve_pool" {
       val opt = w:boxed(right, b)
       val make = w:plan:values[x:args[2]]
-      w:add("$dst=sh_http_serve_pool($t,$a,$opt,$make);")
+      w:add("$dst=$(w:types:unbox(t, "sh_http_serve_pool($t,$a,$opt,$make)", true));")
       w:finish()
       return true
     }
@@ -131,20 +142,20 @@ fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right 
       val opt = w:boxed(right, b)
       val events = w:plan:values[x:args[2]]
       val make = w:plan:values[x:args[3]]
-      w:add("$dst=sh_http_serve_pool_with($t,$a,$opt,$events,$make);")
+      w:add("$dst=$(w:types:unbox(t, "sh_http_serve_pool_with($t,$a,$opt,$events,$make)", true));")
       w:finish()
       return true
     }
-    when "tls_connect" { w:add("$dst=sh_tls_open($t,$(tls_prefix())connect($a,$b));") return true }
-    when "tls_upgrade" { w:add("$dst=sh_tls_open($t,$(tls_prefix())upgrade_tcp($a.u.ptr,$b));") return true }
-    when "bytes_to_string" { w:add("$dst=sh_bytes_to_string($t,$a);") return true }
+    when "tls_connect" { w:add("$dst=$(w:types:unbox(t, "sh_tls_open($t,$(tls_prefix())connect($a,$b))", true));") return true }
+    when "tls_upgrade" { w:add("$dst=$(w:types:unbox(t, "sh_tls_open($t,$(tls_prefix())upgrade_tcp($a.u.ptr,$b))", true));") return true }
+    when "bytes_to_string" { w:add("$dst=$(w:types:unbox(t, "sh_bytes_to_string($t,$a)", true));") return true }
     when "url_encode", "format_iso8601" { w:add("$dst=pino_$(x:text)($a);") return true }
     when "uuid_v4" { w:add("$dst=pino_uuid_v4();") return true }
-    when "url_decode" { w:add("$dst=sh_url_result($t,pino_url_decode($a));") return true }
-    when "parse_iso8601" { w:add("$dst=sh_iso_result($t,pino_parse_iso8601($a));") return true }
+    when "url_decode" { w:add("$dst=$(w:types:unbox(t, "sh_url_result($t,pino_url_decode($a))", true));") return true }
+    when "parse_iso8601" { w:add("$dst=$(w:types:unbox(t, "sh_iso_result($t,pino_parse_iso8601($a))", true));") return true }
     when "json_decode" {
-      if flat_record(w:m, x:aux) { w:add("$dst=sj_flat$(x:aux)($t,$a);") }
-      else { w:add("$dst=sj_decode($t,$(x:aux),$a,sj_read$(x:aux));") }
+      if flat_record(w:m, x:aux) { w:add("$dst=$(w:types:unbox(t, "sj_flat$(x:aux)($t,$a)", true));") }
+      else { w:add("$dst=$(w:types:unbox(t, "sj_decode($t,$(x:aux),$a,sj_read$(x:aux))", true));") }
       return true
     }
     when "json_encode" {
@@ -157,7 +168,7 @@ fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right 
     when "string_builder" { if n == 1 { w:add("$dst=SH_ZERO;$dst.t=13;$dst.u.ptr=pino_sb_new($a);") return true } }
     when "file_open" {
       if n == 2 {
-        w:add("{PinoFileHandleResult sh_fr=pino_file_open($a,$b);if(!sh_fr.ok)$dst=sh_error($t,sh_fr.err_tag,sh_fr.err_msg);else{SV sh_fv=SH_ZERO;sh_fv.t=12;sh_fv.u.ptr=sh_fr.value;$dst=sh_wrap($t,0,sh_fv);}}")
+        w:add("{PinoFileHandleResult sh_fr=pino_file_open($a,$b);SV sh_rv;if(!sh_fr.ok)sh_rv=sh_error($t,sh_fr.err_tag,sh_fr.err_msg);else{SV sh_fv=SH_ZERO;sh_fv.t=12;sh_fv.u.ptr=sh_fr.value;sh_rv=sh_wrap($t,0,sh_fv);}$dst=$(w:types:unbox(t, "sh_rv", true));}")
         return true
       }
     }
@@ -176,7 +187,13 @@ fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right 
       return true
     }
     if x:text == "sqrt" { w:add("$dst=sqrt($a);") return true }
-    if x:text == "str" and left == integer { w:add("$dst=pino_i64_to_str($a);") return true }
+    if x:text == "str" {
+      if left == integer { w:add("$dst=pino_i64_to_str($a);") return true }
+      if left == octet { w:add("$dst=pino_i64_to_str((int64_t)$a);") return true }
+      if left == decimal { w:add("$dst=pino_f64_to_str($a);") return true }
+      if left == boolean { w:add("$dst=pino_bool_to_str($a);") return true }
+      if left == character { w:add("$dst=pino_rune_to_str($a);") return true }
+    }
   }
   return false
 }

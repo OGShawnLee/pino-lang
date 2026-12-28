@@ -37,7 +37,7 @@ fn rec_union_field_ok(m IRModule, owner int, ft int) bool {
 
 fn is_rec_union(m IRModule, t int, used set[int]) bool {
   val info = m:types:types[t]
-  if info:kind != TypeTag::Union or t not in used or small_union(m, t) { return false }
+  if info:kind != TypeTag::Union or t not in used { return false }
   if info:name == "Option" or info:name == "Result" or info:name == "JSON" { return false }
   if info:count != 0 { return false }
   var has_self = false

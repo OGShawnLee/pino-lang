@@ -349,3 +349,42 @@ test "unboxed recursive unions cross channels and spawn without leaks" {
   assert str(result) == "ChanExpr::Word(\"a heap allocated recursive union payload string!\", ChanExpr::Nil)"
   ch:close()
 }
+
+enum FlatTag { Alpha, Beta }
+union FlatAtom {
+  Num(int)
+  Score(float)
+  Flag(bool)
+  Tag(FlatTag)
+  Text(string)
+  Done
+}
+struct FlatPacket {
+  id int
+  atom FlatAtom
+  note Option[string]
+}
+
+test "unboxed flat value unions, Option, and Result cross channels and spawn without leaks" {
+  val long = "a heap allocated flat value union string for channel snapshots"
+  val p = FlatPacket { id: 7, atom: FlatAtom::Text(long), note: Option::Some(long + "!") }
+  val ch = channel[FlatPacket](2)
+  val rch = channel[Result[int, string]](2)
+  assert ch:send(p)
+  assert ch:send(FlatPacket { id: 8, atom: FlatAtom::Score(1.5), note: Option::None })
+  assert rch:send(Result::Success(42))
+  assert rch:send(Result::Failure(long))
+  val w = spawn fn {
+    val a = ch:recv() or { panic("missing a") }
+    val b = ch:recv() or { panic("missing b") }
+    val ok = rch:recv() or { panic("missing ok") }
+    val err = rch:recv() or { panic("missing err") }
+    assert a:atom == FlatAtom::Text(long) and a:note:unwrap() == long + "!"
+    assert b:atom == FlatAtom::Score(1.5) and b:note:is_none()
+    assert ok:unwrap() == 42 and err:is_failure()
+    return FlatAtom::Flag(true)
+  }
+  assert w:join() == FlatAtom::Flag(true)
+  ch:close()
+  rch:close()
+}

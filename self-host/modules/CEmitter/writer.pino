@@ -114,7 +114,7 @@ struct Writer {
   # their fields, so dispose of the temporary after the consuming call.
   mut fn boxed(t int, value string) string {
     val box = types:box(t, value)
-    if not types:records[t] and not types:inline_union(t) { return box }
+    if not types:owned_box(t) { return box }
     val name = self:fresh()
     self:add("SV $name=$box;")
     after:push("sh_drop($name);")
@@ -129,7 +129,7 @@ struct Writer {
   mut fn store(t int, place Place, src string) {
     if place:boxed {
       self:add("sh_store(&$(place:value),$(types:box(t, src)));")
-      if types:records[t] { self:add(types:ref(t, src, false)) }
+      if types:owned_box(t) { self:add(types:ref(t, src, false)) }
     } else {
       val dst = place:value
       if types:managed[t] {
@@ -156,6 +156,10 @@ struct Writer {
     val base = parent:value
     val t = f:insts[x:args[0]]:typ
     if x:op == Op::FieldAddr {
+      if x:args[0] in loops:row_scalar {
+        val pos = offset(m, t, x:text)
+        return Place { value: "$(loops:row_scalar[x:args[0]])_f$pos", boxed: false }
+      }
       if types:records[t] {
         val pos = offset(m, t, x:text)
         if not parent:boxed { return Place { value: "$base.f$pos", boxed: false } }
@@ -200,11 +204,11 @@ struct Writer {
       self:add("SV *$(tmp)p=&$v;")
       self:add("$typ $tmp=$(types:unbox(t, "sh_take($(tmp)p)", true));")
       after:push("*$(tmp)p=$(types:box(t, tmp));")
-      if types:records[t] { after:push(types:ref(t, tmp, false)) }
+      if types:owned_box(t) { after:push(types:ref(t, tmp, false)) }
     } else {
       self:add("$(types:names[t]) *$(tmp)p=&$v;")
       self:add("SV $tmp=$(types:box(t, "*$(tmp)p"));")
-      if types:records[t] { self:add(types:ref(t, "(*$(tmp)p)", false)) }
+      if types:owned_box(t) { self:add(types:ref(t, "(*$(tmp)p)", false)) }
       after:push("*$(tmp)p=$(types:unbox(t, tmp, true));")
     }
     return "&$tmp"
@@ -238,7 +242,7 @@ struct Writer {
     self:add("$(types:names[t]) r=sh_f$id($(args:join(",")));")
     self:finish()
     self:add("SV out=$(types:box(t, "r"));")
-    if types:records[t] { self:add(types:ref(t, "r", false)) }
+    if types:owned_box(t) { self:add(types:ref(t, "r", false)) }
     self:add("return out;}")
   }
 

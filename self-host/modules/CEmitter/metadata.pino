@@ -89,6 +89,8 @@ pub struct Features {
   pub mut http_pool bool
   pub mut encoding bool
   pub mut bytes_to_string bool = false
+  pub mut str_split bool = false
+  pub mut str_join bool = false
   pub mut threads bool
 }
 
@@ -99,6 +101,13 @@ pub fn features(m IRModule) Features {
   }
   for f in m:funcs {
     for x in f:insts {
+      if x:op == Op::Method and x:args:len == 2 and f:insts[x:args[1]]:typ == text_type {
+        val rcv = f:insts[x:args[0]]:typ
+        if x:text == "split" and rcv == text_type { result:str_split = true }
+        else if x:text == "join" and m:types:types[rcv]:kind == TypeTag::Vector and m:types:arg(rcv, 0) == text_type {
+          result:str_join = true
+        }
+      }
       if (x:op == Op::Method or x:op == Op::Closure) and x:args:len > 0 {
         val receiver = f:insts[x:args[0]]:typ
         if receiver == tcp_stream { result:net = true }

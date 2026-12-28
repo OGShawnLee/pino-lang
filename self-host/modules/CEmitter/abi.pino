@@ -10,6 +10,7 @@ struct ABI {
   mut vectors []bool
   effects []bool
   mut records []bool
+  mut value_unions []bool
   mut unions []bool
   mut union_order []int
   mut managed []bool
@@ -19,7 +20,9 @@ struct ABI {
 
   fn native(t int) bool { return names[t] != "SV" }
 
-  fn inline_union(t int) bool { return names[t] == "ShVariant" }
+  fn value_union(t int) bool { return value_unions[t] }
+
+  fn owned_box(t int) bool { return records[t] or value_unions[t] }
 
   fn unboxed_union(t int) bool { return unions[t] }
 
@@ -31,7 +34,7 @@ struct ABI {
     if not self:native(t) { return v }
     if t == decimal { return "sh_float($v)" }
     if t == text_type { return "sh_str($v)" }
-    if self:inline_union(t) { return "sh_box_variant($t,$v)" }
+    if self:value_union(t) { return "sh_pack_vu$t($v)" }
     if self:unboxed_union(t) { return "sh_box_u$t($v)" }
     if records[t] { return "sh_pack$t($v)" }
     if self:vector(t) { return "sh_obj($t,$v)" }
@@ -40,7 +43,7 @@ struct ABI {
 
   fn unbox(t int, v string, take bool) string {
     if not self:native(t) { return v }
-    if self:inline_union(t) { return "sh_variant($v,$take)" }
+    if self:value_union(t) { return if take then "sh_unpack_vu$t($v)" else "sh_view_vu$t($v)" }
     if self:unboxed_union(t) { return "((ShU$t *)($v).u.ptr)" }
     if records[t] { return if take then "sh_unpack$t($v)" else "sh_view$t($v)" }
     if t == decimal { return "($v).u.d" }
@@ -52,34 +55,88 @@ struct ABI {
   fn ref(t int, v string, retain bool) string {
     if not managed[t] { return "" }
     if records[t] { return if retain then "sh_inc$t(&$v);" else "sh_dec$t(&$v);" }
+    if self:value_union(t) { return if retain then "sh_inc_vu$t(&$v);" else "sh_dec_vu$t(&$v);" }
     if self:unboxed_union(t) { return if retain then "sh_inc_u$t($v);" else "sh_dec_u$t($v);" }
     if t == text_type { return if retain then "pino_str_retain($v);" else "pino_str_release($v);" }
     if self:vector(t) { return if retain then "sh_retain_vec($v);" else "sh_release_vec($t,$v);" }
     return if retain then "sh_copy($v);" else "sh_drop($v);"
   }
 
-  # Only emit records after their by-value dependencies. Recursive edges
-  # through vectors and unions already have fixed-size representations.
-  mut fn record(m IRModule, id int, mut visiting set[int]) {
-    if records[id] or id in visiting { return }
-    visiting:add(id)
-    var size = 1
-    var owned = false
-    for member in m:defs[id]:members {
-      if member:kind != MemberKind::Field { continue }
-      val t = member:typ
-      if m:types:types[t]:kind == TypeTag::Struct {
-        self:record(m, t, mut visiting)
-        if not records[t] { return }
+  # Only emit records and flat value unions after their by-value dependencies.
+  # Recursive edges through vectors and heap unions already have fixed sizes.
+  mut fn resolve_value(m IRModule, id int, mut visiting set[int]) bool {
+    if records[id] or value_unions[id] { return true }
+    if id in visiting or id not in used { return false }
+    val info = m:types:types[id]
+    if info:kind == TypeTag::Struct {
+      visiting:add(id)
+      var size = 1
+      var owned = false
+      for member in m:defs[id]:members {
+        if member:kind != MemberKind::Field { continue }
+        val t = member:typ
+        val kind = m:types:types[t]:kind
+        if kind == TypeTag::Struct {
+          if not self:resolve_value(m, t, mut visiting) {
+            visiting:remove(id)
+            return false
+          }
+        } else if kind == TypeTag::Union and not unions[t] {
+          self:resolve_value(m, t, mut visiting)
+        }
+        if managed[t] { owned = true }
+        size += sizes[t]
       }
-      if managed[t] { owned = true }
-      size += sizes[t]
+      visiting:remove(id)
+      sizes[id] = size
+      managed[id] = owned
+      records[id] = true
+      names[id] = "ShRec$id"
+      order:push(id)
+      return true
     }
-    sizes[id] = size
-    managed[id] = owned
-    records[id] = true
-    names[id] = "ShRec$id"
-    order:push(id)
+    if info:kind == TypeTag::Union and not unions[id] and info:name != "JSON" {
+      visiting:add(id)
+      var variants = 0
+      var max_payload = 0
+      var owned = false
+      for member in m:defs[id]:members {
+        if member:kind != MemberKind::Variant { continue }
+        variants += 1
+        val fn_type = m:types:types[member:typ]
+        if fn_type:kind != TypeTag::Function {
+          visiting:remove(id)
+          return false
+        }
+        var arm_size = 0
+        for i in fn_type:count - 1 {
+          val ft = m:types:arg(member:typ, i)
+          if ft == id or not vu_field_ok(m, ft) {
+            visiting:remove(id)
+            return false
+          }
+          val fkind = m:types:types[ft]:kind
+          if fkind == TypeTag::Struct or fkind == TypeTag::Union {
+            if not self:resolve_value(m, ft, mut visiting) {
+              visiting:remove(id)
+              return false
+            }
+          }
+          if managed[ft] { owned = true }
+          arm_size += sizes[ft]
+        }
+        if arm_size > max_payload { max_payload = arm_size }
+      }
+      visiting:remove(id)
+      if variants == 0 { return false }
+      sizes[id] = if max_payload == 0 then 4 else 8 + max_payload
+      managed[id] = owned
+      value_unions[id] = true
+      names[id] = "ShVU$id"
+      order:push(id)
+      return true
+    }
+    return false
   }
 }
 
@@ -143,33 +200,24 @@ fn reachable_types(m IRModule) set[int] {
           queue:push(member:typ)
         }
       }
+    } else if info:kind == TypeTag::Union {
+      for member in m:defs[t]:members {
+        if member:kind != MemberKind::Variant { continue }
+        val fn_type = m:types:types[member:typ]
+        if fn_type:kind != TypeTag::Function { continue }
+        for i in fn_type:count - 1 {
+          val ft = m:types:arg(member:typ, i)
+          if ft not in used { used:add(ft) queue:push(ft) }
+        }
+      }
     }
   }
   return used
 }
 
-# A token with at most one integer-like payload per variant needs no
-# object allocation. Keep its nominal tag and payload type for boxing
-# when it crosses a dynamic boundary (interfaces, tuples, display, etc.).
-fn small_union(m IRModule, t int) bool {
-  if m:types:types[t]:kind != TypeTag::Union or m:types:types[t]:count != 0 { return false }
-  var found = false
-  for member in m:defs[t]:members {
-    if member:kind != MemberKind::Variant { continue }
-    val fn_type = m:types:types[member:typ]
-    if fn_type:kind != TypeTag::Function or fn_type:count > 2 { return false }
-    if fn_type:count == 2 {
-      val arg = m:types:arg(member:typ, 0)
-      if (arg < integer or arg > character or arg == decimal) and m:types:types[arg]:kind != TypeTag::Enum { return false }
-      found = true
-    }
-  }
-  return found
-}
-
 fn abi(m IRModule) ABI {
   val used = reachable_types(m)
-  var a = ABI { names: []string, vectors: []bool, effects: effects(m), records: []bool, unions: []bool, union_order: []int, managed: []bool, order: []int, sizes: []int, used: used }
+  var a = ABI { names: []string, vectors: []bool, effects: effects(m), records: []bool, value_unions: []bool, unions: []bool, union_order: []int, managed: []bool, order: []int, sizes: []int, used: used }
   for t, info in m:types:types {
     var name = "SV"
     var size = 32
@@ -180,18 +228,20 @@ fn abi(m IRModule) ABI {
     } else if t == text_type { name = "PinoString" }
     else if info:kind == TypeTag::Vector { name = "PinoVec$t*" size = 8 }
     else if info:kind == TypeTag::Enum { name = "int32_t" size = 4 }
-    else if small_union(m, t) { name = "ShVariant" size = 16 }
     else if is_rec_union(m, t, used) { name = "ShU$t*" size = 8 rec_u = true a:union_order:push(t) }
     a:names:push(name)
     a:vectors:push(info:kind == TypeTag::Vector)
     a:records:push(false)
+    a:value_unions:push(false)
     a:unions:push(rec_u)
-    a:managed:push(m:defs[t]:managed and name != "ShVariant")
+    a:managed:push(m:defs[t]:managed)
     a:sizes:push(size)
   }
   var seen = set[int]
   for t, info in m:types:types {
-    if info:kind == TypeTag::Struct and t in used { a:record(m, t, mut seen) }
+    if (info:kind == TypeTag::Struct or (info:kind == TypeTag::Union and not a:unions[t])) and t in used {
+      a:resolve_value(m, t, mut seen)
+    }
   }
   return a
 }
@@ -218,6 +268,12 @@ fn layouts(m IRModule, a ABI, threads bool) string {
   }
   element:push("default:return 0;}}")
   for t in a:order {
+    if a:value_union(t) {
+      val u = describe_union(m, t)
+      emit_value_union_typedef(m, a, u, mut lines)
+      emit_value_union_helpers(m, a, u, mut lines)
+      continue
+    }
     var fields = []string
     var inc = ["void sh_inc$t(ShRec$t *p){(void)p;"]
     var dec = ["void sh_dec$t(ShRec$t *p){(void)p;"]
@@ -233,7 +289,7 @@ fn layouts(m IRModule, a ABI, threads bool) string {
         dec:push(a:ref(ft, "p->f$i", false))
       }
       var boxed = a:box(ft, "r.f$i")
-      if a:managed[ft] and not a:records[ft] { boxed = "sh_copy($boxed)" }
+      if a:managed[ft] and not a:owned_box(ft) { boxed = "sh_copy($boxed)" }
       pack:push("sh_push(v.u.o,$boxed);")
       val value = a:unbox(ft, "v.u.o->a[$i]", false)
       view:push("r.f$i=$value;")
@@ -263,7 +319,7 @@ fn layouts(m IRModule, a ABI, threads bool) string {
     val item = "(($typ *)o->a)[i]"
     width:push("case $t:return sizeof($typ);")
     var boxed = a:box(t, item)
-    if a:managed[t] and not a:records[t] { boxed = "sh_copy($boxed)" }
+    if a:managed[t] and not a:owned_box(t) { boxed = "sh_copy($boxed)" }
     get:push("case $t:return $boxed;")
     put:push("case $t:$item=$(a:unbox(t, "v", true));return;")
     if a:managed[t] {

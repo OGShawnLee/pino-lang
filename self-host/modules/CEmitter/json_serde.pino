@@ -164,12 +164,12 @@ fn emit_codecs(mut w Writer) {
   for t in writers { emit_writer(mut w, t) }
 }
 
-fn present(m IRModule, t int, v string) string {
+fn present(m IRModule, a ABI, t int, v string) string {
   if t == text_type { return "pino_str_len(&$v)!=0" }
   val info = m:types:types[t]
   if info:kind == TypeTag::Vector { return "$v->len!=0" }
   if info:kind == TypeTag::Map { return "sh_map_len($v.u.o)!=0" }
-  if info:name == "Option" { return "sh_tag($v)==0" }
+  if info:name == "Option" { return if a:value_union(t) then "$v.tag==0" else "sh_tag($v)==0" }
   return "true"
 }
 
@@ -185,8 +185,12 @@ fn emit_writer(mut w Writer, t int) {
   } else if info:name == "JSON" { w:add("return sh_write_json(w,v,d);") }
   else if info:name == "Option" {
     val item = w:m:types:arg(t, 0)
-    val value = a:unbox(item, "v.u.o->a[0]", false)
-    w:add("return sh_tag(v) ? pino_json_write_null(w) : sj_write$item(w,$value,d);")
+    if a:value_union(t) {
+      w:add("return v.tag ? pino_json_write_null(w) : sj_write$item(w,v.u.v0.f0,d);")
+    } else {
+      val value = a:unbox(item, "v.u.o->a[0]", false)
+      w:add("return sh_tag(v) ? pino_json_write_null(w) : sj_write$item(w,$value,d);")
+    }
   } else if info:kind == TypeTag::Vector {
     val item = w:m:types:arg(t, 0)
     w:add("if(d>=PINO_JSON_MAX_DEPTH || !pino_json_write_array_begin(w))return false;")
@@ -211,7 +215,7 @@ fn emit_writer(mut w Writer, t int) {
         i += 1
         if field:skip { continue }
         val key = quote(field:wire)
-        if field:omit { w:add("if($(present(w:m, field:typ, v))){") }
+        if field:omit { w:add("if($(present(w:m, a, field:typ, v))){") }
         w:add("if(comma && !pino_json_write_comma(w))return false;")
         w:add("comma=true;if(!pino_json_write_string(w,$key,sizeof($key)-1) || !pino_json_write_colon(w))return false;")
         w:add("if(!sj_write$(field:typ)(w,$v,d+1))return false;")
@@ -287,7 +291,7 @@ fn emit_json_default(mut w Writer, field IRMember, slot int) {
     }
     if slot < 0 { w:add("sh_push(v.u.o,$value);") }
     else { w:add("v.u.o->a[$slot]=$value;") }
-    if field:initial >= 0 and w:types:records[ft] { w:add(w:types:ref(ft, "x", false)) }
+    if field:initial >= 0 and w:types:owned_box(ft) { w:add(w:types:ref(ft, "x", false)) }
   } else {
     val message = quote("Missing required JSON field '$(field:wire)'.")
     w:add("s->error=SH_S($message);")
