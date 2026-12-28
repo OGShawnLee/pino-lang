@@ -69,6 +69,24 @@ PinoNetReadResult pino_tcp_stream_read_deadline(PinoTcpStream* stream, int64_t m
 PinoNetResult pino_tcp_stream_write_deadline(PinoTcpStream* stream, const uint8_t* data, int64_t len,
                                              int64_t deadline_ms);
 
+#ifdef PINO_THREADS
+/* Pool internals. Move a valid slot exactly once. No heap pointer crosses
+ * threads. An accept poll timeout succeeds with handle == UINTPTR_MAX. */
+typedef struct PinoNetRaw {
+  uintptr_t handle;
+  int64_t accepted_ms;
+} PinoNetRaw;
+PinoNetResult pino_net_accept_raw(PinoTcpListener* listener, int64_t deadline_ms, PinoNetRaw* out);
+PinoTcpStream* pino_net_adopt_raw(PinoNetRaw* raw);
+void pino_net_close_raw(PinoNetRaw* raw);
+/* Updates the unsent suffix even on timeout so polling cannot resend bytes. */
+PinoNetResult pino_net_write_progress(PinoTcpStream* stream, const uint8_t** data, int64_t* len, int64_t deadline_ms);
+#ifdef PINO_TEST_HTTP
+int32_t pino_net_test_accept_count(void);
+int32_t pino_net_test_open_sockets(void);
+#endif
+#endif
+
 #ifdef __cplusplus
 }
 #endif

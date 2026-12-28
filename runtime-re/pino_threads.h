@@ -45,6 +45,12 @@ PinoString pino_unpack_string(PinoStringPacket* packet);
 void pino_drop_string_packet(void* slot);
 
 /* Runtime internals. Main initializes lazily before the first spawn. */
+/* Fallible variants leave ctx/slots with the caller on startup failure. */
+PinoTask* pino_task_try_spawn(PinoTaskEntry entry, void* ctx, size_t result_size, PinoPacketDrop drop_result);
+PinoChannel* pino_chan_try_new(int64_t capacity, size_t elem_size, PinoPacketDrop drop_elem);
+/* For a single producer: wait once, then recheck the space predicate.
+ * Zero milliseconds just samples it. No slot is reserved. */
+bool pino_chan_wait_space(PinoChannel* ch, int timeout_ms);
 void pino_thread_run(void (*run)(void*), void* arg, PinoThreadCounts* counts);
 void* pino_packet_alloc(size_t size);
 void pino_packet_free(void* ptr, size_t size);

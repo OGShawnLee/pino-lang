@@ -1,4 +1,7 @@
 /* OS tasks and bounded snapshot queues (D-198). */
+#if defined(PINO_THREADS) && !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "pino_threads.h"
 
 #ifdef PINO_THREADS
@@ -8,6 +11,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <time.h>
 #endif
 
 struct PinoStringPacket {
@@ -78,7 +82,7 @@ static void* task_start(void* arg) {
   return 0;
 }
 
-PinoTask* pino_task_spawn(PinoTaskEntry entry, void* ctx, size_t result_size, PinoPacketDrop drop_result) {
+PinoTask* pino_task_try_spawn(PinoTaskEntry entry, void* ctx, size_t result_size, PinoPacketDrop drop_result) {
   /* Publish the TLS key and Windows' lazy precise clock before any worker
    * can call pino_time (including through automatic RNG seeding). */
   (void)pino_thread_state();
@@ -110,7 +114,13 @@ PinoTask* pino_task_spawn(PinoTaskEntry entry, void* ctx, size_t result_size, Pi
     }
     pino_packet_free(task, sizeof *task);
   }
-  pino_panic_cstr_at("Could not start a task.", PINO_HERE);
+  return NULL;
+}
+
+PinoTask* pino_task_spawn(PinoTaskEntry entry, void* ctx, size_t result_size, PinoPacketDrop drop_result) {
+  PinoTask* task = pino_task_try_spawn(entry, ctx, result_size, drop_result);
+  if (!task) pino_panic_cstr_at("Could not start a task.", PINO_HERE);
+  return task;
 }
 
 bool pino_task_join(PinoTask* task, void* out_result, PinoString* out_panic) {
@@ -222,10 +232,22 @@ static void chan_changed(PinoChannel* ch, bool sent) {
   }
 }
 #else
+static bool init_space_condition(pthread_cond_t* cond) {
+#ifdef __linux__
+  pthread_condattr_t attr;
+  if (pthread_condattr_init(&attr) != 0) return false;
+  bool ok = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 && pthread_cond_init(cond, &attr) == 0;
+  pthread_condattr_destroy(&attr);
+  return ok;
+#else
+  return pthread_cond_init(cond, NULL) == 0;
+#endif
+}
+
 static bool chan_init(PinoChannel* ch) {
   if (pthread_mutex_init(&ch->lock, NULL) != 0) return false;
   if (pthread_cond_init(&ch->not_empty, NULL) == 0) {
-    if (pthread_cond_init(&ch->not_full, NULL) == 0) return true;
+    if (init_space_condition(&ch->not_full)) return true;
     pthread_cond_destroy(&ch->not_empty);
   }
   pthread_mutex_destroy(&ch->lock);
@@ -274,7 +296,36 @@ static void chan_wait(PinoChannel* ch, bool sending) {
 #endif
 }
 
-PinoChannel* pino_chan_new(int64_t capacity, size_t elem_size, PinoPacketDrop drop_elem) {
+bool pino_chan_wait_space(PinoChannel* ch, int timeout_ms) {
+  chan_lock(ch);
+  if (!ch->closed && ch->count == ch->capacity && timeout_ms > 0) {
+#ifdef _WIN32
+    chan_unlock(ch);
+    DWORD status = WaitForSingleObject(ch->not_full, (DWORD)timeout_ms);
+    if (status != WAIT_OBJECT_0 && status != WAIT_TIMEOUT) abort();
+    chan_lock(ch);
+#else
+    struct timespec until;
+#ifdef __linux__
+    clock_gettime(CLOCK_MONOTONIC, &until);
+#else
+    clock_gettime(CLOCK_REALTIME, &until);
+#endif
+    until.tv_sec += timeout_ms / 1000;
+    until.tv_nsec += (timeout_ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+      until.tv_sec++;
+      until.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&ch->not_full, &ch->lock, &until);
+#endif
+  }
+  bool space = !ch->closed && ch->count < ch->capacity;
+  chan_unlock(ch);
+  return space;
+}
+
+PinoChannel* pino_chan_try_new(int64_t capacity, size_t elem_size, PinoPacketDrop drop_elem) {
   if (capacity > 0 && elem_size != 0 && (uint64_t)capacity <= SIZE_MAX / elem_size) {
     PinoChannel* ch = pino_packet_alloc(sizeof *ch);
     if (ch != NULL) {
@@ -293,7 +344,13 @@ PinoChannel* pino_chan_new(int64_t capacity, size_t elem_size, PinoPacketDrop dr
       pino_packet_free(ch, sizeof *ch);
     }
   }
-  pino_panic_cstr_at("Channel capacity must be positive and fit in memory.", PINO_HERE);
+  return NULL;
+}
+
+PinoChannel* pino_chan_new(int64_t capacity, size_t elem_size, PinoPacketDrop drop_elem) {
+  PinoChannel* ch = pino_chan_try_new(capacity, elem_size, drop_elem);
+  if (!ch) pino_panic_cstr_at("Channel capacity must be positive and fit in memory.", PINO_HERE);
+  return ch;
 }
 
 void pino_chan_retain(PinoChannel* ch) { pino_atomic_add_fetch(&ch->refs, 1); }

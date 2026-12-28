@@ -26,11 +26,11 @@ typedef int NetSockLen;
 #define NET_ERROR(name) WSA##name
 #define NET_SEND_FLAGS 0
 static int last_error(void) { return WSAGetLastError(); }
-static void close_socket(NetSocket fd) { closesocket(fd); }
+static void net_os_close(NetSocket fd) { closesocket(fd); }
 
 static void net_cleanup(void) { WSACleanup(); }
 
-/* The current runtime is single-threaded. Remember a failed startup too. */
+/* The listener initializes Winsock before publishing work to the pool. */
 static int net_start(void) {
   static bool started;
   static int error;
@@ -86,7 +86,7 @@ typedef socklen_t NetSockLen;
 #define NET_SEND_FLAGS MSG_NOSIGNAL
 #endif
 static int last_error(void) { return errno; }
-static void close_socket(NetSocket fd) { close(fd); }
+static void net_os_close(NetSocket fd) { close(fd); }
 static int net_start(void) { return 0; }
 
 int64_t pino_net_now_ms(void) {
@@ -106,6 +106,24 @@ static int nonblocking(NetSocket fd) {
 #endif
   return 0;
 }
+#endif
+
+#if defined(PINO_TEST_HTTP) && defined(PINO_THREADS)
+/* Count native ownership independently of stream RC and heap accounting. */
+static int32_t net_accepts, net_sockets;
+int32_t pino_net_test_accept_count(void) { return pino_atomic_add_fetch(&net_accepts, 0); }
+int32_t pino_net_test_open_sockets(void) { return pino_atomic_add_fetch(&net_sockets, 0); }
+static void net_opened(bool accepted) {
+  if (accepted) pino_atomic_add_fetch(&net_accepts, 1);
+  pino_atomic_add_fetch(&net_sockets, 1);
+}
+static void close_socket(NetSocket fd) {
+  net_os_close(fd);
+  pino_atomic_add_fetch(&net_sockets, -1);
+}
+#else
+#define net_opened(accepted) ((void)0)
+#define close_socket net_os_close
 #endif
 
 struct PinoTcpListener {
@@ -281,6 +299,7 @@ PinoTcpListenerResult pino_net_listen(PinoString addr) {
   local.sin_addr.s_addr = htonl(ip);
   NetSocket fd = socket(AF_INET, SOCK_STREAM, 0);
   if (fd == NET_INVALID) return listen_failure(last_error(), "Could not create a socket.");
+  net_opened(false);
 
   error = nonblocking(fd);
   int on = 1;
@@ -329,20 +348,58 @@ static PinoTcpStreamResult new_stream(NetSocket fd) {
   return (PinoTcpStreamResult){0, PINO_STR_EMPTY, stream};
 }
 
-PinoTcpStreamResult pino_tcp_listener_accept(PinoTcpListener* listener) {
-  if (listener->fd == NET_INVALID) return stream_failure(0, CLOSED_SOCKET);
+static PinoNetResult accept_socket(PinoTcpListener* listener, int64_t deadline, NetSocket* out) {
+  if (listener->fd == NET_INVALID) return failure(0, CLOSED_SOCKET);
   for (;;) {
     NetSocket fd = accept(listener->fd, NULL, NULL);
     if (fd != NET_INVALID) {
+      net_opened(true);
       int error = nonblocking(fd); /* Socket mode inheritance differs across hosts. */
-      if (!error) return new_stream(fd);
+      if (!error) {
+        *out = fd;
+        return (PinoNetResult){0, PINO_STR_EMPTY};
+      }
       close_socket(fd);
-      return stream_failure(error, "Could not configure the connection.");
+      return failure(error, "Could not configure the connection.");
     }
-    int error = retry_io(listener->fd, false, INT64_MAX);
-    if (error) return stream_failure(error, "Could not accept a connection.");
+    int error = retry_io(listener->fd, false, deadline);
+#ifdef PINO_THREADS
+    if (error == NET_ERROR(ETIMEDOUT) && deadline != INT64_MAX) return (PinoNetResult){0, PINO_STR_EMPTY};
+#endif
+    if (error) return failure(error, "Could not accept a connection.");
   }
 }
+
+PinoTcpStreamResult pino_tcp_listener_accept(PinoTcpListener* listener) {
+  NetSocket fd = NET_INVALID;
+  PinoNetResult r = accept_socket(listener, INT64_MAX, &fd);
+  if (r.err_kind) return (PinoTcpStreamResult){r.err_kind, r.err_msg, NULL};
+  return new_stream(fd);
+}
+
+#ifdef PINO_THREADS
+PinoNetResult pino_net_accept_raw(PinoTcpListener* listener, int64_t deadline_ms, PinoNetRaw* out) {
+  NetSocket fd = NET_INVALID;
+  PinoNetResult r = accept_socket(listener, deadline_ms, &fd);
+  out->handle = (uintptr_t)fd;
+  out->accepted_ms = fd == NET_INVALID ? 0 : pino_net_now_ms();
+  return r;
+}
+
+PinoTcpStream* pino_net_adopt_raw(PinoNetRaw* raw) {
+  if (raw->handle == UINTPTR_MAX) return NULL;
+  NetSocket fd = (NetSocket)raw->handle;
+  raw->handle = UINTPTR_MAX;
+  return new_stream(fd).value;
+}
+
+void pino_net_close_raw(PinoNetRaw* raw) {
+  if (raw->handle != UINTPTR_MAX) {
+    close_socket((NetSocket)raw->handle);
+    raw->handle = UINTPTR_MAX;
+  }
+}
+#endif
 
 static int connect_to(NetSocket fd, const struct sockaddr* addr, NetSockLen len, int64_t deadline) {
   int error = nonblocking(fd);
@@ -403,6 +460,7 @@ PinoTcpStreamResult pino_net_connect(PinoString addr) {
       error = last_error();
       continue;
     }
+    net_opened(false);
     error = connect_to(fd, ai->ai_addr, (NetSockLen)ai->ai_addrlen, deadline);
     if (!error) break;
     close_once(&fd);
@@ -455,8 +513,15 @@ PinoNetReadResult pino_tcp_stream_read(PinoTcpStream* stream, int64_t max_bytes)
   return pino_tcp_stream_read_deadline(stream, max_bytes, pino_net_now_ms() + PINO_NET_TIMEOUT_MS);
 }
 
+#ifdef PINO_THREADS
+PinoNetResult pino_net_write_progress(PinoTcpStream* stream, const uint8_t** remaining, int64_t* left,
+                                      int64_t deadline_ms) {
+  const uint8_t* data = *remaining;
+  int64_t len = *left;
+#else
 PinoNetResult pino_tcp_stream_write_deadline(PinoTcpStream* stream, const uint8_t* data, int64_t len,
                                              int64_t deadline_ms) {
+#endif
   if (stream->fd == NET_INVALID) return failure(0, CLOSED_SOCKET);
   if (len < 0 || (len > 0 && data == NULL)) return failure(0, "Invalid write buffer.");
   while (len > 0) {
@@ -466,6 +531,10 @@ PinoNetResult pino_tcp_stream_write_deadline(PinoTcpStream* stream, const uint8_
     if (n > 0) {
       data += n;
       len -= n;
+#ifdef PINO_THREADS
+      *remaining = data;
+      *left = len;
+#endif
       continue;
     }
     if (n == 0) return failure(0, WRITE_FAILED);
@@ -475,6 +544,16 @@ PinoNetResult pino_tcp_stream_write_deadline(PinoTcpStream* stream, const uint8_
   return (PinoNetResult){0, PINO_STR_EMPTY};
 }
 
+#ifdef PINO_THREADS
+PinoNetResult pino_tcp_stream_write_deadline(PinoTcpStream* stream, const uint8_t* data, int64_t len,
+                                             int64_t deadline_ms) {
+  return pino_net_write_progress(stream, &data, &len, deadline_ms);
+}
+#endif
+
 PinoNetResult pino_tcp_stream_write(PinoTcpStream* stream, const uint8_t* data, int64_t len) {
   return pino_tcp_stream_write_deadline(stream, data, len, pino_net_now_ms() + PINO_NET_TIMEOUT_MS);
 }
+
+#undef close_socket
+#undef net_opened

@@ -44,4 +44,65 @@ void pino_http_write_response(PinoTcpStream* stream, int64_t status, const PinoH
 PinoNetResult pino_http_request(PinoString method, PinoString url, const PinoHttpHeader* headers,
                                 int64_t count, PinoString body, PinoHttpMessage* response);
 PinoNetResult pino_http_get(PinoString url, PinoHttpMessage* response);
+
+typedef struct PinoHttpReader {
+  PinoHttpRead read;
+  void* context;
+  int64_t deadline;
+  uint8_t bytes[8192];
+  size_t pos, end;
+} PinoHttpReader;
+
+#ifdef PINO_THREADS
+typedef struct PinoHttpConn {
+  PinoHttpReader reader;
+  PinoTcpStream* stream;
+  int64_t accepted_ms, poll_ms;
+  const volatile int* stop;
+  bool first;
+} PinoHttpConn;
+
+/* The stream is borrowed throughout. On false, status zero means silent
+ * close. Otherwise send the indicated error and close. Release successful
+ * requests with pino_http_release. Publish stop flags atomically (0 -> 1). */
+void pino_http_conn_init(PinoHttpConn* conn, PinoTcpStream* stream, int64_t accepted_ms);
+bool pino_http_conn_receive(PinoHttpConn* conn, int64_t idle_ms, int64_t read_ms, int64_t stop_poll_ms,
+                            const volatile int* stop_flag, PinoHttpMessage* req, bool* keep_alive, int* status);
+
+typedef struct PinoHttpResponse {
+  int64_t status;
+  const PinoHttpHeader* headers;
+  int64_t count;
+  PinoString body;
+} PinoHttpResponse;
+
+/* Borrows the response through the last write. False means close (invalid
+ * response replaced by 500, or write failure). Never retry a failed write. */
+bool pino_http_write_response_ex(PinoTcpStream* stream, const PinoHttpResponse* response, bool head,
+                                 bool keep_alive, int64_t deadline_ms);
+
+typedef struct PinoHttpPoolOptions {
+  int64_t workers, queue_capacity, max_keepalive_requests;
+  int64_t idle_timeout_ms, read_timeout_ms, write_timeout_ms, drain_timeout_ms;
+} PinoHttpPoolOptions;
+
+#define PINO_HTTP_POOL_DEFAULTS {4, 64, 100, 5000, 30000, 30000, 30000}
+
+/* The worker owns ctx. make returns an owned error on failure. drop runs
+ * once per successful make and for any non-NULL partial context. handle
+ * borrows req and supplies a borrowed response valid until finish, which
+ * runs even on write failure. ready runs on the owner after all factories
+ * succeed and borrows the bound address. finish and ready are optional. */
+typedef struct PinoHttpPoolCallbacks {
+  PinoNetResult (*make)(int64_t factory_id, void** ctx);
+  void (*handle)(void* ctx, const PinoHttpMessage* req, PinoHttpResponse* response);
+  void (*finish)(void* ctx);
+  void (*drop)(void* ctx);
+  void (*ready)(PinoString address);
+} PinoHttpPoolCallbacks;
+
+PinoNetResult pino_http_serve_pool(PinoString address, const PinoHttpPoolOptions* options,
+                                   const PinoHttpPoolCallbacks* callbacks, int64_t factory_id,
+                                   const volatile int* stop_flag);
+#endif
 #endif
