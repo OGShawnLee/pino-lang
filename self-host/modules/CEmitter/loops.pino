@@ -1,0 +1,285 @@
+module CEmitter
+
+from IR import IRFunc, Op, End, Role, successors
+from Types import integer, text_type
+
+struct LoopPlan {
+  mut splits map[int, int]
+  mut before map[int, string]
+  mut views map[int, string]
+  mut bytes map[int, string]
+  mut elements map[int, int]
+  mut active int
+}
+
+fn empty_loops() LoopPlan {
+  return LoopPlan {
+    splits: map[int, int],
+    before: map[int, string], views: map[int, string],
+    bytes: map[int, string], elements: map[int, int], active: -1
+  }
+}
+
+# Trace a counted loop's byte length through local copies in its
+# preheader. HasNext's ordinal is a zero-based compiler cursor. Only its
+# true edge binds the user's index, and only that exact value is safe.
+fn plan_bytes(mut w Writer, f IRFunc, head int, pre int, blocks []int, uses []int, preds [][]int) {
+  val exit = f:blocks[head]:exit
+  if exit:kind != End::Branch or preds[exit:yes]:len != 1 { return }
+  val guard = f:insts[exit:value]
+  if guard:op != Op::HasNext or f:insts[guard:args[0]]:typ != integer { return }
+  var lengths = map[int, int]
+  var slots = map[int, int]
+  for id in f:blocks[pre]:code {
+    val x = f:insts[id]
+    if x:op == Op::Field and x:text == "byte_len" {
+      val s = key_slot_of(f, x:args[0])
+      if s >= 0 { lengths[id] = s }
+    } else if x:op == Op::Store {
+      slots:remove(x:aux)
+      if x:args[0] in lengths { slots[x:aux] = lengths[x:args[0]] }
+    } else if x:op == Op::Load and x:aux in slots and not f:slots[x:aux]:cell {
+      lengths[id] = slots[x:aux]
+    } else if x:op == Op::Addr { slots:remove(x:aux) }
+  }
+  val bound = guard:args[0]
+  if bound not in lengths { return }
+  val s = lengths[bound]
+  if f:slots[s]:role == Role::Inout or f:slots[s]:typ != text_type { return }
+  # An address can be consumed much later. Reject any escape, and any
+  # reassignment of the source or length between definition and use.
+  var stores = 0
+  for x in f:insts {
+    if x:op == Op::Addr and (x:aux == s or x:aux in slots) { return }
+    if x:aux == s and x:op == Op::Store { stores += 1 }
+  }
+  if stores > (if f:slots[s]:role == Role::Local then 1 else 0) { return }
+  for b in blocks {
+    for id in f:blocks[b]:code {
+      val x = f:insts[id]
+      if x:aux == s and (x:op == Op::Store or x:op == Op::Move or x:op == Op::DropSlot) { return }
+    }
+  }
+  var indices = set[int]
+  var found = false
+  val data = "bytes$head"
+  for id in f:blocks[exit:yes]:code {
+    val x = f:insts[id]
+    if x:op == Op::Store {
+      indices:remove(x:aux)
+      if x:args[0] == guard:args[1] and not f:slots[x:aux]:cell { indices:add(x:aux) }
+    }
+    if x:op == Op::Addr { indices:remove(x:aux) }
+    if x:op != Op::Method or x:text != "byte_at" { continue }
+    val src = x:args[0]
+    if key_slot_of(f, src) != s or key_slot_of(f, x:args[1]) not in indices { continue }
+    if f:insts[src]:op != Op::Load and f:insts[src]:op != Op::Borrow { continue }
+    w:loops:bytes[id] = data
+    found = true
+    if uses[src] == 2 and f:insts[src]:op == Op::Load {
+      for n in f:blocks[exit:yes]:code {
+        if f:insts[n]:op == Op::Dec and f:insts[n]:args[0] == src { w:plan:borrowed[src] = true break }
+      }
+    }
+  }
+  if found {
+    val value = local(f, s, w:types, w:plan:heap)
+    w:loops:before[pre] = "const uint8_t *$data=(const uint8_t *)pino_str_data(&$value);(void)$data;"
+  }
+}
+
+# Accept only direct borrowed projections, element updates and swaps.
+# No callback, publication, resize, or replacement may invalidate data.
+fn plan_vector(mut w Writer, f IRFunc, head int, pre int, blocks []int, slot int) {
+  val s = f:slots[slot]
+  val item = w:m:types:arg(s:typ, 0)
+  if s:cell or w:types:managed[item] { return }
+  var reads = []int
+  var writes = false
+  for b in blocks {
+    for id in f:blocks[b]:code {
+      val x = f:insts[id]
+      match x:op {
+        when Op::Call, Op::Invoke, Op::Dispatch, Op::Closure, Op::Spawn, Op::VectorInit, Op::GlobalAddr, Op::Global, Op::SetGlobal, Op::Inc { return }
+        when Op::Intrinsic { if not pure_scalar_intrinsic(f, x) { return } }
+        when Op::Move, Op::Store, Op::DropSlot { if x:aux == slot { return } }
+        when Op::Load, Op::Borrow { if x:aux == slot and not w:plan:borrowed[id] { return } }
+        when Op::Method {
+          val base = f:insts[x:args[0]]
+          if x:text != "swap" or base:op != Op::Addr or base:aux != slot { return }
+          reads:push(id)
+          writes = true
+        }
+        when Op::Index {
+          if key_slot_of(f, x:args[0]) == slot and w:plan:borrowed[x:args[0]] { reads:push(id) }
+        }
+        when Op::IndexAddr {
+          val base = f:insts[x:args[0]]
+          if base:op != Op::Addr or base:aux != slot { return }
+          reads:push(id)
+          writes = true
+        }
+        when Op::Read, Op::Write {
+          val ptr = f:insts[x:args[0]]
+          if ptr:op == Op::Addr and not w:types:scalar(ptr:typ) { return }
+          if ptr:op == Op::FieldAddr and f:insts[ptr:args[0]]:op != Op::IndexAddr { return }
+        }
+        else {}
+      }
+    }
+  }
+  if reads:len == 0 { return }
+  for id in reads { if id in w:loops:views { return } }
+  val name = "loop$(head)_$slot"
+  val value = local(f, slot, w:types, w:plan:heap)
+  val typ = w:types:names[item]
+  val obj = if writes then "sh_mut($(s:typ),&$value)" else value
+  val init = "ShObj *$name=$obj;$typ *$(name)d=($typ *)$name->a;int64_t $(name)n=$name->len;(void)$(name)d;(void)$(name)n;"
+  if pre in w:loops:before { w:loops:before[pre] += init }
+  else { w:loops:before[pre] = init }
+  for id in reads { w:loops:views[id] = name }
+}
+
+fn plan_loops(mut w Writer, f IRFunc, uses []int) {
+  w:loops = empty_loops()
+  plan_splits(mut w, f, uses)
+  var preds = [][]int { len: f:blocks:len, init: []int }
+  var heads = set[int]
+  for i, block in f:blocks {
+    for dst in successors(block:exit) {
+      preds[dst]:push(i)
+      if dst <= i and dst > 0 { heads:add(dst) }
+    }
+  }
+  for head in f:blocks:len {
+    if head not in heads { continue }
+    # Reverse closure of the latch back to the header. Reject multiple
+    # entries and non-loop backwards jumps (those reach the entry block).
+    if preds[head]:len != 2 { continue }
+    val pre = preds[head][0]
+    val latch = preds[head][1]
+    if pre >= head or latch <= head or f:blocks[pre]:exit:kind != End::Jump { continue }
+    var blocks = [head, latch]
+    var seen = set[int] { head, latch }
+    var pos = 1
+    for pos < blocks:len {
+      for b in preds[blocks[pos]] {
+        if b not in seen { seen:add(b) blocks:push(b) }
+      }
+      pos += 1
+    }
+    if 0 in seen or pre in seen { continue }
+    plan_bytes(mut w, f, head, pre, blocks, uses, preds)
+    var slots = set[int]
+    for b in blocks {
+      for id in f:blocks[b]:code {
+        val x = f:insts[id]
+        if x:op != Op::Index and x:op != Op::IndexAddr { continue }
+        val base = f:insts[x:args[0]]
+        if w:types:vector(base:typ) and (base:op == Op::Load or base:op == Op::Borrow or base:op == Op::Addr) { slots:add(base:aux) }
+      }
+    }
+    for slot in slots { plan_vector(mut w, f, head, pre, blocks, slot) }
+  }
+}
+
+# A straight-line group may share a checked, unique element pointer
+# across writes to its fields. Track only actual consumers, never the
+# address recipe itself: a later write can require a fresh resolution.
+fn plan_elements(mut w Writer, f IRFunc) {
+  for block in f:blocks {
+    var first = -1
+    var root = -1
+    var key = -1
+    var fresh = set[int]
+    for id in block:code {
+      val x = f:insts[id]
+      if x:op == Op::Read or x:op == Op::Write {
+        val field = f:insts[x:args[0]]
+        if field:op == Op::FieldAddr {
+          val index = f:insts[field:args[0]]
+          if index:op == Op::IndexAddr and w:types:records[index:typ] and not w:types:managed[index:typ] {
+            val base = f:insts[index:args[0]]
+            val k = index:args[1]
+            val slot = key_slot_of(f, k)
+            if base:op == Op::Addr and w:types:vector(base:typ) and not f:slots[base:aux]:cell and slot >= 0 and k in fresh {
+              if first < 0 or root != base:aux or key != slot {
+                first = id
+                root = base:aux
+                key = slot
+              } else {
+                w:loops:elements[first] = first
+                w:loops:elements[id] = first
+              }
+              continue
+            }
+          }
+        }
+      }
+      match x:op {
+        when Op::Literal, Op::Unary, Op::Binary, Op::Convert, Op::Borrow, Op::Dec,
+        Op::Addr, Op::FieldAddr, Op::IndexAddr, Op::Index, Op::Field { continue }
+        when Op::Load {
+          if x:typ == integer { fresh:add(id) }
+          if x:aux != root or w:plan:borrowed[id] { continue }
+        }
+        else {}
+      }
+      first = -1
+      if fresh:len > 0 { fresh:clear() }
+    }
+  }
+}
+
+fn begin_element(mut w Writer, f IRFunc, id int) {
+  val first = w:loops:elements[id]
+  val field = f:insts[f:insts[id]:args[0]]
+  val idx = field:args[0]
+  if first == id {
+    val p = w:place(f, idx, false, false)
+    val typ = w:types:names[f:insts[idx]:typ]
+    w:add("$typ *elem$id=&$(p:value);(void)elem$id;")
+  }
+  w:loops:active = first
+}
+
+# A split can feed its iterator directly if no other use can observe
+# the vector. A local binding is transparent only for an immediate move.
+fn plan_splits(mut w Writer, f IRFunc, uses []int) {
+  for block in f:blocks {
+    for i, id in block:code {
+      val x = f:insts[id]
+      if x:op != Op::Method or x:text != "split" or x:args:len != 2 or f:insts[x:args[0]]:typ != text_type { continue }
+      val sep = f:insts[x:args[1]]
+      if sep:op != Op::Literal or sep:typ != text_type or spelling(sep):byte_len != 1 { continue }
+      var src = id
+      var pos = i + 1
+      for pos < block:code:len and f:insts[block:code[pos]]:op == Op::Dec { pos += 1 }
+      if pos + 1 < block:code:len and uses[id] == 1 {
+        val store = f:insts[block:code[pos]]
+        val move = f:insts[block:code[pos + 1]]
+        if store:op == Op::Store and store:args[0] == id and move:op == Op::Move and move:aux == store:aux and not f:slots[store:aux]:cell {
+          src = block:code[pos + 1]
+        }
+      }
+      var checks = 0
+      var items = 0
+      var drops = 0
+      var escapes = false
+      for b in f:blocks {
+        if b:exit:value == src { escapes = true break }
+        for n in b:code {
+          val use = f:insts[n]
+          if use:args:len == 0 or use:args[0] != src { continue }
+          if use:op == Op::HasNext { checks += 1 }
+          if use:op == Op::Index and use:unchecked { items += 1 }
+          if use:op == Op::Dec { drops += 1 }
+        }
+      }
+      if not escapes and checks == 1 and items == 1 and drops > 0 and uses[src] == checks + items + drops {
+        w:loops:splits[id] = id
+        w:loops:splits[src] = id
+      }
+    }
+  }
+}

@@ -36,6 +36,11 @@ typedef struct {
   union { int64_t i; double d; PinoString s; PinoHandle h; PinoRegex *re; ShObj *o; void *ptr; } u;
 } ShValue;
 typedef ShValue SV;
+/* String/int maps keep the same logical key,value offsets as boxed
+ * maps for snapshots and iteration. Each pair occupies one dense entry. */
+enum { SH_STRING_INT = -1 };
+typedef struct { PinoString key; int64_t value; uint64_t hash; } ShEntry;
+typedef struct { int64_t pos; size_t bucket; uint64_t hash; } ShProbe;
 typedef struct { size_t size; int64_t indexed; int64_t slots[]; } ShIndex;
 struct ShObj {
   PinoRcHeader hdr; /* RC allocations require the header at offset zero. */
@@ -178,9 +183,12 @@ static inline ShObj *sh_mut(int t,ShObj **p) {
   }
   return *p;
 }
-static inline int64_t sh_check(ShObj *o,int64_t i,PinoLoc loc) {
-  if (i<0 || i>=o->len) pino_panic_vec_index(i,o->len,loc);
+static inline int64_t sh_bound(int64_t len,int64_t i,PinoLoc loc) {
+  if ((uint64_t)i>=(uint64_t)len) pino_panic_vec_index(i,len,loc);
   return i;
+}
+static inline int64_t sh_check(ShObj *o,int64_t i,PinoLoc loc) {
+  return sh_bound(o->len,i,loc);
 }
 static inline void *sh_slot(int t,ShObj **p,int64_t i,PinoLoc loc,size_t width) {
   ShObj *o=sh_mut(t,p);
@@ -190,6 +198,17 @@ SV sh_wrap(int t,int tag,SV value) {
   SV v=sh_new(t,tag,1);
   if (value.t!=0) sh_push(v.u.o,value);
   return v;
+}
+typedef struct { int tag, type; int64_t value; } ShVariant;
+SV sh_box_variant(int t,ShVariant x) {
+  return sh_wrap(t,x.tag,sh_int(x.type,x.value));
+}
+ShVariant sh_variant(SV v,bool take) {
+  ShObj *o=v.u.o;
+  ShVariant x={o->tag,0,0};
+  if (o->len) { x.type=o->a[0].t; x.value=o->a[0].u.i; }
+  if (take) sh_drop(v);
+  return x;
 }
 int sh_tag(SV v) { return sh_kind(v.t)==SH_ENUM ? (int)v.u.i : v.u.o->tag; }
 int sh_field_id(int t,const char *name) {
@@ -248,7 +267,11 @@ uint64_t sh_hash(SV v) {
     SV item=sh_get(o,i);
     uint64_t h=sh_hash(item);
     sh_drop(item);
-    if (k==SH_MAP) h=sh_mix(h)^sh_hash(o->a[++i]);
+    if (k==SH_MAP) {
+      SV value=sh_get(o,++i);
+      h=sh_mix(h)^sh_hash(value);
+      sh_drop(value);
+    }
     if (k==SH_MAP || k==SH_SET) hash+=sh_mix(h);
     else hash=sh_mix(hash+h);
   }
@@ -259,6 +282,84 @@ void sh_forget(ShObj *o) {
     SH_FREE(o->extra.index,sizeof(ShIndex)+o->extra.index->size*sizeof(int64_t));
     o->extra.index=NULL;
   }
+}
+static inline ShEntry *sh_entries(ShObj *o) { return (ShEntry *)o->a; }
+static inline size_t sh_bucket(ShIndex *idx,uint64_t hash) {
+  size_t bucket=hash&(idx->size-1);
+  while (idx->slots[bucket]) bucket=(bucket+1)&(idx->size-1);
+  return bucket;
+}
+/* A copied or compacted table starts cold. Rebuild from saved hashes,
+ * keeping at least one empty bucket for the terminating probe. */
+static ShIndex *sh_reindex(ShObj *o) {
+  size_t size=16;
+  while ((size_t)o->len/2+1>size*3/4) size*=2;
+  sh_forget(o);
+  ShIndex *idx=SH_ALLOC(sizeof *idx+size*sizeof(int64_t));
+  idx->size=size;
+  idx->indexed=o->len;
+  memset(idx->slots,0,size*sizeof(int64_t));
+  for (int64_t i=0;i<o->len/2;i++)
+    idx->slots[sh_bucket(idx,sh_entries(o)[i].hash)]=i+1;
+  o->extra.index=idx;
+  return idx;
+}
+static inline bool sh_key_equal(const PinoString *a,const PinoString *b) {
+  if (pino_str_is_inline(a) && pino_str_is_inline(b)) {
+    /* Inline strings have zeroed tails. Compare small keys in one word. */
+    if (a->u.inl.tag!=b->u.inl.tag) return false;
+    if ((a->u.inl.tag&PINO_STR_TAG_LEN_MASK)<=8)
+      return pino_read_u64_le(a->u.inl.buf)==pino_read_u64_le(b->u.inl.buf);
+    return memcmp(a,b,sizeof *a)==0;
+  }
+  return pino_str_eq(*a,*b);
+}
+static inline ShProbe sh_probe(ShObj *o,PinoString key) {
+  ShIndex *idx=o->extra.index;
+  if (!idx) idx=sh_reindex(o);
+  uint64_t hash=pino_str_hash(key);
+  size_t mask=idx->size-1,bucket=hash&mask;
+  while (idx->slots[bucket]) {
+    int64_t i=idx->slots[bucket]-1;
+    ShEntry *e=&sh_entries(o)[i];
+    if (e->hash==hash && sh_key_equal(&e->key,&key)) return (ShProbe){i,bucket,hash};
+    bucket=(bucket+1)&mask;
+  }
+  return (ShProbe){-1,bucket,hash};
+}
+static inline int64_t *sh_hit(SV *v,int64_t pos) {
+  ShObj *o=v->u.o;
+  if (o->hdr.rc!=1) o=sh_unique(v);
+  return &sh_entries(o)[pos].value;
+}
+static int64_t *sh_insert(SV *v,PinoString key,ShProbe p) {
+  ShObj *o=sh_unique(v);
+  ShIndex *idx=o->extra.index;
+  if (!idx || (size_t)o->len/2+1>idx->size*3/4) {
+    idx=sh_reindex(o);
+    p.bucket=sh_bucket(idx,p.hash);
+  }
+  if (o->len==o->cap) sh_reserve(o,o->cap ? 2*o->cap : 8);
+  int64_t i=o->len/2;
+  idx->slots[p.bucket]=i+1;
+  ShEntry *e=&sh_entries(o)[i];
+  e->key=pino_str_retain(key);
+  e->value=0;
+  e->hash=p.hash;
+  o->len+=2;
+  return &e->value;
+}
+SV sh_show(SV v,bool nested);
+static inline int64_t sh_map_read(ShObj *o,PinoString key,PinoLoc loc) {
+  ShProbe p=sh_probe(o,key);
+  if (p.pos<0) pino_panic_map_key(sh_show(sh_str(key),true).u.s,loc);
+  return sh_entries(o)[p.pos].value;
+}
+static inline int64_t *sh_map_at(SV *v,PinoString key,bool add,PinoLoc loc) {
+  ShProbe p=sh_probe(v->u.o,key);
+  if (p.pos>=0) return sh_hit(v,p.pos);
+  if (!add) pino_panic_map_key(sh_show(sh_str(key),true).u.s,loc);
+  return sh_insert(v,key,p);
 }
 int64_t sh_lookup(ShObj *o,SV key,int stride) {
   size_t count=(size_t)o->len/stride;
@@ -293,6 +394,7 @@ int64_t sh_find(SV v,SV key) {
     int64_t i=2*(int64_t)key.u.h.index;
     return i<o->len && o->a[i+1].t && o->a[i].u.h.gen==key.u.h.gen ? i : -1;
   }
+  if (o->elem==SH_STRING_INT) return 2*sh_probe(o,key.u.s).pos;
   if (o->elem) {
     for (int64_t i=0;i<o->len;i++) {
       SV x=sh_get(o,i);
@@ -320,9 +422,16 @@ bool sh_eq(SV a,SV b) {
   if (x->len!=y->len || x->tag!=y->tag || k==SH_FUNCTION) return false;
   for (int64_t i=0;i<x->len;i++) {
     if (k==SH_SET || k==SH_MAP) {
-      int64_t j=sh_find(b,x->a[i]);
+      SV key=sh_get(x,i);
+      int64_t j=sh_find(b,key);
+      sh_drop(key);
       if (j<0) return false;
-      if (k==SH_MAP && !sh_eq(x->a[++i],y->a[j+1])) return false;
+      if (k==SH_MAP) {
+        SV u=sh_get(x,++i),v=sh_get(y,j+1);
+        bool same=sh_eq(u,v);
+        sh_drop(u); sh_drop(v);
+        if (!same) return false;
+      }
     } else if (x->elem) {
       SV u=sh_get(x,i),v=sh_get(y,i);
       bool same=sh_eq(u,v);
@@ -332,7 +441,6 @@ bool sh_eq(SV a,SV b) {
   }
   return true;
 }
-SV sh_show(SV v,bool nested);
 SV *sh_at(SV *v,SV key,bool write,bool add,const char *collection,PinoLoc loc) {
   ShObj *o=write ? sh_unique(v) : v->u.o;
   int k=sh_kind(v->t);
@@ -352,7 +460,7 @@ SV sh_index(SV v,SV key,const char *collection,PinoLoc loc) {
 SV sh_iter(SV v,int64_t i,bool key) {
   ShObj *o=v.u.o;
   if (sh_kind(v.t)==SH_SET) return sh_copy(o->a[i]);
-  if (sh_kind(v.t)==SH_MAP) return sh_copy(o->a[i*2+!key]);
+  if (sh_kind(v.t)==SH_MAP) return sh_get(o,i*2+!key);
   for (int64_t j=0;j<o->len;j+=2) {
     if (o->a[j+1].t && i--==0) return sh_copy(o->a[j+!key]);
   }

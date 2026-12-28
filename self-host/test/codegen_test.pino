@@ -387,7 +387,7 @@ fn classify(s string, flag bool) int {
     when "" -> 0
     when "x" -> 1
     when "ab" -> 2
-    when "ab" -> 99
+    when "ab" -> 987654321
     when "ac" -> 3
     when "ba" -> 4
     when "é" -> 5
@@ -441,7 +441,84 @@ fn main {
 """)
   val code = emit_c(m, true, false)
   assert code:contains("switch(sh_sl)") and code:contains("memcmp(sh_sd,")
-  assert code:contains("*rp") and code:contains("mp") and code:contains("=sh_find(")
+  assert code:contains("*rp") and code:contains("=sh_probe(") and code:contains("(*sh_insert(")
+  assert not code:contains("((int64_t)987654321ULL)")
   val expected = "0 1 2 3 4 5 6 7 8 -1\n[10, 20, 30] [60, 20, 30, 99]\n1 5 4 -1\n3 8\n3 13 1 10 7\n12 1\n"
   for cc in ["tcc", "gcc"] { expect(run(m, "run", cc, true, []string), expected) }
+}
+
+test "native string maps preserve order, snapshots, and dynamic boundaries" {
+  val m = lower_source("""
+fn add(mut value int) { value += 10 }
+fn main {
+  val long = "a key much longer than twenty two bytes"
+  var m = map[string, int] { "x" -> 1, long -> 2, "z" -> 3 }
+  val saved = m
+  for k in [long, "y", "x"] {
+    if k in m { m[k] += 3 } else { m[k] = 4 }
+  }
+  add(mut m["x"])
+  println(m:remove(long):unwrap(), saved[long])
+  m[long] = 7
+  for k, v in m { println(k, v) }
+  println(m == saved, m[long], m:values())
+  var copy = [m]
+  copy[0]["x"] += 1
+  println(copy[0]["x"], m["x"])
+  m:clear()
+  m["a"] = 42
+  println(m, saved:len)
+}
+""")
+  expect(run(m, "run", "tcc", true, []string), "5 2\nx 14\nz 3\ny 4\na key much longer than twenty two bytes 7\nfalse 7 [14, 3, 4, 7]\n15 14\nmap[string, int] { \"a\" -> 42 } 3\n")
+}
+
+test "byte bounds, decimal tokens and field groups preserve checked fallbacks" {
+  val m = lower_source("""
+struct Point { mut x int mut y int }
+union Token { Number(int) End }
+fn sum(s string) int {
+  val n = s:byte_len
+  var total = 0
+  for i in n { total += int(s:byte_at(i)) }
+  return total
+}
+fn change(mut points []Point) {
+  var i = 0
+  for i < points:len {
+    points[i]:x += 1
+    points[i]:y += points[i]:x
+    i += 1
+  }
+}
+fn main {
+  println(sum("ab"), sum("é"), sum(""))
+  var s = "abc"
+  for i in s:byte_len {
+    s = "XYZ"
+    println(int(s:byte_at(i)))
+  }
+  var points = [Point { x: 2, y: 4 }]
+  val old = points
+  change(mut points)
+  println(old[0]:x, points[0]:x, points[0]:y)
+  for text in ["42", " -10 ", "9223372036854775808", "x"] {
+    val n = int(text:substring(0, text:len)) or { yield -1 }
+    println(Token::Number(n))
+  }
+  println("é7":substring(1, 1), "a,,":split(","):len)
+  for input in ["", "a,,", "é,7", "a key much longer than twenty two bytes,after"] {
+    val parts = input:split(",")
+    for piece in parts {
+      println(piece:len)
+      if piece:len > 22 { break }
+    }
+  }
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("=bytes") and code:contains("=sh_byte(")
+  assert code:contains("=sh_split_next(")
+  assert code:contains("*elem") and code:contains("=sh_parse_digits(")
+  expect(run(m, "run", "tcc", true, []string), "195 364 0\n88\n89\n90\n2 3 7\nToken::Number(42)\nToken::Number(-10)\nToken::Number(-1)\nToken::Number(-1)\n7 3\n1\n0\n0\n1\n1\n39\n")
 }

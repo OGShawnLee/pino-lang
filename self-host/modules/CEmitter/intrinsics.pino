@@ -27,7 +27,11 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
     return true
   }
   if x:text == "substring" and n == 3 and left == text_type {
-    w:add("$dst=pino_str_substring($a,$b,$(w:plan:values[x:args[2]]),loc);")
+    val len = w:plan:values[x:args[2]]
+    w:add("{PinoString src=$a;int64_t start=$b,n=$len;")
+    w:add("if((uint64_t)n<=PINO_STR_INLINE_MAX && start>=0 && start<=pino_str_len(&src)-n && pino_str_is_ascii(&src))")
+    w:add("{$dst=n ? pino_str_make_inline_ascii(pino_str_data(&src)+start,(size_t)n) : PINO_STR_EMPTY;}")
+    w:add("else{$dst=pino_str_substring_slow(src,start,n,loc);}}")
     return true
   }
   if x:text == "byte_slice" and n == 3 and left == text_type {

@@ -31,6 +31,7 @@ fn visit_module(mut c State, unit CompiledUnit, mod_id int) {
       resolved: side(arena:exprs:len, -1), declarations: side(arena:decls:len, -1), valid: valid
     })
   }
+  var initializers = []bool { len: mod_files:len, init: false }
   # Phase 1: keep imports local to each file's scope while registering all
   # top-level declarations into the shared logical module scope.
   for slot, fid in mod_files {
@@ -41,8 +42,9 @@ fn visit_module(mut c State, unit CompiledUnit, mod_id int) {
     val items = m:tree:program:items
     for i in items:count {
       val s = c:a:stmts[c:a:int_lists[items:start + i]]
-      if s:kind != StmtKind::Decl { continue }
+      if s:kind != StmtKind::Decl { initializers[slot] = true continue }
       val d = c:a:decls[s:decl]
+      if d:kind == DeclKind::Val or d:kind == DeclKind::Var { initializers[slot] = true }
       if d:kind == DeclKind::From or d:kind == DeclKind::Import {
         c:scope = c:global
         c:import_names(d, m:links)
@@ -78,7 +80,7 @@ fn visit_module(mut c State, unit CompiledUnit, mod_id int) {
   # Phase 3a: check top-level bindings and statements in deterministic
   # sorted file order so initializer order stays strict across siblings.
   for slot, fid in mod_files {
-    if not c:file_states[slot]:valid { continue }
+    if not initializers[slot] { continue }
     c:load_slot(slot)
     c:ctx = frame()
     c:scope = c:global

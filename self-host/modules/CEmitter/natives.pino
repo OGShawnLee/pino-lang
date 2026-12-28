@@ -223,6 +223,23 @@ SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
 #endif
   pino_panic_cstr_at("Unknown built-in.",loc); return SH_ZERO;
 }
+/* Short unsigned decimal tokens cannot overflow. Other forms retain
+ * the runtime parser's sign, whitespace, range and error behavior. */
+static inline bool sh_parse_digits(PinoString s,int64_t *out) {
+  int64_t n=pino_str_len(&s);
+  if (n>0 && n<=18) {
+    const char *data=pino_str_data(&s);
+    int64_t value=0;
+    for (int64_t i=0;i<n;i++) {
+      unsigned digit=(unsigned)(data[i]-'0');
+      if (digit>9) return pino_parse_int(s,out);
+      value=value*10+digit;
+    }
+    *out=value;
+    return true;
+  }
+  return pino_parse_int(s,out);
+}
 static inline uint8_t sh_byte(PinoString s,int64_t i,PinoLoc loc) {
   int64_t len=pino_str_len(&s);
   if (i<0 || i>=len) {

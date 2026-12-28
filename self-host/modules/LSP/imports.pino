@@ -16,6 +16,8 @@ struct Export {
 struct ExportIndex {
   text string
   entries []Export
+  members []string
+  texts []string
 }
 
 fn less_utf8(a string, b string) bool {
@@ -28,6 +30,23 @@ fn less_utf8(a string, b string) bool {
   return a:byte_len < b:byte_len
 }
 
+fn qualifies(name string) bool {
+  return name:ends_with(".pino") and name:byte_len > 5 and not name:ends_with("_test.pino") and not name:contains("/")
+}
+
+# Discovery needs only a witness. Defer sorting and merging to completion.
+fn has_qualifying_member(dir_path string, sources map[string, SourceFile]) bool {
+  val prefix = "$dir_path/"
+  for key in sources:keys() {
+    if key:starts_with(prefix) and qualifies(key:byte_slice(prefix:byte_len, key:byte_len)) { return true }
+  }
+  val entries = list_dir(dir_path) or { return false }
+  for name in entries {
+    if qualifies(name) and not is_dir("$prefix$name") { return true }
+  }
+  return false
+}
+
 fn dir_module_files(dir_path string, sources map[string, SourceFile]) []string {
   val prefix = "$dir_path/"
   var seen = set[string]
@@ -35,7 +54,7 @@ fn dir_module_files(dir_path string, sources map[string, SourceFile]) []string {
   if is_dir(dir_path) {
     val entries = list_dir(dir_path) or { yield []string }
     for entry in entries {
-      if not entry:ends_with(".pino") or entry:len <= 5 or entry:ends_with("_test.pino") { continue }
+      if not qualifies(entry) { continue }
       val full = "$prefix$entry"
       if full not in sources and is_dir(full) { continue }
       if entry not in seen {
@@ -47,7 +66,7 @@ fn dir_module_files(dir_path string, sources map[string, SourceFile]) []string {
   for key in sources:keys() {
     if not key:starts_with(prefix) { continue }
     val tail = key:substring(prefix:len, key:len - prefix:len)
-    if tail:contains("/") or not tail:ends_with(".pino") or tail:len <= 5 or tail:ends_with("_test.pino") { continue }
+    if not qualifies(tail) { continue }
     if tail not in seen {
       seen:add(tail)
       names:push(tail)
@@ -86,7 +105,7 @@ fn nearby(path string, sources map[string, SourceFile]) map[string, string] {
           val name = entry:substring(0, entry:len - 5)
           if full != path and name not in paths { paths[name] = full }
         } else if is_dir(full) and not path:starts_with("$full/") {
-          if entry not in paths and dir_module_files(full, sources):len > 0 { paths[entry] = full }
+          if entry not in paths and has_qualifying_member(full, sources) { paths[entry] = full }
         }
       }
     }
@@ -102,7 +121,7 @@ fn nearby(path string, sources map[string, SourceFile]) map[string, string] {
       } else {
         val mod_name = tail:substring(0, sub)
         val file = tail:substring(sub + 1, tail:len - sub - 1)
-        if file:contains("/") or not file:ends_with(".pino") or file:len <= 5 or file:ends_with("_test.pino") { continue }
+        if not qualifies(file) { continue }
         val full = "$dir/$mod_name"
         if mod_name != "" and not path:starts_with("$full/") and mod_name not in paths { paths[mod_name] = full }
       }
@@ -115,24 +134,35 @@ fn nearby(path string, sources map[string, SourceFile]) map[string, string] {
 
 fn exports_of(path string, sources map[string, SourceFile], mut workspace map[string, ExportIndex]) []Export {
   if path:ends_with(".pino") and (path in sources or not is_dir(path)) {
-    return exports(path, sources, mut workspace)
+    val text = if path in sources then sources[path]:text else read_file(path) or { return []Export }
+    return exports(path, text, mut workspace)
+  }
+  # Keep the ordered names and exact source snapshots. A sibling can
+  # change on disk, or switch between an overlay and its disk contents.
+  var members = []string
+  var texts = []string
+  for child in dir_module_files(path, sources) {
+    val text = if child in sources then sources[child]:text else read_file(child) or { continue }
+    members:push(child)
+    texts:push(text)
+  }
+  if path in workspace and workspace[path]:members == members and workspace[path]:texts == texts {
+    return workspace[path]:entries
   }
   var merged = []Export
   var seen = set[string]
-  for child in dir_module_files(path, sources) {
-    for item in exports(child, sources, mut workspace) {
+  for i, child in members {
+    for item in exports(child, texts[i], mut workspace) {
       if item:name in seen { continue }
       seen:add(item:name)
       merged:push(item)
     }
   }
+  workspace[path] = ExportIndex { text: "", entries: merged, members: members, texts: texts }
   return merged
 }
 
-fn exports(path string, sources map[string, SourceFile], mut workspace map[string, ExportIndex]) []Export {
-  var text = ""
-  if path in sources { text = sources[path]:text }
-  else { text = read_file(path) or { return []Export } }
+fn exports(path string, text string, mut workspace map[string, ExportIndex]) []Export {
   if path in workspace and workspace[path]:text == text { return workspace[path]:entries }
   val tree = parse(SourceFile::new(path, text))
   val a = tree:arena
@@ -157,7 +187,7 @@ fn exports(path string, sources map[string, SourceFile], mut workspace map[strin
     val detail = a:source:slice(first, last:start + last:len - first)
     entries:push(Export { name: name, kind: kind, detail: detail })
   }
-  workspace[path] = ExportIndex { text: text, entries: entries }
+  workspace[path] = ExportIndex { text: text, entries: entries, members: []string, texts: []string }
   return entries
 }
 

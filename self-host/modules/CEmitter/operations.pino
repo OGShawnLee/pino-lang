@@ -45,7 +45,7 @@ SV sh_show(SV v,bool nested) {
       sh_append(&s,sh_text(d->fields[i])); sh_append(&s,SH_S(": "));
     }
     if (k==SH_MAP || k==SH_POOL) {
-      sh_render(&s,o->a[i++],true); sh_append(&s,SH_S(" -> "));
+      SV key=sh_get(o,i++); sh_render(&s,key,true); sh_drop(key); sh_append(&s,SH_S(" -> "));
     }
     SV item=sh_get(o,i); sh_render(&s,item,true); sh_drop(item);
   }
@@ -120,6 +120,28 @@ SV sh_strings(int t,PinoVec_string *list) {
   SV v=sh_new(t,0,list->len);
   for (int64_t i=0;i<list->len;i++) sh_push(v.u.o,sh_str(pino_str_retain(list->data[i])));
   pino_vec_string_release(list); return v;
+}
+/* A split consumed only by foreach owns the source until the loop's
+ * snapshot is dropped. Empty input yields no items, but a final separator
+ * still yields its trailing empty field. */
+typedef struct { PinoString source; int64_t next, len; char delim; } ShSplit;
+static inline ShSplit sh_split_start(PinoString s,char delim) {
+  int64_t n=pino_str_len(&s);
+  return (ShSplit){pino_str_retain(s),n ? 0 : -1,n,delim};
+}
+static inline PinoString sh_split_next(ShSplit *it) {
+  const char *data=pino_str_data(&it->source);
+  int64_t start=it->next,end=start;
+  while (end<it->len && data[end]!=it->delim) end++;
+  it->next=end==it->len ? -1 : end+1;
+  return pino_str_slice_from(&it->source,start,end-start);
+}
+static inline bool sh_set_has_string(SV set,PinoString key) {
+  ShObj *o=set.u.o;
+  if (o->len>16) return sh_find(set,sh_str(key))>=0;
+  for (int64_t i=0;i<o->len;i++)
+    if (sh_key_equal(&o->a[i].u.s,&key)) return true;
+  return false;
 }
 SV sh_invoke(SV fn,int t,int n,SV **args,PinoLoc loc) {
   ShObj *o=fn.u.o;
@@ -196,13 +218,13 @@ SV sh_collection(const char *name,int t,SV **a,PinoLoc loc) {
   if (SH_IS("keys") || SH_IS("values") || SH_IS("handles")) {
     SV v=sh_new(t,0,o->len/2);
     for (int64_t i=0;i<o->len;i+=2) {
-      if (o->a[i+1].t) sh_push(v.u.o,sh_copy(o->a[i+SH_IS("values")]));
+      if (kind==SH_MAP || o->a[i+1].t) sh_push(v.u.o,sh_get(o,i+SH_IS("values")));
     }
     return v;
   }
   if (SH_IS("get")) {
     int64_t i=sh_find(*seq,*a[1]);
-    return i<0 ? sh_new(t,1,0) : sh_wrap(t,0,sh_copy(o->a[i+1]));
+    return i<0 ? sh_new(t,1,0) : sh_wrap(t,0,sh_get(o,i+1));
   }
   if (SH_IS("map") || SH_IS("filter") || SH_IS("find") || SH_IS("find_index") ||
       SH_IS("each") || SH_IS("any") || SH_IS("all") || SH_IS("count")) return sh_callback(name,t,*seq,*a[1],loc);
@@ -242,6 +264,14 @@ SV sh_collection(const char *name,int t,SV **a,PinoLoc loc) {
       return sh_wrap(t,0,removed);
     }
     sh_forget(o);
+    if (o->elem==SH_STRING_INT) {
+      ShEntry *e=&sh_entries(o)[pos/2];
+      SV result=sh_wrap(t,0,sh_int(3,e->value));
+      pino_str_release(e->key);
+      o->len-=2;
+      memmove(e,e+1,(size_t)(o->len-pos)/2*sizeof *e);
+      return result;
+    }
     int size=kind==SH_MAP ? 2 : 1;
     SV result=kind==SH_MAP ? sh_wrap(t,0,o->a[pos+1]) : SH_ZERO;
     sh_drop(o->a[pos]); o->len-=size;

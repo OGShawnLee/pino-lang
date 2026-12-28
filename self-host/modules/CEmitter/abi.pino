@@ -17,6 +17,8 @@ struct ABI {
 
   fn native(t int) bool { return names[t] != "SV" }
 
+  fn inline_union(t int) bool { return names[t] == "ShVariant" }
+
   fn scalar(t int) bool { return (t >= integer and t <= character) or names[t] == "int32_t" }
 
   fn vector(t int) bool { return vectors[t] }
@@ -25,6 +27,7 @@ struct ABI {
     if not self:native(t) { return v }
     if t == decimal { return "sh_float($v)" }
     if t == text_type { return "sh_str($v)" }
+    if self:inline_union(t) { return "sh_box_variant($t,$v)" }
     if records[t] { return "sh_pack$t($v)" }
     if self:vector(t) { return "sh_obj($t,$v)" }
     return "sh_int($t,$v)"
@@ -32,6 +35,7 @@ struct ABI {
 
   fn unbox(t int, v string, take bool) string {
     if not self:native(t) { return v }
+    if self:inline_union(t) { return "sh_variant($v,$take)" }
     if records[t] { return if take then "sh_unpack$t($v)" else "sh_view$t($v)" }
     if t == decimal { return "($v).u.d" }
     if t == text_type { return "($v).u.s" }
@@ -137,6 +141,25 @@ fn reachable_types(m IRModule) set[int] {
   return used
 }
 
+# A token with at most one integer-like payload per variant needs no
+# object allocation. Keep its nominal tag and payload type for boxing
+# when it crosses a dynamic boundary (interfaces, tuples, display, etc.).
+fn small_union(m IRModule, t int) bool {
+  if m:types:types[t]:kind != TypeTag::Union or m:types:types[t]:count != 0 { return false }
+  var found = false
+  for member in m:defs[t]:members {
+    if member:kind != MemberKind::Variant { continue }
+    val fn_type = m:types:types[member:typ]
+    if fn_type:kind != TypeTag::Function or fn_type:count > 2 { return false }
+    if fn_type:count == 2 {
+      val arg = m:types:arg(member:typ, 0)
+      if (arg < integer or arg > character or arg == decimal) and m:types:types[arg]:kind != TypeTag::Enum { return false }
+      found = true
+    }
+  }
+  return found
+}
+
 fn abi(m IRModule) ABI {
   val used = reachable_types(m)
   var a = ABI { names: []string, vectors: []bool, effects: effects(m), records: []bool, managed: []bool, order: []int, sizes: []int, used: used }
@@ -149,10 +172,11 @@ fn abi(m IRModule) ABI {
     } else if t == text_type { name = "PinoString" }
     else if info:kind == TypeTag::Vector { name = "PinoVec$t*" size = 8 }
     else if info:kind == TypeTag::Enum { name = "int32_t" size = 4 }
+    else if small_union(m, t) { name = "ShVariant" size = 16 }
     a:names:push(name)
     a:vectors:push(info:kind == TypeTag::Vector)
     a:records:push(false)
-    a:managed:push(m:defs[t]:managed)
+    a:managed:push(m:defs[t]:managed and name != "ShVariant")
     a:sizes:push(size)
   }
   var seen = set[int]
@@ -162,11 +186,16 @@ fn abi(m IRModule) ABI {
   return a
 }
 
+fn string_int_map(m IRModule, t int) bool {
+  return m:types:types[t]:kind == TypeTag::Map and m:types:arg(t, 0) == text_type and m:types:arg(t, 1) == integer
+}
+
 fn layouts(m IRModule, a ABI) string {
   var lines = []string
   var elems = set[int]
   var element = ["int sh_element(int t){switch(t){"]
   for t, info in m:types:types {
+    if string_int_map(m, t) { element:push("case $t:return SH_STRING_INT;") }
     if info:kind != TypeTag::Vector or t not in a:used { continue }
     lines:push("typedef ShObj PinoVec$t;")
     val item = m:types:arg(t, 0)
@@ -213,6 +242,10 @@ fn layouts(m IRModule, a ABI) string {
   var get = ["SV sh_get(ShObj *o,int64_t i){switch(o->elem){"]
   var put = ["void sh_put(ShObj *o,int64_t i,SV v){switch(o->elem){"]
   var refs = ["void sh_items(ShObj *o,int64_t start,bool retain){switch(o->elem){"]
+  width:push("case SH_STRING_INT:return sizeof(ShEntry)/2;")
+  get:push("case SH_STRING_INT:{ShEntry *e=&sh_entries(o)[i/2];return i%2 ? sh_int(3,e->value) : sh_str(pino_str_retain(e->key));}")
+  put:push("case SH_STRING_INT:{ShEntry *e=&sh_entries(o)[i/2];if(i%2)e->value=v.u.i;else{e->key=v.u.s;e->hash=pino_str_hash(e->key);}return;}")
+  refs:push("case SH_STRING_INT:for(int64_t i=start/2;i<o->len/2;i++){PinoString k=sh_entries(o)[i].key;if(retain)pino_str_retain(k);else pino_str_release(k);}return;")
   for t in elems {
     val typ = a:names[t]
     val item = "(($typ *)o->a)[i]"

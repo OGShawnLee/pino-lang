@@ -68,7 +68,6 @@ struct StrChain {
   subject int
   mut blocks []int
   mut cases []StrCase
-  mut dup_targets []int
   mut fallback int
   mut skip int
 }
@@ -76,7 +75,7 @@ struct StrChain {
 fn str_chain(f IRFunc, start int, preds []int) StrChain {
   val first = f:insts[f:blocks[start]:exit:value]
   val obj = if first:args:len > 0 then first:args[0] else -1
-  var result = StrChain { subject: obj, blocks: []int, cases: []StrCase, dup_targets: []int, fallback: start, skip: 0 }
+  var result = StrChain { subject: obj, blocks: []int, cases: []StrCase, fallback: start, skip: 0 }
   if obj < 0 or f:insts[obj]:typ != text_type { return result }
   var seen = set[string]
   var id = start
@@ -109,8 +108,6 @@ fn str_chain(f IRFunc, start int, preds []int) StrChain {
     if decoded not in seen {
       seen:add(decoded)
       result:cases:push(StrCase { len: decoded:byte_len, text: decoded, target: exit:yes })
-    } else {
-      result:dup_targets:push(exit:yes)
     }
     result:fallback = exit:no
     if exit:no <= start or preds[exit:no] != 1 { break }

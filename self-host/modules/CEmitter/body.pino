@@ -1,7 +1,7 @@
 module CEmitter
 
 from IR import IRModule, IRFunc, Op, End, Role
-from Types import TypeTag, unit_type
+from Types import TypeTag, unit_type, text_type
 
 fn emit_body(mut w Writer, id int, f IRFunc) {
   w:plan = layout(w:m, f, w:types)
@@ -22,11 +22,35 @@ fn emit_body(mut w Writer, id int, f IRFunc) {
       for arg in f:insts[n]:args { ptr_uses[arg] += 1 }
     }
   }
+  plan_loops(mut w, f, ptr_uses)
+  plan_elements(mut w, f)
+  plan_parses(mut w, f)
   plan_map_lookups(mut w, f, preds, ptr_uses)
   plan_compound_reads(mut w, f, ptr_uses)
-  val str_chains = plan_string_chains(w:m, f, mut preds)
-  emit_blocks(mut w, f, preds, str_chains)
+  val switches = plan_switches(w:m, f, preds, w:plan)
+  emit_blocks(mut w, f, switches)
   w:add("}")
+}
+
+# When a parse result is only destructured, keep its tag and payload
+# in the frame. An escaping Result still uses the ordinary union ABI.
+fn plan_parses(mut w Writer, f IRFunc) {
+  w:parses = set[int]
+  for i, x in f:insts {
+    if x:op == Op::Intrinsic and x:text == "int" and x:args:len == 1 and f:insts[x:args[0]]:typ == text_type { w:parses:add(i) }
+  }
+  if w:parses:len == 0 { return }
+  for block in f:blocks {
+    w:parses:remove(block:exit:value)
+    for id in block:code {
+      val x = f:insts[id]
+      if x:op == Op::Tag or x:op == Op::Payload or x:op == Op::Dec { continue }
+      for arg in x:args { w:parses:remove(arg) }
+    }
+  }
+  for i in w:parses {
+    w:add("int64_t num$i=0;bool ok$i=false;PinoString err$i=PINO_STR_EMPTY;(void)ok$i;(void)err$i;")
+  }
 }
 
 fn emit_frame(mut w Writer, id int, f IRFunc) {
@@ -113,7 +137,8 @@ fn plan_map_lookups(mut w Writer, f IRFunc, preds []int, ptr_uses []int) {
     val miss_used = scan_map_branch(f, miss, map_slot, key_slot, ptr_uses, false, pos, mut w:map_misses)
     if hit_used or miss_used {
       w:map_pos[cid] = pos
-      w:add("int64_t $pos=0;(void)$pos;")
+      val typ = if string_int_map(w:m, map_inst:typ) then "ShProbe" else "int64_t"
+      w:add("$typ $pos={0};(void)$pos;")
     }
   }
 }
@@ -140,53 +165,67 @@ fn plan_compound_reads(mut w Writer, f IRFunc, ptr_uses []int) {
       if valid {
         w:compound_reads[n] = ptr_id
         declared_rp:add(ptr_id)
-        val ptr_typ = if ptr_id in w:map_hits or place_is_boxed(f, ptr_id, w:types) then "SV" else w:types:names[f:insts[ptr_id]:typ]
+        val ptr_typ = if place_is_boxed(w:m, f, ptr_id, w:types) then "SV" else w:types:names[f:insts[ptr_id]:typ]
         w:add("$ptr_typ *rp$ptr_id=NULL;(void)rp$ptr_id;")
       }
     }
   }
 }
 
-fn plan_string_chains(m IRModule, f IRFunc, mut preds []int) map[int, StrChain] {
-  var str_chains = map[int, StrChain]
-  var pre_skip = set[int]
+struct SwitchPlan {
+  skip int
+  code string
+  targets []int
+}
+
+fn plan_switches(m IRModule, f IRFunc, preds []int, plan Layout) map[int, SwitchPlan] {
+  var switches = map[int, SwitchPlan]
+  var skip = set[int]
   for i, block in f:blocks {
-    if i in pre_skip or block:exit:kind != End::Branch { continue }
+    if i in skip or block:exit:kind != End::Branch { continue }
     val cases = chain(m, f, i, preds)
     if cases:blocks:len >= 3 {
-      for b in cases:blocks { pre_skip:add(b) }
+      var targets = [cases:fallback]
+      for b in cases:blocks { skip:add(b) targets:push(f:blocks[b]:exit:yes) }
+      val code = "switch($(plan:values[cases:subject])){\n$(cases:cases:join("\n"))\ndefault:goto b$(cases:fallback);}"
+      switches[i] = SwitchPlan { skip: cases:skip, code: code, targets: targets }
       continue
     }
     val sc = str_chain(f, i, preds)
     if sc:blocks:len >= 3 {
-      str_chains[i] = sc
-      for b in sc:blocks { pre_skip:add(b) }
-      for target in sc:dup_targets { preds[target] -= 1 }
+      for b in sc:blocks { skip:add(b) }
+      var targets = [sc:fallback]
+      for c in sc:cases { targets:push(c:target) }
+      switches[i] = SwitchPlan { skip: sc:skip, code: emit_str_chain(f, sc, plan), targets: targets }
     }
   }
-  return str_chains
+  return switches
 }
 
-fn emit_blocks(mut w Writer, f IRFunc, preds []int, str_chains map[int, StrChain]) {
-  var skip = set[int]
+# Walk the rewritten edges. Duplicate string arms can strand whole
+# subgraphs, including other switches. Keep shared targets and backedges.
+fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan]) {
+  var labels = []bool { len: f:blocks:len, init: false }
+  var todo = [0]
+  var head = 0
+  for head < todo:len {
+    val i = todo[head]
+    head += 1
+    val exit = f:blocks[i]:exit
+    val targets = if i in switches then switches[i]:targets else [exit:yes, exit:no]
+    for b in targets {
+      if b >= 0 and not labels[b] { labels[b] = true todo:push(b) }
+    }
+  }
   for i, block in f:blocks {
-    if i in skip { continue }
-    if preds[i] > 0 { w:add("b$i:;") }
+    if labels[i] { w:add("b$i:;") }
+    else if i != 0 { continue }
     val exit = block:exit
     var limit = block:code:len
     var dispatch = ""
-    if i in str_chains {
-      val sc = str_chains[i]
-      limit -= sc:skip
-      for b in sc:blocks { skip:add(b) }
-      dispatch = emit_str_chain(f, sc, w:plan)
-    } else if exit:kind == End::Branch {
-      val cases = chain(w:m, f, i, preds)
-      if cases:blocks:len >= 3 {
-        limit -= cases:skip
-        for b in cases:blocks { skip:add(b) }
-        dispatch = "switch($(w:plan:values[cases:subject])){\n$(cases:cases:join("\n"))\ndefault:goto b$(cases:fallback);}"
-      }
+    if i in switches {
+      limit -= switches[i]:skip
+      dispatch = switches[i]:code
     }
     var line = -1
     for j in limit {
@@ -196,9 +235,12 @@ fn emit_blocks(mut w Writer, f IRFunc, preds []int, str_chains map[int, StrChain
         w:add("loc.line=$next;")
         line = next
       }
+      if n in w:loops:elements { begin_element(mut w, f, n) }
       emit_instruction(mut w, f, n)
+      w:loops:active = -1
       w:finish()
     }
+    if i in w:loops:before { w:add(w:loops:before[i]) }
     if dispatch != "" { w:add(dispatch) continue }
     match exit:kind {
       when End::Return {

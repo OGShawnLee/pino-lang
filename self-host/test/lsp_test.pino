@@ -714,6 +714,15 @@ test "directory modules support discovery, merged exports, cross-sibling navigat
   for name in ["State", "init_state", "run_dir"] { assert name in from_labels }
   assert "bump" not in from_labels
 
+  # Repeat a cached request, then replace a public name in one sibling.
+  val query = request("textDocument/completion", "{\"textDocument\":{\"uri\":\"$entry\"},\"position\":$(at(0, 19))}")
+  assert get(send(mut server, query), "result") == get(from_comp, "result")
+  feed_framed(mut server, changed(api_uri, api_src:replace("run_dir", "new_dir")))
+  var refreshed = []string
+  for item in items(get(send(mut server, query), "result")) { refreshed:push(text(get(item, "label"))) }
+  assert "new_dir" in refreshed and "run_dir" not in refreshed and "init_state" in refreshed
+  feed_framed(mut server, changed(api_uri, api_src))
+
   # Workspace auto-import discovers pub functions from directory module siblings.
   feed_framed(mut server, changed(entry, "val z = run_d"))
   val auto_comp = send(mut server, request("textDocument/completion", "{\"textDocument\":{\"uri\":\"$entry\"},\"position\":$(at(0, 13))}"))

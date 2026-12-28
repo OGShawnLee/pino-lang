@@ -37,15 +37,18 @@ fn place_root(m IRModule, f IRFunc, id int, types ABI, allow_map bool) PlaceRoot
   return PlaceRoot { ok: false, root_op: Op::Addr, root_aux: -1 }
 }
 
-fn place_is_boxed(f IRFunc, id int, types ABI) bool {
+fn place_is_boxed(m IRModule, f IRFunc, id int, types ABI) bool {
   val x = f:insts[id]
   if x:op == Op::Addr { return f:slots[x:aux]:cell }
   if x:op == Op::GlobalAddr { return false }
   if x:op == Op::FieldAddr {
-    if types:records[f:insts[x:args[0]]:typ] { return place_is_boxed(f, x:args[0], types) }
+    if types:records[f:insts[x:args[0]]:typ] { return place_is_boxed(m, f, x:args[0], types) }
     return true
   }
-  if x:op == Op::IndexAddr { return not types:vector(f:insts[x:args[0]]:typ) }
+  if x:op == Op::IndexAddr {
+    val base = f:insts[x:args[0]]:typ
+    return not types:vector(base) and not string_int_map(m, base)
+  }
   return false
 }
 
@@ -89,6 +92,8 @@ struct Writer {
   mut lines []string
   mut after []string
   mut serial int
+  mut loops LoopPlan
+  mut parses set[int]
   mut map_pos map[int, string]
   mut map_hits map[int, string]
   mut map_misses map[int, string]
@@ -106,7 +111,7 @@ struct Writer {
   # their fields, so dispose of the temporary after the consuming call.
   mut fn boxed(t int, value string) string {
     val box = types:box(t, value)
-    if not types:records[t] { return box }
+    if not types:records[t] and not types:inline_union(t) { return box }
     val name = self:fresh()
     self:add("SV $name=$box;")
     after:push("sh_drop($name);")
@@ -158,9 +163,19 @@ struct Writer {
     val key = x:args[1]
     val index = plan:values[key]
     if types:vector(t) {
+      if loops:active >= 0 { return Place { value: "(*elem$(loops:active))", boxed: false } }
+      if id in loops:views {
+        val view = loops:views[id]
+        return Place { value: "$(view)d[sh_bound($(view)n,$index,loc)]", boxed: false }
+      }
       val seq = if parent:boxed then "$base.u.o" else base
       val item = types:names[x:typ]
       return Place { value: "(*($item *)sh_slot($t,&$seq,$index,loc,sizeof($item)))", boxed: false }
+    }
+    if string_int_map(m, t) {
+      if id in map_hits { return Place { value: "(*sh_hit(&$base,$(map_hits[id]).pos))", boxed: false } }
+      if id in map_misses { return Place { value: "(*sh_insert(&$base,$index,$(map_misses[id])))", boxed: false } }
+      return Place { value: "(*sh_map_at(&$base,$index,$insert,loc))", boxed: false }
     }
     val arg = self:boxed(f:insts[key]:typ, index)
     return Place { value: "(*sh_at(&$base,$arg,true,$insert,$(quote(x:text)),loc))", boxed: true }
