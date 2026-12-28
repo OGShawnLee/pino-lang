@@ -4,9 +4,15 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 
 ## Files
 - `pino_rt.h`: core types (`PinoAlloc`, `PinoRcHeader`, `PinoString`, `PinoStrBuf`, `PinoHandle`, `PinoClosure`, `PinoIfaceBox`, `PinoFrame`), atomic shims, and `pino_rc_inc`/`pino_rc_dec`.
-- `pino_alloc.c`: default allocator (`pino_sys_alloc`), 6-class slab free list, `-DPINO_DEBUG_RC` poisoning/quarantine/leak tracker, `-DPINO_STATS` telemetry, and `pino_frame_top`/`pino_test_mode`.
-- `pino_str.c`: UTF-8 decoding, `PinoStrBuf` allocation/sealing, `PinoString` helpers, and `PinoVec_string`.
+- `pino_alloc.c`: thin hub compiling `alloc/*.inc` for the default allocator (`pino_sys_alloc`), 6-class slab free list, `-DPINO_DEBUG_RC` poisoning/quarantine/leak tracker, `-DPINO_STATS` telemetry, and `pino_frame_top`/`pino_test_mode`.
+  - `alloc/alloc_core.inc`: globals/TLS/stats/OOM, 6-class slab freelist, `sys_alloc*`, `pino_sys_alloc`, and `pino_packet_*`.
+  - `alloc/alloc_debug.inc`: release wrappers, `-DPINO_DEBUG_RC` live/quarantine tracker and leak report, and `PINO_THREADS` flush/run/finish.
+- `pino_str.c`: thin hub compiling `str/*.inc` for UTF-8 decoding, `PinoStrBuf` allocation/sealing, `PinoString` helpers, `PinoStringBuilder`, and `PinoVec_string`.
   - `pino_str_byte_slice` checks both UTF-8 endpoints in constant time and copies the half-open byte range into an owned string (inline through 22 bytes).
+  - `PinoStringBuilder` handles reserve a total byte capacity and snapshots own independent bytes.
+  - `str/str_core.inc`: `PinoStrBuf` alloc/seal/free, UTF-8/SWAR helpers, slicing, copies, and concatenation (`pino_str_append_owned`).
+  - `str/str_search.inc`: case mapping, trimming, substring search, replace, compare, and `pino_str_hash_long`.
+  - `str/str_format.inc`: int/float/bool/rune/handle formatting, `PinoStringBuilder`, int/float parsing, `PinoVec_string`, and `pino_str_split`.
 - `pino_io.c`: thin hub (`51` LOC) compiling `io/*.inc` for panics, console/binary stdio, streaming files, processes, lexical paths, clocks, PRNG, and sleep.
   - For binary framing, `pino_read_stdin_bytes` reads up to the requested count through EOF and `pino_write_stdout_raw` flushes exact bytes. On Windows use these before text I/O on the same stream because each switches its stream to binary mode once.
   - Opaque binary file streams share one cursor across copies; check `ok` before interpreting `has_line` or a byte length.
@@ -14,13 +20,17 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
   - `io/io_files.inc`: args/env/exit, streaming `PinoFile` handles, whole-file text I/O.
   - `io/io_process.inc`: `pino_executable_path`, `cwd`, `temp_dir`, subprocess capture.
   - `io/io_paths_os.inc`: dir/entry ops, lexical paths, clocks, PRNG, sleep.
-- `pino_str.c` implements reusable `PinoStringBuilder` handles. Reserve takes a total byte capacity. Snapshots own independent bytes.
 - `pino_encoding.h` / `pino_encoding.c` provide strict Base64, hexadecimal, SHA-256, RFC 3986 URL percent-encoding (`pino_url_encode`/`pino_url_decode`), RFC 4122 UUID v4 (`pino_uuid_v4`, Win32 cached `advapi32.dll` `SystemFunction036` / POSIX `/dev/urandom`, zero extra TCC `.def`/libs), and locale-/TZ-invariant ISO-8601 UTC datetime (`pino_format_iso8601`/`pino_parse_iso8601`). Enable the vectors with `-DPINO_TEST_ENCODING`. File reads and byte decoders share `PinoBytesResult`; URL decode and ISO-8601 parse use `PinoStrResult` and `PinoIntResult`. Free successful data with `pino_dealloc(pino_cur_alloc, data, (size_t)len)` and release error/value strings with `pino_str_release`.
 - `pino_threads.h` / `pino_threads.c` implement D-198 OS tasks and bounded FIFO channels. Define `PINO_THREADS` consistently for every translation unit and use `-pthread` on POSIX. Enable the stress suite with `PINO_TEST_THREADS`.
-- `pino_net.h` / `pino_net.c` implement blocking IPv4 TCP with opaque RC handles and monotonic deadlines. Enable the loopback suite with `-DPINO_TEST_NET`.
-- `pino_http.h` / `pino_http.c` implement HTTP/1.1 over TCP (D-197, D-202) for GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS. The sequential reader and writer share bit 15 of the stream's leading `PinoRcHeader.flags` for a pending HEAD response. Preserve this layout and flag when changing `pino_net.c`. HEAD validates the equivalent GET body and sends only headers. The client stops after the headers even without EOF. Enable framing and loopback tests with `-DPINO_TEST_HTTP`.
+- `pino_net.h` / `pino_net.c` implement blocking IPv4 TCP with opaque RC handles and monotonic deadlines (thread-safe tri-state `InterlockedCompareExchange` Win32 init for `WSAStartup` and TCC `GetTickCount64` under `PINO_THREADS`). Enable the loopback suite with `-DPINO_TEST_NET`.
+- `pino_http.h` / `pino_http.c`: thin hub compiling `http/*.inc` for HTTP/1.1 over TCP (D-197, D-202) for GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS. The sequential reader and writer share bit 15 of the stream's leading `PinoRcHeader.flags` for a pending HEAD response. Preserve this layout and flag when changing `pino_net.c`. HEAD validates the equivalent GET body and sends only headers. The client stops after the headers even without EOF. Enable framing and loopback tests with `-DPINO_TEST_HTTP`.
+  - `http/http_wire.inc`: HTTP/1.1 validation, header/body framing, and sequential client/server exchanges.
+  - `http/http_pool.inc`: `PINO_THREADS` keep-alive connection, borrowed writer, signal handlers, and D-202 worker pool.
 - `pino_winsock_tcc.h` and `ws2_32.def` supply the private Win64 Winsock declarations and imports for bundled TCC. Link the absolute `.def` path with TCC or append `-lws2_32` with Windows GCC/Clang. POSIX needs neither.
-- `pino_json.h` / `pino_json.c`: strict RFC 8259 / D-196 UTF-8 JSON parser (explicit depth-64 stack, typed `PinoJsonCallbacks`, locale-invariant exact binary64 parsing) and streaming `PinoJsonWriter` sealing into `PinoString`.
+- `pino_json.h` / `pino_json.c`: thin hub compiling `json/*.inc` for the strict RFC 8259 / D-196 UTF-8 JSON parser (explicit depth-64 stack, typed `PinoJsonCallbacks`, locale-invariant exact binary64 parsing) and streaming `PinoJsonWriter` sealing into `PinoString`.
+  - `json/json_number.inc`: IEEE-754 binary64 helpers, stack `PinoJsonBigInt`, and exact decimal-to-binary64 parser.
+  - `json/json_parse.inc`: strict RFC 3629 UTF-8 validation, SWAR + table-driven string scanner, number scanner, and iterative parser.
+  - `json/json_write.inc`: streaming compact UTF-8 JSON writer.
 - `pino_regex.h` / `pino_regex.c` / `pino_casefold.h`: linear-time Thompson NFA + lazy DFA regex engine and Unicode casefolding table. `pino_regex.c` is a thin hub (`23` LOC) compiling `regex/*.inc`:
   - `regex/re_types.inc`: constants, AST/NFA/DFA types, UTF-8/ASCII helpers, character classes.
   - `regex/re_parse_1.inc` / `regex/re_parse_2.inc`: arena AST pool, escapes/classes/groups, concat/alt parser.

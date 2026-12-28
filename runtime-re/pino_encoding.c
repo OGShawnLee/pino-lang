@@ -165,28 +165,32 @@ PinoBytesResult pino_base64_decode(PinoString s) {
   if (!n) return enc_bytes(0);
   if (n % 4) return enc_invalid("Invalid Base64 input.");
   int pad = p[n - 1] == '=' ? (p[n - 2] == '=' ? 2 : 1) : 0;
+  int64_t body = n - 4;
   /* Validate before allocating so invalid inputs never hit the heap. */
-  for (int64_t i = 0; i < n; i += 4) {
-    int skip = i + 4 == n ? pad : 0;
-    int a = enc_sextet(p[i]), b = enc_sextet(p[i + 1]);
-    int c = skip == 2 ? 0 : enc_sextet(p[i + 2]);
-    int d = skip ? 0 : enc_sextet(p[i + 3]);
-    /* Only the final quantum can have padding. Its unused bits must be zero. */
-    if (a < 0 || b < 0 || c < 0 || d < 0 || (skip == 2 && (b & 15)) || (skip == 1 && (c & 3))) {
+  for (int64_t i = 0; i < body; i += 4) {
+    if ((enc_sextet(p[i]) | enc_sextet(p[i + 1]) | enc_sextet(p[i + 2]) | enc_sextet(p[i + 3])) < 0) {
       return enc_invalid("Invalid Base64 input.");
     }
   }
+  /* Only the final quantum can have padding. Its unused bits must be zero. */
+  int la = enc_sextet(p[body]), lb = enc_sextet(p[body + 1]);
+  int lc = pad == 2 ? 0 : enc_sextet(p[body + 2]);
+  int ld = pad ? 0 : enc_sextet(p[body + 3]);
+  if ((la | lb | lc | ld) < 0 || (pad == 2 && (lb & 15)) || (pad == 1 && (lc & 3))) {
+    return enc_invalid("Invalid Base64 input.");
+  }
   PinoBytesResult r = enc_bytes(n / 4 * 3 - pad);
   uint8_t* out = r.data;
-  for (int64_t i = 0; i < n; i += 4) {
-    int skip = i + 4 == n ? pad : 0;
+  for (int64_t i = 0; i < body; i += 4) {
     int a = enc_sextet(p[i]), b = enc_sextet(p[i + 1]);
-    int c = skip == 2 ? 0 : enc_sextet(p[i + 2]);
-    int d = skip ? 0 : enc_sextet(p[i + 3]);
+    int c = enc_sextet(p[i + 2]), d = enc_sextet(p[i + 3]);
     *out++ = (uint8_t)((a << 2) | (b >> 4));
-    if (skip < 2) *out++ = (uint8_t)((b << 4) | (c >> 2));
-    if (!skip) *out++ = (uint8_t)((c << 6) | d);
+    *out++ = (uint8_t)((b << 4) | (c >> 2));
+    *out++ = (uint8_t)((c << 6) | d);
   }
+  *out++ = (uint8_t)((la << 2) | (lb >> 4));
+  if (pad < 2) *out++ = (uint8_t)((lb << 4) | (lc >> 2));
+  if (!pad) *out++ = (uint8_t)((lc << 6) | ld);
   return r;
 }
 

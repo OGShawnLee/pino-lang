@@ -1,0 +1,216 @@
+/* Streaming compact UTF-8 JSON writer sealing into PinoString. */
+/* Included from pino_json.c as a single C99 translation unit. */
+
+/* ------------------------------------------------------------------------- */
+/* Streaming compact UTF-8 JSON writer                                        */
+/* ------------------------------------------------------------------------- */
+
+static size_t json_strbuf_total_size(int64_t cap) { return sizeof(PinoStrBuf) + (size_t)cap + 1u; }
+
+void pino_json_writer_init(PinoJsonWriter* w) {
+  w->buf = NULL;
+  w->len = 0u;
+  w->inline_buf[0] = '\0';
+}
+
+void pino_json_writer_free(PinoJsonWriter* w) {
+  if (w->buf != NULL) {
+    if (pino_rc_dec(&w->buf->hdr)) {
+      pino_str_free_buf(w->buf);
+    }
+    w->buf = NULL;
+  }
+  w->len = 0u;
+}
+
+PinoString pino_json_writer_finish(PinoJsonWriter* w) {
+  size_t n = w->len;
+  w->len = 0u;
+  if (w->buf != NULL) {
+    PinoStrBuf* b = w->buf;
+    w->buf = NULL;
+    return pino_strbuf_seal(b, (int64_t)n);
+  }
+  return pino_str_from_bytes(w->inline_buf, (int64_t)n);
+}
+
+static bool writer_reserve(PinoJsonWriter* w, size_t add) {
+  size_t max_payload = SIZE_MAX - sizeof(PinoStrBuf) - 1u;
+  if ((uint64_t)max_payload > (uint64_t)INT64_MAX) {
+    max_payload = (size_t)INT64_MAX;
+  }
+  if (add > max_payload || w->len > max_payload - add) {
+    return false;
+  }
+  size_t needed = w->len + add;
+  if (w->buf == NULL) {
+    if (needed <= PINO_STR_INLINE_MAX) {
+      return true;
+    }
+    size_t cap = 64u;
+    while (cap < needed) {
+      if (cap > max_payload / 2u) {
+        cap = needed;
+        break;
+      }
+      cap *= 2u;
+    }
+    PinoStrBuf* b = pino_strbuf_alloc((int64_t)cap);
+    if (w->len > 0u) {
+      memcpy(b->data, w->inline_buf, w->len);
+    }
+    w->buf = b;
+    return true;
+  }
+
+  size_t cur_cap = (size_t)w->buf->cap;
+  if (needed <= cur_cap) {
+    return true;
+  }
+  size_t new_cap = cur_cap < 64u ? 64u : cur_cap;
+  while (new_cap < needed) {
+    if (new_cap > max_payload / 2u) {
+      new_cap = needed;
+      break;
+    }
+    new_cap *= 2u;
+  }
+  w->buf = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, w->buf, json_strbuf_total_size(w->buf->cap),
+                                     json_strbuf_total_size((int64_t)new_cap), "string buffer");
+  w->buf->cap = (int64_t)new_cap;
+  return true;
+}
+
+static bool writer_append_bytes(PinoJsonWriter* w, const char* bytes, size_t n) {
+  if (n == 0u) {
+    return true;
+  }
+  if (!writer_reserve(w, n)) {
+    return false;
+  }
+  char* dst = w->buf != NULL ? w->buf->data : w->inline_buf;
+  memcpy(dst + w->len, bytes, n);
+  w->len += n;
+  return true;
+}
+
+bool pino_json_write_char(PinoJsonWriter* w, char c) {
+  if (!writer_reserve(w, 1u)) {
+    return false;
+  }
+  char* dst = w->buf != NULL ? w->buf->data : w->inline_buf;
+  dst[w->len++] = c;
+  return true;
+}
+
+bool pino_json_write_null(PinoJsonWriter* w) { return writer_append_bytes(w, "null", 4u); }
+
+bool pino_json_write_bool(PinoJsonWriter* w, bool value) {
+  return value ? writer_append_bytes(w, "true", 4u) : writer_append_bytes(w, "false", 5u);
+}
+
+bool pino_json_write_number(PinoJsonWriter* w, double value) {
+  if (!json_is_finite(value)) {
+    return false;
+  }
+  char buf[64];
+  size_t n = pino_format_f64_buf(value, buf);
+  return writer_append_bytes(w, buf, n);
+}
+
+/* Returns true if any byte in `word` is < 0x20, '"', or '\\'. UTF-8 bytes >= 0x80 pass through. */
+static inline bool json_word_needs_escape(uint64_t word) {
+  const uint64_t lo = 0x0101010101010101ull;
+  const uint64_t hi = 0x8080808080808080ull;
+  uint64_t ctrl = (word - 0x2020202020202020ull) & ~word & hi;
+  uint64_t q = word ^ 0x2222222222222222ull;
+  uint64_t quote = (q - lo) & ~q & hi;
+  uint64_t s = word ^ 0x5C5C5C5C5C5C5C5Cull;
+  uint64_t slash = (s - lo) & ~s & hi;
+  return (ctrl | quote | slash) != 0u;
+}
+
+bool pino_json_write_string(PinoJsonWriter* w, const char* utf8, size_t len) {
+  static const char k_hex[] = "0123456789abcdef";
+  if (len > 0u && utf8 == NULL) {
+    return false;
+  }
+  if (!pino_json_write_char(w, '"')) {
+    return false;
+  }
+
+  size_t run_start = 0u;
+  size_t i = 0u;
+  for (;;) {
+    while (i + 8u <= len) {
+      uint64_t word = 0u;
+      memcpy(&word, utf8 + i, 8u);
+      if (json_word_needs_escape(word)) {
+        break;
+      }
+      i += 8u;
+    }
+    while (i < len) {
+      unsigned char c = (unsigned char)utf8[i];
+      if (c < 0x20u || c == '"' || c == '\\') {
+        break;
+      }
+      i++;
+    }
+    if (i > run_start) {
+      if (!writer_append_bytes(w, utf8 + run_start, i - run_start)) {
+        return false;
+      }
+    }
+    if (i >= len) {
+      break;
+    }
+    unsigned char c = (unsigned char)utf8[i];
+    switch (c) {
+      case '"':
+        if (!writer_append_bytes(w, "\\\"", 2u)) return false;
+        break;
+      case '\\':
+        if (!writer_append_bytes(w, "\\\\", 2u)) return false;
+        break;
+      case '\b':
+        if (!writer_append_bytes(w, "\\b", 2u)) return false;
+        break;
+      case '\f':
+        if (!writer_append_bytes(w, "\\f", 2u)) return false;
+        break;
+      case '\n':
+        if (!writer_append_bytes(w, "\\n", 2u)) return false;
+        break;
+      case '\r':
+        if (!writer_append_bytes(w, "\\r", 2u)) return false;
+        break;
+      case '\t':
+        if (!writer_append_bytes(w, "\\t", 2u)) return false;
+        break;
+      default: {
+        char esc[6];
+        esc[0] = '\\';
+        esc[1] = 'u';
+        esc[2] = '0';
+        esc[3] = '0';
+        esc[4] = k_hex[(c >> 4) & 0x0Fu];
+        esc[5] = k_hex[c & 0x0Fu];
+        if (!writer_append_bytes(w, esc, 6u)) return false;
+        break;
+      }
+    }
+    i++;
+    run_start = i;
+  }
+
+  return pino_json_write_char(w, '"');
+}
+
+bool pino_json_write_pino_str(PinoJsonWriter* w, PinoString s) {
+  int64_t slen = pino_str_len(&s);
+  if (slen < 0) {
+    return false;
+  }
+  return pino_json_write_string(w, pino_str_data(&s), (size_t)slen);
+}

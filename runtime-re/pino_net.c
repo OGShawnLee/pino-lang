@@ -30,8 +30,28 @@ static void net_os_close(NetSocket fd) { closesocket(fd); }
 
 static void net_cleanup(void) { WSACleanup(); }
 
-/* The listener initializes Winsock before publishing work to the pool. */
+/* Tri-state one-time init (0=uninit, 1=initializing, 2=ready) under PINO_THREADS. */
 static int net_start(void) {
+#ifdef PINO_THREADS
+  static volatile long state = 0;
+  static int error;
+  for (;;) {
+    long cur = InterlockedCompareExchange(&state, 0, 0);
+    if (cur == 2) return error;
+    if (cur == 0 && InterlockedCompareExchange(&state, 1, 0) == 0) {
+      WSADATA data;
+      int err = WSAStartup(0x0202, &data);
+      if (err == 0 && atexit(net_cleanup) != 0) {
+        WSACleanup();
+        err = WSAENOBUFS;
+      }
+      error = err;
+      InterlockedExchange(&state, 2);
+      return err;
+    }
+    Sleep(0);
+  }
+#else
   static bool started;
   static int error;
   if (!started) {
@@ -44,18 +64,36 @@ static int net_start(void) {
     }
   }
   return error;
+#endif
 }
 
 int64_t pino_net_now_ms(void) {
 #ifdef __TINYC__
   /* The bundled kernel32.def predates GetTickCount64. */
   typedef ULONGLONG (WINAPI *TickFn)(void);
+#ifdef PINO_THREADS
+  static volatile long state = 0;
+  static TickFn ticks;
+  for (;;) {
+    long cur = InterlockedCompareExchange(&state, 0, 0);
+    if (cur == 2) break;
+    if (cur == 0 && InterlockedCompareExchange(&state, 1, 0) == 0) {
+      ticks = (TickFn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetTickCount64");
+      InterlockedExchange(&state, 2);
+      break;
+    }
+    Sleep(0);
+  }
+  if (ticks == NULL) pino_panic_cstr_at("The monotonic clock is unavailable.", PINO_HERE);
+  return (int64_t)ticks();
+#else
   static TickFn ticks;
   if (ticks == NULL) {
     ticks = (TickFn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetTickCount64");
     if (ticks == NULL) pino_panic_cstr_at("The monotonic clock is unavailable.", PINO_HERE);
   }
   return (int64_t)ticks();
+#endif
 #else
   return (int64_t)GetTickCount64();
 #endif

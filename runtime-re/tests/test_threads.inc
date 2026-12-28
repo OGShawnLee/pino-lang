@@ -475,11 +475,141 @@ static void test_channel_try_and_timeout(void) {
   CHECK(pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0);
 }
 
+#ifdef PINO_TEST_NET
+enum { TCP_STRESS_WORKERS = 4, TCP_STRESS_ITERS = 8, TCP_STRESS_BYTES = 16 };
+typedef struct TcpStressArg {
+  char addr[32];
+  int64_t addr_len;
+  int id;
+} TcpStressArg;
+
+static void tcp_stress_worker(void* ctx, void* result, PinoString* panic) {
+  TcpStressArg* arg = (TcpStressArg*)ctx;
+  int* ok_out = (int*)result;
+  *ok_out = 0;
+  PinoString addr = pino_str_from_bytes(arg->addr, arg->addr_len);
+  bool ok = true;
+  for (int it = 0; it < TCP_STRESS_ITERS && ok; it++) {
+    PinoTcpStreamResult conn = pino_net_connect(addr);
+    if (conn.err_kind || !conn.value) {
+      *panic = conn.err_msg;
+      ok = false;
+      break;
+    }
+    pino_str_release(conn.err_msg);
+    uint8_t msg[TCP_STRESS_BYTES];
+    for (int b = 0; b < TCP_STRESS_BYTES; b++) {
+      msg[b] = (uint8_t)((b == 0) ? 0x00 : (b == 1 ? 0xFF : ((arg->id * 31 + it * 7 + b) & 0xFF)));
+    }
+    int64_t deadline = pino_net_now_ms() + 5000;
+    PinoNetResult w = pino_tcp_stream_write_deadline(conn.value, msg, TCP_STRESS_BYTES, deadline);
+    if (w.err_kind) {
+      *panic = w.err_msg;
+      ok = false;
+    } else {
+      pino_str_release(w.err_msg);
+      uint8_t got[TCP_STRESS_BYTES];
+      size_t total = 0;
+      while (total < TCP_STRESS_BYTES && ok) {
+        size_t n = 0;
+        PinoNetResult r = pino_tcp_stream_receive(conn.value, got + total, TCP_STRESS_BYTES - total, deadline, &n);
+        if (r.err_kind || n == 0) {
+          if (r.err_kind) *panic = r.err_msg;
+          else { pino_str_release(r.err_msg); *panic = LIT("unexpected EOF"); }
+          ok = false;
+          break;
+        }
+        pino_str_release(r.err_msg);
+        total += n;
+      }
+      if (ok && memcmp(msg, got, TCP_STRESS_BYTES) != 0) {
+        *panic = LIT("echo mismatch");
+        ok = false;
+      }
+    }
+    pino_tcp_stream_close(conn.value);
+    pino_tcp_stream_release(conn.value);
+  }
+  pino_str_release(addr);
+  *ok_out = ok ? 1 : 0;
+}
+
+static void test_concurrent_tcp_loopback(void) {
+  uint64_t a0 = pino_stat_alloc_count, f0 = pino_stat_dealloc_count;
+#ifdef PINO_TEST_HTTP
+  int32_t open0 = pino_net_test_open_sockets();
+#endif
+  PinoTcpListenerResult bound = pino_net_listen(LIT("127.0.0.1:0"));
+  CHECK(bound.err_kind == 0 && bound.value != NULL);
+  if (!bound.value) { pino_str_release(bound.err_msg); return; }
+  PinoNetAddrResult addr = pino_tcp_listener_local_addr(bound.value);
+  CHECK(addr.err_kind == 0 && pino_str_len(&addr.value) < 32);
+  TcpStressArg args[TCP_STRESS_WORKERS];
+  PinoTask* tasks[TCP_STRESS_WORKERS];
+  for (int i = 0; i < TCP_STRESS_WORKERS; i++) {
+    int64_t alen = pino_str_len(&addr.value);
+    memcpy(args[i].addr, pino_str_data(&addr.value), (size_t)alen);
+    args[i].addr[alen] = '\0';
+    args[i].addr_len = alen;
+    args[i].id = i;
+    tasks[i] = pino_task_spawn(tcp_stress_worker, &args[i], sizeof(int), NULL);
+  }
+  int64_t accept_deadline = pino_net_now_ms() + 5000;
+  int echoed = 0;
+  while (echoed < TCP_STRESS_WORKERS * TCP_STRESS_ITERS) {
+    PinoNetRaw raw = {UINTPTR_MAX, 0};
+    PinoNetResult ar = pino_net_accept_raw(bound.value, accept_deadline, &raw);
+    if (ar.err_kind || raw.handle == UINTPTR_MAX) {
+      pino_str_release(ar.err_msg);
+      break;
+    }
+    PinoTcpStream* peer = pino_net_adopt_raw(&raw);
+    uint8_t buf[TCP_STRESS_BYTES];
+    size_t got = 0;
+    bool ok = true;
+    int64_t io_dl = pino_net_now_ms() + 5000;
+    while (got < TCP_STRESS_BYTES && ok) {
+      size_t n = 0;
+      PinoNetResult rr = pino_tcp_stream_receive(peer, buf + got, TCP_STRESS_BYTES - got, io_dl, &n);
+      if (rr.err_kind || n == 0) ok = false;
+      pino_str_release(rr.err_msg);
+      got += n;
+    }
+    if (ok) {
+      PinoNetResult wr = pino_tcp_stream_write_deadline(peer, buf, TCP_STRESS_BYTES, io_dl);
+      if (wr.err_kind) ok = false;
+      pino_str_release(wr.err_msg);
+    }
+    pino_tcp_stream_close(peer);
+    pino_tcp_stream_release(peer);
+    if (ok) echoed++;
+  }
+  CHECK(echoed == TCP_STRESS_WORKERS * TCP_STRESS_ITERS);
+  for (int i = 0; i < TCP_STRESS_WORKERS; i++) {
+    int ok = 0;
+    PinoString panic = PINO_STR_EMPTY;
+    CHECK(pino_task_join(tasks[i], &ok, &panic) && ok == 1 && pino_str_len(&panic) == 0);
+    pino_str_release(panic);
+    pino_task_release(tasks[i]);
+  }
+  pino_str_release(addr.value);
+  pino_tcp_listener_close(bound.value);
+  pino_tcp_listener_release(bound.value);
+  CHECK(pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0);
+#ifdef PINO_TEST_HTTP
+  CHECK(pino_net_test_open_sockets() == open0 && open0 == 0);
+#endif
+}
+#endif
+
 static void test_threads(void) {
   uint64_t allocs = pino_stat_alloc_count, frees = pino_stat_dealloc_count;
   test_task_lifetime();
   test_task_inline_results();
   test_channel_try_and_timeout();
+#ifdef PINO_TEST_NET
+  test_concurrent_tcp_loopback();
+#endif
   const char* cases[] = {"thread_zero", "thread_negative", "thread_overflow"};
   for (int i = 0; i < 3; i++) {
     char err[4096];

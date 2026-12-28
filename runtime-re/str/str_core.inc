@@ -1,0 +1,452 @@
+/* PinoStrBuf allocation/sealing, UTF-8/SWAR helpers, slicing, and concatenation. */
+/* Included from pino_str.c as a single C99 translation unit. */
+
+/* ------------------------------------------------------------------------- */
+/* Buffers, retain / release                                                  */
+/* ------------------------------------------------------------------------- */
+
+static size_t strbuf_total_size(int64_t cap) { return sizeof(PinoStrBuf) + (size_t)cap + 1; }
+
+PinoStrBuf* pino_strbuf_alloc(int64_t cap) {
+  if (cap < 0) {
+    cap = 0;
+  }
+  PinoStrBuf* b = (PinoStrBuf*)PINO_RC_ALLOC(pino_cur_alloc, strbuf_total_size(cap), 0, 0, "string buffer");
+  b->cap = cap;
+  b->used = 0;
+  b->data[0] = '\0';
+  return b;
+}
+
+static bool bytes_are_ascii(const char* bytes, int64_t len) {
+  const unsigned char* p = (const unsigned char*)bytes;
+  int64_t i = 0;
+  for (; i + 8 <= len; i += 8) {
+    uint64_t word;
+    memcpy(&word, p + i, 8);
+    if ((word & 0x8080808080808080ull) != 0) {
+      return false;
+    }
+  }
+  for (; i < len; i++) {
+    if (p[i] >= 0x80) {
+      return false;
+    }
+  }
+  return true;
+}
+
+PinoString pino_strbuf_seal(PinoStrBuf* buf, int64_t len) {
+  buf->used = len;
+  buf->data[len] = '\0';
+  if (bytes_are_ascii(buf->data, len)) {
+    buf->hdr.flags |= PINO_FLAG_ASCII;
+  } else {
+    buf->hdr.flags &= (uint16_t)~PINO_FLAG_ASCII;
+  }
+  return pino_str_make_heap(buf, buf->data, len);
+}
+
+PinoString pino_strbuf_seal_ascii(PinoStrBuf* buf, int64_t len) {
+  if (len <= 0) {
+    if (pino_rc_dec(&buf->hdr)) {
+      pino_str_free_buf(buf);
+    }
+    return PINO_STR_EMPTY;
+  }
+  if ((uint64_t)len <= PINO_STR_INLINE_MAX) {
+    PinoString s = pino_str_make_inline_ascii(buf->data, (size_t)len);
+    if (pino_rc_dec(&buf->hdr)) {
+      pino_str_free_buf(buf);
+    }
+    return s;
+  }
+  buf->used = len;
+  buf->data[len] = '\0';
+  buf->hdr.flags |= PINO_FLAG_ASCII;
+  return pino_str_make_heap(buf, buf->data, len);
+}
+
+void pino_str_free_buf(PinoStrBuf* buf) {
+  pino_dealloc(pino_cur_alloc, buf, strbuf_total_size(buf->cap));
+}
+
+PinoString pino_str_from_bytes(const char* bytes, int64_t len) {
+  if (len <= 0) {
+    return PINO_STR_EMPTY;
+  }
+  if ((uint64_t)len <= PINO_STR_INLINE_MAX) {
+    return pino_str_make_inline(bytes, (size_t)len);
+  }
+  PinoStrBuf* b = pino_strbuf_alloc(len);
+  memcpy(b->data, bytes, (size_t)len);
+  return pino_strbuf_seal(b, len);
+}
+
+/* ------------------------------------------------------------------------- */
+/* UTF-8                                                                      */
+/* ------------------------------------------------------------------------- */
+
+int pino_utf8_encode(int32_t rune, char out[4]) {
+  uint32_t r = (uint32_t)rune;
+  if (rune < 0 || r > 0x10FFFFu || (r >= 0xD800u && r <= 0xDFFFu)) {
+    r = 0xFFFDu;
+  }
+  if (r < 0x80u) {
+    out[0] = (char)r;
+    return 1;
+  }
+  if (r < 0x800u) {
+    out[0] = (char)(0xC0u | (r >> 6));
+    out[1] = (char)(0x80u | (r & 0x3Fu));
+    return 2;
+  }
+  if (r < 0x10000u) {
+    out[0] = (char)(0xE0u | (r >> 12));
+    out[1] = (char)(0x80u | ((r >> 6) & 0x3Fu));
+    out[2] = (char)(0x80u | (r & 0x3Fu));
+    return 3;
+  }
+  out[0] = (char)(0xF0u | (r >> 18));
+  out[1] = (char)(0x80u | ((r >> 12) & 0x3Fu));
+  out[2] = (char)(0x80u | ((r >> 6) & 0x3Fu));
+  out[3] = (char)(0x80u | (r & 0x3Fu));
+  return 4;
+}
+
+static bool is_cont(const char* p, const char* end) { return p < end && (((unsigned char)*p) & 0xC0u) == 0x80u; }
+
+int32_t pino_utf8_decode(const char* p, const char* end, int* len_out) {
+  const unsigned char c = (unsigned char)*p;
+  int n = 1;
+  int32_t r = 0xFFFD;
+  if (c < 0x80u) {
+    r = c;
+  } else if (c >= 0xC2u && c <= 0xDFu && is_cont(p + 1, end)) {
+    r = (int32_t)(((c & 0x1Fu) << 6) | ((unsigned char)p[1] & 0x3Fu));
+    n = 2;
+  } else if (c >= 0xE0u && c <= 0xEFu && is_cont(p + 1, end) && is_cont(p + 2, end)) {
+    int32_t v = (int32_t)(((c & 0x0Fu) << 12) | (((unsigned char)p[1] & 0x3Fu) << 6) | ((unsigned char)p[2] & 0x3Fu));
+    if (v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF)) {
+      r = v;
+      n = 3;
+    }
+  } else if (c >= 0xF0u && c <= 0xF4u && is_cont(p + 1, end) && is_cont(p + 2, end) && is_cont(p + 3, end)) {
+    int32_t v = (int32_t)(((c & 0x07u) << 18) | (((unsigned char)p[1] & 0x3Fu) << 12) |
+                          (((unsigned char)p[2] & 0x3Fu) << 6) | ((unsigned char)p[3] & 0x3Fu));
+    if (v >= 0x10000 && v <= 0x10FFFF) {
+      r = v;
+      n = 4;
+    }
+  }
+  *len_out = n;
+  return r;
+}
+
+/* Count non-continuation bytes (not 10xxxxxx) across 8 bytes using strict-C99 SWAR. */
+static int64_t swar_count_non_cont(uint64_t word) {
+  uint64_t lead = ((~(word >> 1) | word) & 0x4040404040404040ull) >> 6;
+  return (int64_t)((lead * 0x0101010101010101ull) >> 56);
+}
+
+/* Number of runes in bytes [p, p+len): counts every byte that is not a continuation byte. */
+static int64_t count_runes(const char* p, int64_t len) {
+  int64_t n = 0;
+  int64_t i = 0;
+  for (; i + 8 <= len; i += 8) {
+    uint64_t word;
+    memcpy(&word, p + i, 8);
+    n += swar_count_non_cont(word);
+  }
+  for (; i < len; i++) {
+    if ((((unsigned char)p[i]) & 0xC0u) != 0x80u) {
+      n++;
+    }
+  }
+  return n;
+}
+
+/* Byte offset of the start of rune number `rune_index` (0 <= rune_index <= rune count). */
+static int64_t rune_to_byte_offset(const PinoString* s, int64_t rune_index) {
+  if (pino_str_is_ascii(s)) {
+    return rune_index;
+  }
+  const char* data = pino_str_data(s);
+  int64_t slen = pino_str_len(s);
+  int64_t i = 0;
+  int64_t seen = 0;
+  while (i + 8 <= slen) {
+    uint64_t word;
+    memcpy(&word, data + i, 8);
+    int64_t chunk = swar_count_non_cont(word);
+    if (seen + chunk > rune_index) {
+      break;
+    }
+    seen += chunk;
+    i += 8;
+  }
+  while (i < slen) {
+    if ((((unsigned char)data[i]) & 0xC0u) != 0x80u) {
+      if (seen == rune_index) {
+        return i;
+      }
+      seen++;
+    }
+    i++;
+  }
+  return slen;
+}
+
+int64_t pino_str_rune_len(PinoString s) {
+  int64_t slen = pino_str_len(&s);
+  if (pino_str_is_ascii(&s)) {
+    return slen;
+  }
+  return count_runes(pino_str_data(&s), slen);
+}
+
+int32_t pino_str_get_rune(PinoString s, int64_t index, PinoLoc loc) {
+  int64_t n = pino_str_rune_len(s);
+  if (index < 0 || index >= n) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "Index %lld is out of range for a string of length %lld.", (long long)index,
+             (long long)n);
+    pino_panic_cstr_at(msg, loc);
+  }
+  const char* data = pino_str_data(&s);
+  if (pino_str_is_ascii(&s)) {
+    return (unsigned char)data[index];
+  }
+  int64_t slen = pino_str_len(&s);
+  int64_t off = rune_to_byte_offset(&s, index);
+  int used = 0;
+  return pino_utf8_decode(data + off, data + slen, &used);
+}
+
+static bool byte_boundary(const char* data, int64_t len, int64_t offset) {
+  return offset == len || ((unsigned char)data[offset] & 0xc0) != 0x80;
+}
+
+PinoString pino_str_byte_slice(PinoString s, int64_t start, int64_t end) {
+  int64_t len = pino_str_len(&s);
+  if (start < 0 || end < start || end > len) {
+    pino_panic_cstr_at("Byte range is out of bounds for this string.", PINO_HERE);
+  }
+  const char* data = pino_str_data(&s);
+  if (!byte_boundary(data, len, start) || !byte_boundary(data, len, end)) {
+    pino_panic_cstr_at("Byte range splits a UTF-8 character.", PINO_HERE);
+  }
+  return pino_str_from_bytes(data + start, end - start);
+}
+
+PinoString pino_str_substring_slow(PinoString s, int64_t start, int64_t len, PinoLoc loc) {
+  int64_t n = pino_str_rune_len(s);
+  if (start < 0 || len < 0 || start > n || len > n - start) {
+    char msg[200];
+    snprintf(msg, sizeof msg,
+             "Substring starting at %lld with length %lld is out of range for a string of length %lld.",
+             (long long)start, (long long)len, (long long)n);
+    pino_panic_cstr_at(msg, loc);
+  }
+  int64_t b0 = rune_to_byte_offset(&s, start);
+  int64_t b1 = (start + len == n) ? pino_str_len(&s) : rune_to_byte_offset(&s, start + len);
+  return pino_str_slice_from(&s, b0, b1 - b0);
+}
+
+int32_t pino_str_first_rune(PinoString s) {
+  int64_t slen = pino_str_len(&s);
+  if (slen <= 0) {
+    return 0;
+  }
+  const char* data = pino_str_data(&s);
+  int used = 0;
+  return pino_utf8_decode(data, data + slen, &used);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Copies and concatenation                                                   */
+/* ------------------------------------------------------------------------- */
+
+PinoString pino_str_to_owned(PinoString s) { return pino_str_from_bytes(pino_str_data(&s), pino_str_len(&s)); }
+PinoString pino_str_clone(PinoString s) { return pino_str_to_owned(s); }
+
+PinoString pino_str_to_cstring(PinoString s) {
+  if (pino_str_is_inline(&s)) {
+    return s; /* inline SSO strings are always NUL-terminated at buf[len] */
+  }
+  const char* data = pino_str_data(&s);
+  int64_t slen = pino_str_len(&s);
+  if (data[slen] == '\0') {
+    return pino_str_retain(s);
+  }
+  return pino_str_to_owned(s);
+}
+
+PinoString pino_str_concat_n(const PinoString* parts, int64_t n) {
+  int64_t total = 0;
+  int64_t non_empty = 0;
+  int64_t last = -1;
+  for (int64_t i = 0; i < n; i++) {
+    int64_t plen = pino_str_len(&parts[i]);
+    if (plen > 0) {
+      total += plen;
+      non_empty++;
+      last = i;
+    }
+  }
+  if (non_empty == 0) {
+    return PINO_STR_EMPTY;
+  }
+  if (non_empty == 1) {
+    return pino_str_retain(parts[last]);
+  }
+  if ((uint64_t)total <= PINO_STR_INLINE_MAX) {
+    char tmp[PINO_STR_INLINE_CAP];
+    char* dst = tmp;
+    for (int64_t i = 0; i < n; i++) {
+      int64_t plen = pino_str_len(&parts[i]);
+      if (plen > 0) {
+        memcpy(dst, pino_str_data(&parts[i]), (size_t)plen);
+        dst += plen;
+      }
+    }
+    return pino_str_make_inline(tmp, (size_t)total);
+  }
+  PinoStrBuf* b = pino_strbuf_alloc(total);
+  char* dst = b->data;
+  for (int64_t i = 0; i < n; i++) {
+    int64_t plen = pino_str_len(&parts[i]);
+    if (plen > 0) {
+      memcpy(dst, pino_str_data(&parts[i]), (size_t)plen);
+      dst += plen;
+    }
+  }
+  return pino_strbuf_seal(b, total);
+}
+
+PinoString pino_str_concat(PinoString a, PinoString b) {
+  PinoString parts[2];
+  parts[0] = a;
+  parts[1] = b;
+  return pino_str_concat_n(parts, 2);
+}
+
+PinoString pino_str_append_owned(PinoString a, PinoString b) {
+  bool a_inline = pino_str_is_inline(&a);
+  bool b_inline = pino_str_is_inline(&b);
+  if (!a_inline && a.u.heap.owner != NULL) {
+    PINO_DEBUG_CHECK(&a.u.heap.owner->hdr, "pino_str_append_owned");
+  }
+  if (!b_inline && b.u.heap.owner != NULL) {
+    PINO_DEBUG_CHECK(&b.u.heap.owner->hdr, "pino_str_append_owned");
+  }
+  int64_t alen = pino_str_len(&a);
+  int64_t blen = pino_str_len(&b);
+  if (blen <= 0) {
+    return a;
+  }
+  if (alen <= 0) {
+    pino_str_release(a);
+    return pino_str_retain(b);
+  }
+  const char* adata = pino_str_data(&a);
+  const char* bdata = pino_str_data(&b);
+  int64_t total = alen + blen;
+
+  if ((uint64_t)total <= PINO_STR_INLINE_MAX) {
+    if (a_inline) {
+      /* Append directly in place into inline bytes (a and b are distinct by-value args). */
+      memcpy(a.u.inl.buf + alen, bdata, (size_t)blen);
+      a.u.inl.buf[total] = '\0';
+      bool ascii = ((a.u.inl.tag & PINO_STR_TAG_ASCII) != 0) &&
+                   (pino_str_is_ascii(&b) || bytes_are_ascii(bdata, blen));
+      a.u.inl.tag = (uint8_t)(PINO_STR_TAG_INLINE | (ascii ? PINO_STR_TAG_ASCII : 0u) | (uint8_t)total);
+      return a;
+    }
+    char tmp[PINO_STR_INLINE_CAP];
+    memcpy(tmp, adata, (size_t)alen);
+    memcpy(tmp + alen, bdata, (size_t)blen);
+    PinoString res = pino_str_make_inline(tmp, (size_t)total);
+    pino_str_release(a);
+    return res;
+  }
+
+  PinoStrBuf* a_owner = a_inline ? NULL : a.u.heap.owner;
+  PinoStrBuf* b_owner = b_inline ? NULL : b.u.heap.owner;
+  if (a_owner != NULL && a_owner != b_owner && a_owner->hdr.rc == 1) {
+    PinoStrBuf* buf = a_owner;
+    int64_t prefix = adata - buf->data;
+    if (prefix >= 0 && prefix + alen == buf->used) {
+      int64_t needed = buf->used + blen;
+      if (needed > buf->cap) {
+        int64_t old_cap = buf->cap;
+        int64_t new_cap = old_cap < 8 ? 16 : (old_cap > INT64_MAX / 2 ? needed : old_cap * 2);
+        while (new_cap < needed) {
+          if (new_cap > INT64_MAX / 2) {
+            new_cap = needed;
+            break;
+          }
+          new_cap *= 2;
+        }
+        buf = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, buf, strbuf_total_size(old_cap),
+                                        strbuf_total_size(new_cap), "string buffer");
+        buf->cap = new_cap;
+      }
+      memcpy(buf->data + buf->used, bdata, (size_t)blen);
+      buf->used = needed;
+      buf->data[needed] = '\0';
+      if ((buf->hdr.flags & PINO_FLAG_ASCII) != 0 && !pino_str_is_ascii(&b) &&
+          !bytes_are_ascii(bdata, blen)) {
+        buf->hdr.flags &= (uint16_t)~PINO_FLAG_ASCII;
+      }
+      return pino_str_make_heap(buf, buf->data + prefix, total);
+    }
+  }
+  int64_t cap = total < 39 ? 39 : total;
+  PinoStrBuf* nb = pino_strbuf_alloc(cap);
+  memcpy(nb->data, adata, (size_t)alen);
+  memcpy(nb->data + alen, bdata, (size_t)blen);
+  PinoString res = pino_strbuf_seal(nb, total);
+  pino_str_release(a);
+  return res;
+}
+
+PinoString pino_str_concat_rune(PinoString s, int32_t rune) {
+  char enc[4];
+  int n = pino_utf8_encode(rune, enc);
+  int64_t slen = pino_str_len(&s);
+  const char* sdata = pino_str_data(&s);
+  int64_t total = slen + n;
+  if ((uint64_t)total <= PINO_STR_INLINE_MAX) {
+    char tmp[PINO_STR_INLINE_CAP];
+    if (slen > 0) {
+      memcpy(tmp, sdata, (size_t)slen);
+    }
+    memcpy(tmp + slen, enc, (size_t)n);
+    return pino_str_make_inline(tmp, (size_t)total);
+  }
+  PinoStrBuf* b = pino_strbuf_alloc(total);
+  memcpy(b->data, sdata, (size_t)slen);
+  memcpy(b->data + slen, enc, (size_t)n);
+  return pino_strbuf_seal(b, total);
+}
+
+PinoString pino_rune_concat_str(int32_t rune, PinoString s) {
+  char enc[4];
+  int n = pino_utf8_encode(rune, enc);
+  int64_t slen = pino_str_len(&s);
+  const char* sdata = pino_str_data(&s);
+  int64_t total = slen + n;
+  if ((uint64_t)total <= PINO_STR_INLINE_MAX) {
+    char tmp[PINO_STR_INLINE_CAP];
+    memcpy(tmp, enc, (size_t)n);
+    if (slen > 0) {
+      memcpy(tmp + n, sdata, (size_t)slen);
+    }
+    return pino_str_make_inline(tmp, (size_t)total);
+  }
+  PinoStrBuf* b = pino_strbuf_alloc(total);
+  memcpy(b->data, enc, (size_t)n);
+  memcpy(b->data + n, sdata, (size_t)slen);
+  return pino_strbuf_seal(b, total);
+}
