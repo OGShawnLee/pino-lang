@@ -167,6 +167,26 @@ PinoString pino_str_trim(PinoString s) {
 /* Searching                                                                  */
 /* ------------------------------------------------------------------------- */
 
+/* Count exact zero lanes after XOR. Keeping the high bit clear before
+ * addition prevents a carry into a neighboring byte (unlike haszero). */
+static int64_t count_byte(const char* data, int64_t len, unsigned char byte) {
+  const uint64_t ones = UINT64_C(0x0101010101010101);
+  const uint64_t low = UINT64_C(0x7f7f7f7f7f7f7f7f);
+  const uint64_t pattern = ones * byte;
+  int64_t count = 0;
+  while (len >= 8) {
+    uint64_t word;
+    memcpy(&word, data, 8);
+    word ^= pattern;
+    uint64_t hits = ~(((word & low) + low) | word | low);
+    count += (int64_t)(((hits >> 7) * ones) >> 56);
+    data += 8;
+    len -= 8;
+  }
+  for (int64_t i = 0; i < len; i++) count += (unsigned char)data[i] == byte;
+  return count;
+}
+
 static const char* find_bytes(const char* h, int64_t hl, const char* n, int64_t nl) {
   if (nl == 0) return h;
   if (hl < nl) return NULL;

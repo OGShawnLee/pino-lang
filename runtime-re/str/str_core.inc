@@ -282,46 +282,53 @@ PinoString pino_str_to_cstring(PinoString s) {
   return pino_str_to_owned(s);
 }
 
-PinoString pino_str_concat_n(const PinoString* parts, int64_t n) {
-  int64_t total = 0;
-  int64_t non_empty = 0;
-  int64_t last = -1;
+static PinoString str_join_parts(const PinoString* parts, int64_t n, const PinoString* sep) {
+  if (n <= 0) return PINO_STR_EMPTY;
+  int64_t gap = sep && n > 1 ? pino_str_len(sep) : 0;
+  if (gap && n - 1 > PINO_STR_MAX_BYTES / gap) pino_panic_cstr_at("The string is too long.", PINO_HERE);
+  int64_t total = (n - 1) * gap;
+  const char* separator = gap ? pino_str_data(sep) : NULL;
+  /* Literal separators have no owner to cache their ASCII flag. */
+  bool all_ascii = !gap || pino_str_is_ascii(sep) || bytes_are_ascii(separator, gap);
+  int64_t non_empty = 0, last = -1;
   for (int64_t i = 0; i < n; i++) {
     int64_t plen = pino_str_len(&parts[i]);
     if (plen > 0) {
+      if (total > PINO_STR_MAX_BYTES - plen) pino_panic_cstr_at("The string is too long.", PINO_HERE);
       total += plen;
+      all_ascii = all_ascii && pino_str_is_ascii(&parts[i]);
       non_empty++;
       last = i;
     }
   }
-  if (non_empty == 0) {
-    return PINO_STR_EMPTY;
-  }
-  if (non_empty == 1) {
-    return pino_str_retain(parts[last]);
-  }
-  if ((uint64_t)total <= PINO_STR_INLINE_MAX) {
-    char tmp[PINO_STR_INLINE_CAP];
-    char* dst = tmp;
-    for (int64_t i = 0; i < n; i++) {
-      int64_t plen = pino_str_len(&parts[i]);
-      if (plen > 0) {
-        memcpy(dst, pino_str_data(&parts[i]), (size_t)plen);
-        dst += plen;
-      }
-    }
-    return pino_str_make_inline(tmp, (size_t)total);
-  }
-  PinoStrBuf* b = pino_strbuf_alloc(total);
-  char* dst = b->data;
+  if (!total) return PINO_STR_EMPTY;
+  if (!gap && non_empty == 1) return pino_str_retain(parts[last]);
+
+  char tmp[PINO_STR_INLINE_CAP];
+  PinoStrBuf* b = (uint64_t)total > PINO_STR_INLINE_MAX ? pino_strbuf_alloc(total) : NULL;
+  char* dst = b ? b->data : tmp;
   for (int64_t i = 0; i < n; i++) {
+    if (gap && i) {
+      if (gap == 1) *dst = *separator;
+      else memcpy(dst, separator, (size_t)gap);
+      dst += gap;
+    }
     int64_t plen = pino_str_len(&parts[i]);
     if (plen > 0) {
       memcpy(dst, pino_str_data(&parts[i]), (size_t)plen);
       dst += plen;
     }
   }
-  return pino_strbuf_seal(b, total);
+  if (b) return all_ascii ? pino_strbuf_seal_ascii(b, total) : pino_strbuf_seal(b, total);
+  return all_ascii ? pino_str_make_inline_ascii(tmp, (size_t)total) : pino_str_make_inline(tmp, (size_t)total);
+}
+
+PinoString pino_str_concat_n(const PinoString* parts, int64_t n) {
+  return str_join_parts(parts, n, NULL);
+}
+
+PinoString pino_str_join(const PinoString* parts, int64_t count, PinoString sep) {
+  return str_join_parts(parts, count, &sep);
 }
 
 PinoString pino_str_concat(PinoString a, PinoString b) {

@@ -11,6 +11,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if defined(PINO_TEST_HTTP) && defined(PINO_THREADS)
+static int32_t net_clock_calls;
+int32_t pino_net_test_clock_calls(void) { return pino_atomic_add_fetch(&net_clock_calls, 0); }
+#define NET_CLOCK_TICK() ((void)pino_atomic_add_fetch(&net_clock_calls, 1))
+#else
+#define NET_CLOCK_TICK() ((void)0)
+#endif
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #ifndef __TINYC__
@@ -19,6 +27,15 @@
 #include <windows.h>
 #endif
 #include "pino_winsock_tcc.h"
+#ifdef __TINYC__
+/* The private Winsock subset omits the TCP option constants. */
+#ifndef IPPROTO_TCP
+#define IPPROTO_TCP 6
+#endif
+#ifndef TCP_NODELAY
+#define TCP_NODELAY 1
+#endif
+#endif
 
 typedef SOCKET NetSocket;
 typedef int NetSockLen;
@@ -68,6 +85,7 @@ static int net_start(void) {
 }
 
 int64_t pino_net_now_ms(void) {
+  NET_CLOCK_TICK();
 #ifdef __TINYC__
   /* Reuse pino_io.c's atomic/thread-safe GetTickCount64 lookup. */
   return pino_monotonic_ms();
@@ -86,6 +104,7 @@ static int nonblocking(NetSocket fd) {
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -105,6 +124,7 @@ static void net_os_close(NetSocket fd) { close(fd); }
 static int net_start(void) { return 0; }
 
 int64_t pino_net_now_ms(void) {
+  NET_CLOCK_TICK();
   struct timespec now;
   if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
     pino_panic_cstr_at("The monotonic clock is unavailable.", PINO_HERE);
@@ -356,7 +376,18 @@ static PinoTcpStreamResult stream_failure(int error, const char* message) {
   return (PinoTcpStreamResult){e.err_kind, e.err_msg, NULL};
 }
 
+#ifdef PINO_TEST_NET
+int pino_net_test_nodelay(PinoTcpStream* stream) {
+  int value = 0;
+  NetSockLen size = sizeof value;
+  return getsockopt(stream->fd, IPPROTO_TCP, TCP_NODELAY, (char*)&value, &size) == 0 ? value : -1;
+}
+#endif
+
 static PinoTcpStreamResult new_stream(NetSocket fd) {
+  /* Connected, accepted and worker-adopted streams all pass here once. */
+  int on = 1;
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&on, sizeof on);
   PinoTcpStream* stream = PINO_RC_ALLOC(pino_cur_alloc, sizeof *stream, 0, 0, "TCP stream");
   stream->fd = fd;
   return (PinoTcpStreamResult){0, PINO_STR_EMPTY, stream};

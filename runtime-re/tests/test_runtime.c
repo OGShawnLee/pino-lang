@@ -42,6 +42,7 @@
 #include "test_alloc.inc"
 #include "test_str_1.inc"
 #include "test_str_2.inc"
+#include "test_str_3.inc"
 #include "test_regex.inc"
 #include "test_io.inc"
 #include "test_io_streams.inc"
@@ -178,6 +179,7 @@ int main(int argc, char** argv) {
   test_small_freelist();
   test_freelist_slab_reclaim();
   test_strings();
+  test_split_join();
   test_utf8_swar_boundaries();
   test_byte_helpers();
   test_string_append_owned();

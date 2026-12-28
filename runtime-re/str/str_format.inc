@@ -294,6 +294,25 @@ PinoVec_string* pino_str_split(PinoString s, PinoString sep) {
   }
   const char* base = pino_str_data(&s);
   int64_t seplen = pino_str_len(&sep);
+  if (seplen == 1) {
+    unsigned char byte = (unsigned char)pino_str_data(&sep)[0];
+    int64_t pieces = count_byte(base, slen, byte) + 1;
+    if ((uint64_t)pieces > SIZE_MAX / sizeof(PinoString)) pino_panic_cstr_at("The vector is too long.", PINO_HERE);
+    PinoVec_string* result = pino_vec_string_new(pieces);
+    bool ascii = pino_str_is_ascii(&s);
+    const char* cur = base;
+    const char* end = base + slen;
+    for (int64_t i = 0; i < pieces; i++) {
+      const char* pos = i + 1 == pieces ? end : (const char*)memchr(cur, byte, (size_t)(end - cur));
+      int64_t len = pos - cur;
+      result->data[i] = ascii && (uint64_t)len <= PINO_STR_INLINE_MAX
+          ? pino_str_make_inline_ascii(cur, (size_t)len)
+          : pino_str_slice_from(&s, cur - base, len);
+      if (pos != end) cur = pos + 1;
+    }
+    result->len = pieces;
+    return result;
+  }
   PinoVec_string* v = pino_vec_string_new(4);
   if (seplen == 0) { /* one slice per rune (1..4 bytes -> always inline SSO) */
     int64_t i = 0;

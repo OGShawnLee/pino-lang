@@ -38,8 +38,13 @@ static PinoNetResult conn_read_from(PinoHttpConn* conn, uint8_t* data, size_t ca
 
 static PinoNetResult conn_read(void* ctx, uint8_t* data, size_t cap, int64_t deadline, size_t* count) {
   PinoHttpConn* conn = ctx;
-  if (!conn->stop) return pino_tcp_stream_receive(conn->stream, data, cap, deadline, count);
-  return conn_read_from(conn, data, cap, deadline, count, pino_net_now_ms());
+  /* Once armed, every fragment and stop poll shares this absolute deadline. */
+  if (!conn->stop && deadline != INT64_MAX) {
+    return pino_tcp_stream_receive(conn->stream, data, cap, deadline, count);
+  }
+  int64_t now = pino_net_now_ms();
+  if (deadline == INT64_MAX) conn->reader.deadline = deadline = now + conn->read_ms;
+  return conn_read_from(conn, data, cap, deadline, count, now);
 }
 
 static PinoNetResult conn_read_idle(PinoHttpConn* conn, uint8_t* data, size_t cap,
@@ -102,9 +107,9 @@ bool pino_http_conn_receive(PinoHttpConn* conn, int64_t idle_ms, int64_t read_ms
   conn->poll_ms = stop_poll_ms > 0 && stop_poll_ms <= 100 ? stop_poll_ms : HTTP_POLL_MS;
   if (idle_ms <= 0 || idle_ms > PINO_NET_TIMEOUT_MS || read_ms <= 0 || read_ms > PINO_NET_TIMEOUT_MS) return false;
 
-  /* Only the first read includes queue time. On reuse, buffered input or
-   * the first byte ends idle time without a clock call when data is ready,
-   * then arms a single deadline for the request read phase. */
+  /* Only the first read includes queue time. A complete buffered or
+   * immediately available keep-alive request needs no clock at all. */
+  conn->read_ms = read_ms;
   if (conn->first) {
     in->deadline = conn->accepted_ms + read_ms;
     if (in->pos == in->end) {
@@ -124,7 +129,7 @@ bool pino_http_conn_receive(PinoHttpConn* conn, int64_t idle_ms, int64_t read_ms
         return false;
       }
     }
-    in->deadline = pino_net_now_ms() + read_ms;
+    in->deadline = INT64_MAX;
   }
   conn->first = false;
   int rejection;
@@ -338,10 +343,10 @@ static bool pool_stopping(HttpPool* pool) {
 static void serve_peer(HttpPool* pool, void* ctx, PinoNetRaw* raw) {
   PinoTcpStream* stream = pino_net_adopt_raw(raw);
   PinoHttpConn conn;
+  PinoHttpMessage req; /* Reuse its inline header slots for this peer. */
   pino_http_conn_init(&conn, stream, raw->accepted_ms);
   const PinoHttpPoolOptions* o = &pool->options;
   for (int64_t left = o->max_keepalive_requests; left > 0 && !pool_stopping(pool); left--) {
-    PinoHttpMessage req;
     bool reuse;
     int rejection;
     if (!pino_http_conn_receive(&conn, o->idle_timeout_ms, o->read_timeout_ms, HTTP_POLL_MS,

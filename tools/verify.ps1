@@ -260,8 +260,11 @@ try {
     Write-Host "    OK ($($allFiles.Count) files verified)."
 
     $tcc = Join-Path $RepoRoot 'tooling\tcc\tcc.exe'
-    if (-not (Test-Path $tcc)) {
-      throw "tooling\tcc\tcc.exe not found. Run .\tools\setup-worktree.ps1 first."
+    if (-not (Test-Path -LiteralPath $tcc -PathType Leaf) -and $env:USERPROFILE) {
+      $tcc = Join-Path $env:USERPROFILE '.pino\tooling\tcc\tcc.exe'
+    }
+    if (-not (Test-Path -LiteralPath $tcc -PathType Leaf)) {
+      throw "TCC not found in the worktree or user installation. Run .\tools\setup-worktree.ps1 first."
     }
 
     $gccCmd = Get-Command gcc -ErrorAction SilentlyContinue

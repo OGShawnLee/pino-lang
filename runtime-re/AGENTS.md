@@ -4,6 +4,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 
 ## Files
 - `pino_rt.h`: core types (`PinoAlloc`, `PinoRcHeader`, `PinoString`, `PinoStrBuf`, `PinoHandle`, `PinoClosure`, `PinoIfaceBox`, `PinoFrame`), atomic shims, and `pino_rc_inc`/`pino_rc_dec`.
+  - `str/str_api.inc`: string, vector and builder API included by `pino_rt.h`, including `pino_str_join`.
 - `pino_alloc.c`: thin hub compiling `alloc/*.inc` for the default allocator (`pino_sys_alloc`), 6-class slab free list, `-DPINO_DEBUG_RC` poisoning/quarantine/leak tracker, `-DPINO_STATS` telemetry, and `pino_frame_top`/`pino_test_mode`.
   - `alloc/alloc_core.inc`: globals/TLS/stats/OOM, 6-class slab freelist, `sys_alloc*`, `pino_sys_alloc`, and `pino_packet_*`.
   - `alloc/alloc_debug.inc`: release wrappers, `-DPINO_DEBUG_RC` live/quarantine tracker and leak report, and `PINO_THREADS` flush/run/finish.
@@ -52,6 +53,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - `test_alloc.inc`: layout, RC, slab freelist/reclaim, panics, `-DPINO_DEBUG_RC`, and `-DPINO_STATS` tests.
 - `test_str_1.inc`: core `PinoString`, UTF-8 SWAR boundary, and owned-append tests.
 - `test_str_2.inc`: SSO, string hashing, formatting, byte slice/stdio helpers, and `PinoStringBuilder` tests.
+- `test_str_3.inc`: single-byte SWAR split, exact capacity, separator-aware join and ASCII flags.
 - `test_regex.inc`: regex matching, counting, prefilter, and error tests.
 - `test_io.inc` / `test_io_streams.inc`: math, system, OS, process/temp, dir, file, clock/path, stdio child, and binary `PinoFile` stream tests.
 - `test_encoding.inc` (`PINO_TEST_ENCODING`): Base64/Base64url, hex, SHA-256, HMAC, URL, UUID v4, ISO-8601, and CSPRNG vectors.
@@ -85,7 +87,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 
 - Compile all units with `PINO_THREADS` and link `pino_threads.c` for `pino_http_serve_pool`. The ordinary server and client still close after one exchange. The pool owns process stop handlers while it runs. Use `PINO_HTTP_POOL_DEFAULTS` to initialize options. On Windows the owner initializes Winsock and the clock before spawning. When linking UUID support in separate units define `PINO_HTTP_UUID` on `pino_http.c` to prime the TCC UUID provider. Unity builds that include encoding before HTTP and `PINO_TEST_ENCODING` builds do this automatically.
 - Pass a scalar factory ID and native callbacks. Each worker calls `make` once, retains its own context and calls `drop` locally. On failure return an owned error and leave any partial context safe to drop. The owner unpacks the first startup error and joins every started task. The optional `ready` callback borrows the bound address only after every factory succeeds.
-- A single owner waits for FIFO space before accepting. Only a `PinoNetRaw` socket and accept timestamp move through the bounded queue. The worker adopts the socket into its local heap. The first read includes queue time. Keep one initialized `PinoHttpConn` in place per peer so the reader retains pipelined bytes. Later requests share one absolute read budget per message, starting after idle time. A zero rejection status means silent close.
+- A single owner waits for FIFO space before accepting. Only a `PinoNetRaw` socket and accept timestamp move through the bounded queue. The worker adopts the socket into its local heap. The first read includes queue time. Keep one initialized `PinoHttpConn` in place per peer so the reader retains pipelined bytes. Later requests arm one absolute read budget at the first refill after idle. Only headers below the message count are live. The pool reuses all 100 inline slots per peer. A zero rejection status means silent close.
 - `handle` borrows the request. Keep response headers and body alive through `finish`, which runs after the write attempt even on failure. The writer validates the full response before sending bounded headers and the borrowed body under one deadline. Only an unsent suffix may resume after a poll timeout. Invalid output produces 500 and closes. A close token, request cap, full queue or shutdown also ends reuse.
 - SIGINT, SIGTERM, a Windows console stop or an optional atomically published stop flag initiates drain. Keep the flag alive until return. Queued and idle peers close, and in-flight responses use the remaining drain budget. Handler completion is cooperative. The owner joins workers before restoring process handlers and releasing queue storage.
 - Compile all test units with `PINO_TEST_HTTP` and `PINO_THREADS` for the pool fixture, including native socket accounting, overlap, backlog pressure, partial startup, idle and partial reads, borrowed writes and shutdown.

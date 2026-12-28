@@ -208,7 +208,11 @@ bool pino_json_write_string(PinoJsonWriter* w, const char* utf8, size_t len) {
       dst[w->len++] = k_hex[c >> 4];
       dst[w->len++] = k_hex[c & 0x0Fu];
     }
-    size_t run_start = i;
+    /* Adjacent escapes need no overlapping word scan. */
+    if (i == len) break;
+    unsigned char next = (unsigned char)utf8[i];
+    if (next < 0x20u || next == '"' || next == '\\') continue;
+    size_t run_start = i++;
     while (i + 8u <= len) {
       uint64_t word = 0u;
       memcpy(&word, utf8 + i, 8u);

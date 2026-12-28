@@ -430,8 +430,7 @@ static RyuDecimal64 ryu_d2d(uint64_t ieee_mantissa, uint32_t ieee_exponent) {
   return res;
 }
 
-static int ryu_write_digits(uint64_t v, char out[20]) {
-  char digits[20];
+static const char* ryu_write_digits(uint64_t v, char digits[20], int* len) {
   int i = 20;
   while (v >= 100u) {
     uint64_t q = v / 100u;
@@ -446,8 +445,8 @@ static int ryu_write_digits(uint64_t v, char out[20]) {
   } else {
     digits[--i] = (char)('0' + (int)v);
   }
-  memcpy(out, digits + i, (size_t)(20 - i));
-  return 20 - i;
+  *len = 20 - i;
+  return digits + i;
 }
 
 static size_t ryu_format_f64_buf(double v, char out[64]) {
@@ -476,17 +475,20 @@ static size_t ryu_format_f64_buf(double v, char out[64]) {
   } else if (ieee_exp == 1076u && ieee_mant == 0u) {
     iv = UINT64_C(1) << 53;
   }
+  char scratch[20];
+  int ndigits;
   if (iv != 0u) {
     size_t pos = 0u;
     if (neg) out[pos++] = '-';
-    pos += (size_t)ryu_write_digits(iv, out + pos);
+    const char* digits = ryu_write_digits(iv, scratch, &ndigits);
+    memcpy(out + pos, digits, (size_t)ndigits);
+    pos += (size_t)ndigits;
     out[pos++] = '.';
     out[pos++] = '0';
     return pos;
   }
   RyuDecimal64 dec = ryu_d2d(ieee_mant, ieee_exp);
-  char digits[20];
-  int ndigits = ryu_write_digits(dec.mantissa, digits);
+  const char* digits = ryu_write_digits(dec.mantissa, scratch, &ndigits);
   int32_t exp10 = dec.exponent + ndigits - 1;
   while (ndigits > 1 && digits[ndigits - 1] == '0') ndigits--;
 

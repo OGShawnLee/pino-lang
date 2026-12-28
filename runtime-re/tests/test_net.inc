@@ -1,6 +1,8 @@
 /* Blocking IPv4 TCP socket loopback tests. */
 /* Included under #ifdef PINO_TEST_NET from test_runtime.c. */
 
+int pino_net_test_nodelay(PinoTcpStream* stream);
+
 static void check_net_error(int32_t kind, PinoString message, const char* expected) {
   CHECK(kind == PINO_IOERR_GREMLIN);
   CHECK(str_is(message, expected));
@@ -24,6 +26,8 @@ static void check_invalid_address(PinoString addr) {
 }
 
 static void check_stream_io(PinoTcpStream* client, PinoTcpStream* peer) {
+  CHECK(pino_net_test_nodelay(client) == 1);
+  CHECK(pino_net_test_nodelay(peer) == 1);
   PinoNetReadResult small = pino_tcp_stream_read(peer, 0);
   PinoNetReadResult large = pino_tcp_stream_read(peer, 1048577);
   CHECK(small.err_kind == PINO_IOERR_GREMLIN && small.data == NULL);

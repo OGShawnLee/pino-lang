@@ -665,7 +665,13 @@ static PinoNetResult read_frame(HttpReader* in, HttpFrame frame, PinoHttpMessage
                                 int* rejection, bool* has_conn) {
   *rejection = 400;
   *has_conn = false;
-  memset(msg, 0, sizeof *msg);
+  /* Only headers below count are live. Each successful header parse writes
+   * both strings, so leave the 100 inline slots alone between frames. */
+  msg->method = PINO_STR_EMPTY;
+  msg->target = PINO_STR_EMPTY;
+  msg->status = 0;
+  msg->count = 0;
+  msg->body = PINO_STR_EMPTY;
   PinoNetResult r = decode(in, frame, msg, rejection, has_conn);
   if (r.err_kind) {
     pino_http_release(msg);

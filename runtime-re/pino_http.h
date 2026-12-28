@@ -60,6 +60,7 @@ typedef struct PinoHttpConn {
   int64_t accepted_ms, poll_ms;
   const volatile int* stop;
   bool first;
+  int64_t read_ms; /* Armed on the first refill after keep-alive idle. */
 } PinoHttpConn;
 
 /* The stream is borrowed throughout. On false, status zero means silent

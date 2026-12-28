@@ -354,6 +354,90 @@ static void pool_test_receive_timeout(void) {
   pino_tcp_listener_release(l.value);
 }
 
+int32_t pino_net_test_clock_calls(void);
+
+/* Force separate refills even when the kernel coalesces fragments. */
+typedef struct PoolReadProbe {
+  PinoHttpConn* conn;
+  PinoHttpRead read;
+  int calls;
+  int64_t armed;
+} PoolReadProbe;
+
+static PinoNetResult pool_read_probe(void* ctx, uint8_t* data, size_t cap, int64_t deadline, size_t* count) {
+  PoolReadProbe* probe = ctx;
+  CHECK(cap > 0);
+  CHECK(deadline == (probe->calls ? probe->armed : INT64_MAX));
+  PinoNetResult r = probe->read(probe->conn, data, 1, deadline, count);
+  if (!probe->calls++) probe->armed = probe->conn->reader.deadline;
+  CHECK(probe->armed != INT64_MAX && probe->armed == probe->conn->reader.deadline);
+  return r;
+}
+
+static void pool_test_reuse(PinoHttpConn* conn, PinoTcpStream* client) {
+  PinoHttpMessage req;
+  bool keep;
+  int status, stop = 0;
+  /* Pre-buffer a pipeline so packet scheduling cannot affect the counters. */
+  const int counts[] = {16, 17, PINO_HTTP_MAX_HEADERS, 2};
+  PinoHttpReader* in = &conn->reader;
+  in->pos = in->end = 0;
+  for (size_t i = 0; i < sizeof counts / sizeof counts[0]; i++) {
+    const char start[] = "GET /" POOL_HOST;
+    memcpy(in->bytes + in->end, start, sizeof start - 1);
+    in->end += sizeof start - 1;
+    for (int j = 1; j < counts[i]; j++) {
+      const char h[] = "X-Test: value\r\n";
+      memcpy(in->bytes + in->end, h, sizeof h - 1);
+      in->end += sizeof h - 1;
+    }
+    memcpy(in->bytes + in->end, "\r\n", 2);
+    in->end += 2;
+  }
+  uint64_t allocs = pino_stat_alloc_count;
+  int32_t clocks = pino_net_test_clock_calls();
+  for (size_t i = 0; i < sizeof counts / sizeof counts[0]; i++) {
+    bool ok = pino_http_conn_receive(conn, 1000, 500, 20, &stop, &req, &keep, &status);
+    CHECK(ok && keep && !status && in->deadline == INT64_MAX);
+    if (!ok) return;
+    CHECK(req.count == counts[i] && str_is(req.headers[counts[i] - 1].value, "value"));
+    CHECK(!pino_str_len(&req.body));
+    pino_http_release(&req);
+  }
+  CHECK(in->pos == in->end && pino_net_test_clock_calls() == clocks);
+  CHECK(pino_stat_alloc_count == allocs);
+
+  /* Public requests must remain independently releasable in reverse order. */
+  pool_send(client, "GET /" POOL_HOST "X-Long: abcdefghijklmnopqrstuvwxyz\r\n\r\n" POOL_GET);
+  PinoHttpMessage next;
+  bool ok = pino_http_conn_receive(conn, 1000, 500, 20, NULL, &req, &keep, &status);
+  CHECK(ok && keep && !status);
+  if (!ok) return;
+  ok = pino_http_conn_receive(conn, 1000, 500, 20, NULL, &next, &keep, &status);
+  CHECK(ok && keep && !status && next.count == 1);
+  if (ok) pino_http_release(&next);
+  CHECK(req.count == 2 && str_is(req.headers[1].value, "abcdefghijklmnopqrstuvwxyz"));
+  pino_http_release(&req);
+
+  /* Two more bytes arrive, then the peer stalls. All stop polls and
+   * subsequent refills must expire at the original read deadline. */
+  const char partial[] = "POST /" POOL_HOST "Content-Length: 4\r\n\r\na";
+  memcpy(in->bytes, partial, sizeof partial - 1);
+  in->pos = 0;
+  in->end = sizeof partial - 1;
+  pool_send(client, "bc");
+  PoolReadProbe probe = {conn, in->read, 0, 0};
+  in->read = pool_read_probe;
+  in->context = &probe;
+  int64_t start = pino_net_now_ms();
+  ok = pino_http_conn_receive(conn, 1000, 120, 20, &stop, &req, &keep, &status);
+  CHECK(!ok && !keep && status == 408 && probe.calls == 3);
+  CHECK(probe.armed >= start + 120 && pino_net_now_ms() >= probe.armed);
+  if (ok) pino_http_release(&req);
+  in->read = probe.read;
+  in->context = conn;
+}
+
 static void pool_test_direct_conn(void) {
   PinoTcpListenerResult l = pino_net_listen(LIT("127.0.0.1:0"));
   CHECK(!l.err_kind && l.value);
@@ -383,6 +467,7 @@ static void pool_test_direct_conn(void) {
   resp.body = PINO_STR_EMPTY;
   CHECK(pino_http_write_response_ex(s.value, &resp, false, false, pino_net_now_ms() + 1000));
   pool_expect(c.value, "HTTP/1.1 418 \r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+  pool_test_reuse(&conn, c.value);
 
   pino_tcp_stream_release(s.value);
   pino_tcp_stream_release(c.value);
