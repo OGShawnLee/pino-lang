@@ -1,0 +1,37 @@
+from REST import Context, Router, Server
+
+struct Payment {
+  amount_cents int
+}
+
+@@JSON(rename_all = "camelCase")
+struct Receipt {
+  id string
+  store string
+  amount_cents int
+  issued_at string
+}
+
+fn issue(c Context) HTTPResponse {
+  val raw = c:params:raw("store") or { return c:status(400):send_text("Missing store.") }
+  val store = url_decode(raw) or { return c:status(400):send_text("Invalid store.") }
+  val p = c:json[Payment]() or { return c:status(400):send_text("Invalid payment.") }
+  if p:amount_cents <= 0 { return c:status(422):send_text("Expected a positive amount.") }
+  val id = uuid_v4()
+  val issued_at = format_iso8601(now_unix_ms())
+  val receipt = Receipt { id, store, amount_cents: p:amount_cents, issued_at }
+  return c:status(201):header("cache-control", "no-store"):send_json(receipt)
+}
+
+fn routes() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  val mut r = Router::new()
+  r:group("/api/v1", fn (mut api Router) {
+    api:post("/receipts/:store", issue)
+  })
+  return r:freeze()
+}
+
+fn main() Result[void, IOError] {
+  val app = Server::new(routes)
+  return app:listen(":8080")
+}

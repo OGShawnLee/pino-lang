@@ -1,0 +1,537 @@
+from REST import AccessLog, Context, Router, Server, access_log, listen_with, validate_target_bytes
+
+struct Payment {
+  amount_cents int
+}
+
+@@JSON(rename_all = "camelCase")
+struct Receipt {
+  id string
+  store string
+  amount_cents int
+  issued_at string
+}
+
+fn make_req(method string, target string, body string) HTTPRequest {
+  return HTTPRequest {
+    method: method,
+    target: target,
+    headers: []HTTPHeader,
+    body: body
+  }
+}
+
+fn header_val(resp HTTPResponse, name string) Option[string] {
+  val want = name:lower()
+  for h in resp:headers {
+    if h:name:lower() == want { return Option::Some(h:value) }
+  }
+  return Option::None
+}
+
+fn header_all(resp HTTPResponse, name string) []string {
+  val want = name:lower()
+  var out = []string
+  for h in resp:headers {
+    if h:name:lower() == want { out:push(h:value) }
+  }
+  return out
+}
+
+fn issue(c Context) HTTPResponse {
+  val raw = c:params:raw("store") or { return c:status(400):send_text("Missing store.") }
+  val store = url_decode(raw) or { return c:status(400):send_text("Invalid store.") }
+  val p = c:json[Payment]() or { return c:status(400):send_text("Invalid payment.") }
+  if p:amount_cents <= 0 { return c:status(422):send_text("Expected a positive amount.") }
+  val id = uuid_v4()
+  val issued_at = format_iso8601(now_unix_ms())
+  val receipt = Receipt { id, store, amount_cents: p:amount_cents, issued_at }
+  return c:status(201):header("cache-control", "no-store"):send_json(receipt)
+}
+
+fn mw_outer(c Context, next fn (Context) -> HTTPResponse) HTTPResponse {
+  val resp = next(c:header("x-order", "outer"))
+  var out = resp:headers
+  out:push(HTTPHeader { name: "x-trace", value: "outer-after" })
+  return HTTPResponse { status: resp:status, headers: out, body: resp:body }
+}
+
+fn mw_inner(c Context, next fn (Context) -> HTTPResponse) HTTPResponse {
+  val resp = next(c:header("x-order", "inner"))
+  var out = resp:headers
+  out:push(HTTPHeader { name: "x-trace", value: "inner-after" })
+  return HTTPResponse { status: resp:status, headers: out, body: resp:body }
+}
+
+fn mw_block(c Context, next fn (Context) -> HTTPResponse) HTTPResponse {
+  return c:status(403):header("x-blocked", "yes"):send_text("forbidden")
+}
+
+fn mw_branch(c Context, next fn (Context) -> HTTPResponse) HTTPResponse {
+  val a = c:header("x-branch", "a")
+  val b = c:header("x-branch", "b")
+  val _ = a
+  return next(b)
+}
+
+fn show_tag(c Context, tag string) HTTPResponse {
+  return c:send_text(tag)
+}
+
+fn h_root(c Context) HTTPResponse { return show_tag(c, "root") }
+fn h_double_slash(c Context) HTTPResponse { return show_tag(c, "double-slash") }
+fn h_double_b(c Context) HTTPResponse { return show_tag(c, "double-b") }
+fn h_a(c Context) HTTPResponse { return show_tag(c, "a") }
+fn h_a_slash(c Context) HTTPResponse { return show_tag(c, "a-slash") }
+fn h_a_double(c Context) HTTPResponse { return show_tag(c, "a-double") }
+fn h_a_double_b(c Context) HTTPResponse { return show_tag(c, "a-double-b") }
+fn h_case_upper(c Context) HTTPResponse { return show_tag(c, "UPPER") }
+fn h_case_lower(c Context) HTTPResponse { return show_tag(c, "lower") }
+fn h_new_log(c Context) HTTPResponse { return show_tag(c, "new-log") }
+fn h_edit(c Context) HTTPResponse {
+  val id = c:params:get("id") or { return c:status(400):send_text("no id") }
+  return c:send_text("edit:$id")
+}
+fn h_other_edit(c Context) HTTPResponse {
+  val x = c:params:get("x") or { return c:status(400):send_text("no x") }
+  return c:send_text("other:$x")
+}
+fn h_id_rest(c Context) HTTPResponse {
+  val id = c:params:get("id") or { return c:status(400):send_text("no id") }
+  val rest = c:params:get("rest") or { return c:status(400):send_text("no rest") }
+  return c:send_text("rest:$id:$rest")
+}
+fn h_files(c Context) HTTPResponse {
+  val p = c:params:get("path") or { return c:status(400):send_text("no path") }
+  return c:send_text("file:$p")
+}
+fn h_all(c Context) HTTPResponse {
+  val p = c:params:raw("all") or { return c:status(400):send_text("no all") }
+  return c:send_text("all:$p")
+}
+fn h_echo_query(c Context) HTTPResponse {
+  val first = c:query:get("tag") or { yield "<none>" }
+  val all = c:query:all("tag"):join("|")
+  val bare = c:query:get("flag") or { yield "<missing>" }
+  val eqv = c:query:get("expr") or { yield "<none>" }
+  val enc = c:query:get("user[name]") or { yield "<none>" }
+  return c:send_text("$first;$all;$bare;$eqv;$enc")
+}
+fn h_ok(c Context) HTTPResponse { return c:send_text("ok") }
+fn h_post_ok(c Context) HTTPResponse { return c:status(201):send_text("created") }
+fn h_put_ok(c Context) HTTPResponse { return c:send_text("put") }
+fn h_patch_ok(c Context) HTTPResponse { return c:send_text("patch") }
+fn h_del_ok(c Context) HTTPResponse { return c:status(204):empty() }
+fn h_explicit_head(c Context) HTTPResponse { return c:header("x-head", "explicit"):send_text("head-body") }
+fn h_explicit_options(c Context) HTTPResponse { return c:status(200):header("x-opt", "explicit"):send_text("opt") }
+fn h_custom_ct(c Context) HTTPResponse { return c:header("Content-Type", "application/problem+json"):send_text("{\"ok\":false}") }
+fn h_dup_headers(c Context) HTTPResponse {
+  return c:header("x-dup", "one"):header("x-dup", "two"):send_text("dup")
+}
+fn h_multi_param(c Context) HTTPResponse {
+  val a = c:params:get("a") or { yield "" }
+  val b = c:params:get("b") or { yield "" }
+  val missing = c:params:raw("nope") or { yield "none" }
+  return c:send_text("$a|$b|$missing|$(c:params:route())")
+}
+fn h_ctx_echo(c Context) HTTPResponse {
+  return c:send_text("echo")
+}
+
+fn app_routes() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  val mut r = Router::new()
+  r:get("/", h_root)
+  r:get("//", h_double_slash)
+  r:get("//b", h_double_b)
+  r:get("/a", h_a)
+  r:get("/a/", h_a_slash)
+  r:get("/a//", h_a_double)
+  r:get("/a//b", h_a_double_b)
+  r:get("/Case", h_case_upper)
+  r:get("/case", h_case_lower)
+  r:get("/a/new/log", h_new_log)
+  r:get("/a/:id/edit", h_edit)
+  r:get("/:x/new/edit", h_other_edit)
+  r:get("/a/:id/*rest", h_id_rest)
+  r:get("/files/*path", h_files)
+  r:get("/query", h_echo_query)
+  r:get("/custom-ct", h_custom_ct)
+  r:get("/dup", h_dup_headers)
+  r:get("/items/:a/sub/:b", h_multi_param)
+  r:get("/methods", h_ok)
+  r:post("/methods", h_post_ok)
+  r:put("/methods", h_put_ok)
+  r:patch("/methods", h_patch_ok)
+  r:delete("/methods", h_del_ok)
+  r:get("/explicit", h_ok)
+  r:head("/explicit", h_explicit_head)
+  r:options("/explicit", h_explicit_options)
+  r:get("/readonly", h_ok)
+  r:post("/postonly", h_post_ok)
+  r:get("/branch", h_ok)
+  r:group("/branch-test", fn (mut g Router) {
+    g:use(mw_branch)
+    g:get("/one", h_ctx_echo)
+  })
+  r:group("/mw", fn (mut g Router) {
+    g:use(mw_outer)
+    g:use(mw_inner)
+    g:get("/ok", h_ctx_echo)
+    g:group("/sub", fn (mut sub Router) {
+      sub:use(mw_block)
+      sub:get("/secret", h_ok)
+    })
+    g:get("/after", h_ok)
+  })
+  r:group("/api/v1/", fn (mut api Router) {
+    api:post("/receipts/:store", issue)
+  })
+  r:group("/logged", fn (mut g Router) {
+    g:use(access_log)
+    g:get("/ping/:name", h_ok)
+  })
+  r:get("/*all", h_all)
+  return r:freeze()
+}
+
+test "route precedence, DFA overlap fallback, slashes, case, and wildcards" {
+  val handle = app_routes():unwrap()
+  assert handle(make_req("GET", "/", "")):body == "root"
+  assert handle(make_req("GET", "//", "")):body == "double-slash"
+  assert handle(make_req("GET", "//b", "")):body == "double-b"
+  assert handle(make_req("GET", "/a", "")):body == "a"
+  assert handle(make_req("GET", "/a/", "")):body == "a-slash"
+  assert handle(make_req("GET", "/a//", "")):body == "a-double"
+  assert handle(make_req("GET", "/a//b", "")):body == "a-double-b"
+  assert handle(make_req("GET", "/Case", "")):body == "UPPER"
+  assert handle(make_req("GET", "/case", "")):body == "lower"
+  # Overlap fallback: /a/new/log + /a/:id/edit + /:x/new/edit
+  assert handle(make_req("GET", "/a/new/log", "")):body == "new-log"
+  assert handle(make_req("GET", "/a/new/edit", "")):body == "edit:new"
+  assert handle(make_req("GET", "/z/new/edit", "")):body == "other:z"
+  assert handle(make_req("GET", "/a/new/more/bits", "")):body == "rest:new:more/bits"
+  assert handle(make_req("GET", "/files/docs/2026/a%20b.txt", "")):body == "file:docs/2026/a b.txt"
+  assert handle(make_req("GET", "/files/", "")):body == "all:files/"
+  assert handle(make_req("GET", "/unmatched/path/here", "")):body == "all:unmatched/path/here"
+  assert handle(make_req("GET", "/items/one%2Btwo/sub/three%20four", "")):body == "one+two|three four|none|/items/:a/sub/:b"
+}
+
+test "404, 405 sorted Allow, implicit HEAD/OPTIONS, explicit overrides, and 501" {
+  val mut r = Router::new()
+  r:get("/readonly", h_ok)
+  r:post("/postonly", h_post_ok)
+  r:get("/multi", h_ok)
+  r:post("/multi", h_post_ok)
+  r:delete("/multi", h_del_ok)
+  r:get("/explicit", h_ok)
+  r:head("/explicit", h_explicit_head)
+  r:options("/explicit", h_explicit_options)
+  val handle = r:freeze():unwrap()
+
+  assert handle(make_req("GET", "/missing", "")):status == 404
+  assert handle(make_req("TRACE", "/readonly", "")):status == 501
+
+  val r405 = handle(make_req("POST", "/readonly", ""))
+  assert r405:status == 405
+  assert header_val(r405, "allow") == Option::Some("GET, HEAD, OPTIONS")
+
+  val r_multi_405 = handle(make_req("PUT", "/multi", ""))
+  assert r_multi_405:status == 405
+  assert header_val(r_multi_405, "allow") == Option::Some("DELETE, GET, HEAD, OPTIONS, POST")
+
+  val r_post_opt = handle(make_req("OPTIONS", "/postonly", ""))
+  assert r_post_opt:status == 204 and r_post_opt:body == ""
+  assert header_val(r_post_opt, "allow") == Option::Some("OPTIONS, POST")
+
+  val r_head_fb = handle(make_req("HEAD", "/readonly", ""))
+  assert r_head_fb:status == 200 and r_head_fb:body == "ok"
+
+  val r_head_exp = handle(make_req("HEAD", "/explicit", ""))
+  assert r_head_exp:status == 200 and r_head_exp:body == "head-body"
+  assert header_val(r_head_exp, "x-head") == Option::Some("explicit")
+
+  val r_opt_exp = handle(make_req("OPTIONS", "/explicit", ""))
+  assert r_opt_exp:status == 200 and r_opt_exp:body == "opt"
+  assert header_val(r_opt_exp, "x-opt") == Option::Some("explicit")
+}
+
+test "query parsing, literal plus, and streaming percent/UTF-8/NUL validation" {
+  val handle = app_routes():unwrap()
+  val qresp = handle(make_req("GET", "/query?&&tag=a+b&tag=c%2Bd&&flag&expr=1=2&user%5Bname%5D=ali", ""))
+  assert qresp:status == 200
+  assert qresp:body == "a+b;a+b|c+d;;1=2;ali"
+
+  val q_empty = handle(make_req("GET", "/query", ""))
+  assert q_empty:status == 200
+  assert q_empty:body == "<none>;;<missing>;<none>;<none>"
+
+  assert validate_target_bytes("/ok/%C3%A9?a=1+2&b=%E2%82%AC")
+  assert validate_target_bytes("/emoji/%F0%9F%9A%80")
+  val nul = str(rune(0))
+  for bad in [
+    "/bad%2",
+    "/bad%xy",
+    "/bad%00",
+    "/bad" + nul + "x",
+    "/bad?k=%00",
+    "/bad?k=%ff",
+    "/bad/%c0%af",
+    "/bad/%ed%a0%80",
+    "/bad/%f4%90%80%80",
+    "/bad/%e2%82",
+    "/bad?k=%e2%82&b=1"
+  ] {
+    val resp = handle(make_req("GET", bad, ""))
+    assert resp:status == 400
+  }
+}
+
+test "middleware order, short-circuit, group isolation, and immutable context headers" {
+  val handle = app_routes():unwrap()
+  val ok = handle(make_req("GET", "/mw/ok", ""))
+  assert ok:status == 200 and ok:body == "echo"
+  assert header_all(ok, "x-order"):join(",") == "outer,inner"
+  assert header_all(ok, "x-trace"):join(",") == "inner-after,outer-after"
+
+  val blocked = handle(make_req("GET", "/mw/sub/secret", ""))
+  assert blocked:status == 403 and blocked:body == "forbidden"
+  assert header_val(blocked, "x-blocked") == Option::Some("yes")
+  assert header_all(blocked, "x-order"):join(",") == "outer,inner"
+
+  val after = handle(make_req("GET", "/mw/after", ""))
+  assert after:status == 200 and after:body == "ok"
+  assert header_val(after, "x-blocked"):is_none()
+
+  val branched = handle(make_req("GET", "/branch-test/one", ""))
+  assert header_all(branched, "x-branch"):join(",") == "b"
+
+  val custom = handle(make_req("GET", "/custom-ct", ""))
+  assert header_all(custom, "content-type"):join(",") == "application/problem+json"
+
+  val dup = handle(make_req("GET", "/dup", ""))
+  assert header_all(dup, "x-dup"):join(",") == "one,two"
+}
+
+test "router freeze rejects invalid patterns and duplicate route shapes" {
+  val mut r1 = Router::new()
+  r1:get("no-leading-slash", h_ok)
+  assert r1:freeze() == Result::Failure(IOError::Gremlin("Route path must start with '/'."))
+
+  val mut r2 = Router::new()
+  r2:get("/x/:a", h_ok)
+  r2:get("/x/:b", h_ok)
+  assert r2:freeze() == Result::Failure(IOError::Gremlin("Duplicate route for this method and path."))
+
+  val mut r3 = Router::new()
+  r3:get("/files/*mid/end", h_ok)
+  assert r3:freeze() == Result::Failure(IOError::Gremlin("Wildcard must be the final segment."))
+
+  val mut r4 = Router::new()
+  r4:get("/:id/:id", h_ok)
+  assert r4:freeze() == Result::Failure(IOError::Gremlin("Duplicate capture name 'id'."))
+
+  val mut r5 = Router::new()
+  r5:get("/:", h_ok)
+  assert r5:freeze() == Result::Failure(IOError::Gremlin("Route parameter name cannot be empty."))
+
+  val mut r6 = Router::new()
+  r6:get("/*", h_ok)
+  assert r6:freeze() == Result::Failure(IOError::Gremlin("Route wildcard name cannot be empty."))
+
+  val mut r7 = Router::new()
+  r7:group("bad", fn (mut g Router) { g:get("/ok", h_ok) })
+  assert r7:freeze() == Result::Failure(IOError::Gremlin("Route path must start with '/'."))
+}
+
+test "typed JSON receipt routes return 201, 400, and 422 cleanly" {
+  val handle = app_routes():unwrap()
+  val created = handle(make_req("POST", "/api/v1/receipts/North%20Shop", "{\"amount_cents\":750}"))
+  assert created:status == 201
+  assert header_val(created, "cache-control") == Option::Some("no-store")
+  assert header_val(created, "content-type") == Option::Some("application/json")
+  val rec = json_decode[Receipt](created:body):unwrap()
+  assert rec:store == "North Shop"
+  assert rec:amount_cents == 750
+  assert rec:id:len == 36
+  assert parse_iso8601(rec:issued_at):is_success()
+
+  val bad_json = handle(make_req("POST", "/api/v1/receipts/North%20Shop", "{bad"))
+  assert bad_json:status == 400
+
+  val bad_pct = handle(make_req("POST", "/api/v1/receipts/North%ZZ", "{\"amount_cents\":750}"))
+  assert bad_pct:status == 400
+
+  val non_pos = handle(make_req("POST", "/api/v1/receipts/North%20Shop", "{\"amount_cents\":0}"))
+  assert non_pos:status == 422
+
+  val logged = handle(make_req("GET", "/logged/ping/secret-val?token=abc", ""))
+  assert logged:status == 200 and logged:body == "ok"
+}
+
+fn live_routes() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  return app_routes()
+}
+
+fn build_receipt_router() Router {
+  val mut r = Router::new()
+  r:group("/api/v1", fn (mut api Router) {
+    api:post("/receipts/:store", issue)
+  })
+  return r
+}
+
+fn event_routes(events Channel[AccessLog]) Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  val r = build_receipt_router()
+  val compiled = r:compile() or { return Result::Failure(err) }
+  return Result::Success(fn (req HTTPRequest) HTTPResponse {
+    val started = monotonic_ms()
+    val resp = compiled:handle(req)
+    val _ = events:send(AccessLog {
+      method: req:method,
+      route: req:target,
+      status: resp:status,
+      elapsed_ms: monotonic_ms() - started
+    })
+    return resp
+  })
+}
+
+struct HttpReply {
+  next_buf string
+  status int
+  allow string
+  body string
+}
+
+fn read_reply(conn TCPStream, buf string, no_body bool) HttpReply {
+  var data = buf
+  for data:index_of("\r\n\r\n") < 0 {
+    val chunk = conn:read(4096):unwrap()
+    if chunk:len == 0 { panic("Unexpected EOF reading HTTP headers") }
+    val sb = string_builder(chunk:len)
+    for b in chunk { sb:write_byte(b) }
+    data += sb:to_string()
+  }
+  val split = data:index_of("\r\n\r\n")
+  val head = data:byte_slice(0, split)
+  var rest = data:byte_slice(split + 4, data:byte_len)
+  val lines = head:split("\r\n")
+  val status = int(lines[0]:split(" ")[1]):unwrap()
+  var length = 0
+  var allow = ""
+  for line in lines {
+    val low = line:lower()
+    if low:starts_with("content-length:") {
+      length = int(low:byte_slice(15, low:byte_len):trim()):unwrap()
+    } else if low:starts_with("allow:") {
+      allow = line:byte_slice(6, line:byte_len):trim()
+    }
+  }
+  if no_body {
+    return HttpReply { next_buf: rest, status: status, allow: allow, body: "" }
+  }
+  for rest:byte_len < length {
+    val chunk = conn:read(4096):unwrap()
+    if chunk:len == 0 { panic("Unexpected EOF reading HTTP body") }
+    val sb = string_builder(chunk:len)
+    for b in chunk { sb:write_byte(b) }
+    rest += sb:to_string()
+  }
+  return HttpReply {
+    next_buf: rest:byte_slice(length, rest:byte_len),
+    status: status,
+    allow: allow,
+    body: rest:byte_slice(0, length)
+  }
+}
+
+fn send_one(conn TCPStream, addr string, buf string, method string, target string, body string, close bool) HttpReply {
+  val conn_hdr = if close then "close" else "keep-alive"
+  val len_hdr = if body:byte_len > 0 then "Content-Length: $(body:byte_len)\r\n" else ""
+  val raw = "$method $target HTTP/1.1\r\nHost: $addr\r\nConnection: $conn_hdr\r\n$len_hdr\r\n$body"
+  conn:write(raw:bytes()):unwrap()
+  return read_reply(conn, buf, method == "HEAD" or method == "OPTIONS")
+}
+
+fn run_client(addr string) {
+  val conn = tcp_connect(addr):unwrap()
+  var buf = ""
+  val r1 = send_one(conn, addr, buf, "POST", "/api/v1/receipts/North%20Shop", "{\"amount_cents\":750}", false)
+  buf = r1:next_buf
+  assert r1:status == 201
+  val rec = json_decode[Receipt](r1:body):unwrap()
+  assert rec:store == "North Shop" and rec:amount_cents == 750 and rec:id:len == 36
+
+  val r2 = send_one(conn, addr, buf, "POST", "/api/v1/receipts/North%20Shop", "{\"amount_cents\":0}", false)
+  buf = r2:next_buf
+  assert r2:status == 422
+
+  val r3 = send_one(conn, addr, buf, "GET", "/a/new/edit", "", false)
+  buf = r3:next_buf
+  assert r3:status == 200 and r3:body == "edit:new"
+
+  val r4 = send_one(conn, addr, buf, "GET", "/query?tag=a+b&tag=c&flag&expr=1=2&user%5Bname%5D=ali", "", false)
+  buf = r4:next_buf
+  assert r4:status == 200 and r4:body == "a+b;a+b|c;;1=2;ali"
+
+  val r5 = send_one(conn, addr, buf, "POST", "/readonly", "{}", false)
+  buf = r5:next_buf
+  assert r5:status == 405 and r5:allow == "GET, HEAD, OPTIONS"
+
+  val r6 = send_one(conn, addr, buf, "HEAD", "/readonly", "", false)
+  buf = r6:next_buf
+  assert r6:status == 200 and r6:body == ""
+
+  val r7 = send_one(conn, addr, buf, "OPTIONS", "/postonly", "", false)
+  buf = r7:next_buf
+  assert r7:status == 204 and r7:allow == "OPTIONS, POST"
+
+  val r8 = send_one(conn, addr, buf, "GET", "/bad%00", "", true)
+  assert r8:status == 400
+  conn:close()
+  println("REST client passed")
+}
+
+fn run_event_client(addr string) {
+  val conn = tcp_connect(addr):unwrap()
+  var buf = ""
+  val r1 = send_one(conn, addr, buf, "POST", "/api/v1/receipts/West%20End", "{\"amount_cents\":420}", false)
+  buf = r1:next_buf
+  assert r1:status == 201
+  val r2 = send_one(conn, addr, buf, "POST", "/api/v1/receipts/West%20End", "{\"amount_cents\":-1}", true)
+  assert r2:status == 422
+  conn:close()
+  println("Event client passed")
+}
+
+fn main {
+  val mode = args()[0]
+  val addr = args()[1]
+  val opts = HTTPServerOptions { workers: 4, queue_capacity: 64, max_keepalive_requests: 32 }
+  if mode == "server" {
+    val app = Server::new(live_routes):with_options(opts)
+    app:listen(addr) or { panic(str(err)) }
+    println("REST server drained")
+  } else if mode == "listen_with" {
+    val events = channel[AccessLog](64)
+    val consumer = spawn fn {
+      var count = 0
+      for {
+        val ev = events:recv() or { break }
+        if ev:route:starts_with("/api/v1/receipts/") and ev:status >= 200 { count += 1 }
+      }
+      return count
+    }
+    val served = listen_with(addr, opts, events, event_routes)
+    events:close()
+    val total = consumer:join()
+    served or { panic(str(err)) }
+    println("REST events $total")
+  } else if mode == "client" {
+    run_client(addr)
+  } else if mode == "event_client" {
+    run_event_client(addr)
+  } else {
+    panic("Unknown mode: $mode")
+  }
+}

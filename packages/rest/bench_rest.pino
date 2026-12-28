@@ -1,0 +1,116 @@
+from REST import Context, Matcher, RouteSpec, Router, Server, compile_matcher, raw_path_len
+
+fn build_specs(count int) []RouteSpec {
+  var specs = []RouteSpec
+  var i = 0
+  for i < count {
+    val pad = if i < 10 then "000$i" else if i < 100 then "00$i" else if i < 1000 then "0$i" else "$i"
+    if i % 10 == 3 {
+      specs:push(RouteSpec { method: 0, pattern: "/api/v1/very-long-static-segment-name/$pad/:id", slot: i })
+    } else if i % 10 == 7 {
+      specs:push(RouteSpec { method: 0, pattern: "/api/v1/very-long-static-segment-name/$pad/sp", slot: i })
+    } else {
+      specs:push(RouteSpec { method: 0, pattern: "/api/v1/very-long-static-segment-name/$pad/ok", slot: i })
+    }
+    i += 1
+  }
+  return specs
+}
+
+fn run_matcher_bench(count int, iters int, kind string) {
+  val specs = build_specs(count)
+  val m = compile_matcher(specs) or { panic(err) }
+  val target_hit = if count >= 10 then "/api/v1/very-long-static-segment-name/0008/ok" else "/api/v1/very-long-static-segment-name/0000/ok"
+  val target_miss = "/api/v1/very-long-static-segment-name/9999/nope"
+  val target_cap = if count >= 10 then "/api/v1/very-long-static-segment-name/0003/alpha-beta-gamma-delta-123456" else "/api/v1/very-long-static-segment-name/0000/ok"
+  val target = match kind {
+    when "base" -> target_hit
+    when "hit" -> target_hit
+    when "miss" -> target_miss
+    when "cap" -> target_cap
+    else -> target_hit
+  }
+  val plen = raw_path_len(target)
+  var sum = 0
+  var i = 0
+  if kind == "base" {
+    for i < iters {
+      sum += i % 7
+      i += 1
+    }
+  } else {
+    for i < iters {
+      val ep = m:match_path(target, plen)
+      sum += ep
+      i += 1
+    }
+  }
+  println("matcher kind=$kind routes=$count iters=$iters sum=$sum")
+}
+
+struct Payment {
+  amount_cents int
+}
+
+@@JSON(rename_all = "camelCase")
+struct Receipt {
+  id string
+  store string
+  amount_cents int
+  issued_at string
+}
+
+fn h_text(c Context) HTTPResponse {
+  return c:send_text("hello")
+}
+
+fn h_receipt(c Context) HTTPResponse {
+  val raw = c:params:raw("store") or { return c:status(400):send_text("Missing store.") }
+  val store = url_decode(raw) or { return c:status(400):send_text("Invalid store.") }
+  val p = c:json[Payment]() or { return c:status(400):send_text("Invalid payment.") }
+  if p:amount_cents <= 0 { return c:status(422):send_text("Expected a positive amount.") }
+  val receipt = Receipt {
+    id: uuid_v4(),
+    store: store,
+    amount_cents: p:amount_cents,
+    issued_at: format_iso8601(now_unix_ms())
+  }
+  return c:status(201):header("cache-control", "no-store"):send_json(receipt)
+}
+
+fn bench_routes() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  val mut r = Router::new()
+  r:get("/text", h_text)
+  r:group("/api/v1", fn (mut api Router) {
+    api:post("/receipts/:store", h_receipt)
+  })
+  return r:freeze()
+}
+
+fn main {
+  val mode = args()[0]
+  if mode == "matcher" {
+    val count = int(args()[1]):unwrap()
+    val iters = int(args()[2]):unwrap()
+    val kind = args()[3]
+    run_matcher_bench(count, iters, kind)
+    return
+  }
+  val addr = args()[1]
+  if mode == "seq" {
+    val handler = bench_routes() or { panic(str(err)) }
+    http_serve(addr, handler) or { panic(str(err)) }
+    return
+  }
+  if mode == "pool1" {
+    val opts = HTTPServerOptions { workers: 1, queue_capacity: 64, max_keepalive_requests: 100 }
+    Server::new(bench_routes):with_options(opts):listen(addr) or { panic(str(err)) }
+    return
+  }
+  if mode == "pool4" {
+    val opts = HTTPServerOptions { workers: 4, queue_capacity: 64, max_keepalive_requests: 100 }
+    Server::new(bench_routes):with_options(opts):listen(addr) or { panic(str(err)) }
+    return
+  }
+  panic("Unknown mode: $mode")
+}

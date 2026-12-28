@@ -1,0 +1,292 @@
+module REST
+
+struct LayerNode {
+  layer fn (Context, fn (Context) -> HTTPResponse) -> HTTPResponse
+  prev []LayerNode
+}
+
+struct Chain {
+  has_layer bool
+  layer fn (Context, fn (Context) -> HTTPResponse) -> HTTPResponse
+  handler fn (Context) -> HTTPResponse
+  next []Chain
+
+  fn call(c Context) HTTPResponse {
+    if not self:has_layer { return self:handler(c) }
+    return self:layer(c, self:invoke_next)
+  }
+
+  fn invoke_next(c Context) HTTPResponse {
+    val nxt = self:next[0]
+    return nxt:call(c)
+  }
+}
+
+fn empty_layer(c Context, next fn (Context) -> HTTPResponse) HTTPResponse {
+  return c:status(500):send_text("Internal Server Error")
+}
+
+struct HandlerNode {
+  slot int
+  height int
+  chain Chain
+  left []HandlerNode
+  right []HandlerNode
+}
+
+fn node_height(nodes []HandlerNode) int {
+  if nodes:len == 0 { return 0 }
+  return nodes[0]:height
+}
+
+fn make_handler_node(slot int, ch Chain, left []HandlerNode, right []HandlerNode) []HandlerNode {
+  val lh = node_height(left)
+  val rh = node_height(right)
+  val h = (if lh > rh then lh else rh) + 1
+  return [HandlerNode { slot: slot, height: h, chain: ch, left: left, right: right }]
+}
+
+fn rotate_right(y HandlerNode) []HandlerNode {
+  val x = y:left[0]
+  val new_y = make_handler_node(y:slot, y:chain, x:right, y:right)
+  return make_handler_node(x:slot, x:chain, x:left, new_y)
+}
+
+fn rotate_left(x HandlerNode) []HandlerNode {
+  val y = x:right[0]
+  val new_x = make_handler_node(x:slot, x:chain, x:left, y:left)
+  return make_handler_node(y:slot, y:chain, new_x, y:right)
+}
+
+fn rebalance_handler(node []HandlerNode) []HandlerNode {
+  val n = node[0]
+  val bal = node_height(n:left) - node_height(n:right)
+  if bal > 1 {
+    val left = n:left[0]
+    if node_height(left:left) < node_height(left:right) {
+      val rotated = rotate_left(left)
+      val fixed = make_handler_node(n:slot, n:chain, rotated, n:right)
+      return rotate_right(fixed[0])
+    }
+    return rotate_right(n)
+  }
+  if bal < -1 {
+    val right = n:right[0]
+    if node_height(right:right) < node_height(right:left) {
+      val rotated = rotate_right(right)
+      val fixed = make_handler_node(n:slot, n:chain, n:left, rotated)
+      return rotate_left(fixed[0])
+    }
+    return rotate_left(n)
+  }
+  return node
+}
+
+fn insert_handler(nodes []HandlerNode, slot int, ch Chain) []HandlerNode {
+  if nodes:len == 0 {
+    return make_handler_node(slot, ch, []HandlerNode, []HandlerNode)
+  }
+  val n = nodes[0]
+  val updated = if slot < n:slot then make_handler_node(n:slot, n:chain, insert_handler(n:left, slot, ch), n:right)
+    else make_handler_node(n:slot, n:chain, n:left, insert_handler(n:right, slot, ch))
+  return rebalance_handler(updated)
+}
+
+fn fold_chain(layers []LayerNode, h fn (Context) -> HTTPResponse) Chain {
+  var cur = Chain { has_layer: false, layer: empty_layer, handler: h, next: []Chain }
+  var node = layers
+  for node:len > 0 {
+    val head = node[0]
+    cur = Chain { has_layer: true, layer: head:layer, handler: h, next: [cur] }
+    node = head:prev
+  }
+  return cur
+}
+
+fn call_handler(nodes []HandlerNode, slot int, c Context) HTTPResponse {
+  var cur = nodes
+  for cur:len > 0 {
+    val n = cur[0]
+    if slot == n:slot { return n:chain:call(c) }
+    cur = if slot < n:slot then n:left else n:right
+  }
+  return c:status(404):send_text("Not Found")
+}
+
+fn join_prefix(base string, sub string) string {
+  if base == "" { return sub }
+  if sub == "" { return base }
+  val base_slash = base:byte_len > 0 and int(base:byte_at(base:byte_len - 1)) == 47
+  val sub_slash = sub:byte_len > 0 and int(sub:byte_at(0)) == 47
+  if base_slash and sub_slash {
+    return base + sub:byte_slice(1, sub:byte_len)
+  }
+  if not base_slash and not sub_slash {
+    return base + "/" + sub
+  }
+  return base + sub
+}
+
+pub struct CompiledRouter {
+  matcher Matcher
+  tree []HandlerNode
+  empty_headers []HTTPHeader
+  text_headers []HTTPHeader
+  json_headers []HTTPHeader
+  empty_strings []string
+  empty_ints []int
+
+  pub fn handle(req HTTPRequest) HTTPResponse {
+    val method = method_id(req:method)
+    if method < 0 {
+      return HTTPResponse { status: 501, headers: self:text_headers, body: "Not Implemented" }
+    }
+    if not validate_target_bytes(req:target) {
+      return HTTPResponse { status: 400, headers: self:text_headers, body: "Bad Request" }
+    }
+    val path_len = raw_path_len(req:target)
+    val ep = self:matcher:match_path(req:target, path_len)
+    if ep < 0 {
+      return HTTPResponse { status: 404, headers: self:text_headers, body: "Not Found" }
+    }
+    val slot = self:matcher:slot_for(ep, method)
+    if slot < 0 {
+      val allow = self:matcher:allow_for(ep)
+      if method == 6 {
+        return HTTPResponse {
+          status: 204,
+          headers: [HTTPHeader { name: "allow", value: allow }],
+          body: ""
+        }
+      }
+      return HTTPResponse {
+        status: 405,
+        headers: [
+          HTTPHeader { name: "allow", value: allow },
+          HTTPHeader { name: "content-type", value: "text/plain; charset=utf-8" }
+        ],
+        body: "Method Not Allowed"
+      }
+    }
+    val qstart = if path_len < req:target:byte_len then path_len + 1 else -1
+    val params = self:matcher:params_for(ep, req:target, path_len)
+    val query = Query { target: req:target, query_start: qstart }
+    val ctx = Context {
+      req: req,
+      params: params,
+      query: query,
+      status_code: 200,
+      headers: self:empty_headers,
+      text_tpl: self:text_headers,
+      json_tpl: self:json_headers
+    }
+    return call_handler(self:tree, slot, ctx)
+  }
+}
+
+pub struct Router {
+  prefix string
+  mut layers []LayerNode
+  mut specs []RouteSpec
+  mut tree []HandlerNode
+  mut next_slot int
+  mut first_err string
+
+  pub static fn new() Router {
+    return Router {
+      prefix: "",
+      layers: []LayerNode,
+      specs: []RouteSpec,
+      tree: []HandlerNode,
+      next_slot: 0,
+      first_err: ""
+    }
+  }
+
+  pub mut fn use(layer fn (Context, fn (Context) -> HTTPResponse) -> HTTPResponse) {
+    self:layers = [LayerNode { layer: layer, prev: self:layers }]
+  }
+
+  pub mut fn group(prefix string, configure fn (mut Router)) {
+    if self:first_err == "" and prefix != "" and int(prefix:byte_at(0)) != 47 {
+      self:first_err = "Route path must start with '/'."
+    }
+    var child = Router {
+      prefix: join_prefix(self:prefix, prefix),
+      layers: self:layers,
+      specs: self:specs,
+      tree: self:tree,
+      next_slot: self:next_slot,
+      first_err: self:first_err
+    }
+    configure(mut child)
+    self:specs = child:specs
+    self:tree = child:tree
+    self:next_slot = child:next_slot
+    if self:first_err == "" { self:first_err = child:first_err }
+  }
+
+  mut fn register(method int, path string, h fn (Context) -> HTTPResponse) {
+    if path == "" or int(path:byte_at(0)) != 47 {
+      if self:first_err == "" {
+        self:first_err = "Route path must start with '/'."
+      }
+      return
+    }
+    val full_path = join_prefix(self:prefix, path)
+    val slot = self:next_slot
+    self:next_slot = slot + 1
+    self:specs:push(RouteSpec { method: method, pattern: full_path, slot: slot })
+    val ch = fold_chain(self:layers, h)
+    self:tree = insert_handler(self:tree, slot, ch)
+  }
+
+  pub mut fn get(path string, h fn (Context) -> HTTPResponse) { self:register(0, path, h) }
+  pub mut fn post(path string, h fn (Context) -> HTTPResponse) { self:register(1, path, h) }
+  pub mut fn put(path string, h fn (Context) -> HTTPResponse) { self:register(2, path, h) }
+  pub mut fn patch(path string, h fn (Context) -> HTTPResponse) { self:register(3, path, h) }
+  pub mut fn delete(path string, h fn (Context) -> HTTPResponse) { self:register(4, path, h) }
+  pub mut fn head(path string, h fn (Context) -> HTTPResponse) { self:register(5, path, h) }
+  pub mut fn options(path string, h fn (Context) -> HTTPResponse) { self:register(6, path, h) }
+
+  pub fn compile() Result[CompiledRouter, IOError] {
+    if self:first_err != "" {
+      return Result::Failure(IOError::Gremlin(self:first_err))
+    }
+    val matcher = compile_matcher(self:specs) or {
+      return Result::Failure(IOError::Gremlin(err))
+    }
+    return Result::Success(CompiledRouter {
+      matcher: matcher,
+      tree: self:tree,
+      empty_headers: []HTTPHeader,
+      text_headers: [HTTPHeader { name: "content-type", value: "text/plain; charset=utf-8" }],
+      json_headers: [HTTPHeader { name: "content-type", value: "application/json" }],
+      empty_strings: []string,
+      empty_ints: []int
+    })
+  }
+
+  pub fn freeze() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+    val compiled = self:compile() or { return Result::Failure(err) }
+    return Result::Success(compiled:handle)
+  }
+}
+
+fn empty_handler(c Context) HTTPResponse {
+  return c:status(500):send_text("Internal Server Error")
+}
+
+# Ensures every verb method and use() has a static call site so the self-host
+# HTTP pool checker resolves indirect fields when an app uses only a subset.
+fn ensure_pool_verb_sites() {
+  val mut r = Router::new()
+  r:use(empty_layer)
+  r:get("/", empty_handler)
+  r:post("/", empty_handler)
+  r:put("/", empty_handler)
+  r:patch("/", empty_handler)
+  r:delete("/", empty_handler)
+  r:head("/", empty_handler)
+  r:options("/", empty_handler)
+}

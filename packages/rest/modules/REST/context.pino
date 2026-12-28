@@ -1,0 +1,70 @@
+module REST
+
+fn ascii_lower(b int) int {
+  if b >= 65 and b <= 90 { return b + 32 }
+  return b
+}
+
+fn has_header_ci(headers []HTTPHeader, name string) bool {
+  val n = name:byte_len
+  for h in headers {
+    if h:name:byte_len != n { continue }
+    var same = true
+    for i in n {
+      if ascii_lower(int(h:name:byte_at(i))) != ascii_lower(int(name:byte_at(i))) {
+        same = false
+        break
+      }
+    }
+    if same { return true }
+  }
+  return false
+}
+
+fn with_default_content_type(headers []HTTPHeader, content_type string, tpl []HTTPHeader) []HTTPHeader {
+  if headers:len == 0 { return tpl }
+  if has_header_ci(headers, "content-type") { return headers }
+  var out = headers
+  out:push(HTTPHeader { name: "content-type", value: content_type })
+  return out
+}
+
+pub struct Context {
+  pub req HTTPRequest
+  pub params Params
+  pub query Query
+  mut status_code int = 200
+  mut headers []HTTPHeader = []HTTPHeader
+  text_tpl []HTTPHeader = [HTTPHeader { name: "content-type", value: "text/plain; charset=utf-8" }]
+  json_tpl []HTTPHeader = [HTTPHeader { name: "content-type", value: "application/json" }]
+
+  pub fn status(code int) Context {
+    var next = self
+    next:status_code = code
+    return next
+  }
+
+  pub fn header(name string, value string) Context {
+    var next = self
+    next:headers:push(HTTPHeader { name: name, value: value })
+    return next
+  }
+
+  pub fn send_text(text string) HTTPResponse {
+    val out = with_default_content_type(self:headers, "text/plain; charset=utf-8", self:text_tpl)
+    return HTTPResponse { status: self:status_code, headers: out, body: text }
+  }
+
+  pub fn empty() HTTPResponse {
+    return HTTPResponse { status: self:status_code, headers: self:headers, body: "" }
+  }
+
+  @@Generic[T] pub fn json() Result[T, string] {
+    return json_decode[T](self:req:body)
+  }
+
+  @@Generic[T] pub fn send_json(v T) HTTPResponse {
+    val out = with_default_content_type(self:headers, "application/json", self:json_tpl)
+    return HTTPResponse { status: self:status_code, headers: out, body: json_encode(v) }
+  }
+}

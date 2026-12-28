@@ -1,0 +1,236 @@
+module REST
+
+fn hex_nibble(b int) int {
+  if b >= 48 and b <= 57 { return b - 48 }
+  if b >= 65 and b <= 70 { return b - 55 }
+  if b >= 97 and b <= 102 { return b - 87 }
+  return -1
+}
+
+fn find_raw_byte(s string, start int, limit int, needle int) int {
+  var i = start
+  for i < limit {
+    if int(s:byte_at(i)) == needle { return i }
+    i += 1
+  }
+  return -1
+}
+
+fn bytes_equal_slice(haystack string, start int, end int, needle string) bool {
+  val slice_len = end - start
+  if slice_len != needle:byte_len { return false }
+  var i = 0
+  for i < slice_len {
+    if haystack:byte_at(start + i) != needle:byte_at(i) { return false }
+    i += 1
+  }
+  return true
+}
+
+pub fn raw_path_len(target string) int {
+  val n = target:byte_len
+  val q = find_raw_byte(target, 0, n, 63)
+  return if q >= 0 then q else n
+}
+
+# Validate percent-encoding syntax, strict RFC 3629 UTF-8 of decoded bytes,
+# and absence of raw or percent-encoded NUL bytes in O(target bytes) with zero allocations.
+pub fn validate_target_bytes(target string) bool {
+  val n = target:byte_len
+  var i = 0
+  var need = 0
+  var min_c = 128
+  var max_c = 191
+  var in_query = false
+  for i < n {
+    val raw = int(target:byte_at(i))
+    if raw == 0 { return false }
+    if not in_query and raw == 63 {
+      if need != 0 { return false }
+      in_query = true
+      i += 1
+      continue
+    }
+    if in_query and (raw == 38 or raw == 61) {
+      if need != 0 { return false }
+      i += 1
+      continue
+    }
+    var b = raw
+    if raw == 37 {
+      if i + 2 >= n { return false }
+      val hi = hex_nibble(int(target:byte_at(i + 1)))
+      val lo = hex_nibble(int(target:byte_at(i + 2)))
+      if hi < 0 or lo < 0 { return false }
+      b = hi * 16 + lo
+      i += 3
+    } else {
+      i += 1
+    }
+    if need == 0 {
+      if b == 0 { return false }
+      if b <= 127 {
+        continue
+      } else if b >= 194 and b <= 223 {
+        need = 1
+        min_c = 128
+        max_c = 191
+      } else if b == 224 {
+        need = 2
+        min_c = 160
+        max_c = 191
+      } else if (b >= 225 and b <= 236) or (b >= 238 and b <= 239) {
+        need = 2
+        min_c = 128
+        max_c = 191
+      } else if b == 237 {
+        need = 2
+        min_c = 128
+        max_c = 159
+      } else if b == 240 {
+        need = 3
+        min_c = 144
+        max_c = 191
+      } else if b >= 241 and b <= 243 {
+        need = 3
+        min_c = 128
+        max_c = 191
+      } else if b == 244 {
+        need = 3
+        min_c = 128
+        max_c = 143
+      } else {
+        return false
+      }
+    } else {
+      if b < min_c or b > max_c { return false }
+      need -= 1
+      min_c = 128
+      max_c = 191
+    }
+  }
+  return need == 0
+}
+
+pub struct Params {
+  target string
+  path_len int
+  pattern string
+  cap_names []string
+  cap_kinds []int
+  cap_segs []int
+
+  pub fn route() string {
+    return self:pattern
+  }
+
+  pub fn raw(name string) Option[string] {
+    var idx = -1
+    for i, cap in self:cap_names {
+      if cap == name {
+        idx = i
+        break
+      }
+    }
+    if idx < 0 { return Option::None }
+    val want_seg = self:cap_segs[idx]
+    val kind = self:cap_kinds[idx]
+    var seg = 0
+    var pos = 0
+    for pos < self:path_len {
+      if int(self:target:byte_at(pos)) == 47 {
+        seg += 1
+        if seg == want_seg {
+          val start = pos + 1
+          if kind == 1 {
+            return Option::Some(self:target:byte_slice(start, self:path_len))
+          }
+          val next_slash = find_raw_byte(self:target, start, self:path_len, 47)
+          val end = if next_slash >= 0 then next_slash else self:path_len
+          return Option::Some(self:target:byte_slice(start, end))
+        }
+      }
+      pos += 1
+    }
+    return Option::None
+  }
+
+  pub fn get(name string) Option[string] {
+    val value = self:raw(name) or { return Option::None }
+    if find_raw_byte(value, 0, value:byte_len, 37) < 0 {
+      return Option::Some(value)
+    }
+    val decoded = url_decode(value) or { return Option::None }
+    return Option::Some(decoded)
+  }
+}
+
+fn query_key_matches(target string, start int, end int, name string) bool {
+  if find_raw_byte(target, start, end, 37) < 0 {
+    return bytes_equal_slice(target, start, end, name)
+  }
+  val raw_key = target:byte_slice(start, end)
+  val decoded = url_decode(raw_key) or { return false }
+  return decoded == name
+}
+
+fn decode_query_value(target string, start int, end int) Option[string] {
+  if start >= end { return Option::Some("") }
+  val raw_val = target:byte_slice(start, end)
+  if find_raw_byte(raw_val, 0, raw_val:byte_len, 37) < 0 {
+    return Option::Some(raw_val)
+  }
+  val decoded = url_decode(raw_val) or { return Option::None }
+  return Option::Some(decoded)
+}
+
+pub struct Query {
+  target string
+  query_start int
+
+  pub fn get(name string) Option[string] {
+    if self:query_start < 0 { return Option::None }
+    val n = self:target:byte_len
+    var pos = self:query_start
+    for pos < n {
+      val amp = find_raw_byte(self:target, pos, n, 38)
+      val pair_end = if amp >= 0 then amp else n
+      if pair_end > pos {
+        val eq = find_raw_byte(self:target, pos, pair_end, 61)
+        val key_end = if eq >= 0 then eq else pair_end
+        if query_key_matches(self:target, pos, key_end, name) {
+          val val_start = if eq >= 0 then eq + 1 else pair_end
+          return decode_query_value(self:target, val_start, pair_end)
+        }
+      }
+      if amp < 0 { break }
+      pos = amp + 1
+    }
+    return Option::None
+  }
+
+  pub fn all(name string) []string {
+    var out = []string
+    if self:query_start < 0 { return out }
+    val n = self:target:byte_len
+    var pos = self:query_start
+    for pos < n {
+      val amp = find_raw_byte(self:target, pos, n, 38)
+      val pair_end = if amp >= 0 then amp else n
+      if pair_end > pos {
+        val eq = find_raw_byte(self:target, pos, pair_end, 61)
+        val key_end = if eq >= 0 then eq else pair_end
+        if query_key_matches(self:target, pos, key_end, name) {
+          val val_start = if eq >= 0 then eq + 1 else pair_end
+          match decode_query_value(self:target, val_start, pair_end) {
+            when Option::Some(v) { out:push(v) }
+            when Option::None {}
+          }
+        }
+      }
+      if amp < 0 { break }
+      pos = amp + 1
+    }
+    return out
+  }
+}

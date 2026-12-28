@@ -1,0 +1,74 @@
+module REST
+
+fn expand_addr(addr string) string {
+  if addr:byte_len > 0 and int(addr:byte_at(0)) == 58 {
+    return "127.0.0.1" + addr
+  }
+  return addr
+}
+
+@@JSON(rename_all = "camelCase")
+pub struct AccessLog {
+  pub method string
+  pub route string
+  pub status int
+  pub elapsed_ms int
+}
+
+# Opt-in structured JSON access log middleware. Emits method, route template,
+# status, and elapsed milliseconds to stderr via eprint_line_sync; excludes raw
+# URLs, headers, and bodies.
+pub fn access_log(c Context, next fn (Context) -> HTTPResponse) HTTPResponse {
+  val started = monotonic_ms()
+  val resp = next(c)
+  val elapsed = monotonic_ms() - started
+  val entry = AccessLog {
+    method: c:req:method,
+    route: c:params:route(),
+    status: resp:status,
+    elapsed_ms: elapsed
+  }
+  eprint_line_sync(json_encode(entry))
+  return resp
+}
+
+pub struct Server {
+  factory fn () -> Result[fn (HTTPRequest) -> HTTPResponse, IOError]
+  options HTTPServerOptions
+
+  pub static fn new(factory fn () -> Result[fn (HTTPRequest) -> HTTPResponse, IOError]) Server {
+    return Server {
+      factory: factory,
+      options: HTTPServerOptions {}
+    }
+  }
+
+  pub fn with_options(options HTTPServerOptions) Server {
+    return Server {
+      factory: self:factory,
+      options: options
+    }
+  }
+
+  pub fn listen(addr string) Result[void, IOError] {
+    return http_serve_pool(expand_addr(addr), self:options, self:factory)
+  }
+}
+
+fn empty_event_factory(events Channel[AccessLog]) Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  return Result::Failure(IOError::Gremlin("No factory configured."))
+}
+
+pub fn listen_with(
+  addr string,
+  options HTTPServerOptions,
+  events Channel[AccessLog],
+  factory fn (Channel[AccessLog]) -> Result[fn (HTTPRequest) -> HTTPResponse, IOError]
+) Result[void, IOError] {
+  return http_serve_pool_with(expand_addr(addr), options, events, factory)
+}
+
+fn ensure_listen_with_site() Result[void, IOError] {
+  val ch = channel[AccessLog](1)
+  return listen_with(":0", HTTPServerOptions {}, ch, empty_event_factory)
+}
