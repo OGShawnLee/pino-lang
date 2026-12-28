@@ -349,8 +349,10 @@ SV sh_method(const char *name,int t,int n,SV **a,PinoLoc loc) {
     if (SH_IS("replace")) return sh_str(pino_str_replace(s,y.u.s,z.u.s));
     if (SH_IS("split")) return sh_strings(t,pino_str_split(s,y.u.s));
     if (SH_IS("byte_at")) return sh_int(6,sh_byte(s,y.u.i,loc));
-    SV v=sh_new(t,0,pino_str_len(&s));
-    for (int64_t i=0;i<pino_str_len(&s);i++) sh_push(v.u.o,sh_int(6,(uint8_t)pino_str_data(&s)[i]));
+    int64_t len=pino_str_len(&s);
+    SV v=sh_new(t,0,len);
+    if (len) memcpy(v.u.o->a,pino_str_data(&s),(size_t)len);
+    v.u.o->len=len;
     return v;
   }
   if (x.t==9) {

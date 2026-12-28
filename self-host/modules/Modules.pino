@@ -203,8 +203,7 @@ pub fn module_root(dir string) string {
   return ""
 }
 
-# args() omits argv[0]. Ask a child for its parent's executable only on
-# fallback, once per process, so an installed compiler can be relocated.
+# Cache the executable-relative fallback only after project and override lookups miss.
 var installed Option[string] = Option::None
 
 pub fn installed_stdlib() string {
@@ -215,18 +214,7 @@ pub fn installed_stdlib() string {
 }
 
 fn executable_stdlib() string {
-  val os = env("OS") or { yield "" }
-  var exe = ""
-  if os == "Windows_NT" {
-    val system = env("SystemRoot") or { return "" }
-    val ps = "$system/System32/WindowsPowerShell/v1.0/powershell.exe"
-    val cmd = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-Process -Id (Get-CimInstance Win32_Process -Filter ('ProcessId='+\$PID)).ParentProcessId).Path"
-    val result = exec_process(ps, ["-NoProfile", "-NonInteractive", "-Command", cmd]) or { return "" }
-    if result:exit_code == 0 { exe = result:stdout:trim():replace("\\", "/") }
-  } else {
-    val result = exec_process("/bin/sh", ["-c", "/usr/bin/readlink /proc/\$PPID/exe || /bin/ps -p \$PPID -o comm="]) or { return "" }
-    if result:exit_code == 0 { exe = result:stdout:trim() }
-  }
+  val exe = executable_path():replace("\\", "/")
   return if exe:contains("/") then directory(exe) + "/stdlib" else ""
 }
 

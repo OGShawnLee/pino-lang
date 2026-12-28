@@ -2,7 +2,7 @@ module Checker
 
 from AST import ExprKind, StmtKind, DeclKind, Expr, ASTArena
 from Modules import CompiledUnit
-from Types import TypeTag, string_builder_type, unify, substitute_type_params
+from Types import TypeTag, string_builder_type, tcp_stream, unify, substitute_type_params
 
 struct HttpPoolUse {
   file int
@@ -12,13 +12,7 @@ struct HttpPoolUse {
 }
 
 fn http_worker_builtin(name string) bool {
-  if name == "channel" { return false }
-  if worker_builtin(name) { return true }
-  return name in [
-    "json_decode", "json_encode", "url_encode", "url_decode", "uuid_v4",
-    "now_unix_ms", "monotonic_ms", "format_iso8601", "parse_iso8601",
-    "eprint_line_sync"
-  ]
+  return name != "channel" and worker_builtin(name)
 }
 
 fn is_named_static_factory(c State, sym int) bool {
@@ -573,7 +567,7 @@ fn check_http_worker_body(mut c State, unit CompiledUnit, idx HttpPoolIndex, use
                 c:error(use:token, "PN3605", "An HTTP worker can only send on a Channel.")
                 return
               }
-            } else if base != string_builder_type {
+            } else if base != string_builder_type and base != tcp_stream {
               c:error(use:token, "PN3605", "An HTTP worker cannot use '$(info:name)'.")
               return
             }

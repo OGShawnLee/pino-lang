@@ -233,6 +233,23 @@ fn main() Result[void, IOError] {
 """)
 }
 
+test "HTTP workers may use a local TCP client and HMAC" {
+  accepts("""
+fn handle(r HTTPRequest) HTTPResponse {
+  val client = tcp_connect("127.0.0.1:1") or { panic(str(err)) }
+  val signature = hmac_sha256_hex("key", r:body)
+  client:write(signature:bytes()):unwrap()
+  val _ = client:read(1):unwrap()
+  client:write_bytes(r:body:bytes()):unwrap()
+  val _ = client:read_bytes(1):unwrap()
+  client:close()
+  return HTTPResponse { status: 200, headers: []HTTPHeader, body: signature }
+}
+fn make() Result[fn (HTTPRequest) -> HTTPResponse, IOError] { return Result::Success(handle) }
+fn main() Result[void, IOError] { return http_serve_pool(":0", HTTPServerOptions {}, make) }
+""")
+}
+
 test "HTTP pool skips uncalled builder methods and unused Server listen wrappers" {
   accepts("""
 struct Req { path string }

@@ -231,7 +231,7 @@ test "worker safety includes outer bindings, imported callees and recursive effe
   rejected_body("var n = 1 fn f() int { return n } val t = spawn fn { return f() } t:join()", "PN3604")
   rejects("interface I { fn get() int } struct X { fn get() int { return g } } val g = 1 @@Generic[T is I] fn value(x T) int { return x:get() } fn main { val t = spawn fn { return value(X {}) } t:join() }", "PN3605", "")
   rejected_body("val t = spawn fn { val f = fn() -> 3 return f() } t:join()", "PN3605")
-  rejected_body("val t = spawn fn { tcp_connect(\"localhost\", 80) return true } t:join()", "PN3605")
+  rejected_body("val t = spawn fn { tcp_listen(\"127.0.0.1:0\") return true } t:join()", "PN3605")
   val lib = SourceFile::new("demo/modules/Lib.pino", "module Lib val g = 42 pub fn a(n int) int { return b(n) } fn b(n int) int { if n == 0 { return g } return a(n - 1) }")
   val root = SourceFile::new("demo/main.pino", "import Lib fn main { val t = spawn fn { return Lib::a(3) } t:join() }")
   val r = check_unit(load_with(root, [lib]))

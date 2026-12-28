@@ -1,3 +1,6 @@
+from Checker import check
+from Source import SourceFile, Severity
+
 test "executable path names the running program" {
   val path = executable_path()
   assert path:byte_len > 0 and file_exists(path)
@@ -109,4 +112,88 @@ test "RecvError can cross channel and task boundaries" {
   }
   assert q:recv_timeout(5000):unwrap() == item
   assert task:join() == RecvError::Closed
+}
+
+test "string bytes preserve empty, inline, heap UTF-8 and 64 KiB data" {
+  val builder = string_builder(65536)
+  for i in 65536 { builder:write_byte(byte(i % 128)) }
+  val large = builder:to_string()
+  assert large:byte_len == 65536
+  for text in ["", "inline", "café ☃ and a heap-allocated UTF-8 string", large] {
+    val data = text:bytes()
+    assert data:len == text:byte_len
+    for i, octet in data { assert octet == text:byte_at(i) }
+  }
+}
+
+# TCP reads may return only part of the requested message.
+fn read_exact(stream TCPStream, size int) []byte {
+  var data = []byte
+  for data:len < size {
+    val chunk = stream:read_bytes(size - data:len) or { panic(str(err)) }
+    assert chunk:len > 0
+    for octet in chunk { data:push(octet) }
+  }
+  return data
+}
+
+test "a task owns its TCP client and exchanges authenticated binary data" {
+  val listener = tcp_listen("127.0.0.1:0") or { panic(str(err)) }
+  val addr = listener:local_addr() or { panic(str(err)) }
+  val payload = [byte(0), byte(255), byte(128), byte(1)]
+  val worker = spawn fn {
+    val client = tcp_connect(addr) or { panic(str(err)) }
+    val key = random_bytes(32) or { panic(str(err)) }
+    val mac = hmac_sha256(key, payload)
+    client:write_bytes(payload) or { panic(str(err)) }
+    client:write_bytes(mac) or { panic(str(err)) }
+    val echoed = read_exact(client, 32)
+    client:close()
+    assert constant_time_eq(mac, echoed)
+    return base64url_encode(echoed)
+  }
+  val peer = listener:accept() or { panic(str(err)) }
+  listener:close()
+  assert read_exact(peer, payload:len) == payload
+  val digest = read_exact(peer, 32)
+  peer:write_bytes(digest) or { panic(str(err)) }
+  peer:close()
+  assert worker:join() == base64url_encode(digest)
+}
+
+struct WorkerMessage { id string }
+
+test "task helpers can use typed JSON, URL, UUID and clocks" {
+  val task = spawn fn {
+    val start = monotonic_ms()
+    sleep_ms(1)
+    assert monotonic_ms() >= start
+    val now = now_unix_ms()
+    assert parse_iso8601(format_iso8601(now)):unwrap() == now
+    val msg = WorkerMessage { id: uuid_v4() }
+    val text = url_decode(url_encode(json_encode(msg))):unwrap()
+    return json_decode[WorkerMessage](text):unwrap() == msg
+  }
+  assert task:join()
+}
+
+fn reject_transfer(source string) {
+  val result = check(SourceFile::new("transfer.pino", source))
+  for d in result:diagnostics {
+    if d:severity == Severity::Error and d:code == "PN3606" { return }
+  }
+  panic("Expected PN3606 for $source")
+}
+
+test "sockets cannot cross task or channel boundaries" {
+  for typ in ["TCPStream", "TCPListener"] {
+    reject_transfer("fn f(s $typ) { val t = spawn fn { s:close() return true } t:join() }")
+    reject_transfer("fn main { val q = channel[$typ](1) }")
+  }
+  reject_transfer("""
+fn main {
+  val t = spawn fn { return tcp_connect("127.0.0.1:1"):unwrap() }
+  t:join()
+}
+""")
 }
