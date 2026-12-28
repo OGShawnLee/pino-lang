@@ -66,6 +66,7 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
   for d in m:defs {
     for field in d:members { if field:target >= 0 and field:name in dispatched { indirect:add(field:target) } }
   }
+  if options:json { emit_codecs(mut w) }
   w:add("SV sh_call(int id,SV **args){ (void)args;switch(id){")
   for id in indirect { w:adapter(id, m:funcs[id]) }
   w:add("default: pino_panic_cstr_at(\"Missing function.\",PINO_HERE); return SH_ZERO; }}")

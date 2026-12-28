@@ -1,0 +1,190 @@
+module CEmitter
+
+from IR import IRModule, MemberKind, Op
+from Types import TypeTag, integer, decimal, text_type, boolean, octet
+
+# Collect only reachable codecs. Prototypes before definitions support cycles
+# through vectors, maps and Option without recursively expanding the layout.
+fn collect_codec(m IRModule, t int, mut seen set[int]) {
+  if t in seen { return }
+  seen:add(t)
+  val info = m:types:types[t]
+  if info:kind == TypeTag::Struct {
+    for field in m:defs[t]:members {
+      if field:kind == MemberKind::Field and not field:skip { collect_codec(m, field:typ, mut seen) }
+    }
+  } else if info:count > 0 {
+    collect_codec(m, m:types:arg(t, info:count - 1), mut seen)
+  }
+}
+
+fn emit_codecs(mut w Writer) {
+  var readers = set[int]
+  var writers = set[int]
+  for f in w:m:funcs {
+    for x in f:insts {
+      if x:op != Op::Intrinsic { continue }
+      if x:text == "json_decode" { collect_codec(w:m, x:aux, mut readers) }
+      if x:text == "json_encode" { collect_codec(w:m, x:aux, mut writers) }
+    }
+  }
+  if readers:len > 0 { w:add(json_events()) }
+  for t in readers {
+    if w:m:types:types[t]:name == "JSON" { w:add(json_subtree()) }
+    w:add("bool sj_read$t(SjInput *,size_t,SV *,const PinoString *);")
+  }
+  for t in writers { w:add("bool sj_write$t(PinoJsonWriter *,$(w:types:names[t]),int);") }
+  for t in readers { emit_reader(mut w, t) }
+  for t in writers { emit_writer(mut w, t) }
+}
+
+fn present(m IRModule, t int, v string) string {
+  if t == text_type { return "pino_str_len(&$v)!=0" }
+  val info = m:types:types[t]
+  if info:kind == TypeTag::Vector { return "$v->len!=0" }
+  if info:kind == TypeTag::Map { return "$v.u.o->len!=0" }
+  if info:name == "Option" { return "sh_tag($v)==0" }
+  return "true"
+}
+
+fn emit_writer(mut w Writer, t int) {
+  val info = w:m:types:types[t]
+  val a = w:types
+  w:add("bool sj_write$t(PinoJsonWriter *w,$(a:names[t]) v,int d){(void)d;")
+  if t == text_type { w:add("return pino_json_write_pino_str(w,v);") }
+  else if t == decimal { w:add("return pino_json_write_number(w,v);") }
+  else if t == boolean { w:add("return pino_json_write_bool(w,v);") }
+  else if t == integer or t == octet {
+    w:add("PinoString n=pino_i64_to_str(v);bool ok=true;")
+    w:add("for(int64_t i=0;ok && i<pino_str_len(&n);i++)ok=pino_json_write_char(w,pino_str_data(&n)[i]);")
+    w:add("pino_str_release(n);return ok;")
+  } else if info:name == "JSON" { w:add("return sh_write_json(w,v,d);") }
+  else if info:name == "Option" {
+    val item = w:m:types:arg(t, 0)
+    val value = a:unbox(item, "v.u.o->a[0]", false)
+    w:add("return sh_tag(v) ? pino_json_write_null(w) : sj_write$item(w,$value,d);")
+  } else if info:kind == TypeTag::Vector {
+    val item = w:m:types:arg(t, 0)
+    w:add("if(d>=PINO_JSON_MAX_DEPTH || !pino_json_write_array_begin(w))return false;")
+    w:add("for(int64_t i=0;i<v->len;i++){if(i && !pino_json_write_comma(w))return false;")
+    w:add("if(!sj_write$item(w,(($(a:names[item])*)v->a)[i],d+1))return false;}")
+    w:add("return pino_json_write_array_end(w);")
+  } else {
+    w:add("if(d>=PINO_JSON_MAX_DEPTH || !pino_json_write_object_begin(w))return false;")
+    if info:kind == TypeTag::Map {
+      val item = w:m:types:arg(t, 1)
+      val native = string_int_map(w:m, t)
+      val key = if native then "sh_entries(o)[i/2].key" else "o->a[i].u.s"
+      val value = if native then "sh_entries(o)[i/2].value" else a:unbox(item, "o->a[i+1]", false)
+      w:add("ShObj *o=v.u.o;for(int64_t i=0;i<o->len;i+=2){if(i && !pino_json_write_comma(w))return false;")
+      w:add("if(!pino_json_write_pino_str(w,$key) || !pino_json_write_colon(w) || !sj_write$item(w,$value,d+1))return false;}")
+    } else {
+      w:add("bool comma=false;(void)v;")
+      var i = 0
+      for field in w:m:defs[t]:members {
+        if field:kind != MemberKind::Field { continue }
+        val v = "v.f$i"
+        i += 1
+        if field:skip { continue }
+        val key = quote(field:wire)
+        if field:omit { w:add("if($(present(w:m, field:typ, v))){") }
+        w:add("if(comma && !pino_json_write_comma(w))return false;")
+        w:add("comma=true;if(!pino_json_write_string(w,$key,sizeof($key)-1) || !pino_json_write_colon(w))return false;")
+        w:add("if(!sj_write$(field:typ)(w,$v,d+1))return false;")
+        if field:omit { w:add("}") }
+      }
+      w:add("(void)comma;")
+    }
+    w:add("return pino_json_write_object_end(w);")
+  }
+  w:add("}")
+}
+
+fn expect_event(mut w Writer, condition string, expected string) {
+  w:add("if($condition)return sj_expected(s,\"$expected\",field);")
+}
+
+# On success each reader hands its caller one owned value. On failure only
+# the partially constructed parent needs dropping; events remain borrowed.
+fn emit_reader(mut w Writer, t int) {
+  val info = w:m:types:types[t]
+  w:add("bool sj_read$t(SjInput *s,size_t i,SV *out,const PinoString *field){")
+  w:add("SjEvent *a=s->items,*e=&a[i];(void)e;(void)field;")
+  if t == text_type {
+    expect_event(mut w, "e->kind!=SJ_STRING", "string")
+    w:add("*out=sh_str(pino_str_retain(e->u.text));")
+  } else if t == decimal {
+    expect_event(mut w, "e->kind!=SJ_NUMBER", "float")
+    w:add("*out=sh_float(e->u.num.real);")
+  } else if t == boolean {
+    expect_event(mut w, "e->kind!=SJ_BOOL", "bool")
+    w:add("*out=sh_bool(e->value!=0);")
+  } else if t == integer or t == octet {
+    val bounds = if t == octet then " || e->u.num.i<0 || e->u.num.i>255" else ""
+    expect_event(mut w, "e->kind!=SJ_NUMBER || !e->u.num.integral$bounds", if t == octet then "byte" else "int")
+    w:add("*out=sh_int($t,e->u.num.i);")
+  } else if info:name == "JSON" { w:add("*out=sj_dynamic(a,i);") }
+  else if info:name == "Option" {
+    val item = w:m:types:arg(t, 0)
+    w:add("if(e->kind==SJ_NULL)*out=sh_new($t,1,0);else{SV x;")
+    w:add("if(!sj_read$item(s,i,&x,field))return false;")
+    w:add("*out=sh_wrap($t,0,x);}")
+  } else if info:kind == TypeTag::Vector or info:kind == TypeTag::Map {
+    val object = info:kind == TypeTag::Map
+    val item = w:m:types:arg(t, info:count - 1)
+    if object { expect_event(mut w, "e->kind!=SJ_OBJECT", "object") }
+    else { expect_event(mut w, "e->kind!=SJ_ARRAY", "array") }
+    w:add("SV v=sh_new($t,0,0);for(size_t k=i+1;k<e->end;k=a[k].end){SV x;")
+    if object { w:add("if(!a[k].value)continue;") }
+    val index = if object then "a[k].value" else "k"
+    w:add("if(!sj_read$item(s,$index,&x,field)){sh_drop(v);return false;}")
+    if object { w:add("sh_push(v.u.o,sh_str(pino_str_retain(a[k].u.text)));") }
+    w:add("sh_push(v.u.o,x);}*out=v;")
+  } else { emit_record_reader(mut w, t) }
+  w:add("return true;}")
+}
+
+fn emit_record_reader(mut w Writer, t int) {
+  expect_event(mut w, "e->kind!=SJ_OBJECT", "object")
+  var count = 0
+  var visible = false
+  for field in w:m:defs[t]:members {
+    if field:kind != MemberKind::Field { continue }
+    if not field:skip {
+      visible = true
+      w:add("size_t pos$count=0;PinoString key$count=SH_S($(quote(field:wire)));")
+    }
+    count += 1
+  }
+  if visible {
+    w:add("for(size_t k=i+1;k<e->end;k=a[k].end){if(!a[k].value)continue;")
+    var index = 0
+    for field in w:m:defs[t]:members {
+      if field:kind != MemberKind::Field { continue }
+      if not field:skip { w:add("if(pino_str_eq(a[k].u.text,key$index)){pos$index=a[k].value;continue;}") }
+      index += 1
+    }
+    w:add("}")
+  }
+  w:add("SV v=sh_new($t,0,$count);")
+  var j = 0
+  for field in w:m:defs[t]:members {
+    if field:kind != MemberKind::Field { continue }
+    val ft = field:typ
+    if not field:skip {
+      w:add("if(pos$j){SV x;if(!sj_read$ft(s,pos$j,&x,&key$j)){sh_drop(v);return false;}sh_push(v.u.o,x);}else")
+    }
+    w:add("{")
+    if field:initial >= 0 {
+      w:add("$(w:types:names[ft]) x=sh_f$(field:initial)();sh_push(v.u.o,$(w:types:box(ft, "x")));")
+      if w:types:records[ft] { w:add(w:types:ref(ft, "x", false)) }
+    } else if w:m:types:types[ft]:name == "Option" { w:add("sh_push(v.u.o,sh_new($ft,1,0));") }
+    else {
+      val message = quote("Missing required JSON field '$(field:wire)'.")
+      w:add("sh_drop(v);s->error=SH_S($message);return false;")
+    }
+    w:add("}")
+    j += 1
+  }
+  w:add("*out=v;")
+}

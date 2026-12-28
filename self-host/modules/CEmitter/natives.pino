@@ -5,6 +5,14 @@ fn natives() string {
 SV sh_error(int t,int tag,PinoString msg) {
   return sh_wrap(t,1,sh_wrap(sh_types[t].second,tag,sh_str(msg)));
 }
+#ifdef SH_ENCODING
+SV sh_url_result(int t,PinoStrResult r) {
+  return r.ok ? sh_wrap(t,0,sh_str(r.value)) : sh_error(t,3,r.err);
+}
+SV sh_iso_result(int t,PinoIntResult r) {
+  return r.ok ? sh_wrap(t,0,sh_int(3,r.value)) : sh_error(t,3,r.err);
+}
+#endif
 SV sh_file(int t,PinoFileResult r) {
   return r.ok ? sh_wrap(t,0,sh_str(r.value)) : sh_error(t,r.err_tag,r.value);
 }
@@ -207,6 +215,11 @@ SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
   if (SH_IS("json_stringify")) return sh_stringify(x,loc);
 #endif
 #ifdef SH_ENCODING
+  if (SH_IS("url_encode")) return sh_str(pino_url_encode(x.u.s));
+  if (SH_IS("url_decode")) return sh_url_result(t,pino_url_decode(x.u.s));
+  if (SH_IS("uuid_v4")) return sh_str(pino_uuid_v4());
+  if (SH_IS("format_iso8601")) return sh_str(pino_format_iso8601(x.u.i));
+  if (SH_IS("parse_iso8601")) return sh_iso_result(t,pino_parse_iso8601(x.u.s));
   if (SH_IS("base64_encode")) return sh_str(pino_base64_encode((const uint8_t *)x.u.o->a,x.u.o->len));
   if (SH_IS("base64_decode")) return sh_bytes(t,pino_base64_decode(x.u.s));
   if (SH_IS("hex_encode")) return sh_str(pino_hex_encode((const uint8_t *)x.u.o->a,x.u.o->len));

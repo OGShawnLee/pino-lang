@@ -114,10 +114,15 @@ fn lower_call(mut b Builder, e Expr, typ int) int {
     val want = b:m:types:arg(sig, i)
     var v = -1
     if arg:mutable { v = b:place(arg:value) }
-    else if op == Op::Intrinsic { v = lower_value(mut b, arg:value) }
+    else if op == Op::Intrinsic and name != "json_encode" { v = lower_value(mut b, arg:value) }
     else { v = lower_argument(mut b, arg:value, want) }
     args:push(v)
     labels:push(if arg:name < 0 then "" else b:names[arg:name])
+  }
+  if op == Op::Intrinsic and name == "json_encode" { aux = b:m:types:arg(sig, 0) }
+  if op == Op::Intrinsic and name == "json_decode" {
+    aux = b:m:types:arg(typ, 0)
+    decoder_defaults(mut b, aux)
   }
   val ret = if op == Op::Call then b:m:types:result(sig) else typ
   val result = b:emit(op, ret, name, aux, args)

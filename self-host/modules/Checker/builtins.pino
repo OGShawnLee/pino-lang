@@ -4,6 +4,7 @@ from Types import TypeTag, unknown, unit_type, never, integer, decimal, boolean,
 
 fn define_builtins(mut c State) {
   for name in [
+    "json_decode", "json_encode", "url_encode", "url_decode", "uuid_v4", "format_iso8601", "parse_iso8601",
     "channel", "print", "println", "eprintln", "readline", "str", "type", "len", "byte", "int", "float", "bool", "rune",
     "min", "max", "abs", "floor", "ceil", "sqrt", "round", "sin", "cos", "pow", "log", "rand", "rand_int", "rand_seed",
     "time", "sleep", "now_unix_ms", "monotonic_ms", "sleep_ms", "clear", "panic", "regex", "json_parse", "json_stringify", "read_file", "write_file", "append_file",
@@ -108,6 +109,15 @@ fn check_builtin(mut c State, name string, count int, first int, second int) int
       val handler = builtin_signature(mut c, [request], response)
       val ret = result_type(mut c, unit_type, io)
       return builtin_signature(mut c, [text_type, handler], ret)
+    }
+    when "json_decode" { return builtin_signature(mut c, [text_type], unknown) }
+    when "json_encode" { return builtin_signature(mut c, [first], text_type) }
+    when "uuid_v4" { return builtin_signature(mut c, []int, text_type) }
+    when "url_encode" { return builtin_signature(mut c, [text_type], text_type) }
+    when "format_iso8601" { return builtin_signature(mut c, [integer], text_type) }
+    when "url_decode", "parse_iso8601" {
+      val ret = result_type(mut c, if name == "url_decode" then text_type else integer, io)
+      return builtin_signature(mut c, [text_type], ret)
     }
     when "json_stringify" { return builtin_signature(mut c, [json], text_type) }
     when "json_parse" {

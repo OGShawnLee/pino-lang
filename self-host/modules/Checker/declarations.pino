@@ -103,10 +103,12 @@ fn check_signature(mut c State, index int) {
 
 fn check_members(mut c State, d Decl, id int) {
   val owner = c:symbols[id]:typ
+  val style = json_options(mut c, d:mods, -1)
   for i in d:fields:count {
     val field = c:a:fields[d:fields:start + i]
     val name = c:words[field:name]
     if field:typ < 0 {
+      if field:mods:json_args:len > 0 { c:error(field:name, "PN3102", "An embedded type has no JSON field name.") }
       val base = c:lookup(name)
       if base < 0 or c:symbols[base]:members < 0 or base == id {
         c:error(field:name, "PN3003", "Unknown embedded struct '$name'.")
@@ -126,7 +128,11 @@ fn check_members(mut c State, d Decl, id int) {
     val sym = c:define(name, Binding::Field, field:name, typ)
     c:symbols[sym]:mods = field:mods
     c:symbols[sym]:ready = field:default_value < 0
+    c:symbols[sym]:initial = field:default_value
+    if style != "" { c:symbols[sym]:wire = wire_name(name, style) }
+    json_options(mut c, field:mods, sym)
   }
+  if d:kind == DeclKind::Struct { check_wire_names(mut c, d:name) }
   for i in d:variants:count {
     val v = c:a:variants[d:variants:start + i]
     val name = c:words[v:name]

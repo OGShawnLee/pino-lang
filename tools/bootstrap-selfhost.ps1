@@ -52,7 +52,7 @@ function Invoke-BootstrapStep {
 function Invoke-Stage2Suites {
   param([string]$Compiler, [string[]]$NativeFlags)
 
-  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency'
+  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'json_serde'
   $heavy = 'codegen', 'dirmod', 'checker'
   $queue = $heavy + @($suites | Where-Object { $_ -notin $heavy })
   $limit = [Math]::Min([Math]::Max([Environment]::ProcessorCount, 1), 4)
@@ -226,6 +226,43 @@ function Invoke-LspStdioSmoke {
   [void]$rows.Add([pscustomobject]@{ Step = 'Stage 2 LSP stdio smoke'; Milliseconds = $timer.ElapsedMilliseconds; Bytes = $rawOut.Length })
 }
 
+function Invoke-JsonRestSmoke {
+  param([string]$Compiler, [string[]]$NativeFlags, [string]$WorkDir)
+  $probe = Join-Path $WorkDir 'json_rest.exe'
+  Invoke-BootstrapStep 'Stage 2 JSON REST build' $Compiler (@('build', 'self-host/test/json_serde_test.pino', '-o', $probe) + $NativeFlags) $probe
+
+  $picker = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+  $picker.Start()
+  $port = ([Net.IPEndPoint]$picker.LocalEndpoint).Port
+  $picker.Stop()
+  $addr = "127.0.0.1:$port"
+  $server = New-Object Diagnostics.Process
+  try {
+    $server.StartInfo.FileName = $probe
+    $server.StartInfo.WorkingDirectory = $root
+    $server.StartInfo.Arguments = $addr
+    $server.StartInfo.UseShellExecute = $false
+    $server.StartInfo.RedirectStandardInput = $true
+    [void]$server.Start()
+    $server.StandardInput.Close()
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+      $client = New-Object Net.Sockets.TcpClient
+      try {
+        $client.Connect('127.0.0.1', $port)
+        break
+      } catch {
+        if ($server.HasExited) { throw "JSON REST server exited early with code $($server.ExitCode)." }
+        if ($attempt -eq 39) { throw 'JSON REST server did not start.' }
+        Start-Sleep -Milliseconds 25
+      } finally { $client.Dispose() }
+    }
+    Invoke-BootstrapStep 'Stage 2 JSON REST loopback' $probe @($addr, 'client') -Expected "REST JSON passed`n"
+  } finally {
+    if (-not $server.HasExited) { $server.Kill(); $server.WaitForExit() }
+    $server.Dispose()
+  }
+}
+
 function Invoke-HttpServeSmoke {
   param([string]$Compiler, [string[]]$NativeFlags, [string]$WorkDir)
   Write-Host '==> Stage 2 HTTP loopback smoke'
@@ -364,6 +401,7 @@ try {
   }
   Invoke-LspStdioSmoke -Binary $two -Arguments @('lsp')
   Invoke-HttpServeSmoke -Compiler $two -NativeFlags $native -WorkDir $work
+  Invoke-JsonRestSmoke -Compiler $two -NativeFlags $native -WorkDir $work
   if ($RunConformance -and -not $SmokeOnly) {
     $runner = Join-Path $work 'conformance.exe'
     Invoke-BootstrapStep 'Stage 2 runner build' $two (@('build', 'self-host/test/conformance_runner.pino', '-o', $runner) + $native) $runner

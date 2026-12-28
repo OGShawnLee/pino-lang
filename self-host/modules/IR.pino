@@ -20,6 +20,10 @@ pub enum Role { Local Param Inout Capture }
 pub enum MemberKind { Field Variant Method }
 
 pub struct IRMember {
+  pub wire string
+  pub skip bool
+  pub omit bool
+  pub initial int
   pub kind MemberKind
   pub name string
   pub typ int

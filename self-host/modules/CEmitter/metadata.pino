@@ -1,5 +1,6 @@
 module CEmitter
 
+from AST import literal_body
 from IR import IRModule, IRInst, Op, MemberKind
 from Types import TypeTag, decimal, character, boolean, text_type, regex_type, unit_type
 
@@ -29,26 +30,7 @@ fn quote(value string) string {
 
 fn spelling(x IRInst) string {
   val s = x:text
-  if s:starts_with("re\"") and x:aux != 1 { return s:substring(3, s:len - 4) }
-  if s:starts_with("r\"") and x:aux != 1 { return s:substring(2, s:len - 3) }
-  var width = 1
-  if s:starts_with("\"\"\"") { width = 3 }
-  if x:aux == 1 { width = 0 }
-  var result = ""
-  var escape = false
-  for ch in s:substring(width, s:len - width * 2) {
-    if escape {
-      result += match ch {
-        when 'n' -> '\n'
-        when 'r' -> '\r'
-        when 't' -> '\t'
-        else -> ch
-      }
-      escape = false
-    } else if ch == '\\' { escape = true }
-    else { result += ch }
-  }
-  return result
+  return literal_body(s, x:aux == 1)
 }
 
 fn literal(x IRInst) string {
@@ -109,12 +91,13 @@ pub fn features(m IRModule) Features {
   for f in m:funcs {
     for x in f:insts {
       if x:op != Op::Intrinsic and x:op != Op::Closure { continue }
-      if x:text == "json_parse" or x:text == "json_stringify" { result:json = true }
+      if x:text == "json_parse" or x:text == "json_stringify" or x:text == "json_encode" or x:text == "json_decode" { result:json = true }
       if x:text == "tcp_listen" or x:text == "tcp_connect" { result:net = true }
       if x:text == "http_get" or x:text == "http_request" or x:text == "http_serve" {
         result:http = true
         result:net = true
       }
+      if x:text == "url_encode" or x:text == "url_decode" or x:text == "uuid_v4" or x:text == "format_iso8601" or x:text == "parse_iso8601" { result:encoding = true }
       if x:text == "base64_encode" or x:text == "base64_decode" or x:text == "hex_encode" or x:text == "hex_decode" or x:text == "sha256" or x:text == "sha256_str" {
         result:encoding = true
       }

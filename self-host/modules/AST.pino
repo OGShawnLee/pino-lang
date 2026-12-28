@@ -78,7 +78,13 @@ pub struct ImportItem {
   pub alias int
 }
 
+pub struct JSONArg {
+  pub name int
+  pub value int
+}
+
 pub struct Modifiers {
+  pub mut json_args []JSONArg
   pub mut exported bool
   pub mut testable bool
   pub mut mutable bool
@@ -87,7 +93,7 @@ pub struct Modifiers {
 }
 
 pub fn modifiers() Modifiers {
-  return Modifiers { exported: false, testable: false, mutable: false, shared: false, generics: empty() }
+  return Modifiers { json_args: []JSONArg, exported: false, testable: false, mutable: false, shared: false, generics: empty() }
 }
 
 # generics and parameters index params. methods indexes int_lists of
@@ -343,6 +349,14 @@ struct Printer {
 
   fn prefix(m Modifiers, binding bool) string {
     var out = ""
+    if m:json_args:len > 0 {
+      var args = []string
+      for arg in m:json_args {
+        val prefix = if arg:name < 0 then "" else a:spelling(arg:name) + " = "
+        args:push(prefix + a:spelling(arg:value))
+      }
+      out += "@@JSON(" + args:join(", ") + ") "
+    }
     if m:generics:count > 0 { out += "(generic" + self:params(m:generics) + ") " }
     if m:exported { out += "pub " }
     if m:testable { out += "@@Testable " }
@@ -477,4 +491,27 @@ struct Printer {
     if e:body >= 0 { out += " " + self:statement(e:body) }
     return out + ")"
   }
+}
+
+pub fn literal_body(s string, fragment bool) string {
+  if s:starts_with("re\"") and not fragment { return s:substring(3, s:len - 4) }
+  if s:starts_with("r\"") and not fragment { return s:substring(2, s:len - 3) }
+  var width = 1
+  if s:starts_with("\"\"\"") { width = 3 }
+  if fragment { width = 0 }
+  var result = ""
+  var escape = false
+  for ch in s:substring(width, s:len - width * 2) {
+    if escape {
+      result += match ch {
+        when 'n' -> '\n'
+        when 'r' -> '\r'
+        when 't' -> '\t'
+        else -> ch
+      }
+      escape = false
+    } else if ch == '\\' { escape = true }
+    else { result += ch }
+  }
+  return result
 }

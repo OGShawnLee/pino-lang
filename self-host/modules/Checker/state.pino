@@ -20,6 +20,10 @@ pub struct Symbol {
   pub mut template int
   pub mut decl int
   pub mut mods Modifiers
+  pub mut wire string
+  pub mut skip bool
+  pub mut omit bool
+  pub mut initial int
   pub mut assignable bool
   pub mut ready bool
   pub mut checking bool
@@ -116,7 +120,7 @@ fn make_seed() State {
     words: []string, constants: []int, expr_types: []int, resolved: []int, declarations: []int,
     diagnostics: []Diagnostic, diagnostic_files: []int,
     ctx: frame(), level: 0, hidden_scope: -1,
-    callbacks: []WorkerBody, transfers: []Transfer, comparisons: []Comparison, instances: map[int, []int]
+    codecs: []CodecUse, callbacks: []WorkerBody, transfers: []Transfer, comparisons: []Comparison, instances: map[int, []int]
   }
   c:open(-1)
   for id in (c:types:types:len - 1) {
@@ -145,6 +149,7 @@ pub fn check_unit(unit CompiledUnit) CheckResult {
     visit_module(mut c, unit, mod_id)
   }
   validate_comparisons(mut c)
+  validate_codecs(mut c)
   validate_concurrency(mut c, unit)
   return CheckResult {
     types: c:types, scopes: c:scopes, symbols: c:symbols, files: c:files,
@@ -237,6 +242,7 @@ struct State {
   mut hidden_scope int
   mut callbacks []WorkerBody
   mut transfers []Transfer
+  mut codecs []CodecUse
   mut comparisons []Comparison
   mut instances map[int, []int]
 
@@ -277,7 +283,7 @@ struct State {
     }
     symbols:push(Symbol {
       name: name, kind: kind, file: file, token: token, scope: scope, typ: typ, members: -1,
-      template: unknown, decl: -1, mods: modifiers(), assignable: false, ready: true, checking: false, constant: -1
+      template: unknown, decl: -1, mods: modifiers(), wire: name, skip: false, omit: false, initial: -1, assignable: false, ready: true, checking: false, constant: -1
     })
     return id
   }

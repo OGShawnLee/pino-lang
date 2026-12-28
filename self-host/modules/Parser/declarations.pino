@@ -1,13 +1,32 @@
 module Parser
 
 from Tokens import TokenKind
-from AST import Slice, empty, Decl, DeclKind, decl, Modifiers, modifiers, Pattern, PatternKind, FieldDecl, VariantDecl, ImportSpec, ImportItem
+from AST import Slice, empty, Decl, DeclKind, decl, Modifiers, modifiers, Pattern, PatternKind, FieldDecl, JSONArg, VariantDecl, ImportSpec, ImportItem
 
 fn parse_modifiers(mut p Reader) Modifiers {
   var m = modifiers()
   for {
     if p:take(TokenKind::AtAt) {
-      if p:word(p:pos, "Generic") {
+      if p:word(p:pos, "JSON") {
+        if m:json_args:len > 0 { p:report("PN2003", "Use only one @@JSON attribute.") }
+        p:advance()
+        p:expect(TokenKind::OpenParen, "(")
+        for p:more() {
+          var key = -1
+          if p:at(TokenKind::Ident) {
+            key = p:advance()
+            p:expect(TokenKind::Assign, "=")
+          }
+          if not p:at(TokenKind::StringLit) and not p:at(TokenKind::RawStringLit) and not p:at(TokenKind::BoolTrue) and not p:at(TokenKind::BoolFalse) {
+            p:report("PN2003", "Expected a string or boolean literal in @@JSON.")
+            break
+          }
+          m:json_args:push(JSONArg { name: key, value: p:advance() })
+          if not p:separator(TokenKind::CloseParen) { break }
+        }
+        if m:json_args:len == 0 { p:report("PN2003", "Expected a JSON option.") }
+        p:expect(TokenKind::CloseParen, ")")
+      } else if p:word(p:pos, "Generic") {
         p:advance()
         m:generics = p:parameters(Parameters::Generic)
       } else if p:word(p:pos, "Testable") {
@@ -15,7 +34,7 @@ fn parse_modifiers(mut p Reader) Modifiers {
         m:testable = true
         p:advance()
       } else {
-        p:report("PN2003", "Expected 'Generic' or 'Testable' after '@@'.")
+        p:report("PN2003", "Expected 'Generic', 'JSON' or 'Testable' after '@@'.")
         p:name()
       }
     } else if p:at(TokenKind::At) and p:word(p:pos + 1, "pub_testing") {
@@ -73,6 +92,7 @@ fn parse_members(mut p Reader, mut d Decl) {
     if restart(p) { break }
     val before = p:pos
     val mods = parse_modifiers(mut p)
+    if mods:json_args:len > 0 and (signature or not p:at(TokenKind::Ident)) { p:report("PN2003", "Expected a struct field after @@JSON.") }
     if p:at(TokenKind::FnKeyword) {
       val method = parse_function(mut p, before, mods, signature)
       p:pending_int_lists:push(method)
@@ -174,6 +194,7 @@ fn parse_binding(mut p Reader, mut d Decl) {
 fn parse_declaration(mut p Reader) int {
   val first = p:pos
   val mods = parse_modifiers(mut p)
+  if mods:json_args:len > 0 and not p:at(TokenKind::StructKeyword) { p:report("PN2003", "Expected a struct after @@JSON.") }
   if p:at(TokenKind::FnKeyword) { return parse_function(mut p, first, mods, false) }
   if mods:shared { p:report("PN2003", "Only functions can be static.") }
   if mods:mutable and not p:at(TokenKind::ValKeyword) and not p:at(TokenKind::VarKeyword) {

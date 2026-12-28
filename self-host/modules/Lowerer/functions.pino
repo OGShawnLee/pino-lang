@@ -6,6 +6,34 @@ from AST import DeclKind, TypeKind
 from Types import unify, TypeTag, is_refcounted, unit_type
 from IR import IRModule, IRFunc, IRSlot, IRTypeDef, IRMember, MemberKind, Role, function, slot
 
+# A default runs in its declaring module, only on a missing (or skipped)
+# field. Lower as a normal zero-argument function so RC handles its result.
+fn decoder_defaults(mut b Builder, typ int) {
+  val key = "decoder/$typ"
+  if key in b:instances { return }
+  b:instances[key] = -1
+  val info = b:m:types:types[typ]
+  if info:kind == TypeTag::Vector or info:kind == TypeTag::Map or info:name == "Option" {
+    decoder_defaults(mut b, b:m:types:arg(typ, info:count - 1))
+  } else if info:kind == TypeTag::Struct {
+    val owner = b:checked:symbols[info:owner]
+    for _, sym in b:checked:scopes[owner:members]:names {
+      val s = b:checked:symbols[sym]
+      if s:kind != Binding::Field { continue }
+      val item = b:member_type(typ, sym)
+      if s:initial >= 0 {
+        var j = job(s:file, "default_$(s:name)")
+        j:value = s:initial
+        j:sig = b:m:types:function([]int, []string, item)
+        unify(b:m:types, owner:typ, typ, mut j:subst)
+        val id = b:enqueue(j)
+        b:instances["default/$typ/$sym"] = id
+      }
+      if not s:skip { decoder_defaults(mut b, item) }
+    }
+  }
+}
+
 fn lower_descriptors(mut b Builder) {
   # Do not recursively expand a growing type like Node[T] containing
   # []Node[[]T]. An unrequested recursive instance still has its template
@@ -33,7 +61,9 @@ fn lower_descriptors(mut b Builder) {
         val base = if s:mods:shared then 0 else i
         val instance = "$sym/$typ/$base"
         val target = if instance in b:instances then b:instances[instance] else -1
-        fields:push(IRMember { kind: k, name: key, typ: typ, mutable: s:mods:mutable, symbol: sym, target: target })
+        val key_default = "default/$i/$sym"
+        val initial = if s:initial >= 0 and key_default in b:instances then b:instances[key_default] else -1
+        fields:push(IRMember { wire: s:wire, skip: s:skip, omit: s:omit, initial: initial, kind: k, name: key, typ: typ, mutable: s:mods:mutable, symbol: sym, target: target })
       }
     }
     b:m:defs:push(IRTypeDef { managed: is_refcounted(b:m:types, i), members: fields })

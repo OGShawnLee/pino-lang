@@ -1,0 +1,142 @@
+module CEmitter
+
+# The parser owns syntax, UTF-8 and depth checks. Its callbacks index values
+# in a flat buffer. 'end' skips a whole subtree, including unknown fields.
+# Each object key points to its last value, preserving first insertion order.
+fn json_events() string {
+  return """
+enum { SJ_NULL, SJ_BOOL, SJ_NUMBER, SJ_STRING, SJ_ARRAY, SJ_OBJECT, SJ_KEY };
+typedef struct {
+  int kind;
+  size_t end, value;
+  union { PinoString text; struct { double real; int64_t i; bool integral; } num; } u;
+} SjEvent;
+typedef struct {
+  SjEvent *items;
+  size_t count,cap,stack[PINO_JSON_MAX_DEPTH],depth;
+  const char *cursor,*limit;
+  PinoString error;
+} SjInput;
+SjEvent *sj_event(SjInput *s,int kind) {
+  if (s->count==s->cap) {
+    size_t n=s->cap ? s->cap*2 : 16;
+    if (n<s->cap || n>SIZE_MAX/sizeof(SjEvent)) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
+    size_t bytes=n*sizeof(SjEvent);
+    s->items=s->items ? PINO_REALLOC(pino_cur_alloc,s->items,s->cap*sizeof(SjEvent),bytes,"JSON events") : SH_ALLOC(bytes);
+    s->cap=n;
+  }
+  SjEvent *e=&s->items[s->count++];
+  e->kind=kind; e->end=s->count; e->value=0;
+  return e;
+}
+bool sj_null(void *ctx) { sj_event(ctx,SJ_NULL); return true; }
+bool sj_bool(void *ctx,bool b) { sj_event(ctx,SJ_BOOL)->value=b; return true; }
+bool sj_number(void *ctx,double v) {
+  SjInput *s=ctx;
+  SjEvent *e=sj_event(s,SJ_NUMBER);
+  e->u.num.real=v;
+  /* The callback reports binary64. Recover the original integer token
+     from the validated input to avoid rounding beyond 2^53. */
+  const char *p=s->cursor;
+  while (p<s->limit && *p!='-' && (*p<'0' || *p>'9')) {
+    if (*p++!='"') continue;
+    while (p<s->limit) {
+      char c=*p++;
+      if (c=='"') break;
+      if (c==92 && p<s->limit) p++;
+    }
+  }
+  const char *start=p;
+  while (p<s->limit && ((*p>='0' && *p<='9') || *p=='-' || *p=='+' || *p=='e' || *p=='E' || *p=='.')) p++;
+  s->cursor=p;
+  PinoString raw=pino_str_from_bytes(start,(int64_t)(p-start));
+  e->u.num.integral=pino_parse_int(raw,&e->u.num.i);
+  pino_str_release(raw);
+  return true;
+}
+bool sj_string(void *ctx,const char *p,size_t n) {
+  sj_event(ctx,SJ_STRING)->u.text=pino_str_from_bytes(p,(int64_t)n); return true;
+}
+bool sj_key(void *ctx,const char *p,size_t n) {
+  SjEvent *e=sj_event(ctx,SJ_KEY);
+  e->u.text=pino_str_from_bytes(p,(int64_t)n); e->value=e->end; return true;
+}
+bool sj_begin(SjInput *s,int kind) {
+  if (s->depth>=PINO_JSON_MAX_DEPTH) return false;
+  s->stack[s->depth++]=s->count;
+  sj_event(s,kind); return true;
+}
+bool sj_array(void *ctx) { return sj_begin(ctx,SJ_ARRAY); }
+bool sj_object(void *ctx) { return sj_begin(ctx,SJ_OBJECT); }
+bool sj_end(void *ctx) {
+  SjInput *s=ctx;
+  size_t first=s->stack[--s->depth];
+  SjEvent *a=s->items;
+  a[first].end=s->count;
+  if (a[first].kind!=SJ_OBJECT) return true;
+  size_t count=0;
+  for (size_t k=first+1;k<s->count;k=a[k].end) { a[k].end=a[k+1].end; count++; }
+  if (count<2) return true;
+  size_t local[16]={0},size=16;
+  while (size<count*2) size*=2;
+  size_t *slots=local;
+  if (size>16) { slots=SH_ALLOC(size*sizeof(size_t)); memset(slots,0,size*sizeof(size_t)); }
+  for (size_t k=first+1;k<s->count;k=a[k].end) {
+    size_t h=pino_str_hash(a[k].u.text)&(size-1);
+    while (slots[h] && !pino_str_eq(a[slots[h]].u.text,a[k].u.text)) h=(h+1)&(size-1);
+    if (slots[h]) { a[slots[h]].value=k+1; a[k].value=0; }
+    else slots[h]=k;
+  }
+  if (slots!=local) SH_FREE(slots,size*sizeof(size_t));
+  return true;
+}
+bool sj_expected(SjInput *s,const char *expected,const PinoString *field) {
+  s->error=SH_S("Expected "); sh_append(&s->error,sh_text(expected));
+  if (field) {
+    sh_append(&s->error,SH_S(" for JSON field '"));
+    sh_append(&s->error,*field); sh_append(&s->error,SH_S("'"));
+  }
+  sh_append(&s->error,SH_S(".")); return false;
+}
+typedef bool (*SjReader)(SjInput *,size_t,SV *,const PinoString *);
+SV sj_decode(int t,PinoString text,SjReader read_value) {
+  SjInput s={0};
+  s.cursor=pino_str_data(&text); s.limit=s.cursor+pino_str_len(&text);
+  const PinoJsonCallbacks cb={sj_null,sj_bool,sj_number,sj_string,sj_array,sj_end,sj_object,sj_key,sj_end};
+  SV v=SH_ZERO;
+  if (!pino_json_parse_str(text,&cb,&s)) s.error=SH_S(PINO_JSON_INVALID_ERR);
+  else read_value(&s,0,&v,NULL);
+  for (size_t k=0;k<s.count;k++) {
+    SjEvent *e=&s.items[k];
+    if (e->kind==SJ_STRING || e->kind==SJ_KEY) pino_str_release(e->u.text);
+  }
+  if (s.items) SH_FREE(s.items,s.cap*sizeof(SjEvent));
+  return pino_str_len(&s.error) ? sh_wrap(t,1,sh_str(s.error)) : sh_wrap(t,0,v);
+}
+"""
+}
+
+# Only an explicitly requested dynamic JSON subtree needs union objects.
+fn json_subtree() string {
+  return """
+SV sj_dynamic(SjEvent *a,size_t i) {
+  SjEvent *e=&a[i];
+  switch (e->kind) {
+    case SJ_NULL: return sh_new(SH_JSON,0,0);
+    case SJ_BOOL: return sh_wrap(SH_JSON,1,sh_bool(e->value!=0));
+    case SJ_NUMBER: return sh_wrap(SH_JSON,2,sh_float(e->u.num.real));
+    case SJ_STRING: return sh_wrap(SH_JSON,3,sh_str(pino_str_retain(e->u.text)));
+    default: break;
+  }
+  SV v=sh_new(e->kind==SJ_ARRAY ? SH_ARRAY : SH_OBJECT,0,0);
+  for (size_t k=i+1;k<e->end;k=a[k].end) {
+    if (e->kind==SJ_ARRAY) sh_push(v.u.o,sj_dynamic(a,k));
+    else if (a[k].value) {
+      sh_push(v.u.o,sh_str(pino_str_retain(a[k].u.text)));
+      sh_push(v.u.o,sj_dynamic(a,a[k].value));
+    }
+  }
+  return sh_wrap(SH_JSON,e->kind,v);
+}
+"""
+}

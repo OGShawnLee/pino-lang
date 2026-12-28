@@ -1,0 +1,224 @@
+from Checker import check
+from Formatter import format_source
+from Source import SourceFile, Severity
+
+struct Child {
+  id int
+  name string
+}
+
+struct Payload {
+  items []Child
+  lookup map[string, Child]
+  counts map[string, int]
+  code byte
+  active bool
+  score float
+  extra JSON
+  maybe Option[Child]
+  absent Option[string]
+  label string = "fall" + "back"
+}
+
+test "plain records, nested collections, dynamic JSON and last key wins" {
+  val input = """
+  {"unknown":[{"ignored":true}],"items":[{"name":"one","id":1}],"lookup":{"a":false,"b":{"id":2,"name":"two"},"a":{"id":3,"name":"three"}},
+   "counts":{"x":1,"x":4},"active":true,"code":"discard","code":255,"score":1.25,
+   "extra":{"data":[false,2.5,null,"hello"]},"maybe":{"id":4,"name":"four"}}
+  """
+  val v = json_decode[Payload](input):unwrap()
+  assert v:items[0]:name == "one"
+  assert v:lookup["a"]:id == 3
+  assert v:counts["x"] == 4
+  assert v:maybe:unwrap():name == "four"
+  assert v:absent:is_none()
+  assert v:label == "fallback"
+  assert v:code == byte(255)
+  assert json_encode(v:extra) == "{\"data\":[false,2.5,null,\"hello\"]}"
+  val text = json_encode(v)
+  assert text:starts_with("{\"items\":[{\"id\":1,\"name\":\"one\"}],\"lookup\":{\"a\":")
+  assert text:ends_with("\"absent\":null,\"label\":\"fallback\"}")
+  assert json_decode[Payload](text):unwrap() == v
+}
+
+@@JSON(rename_all = "camelCase")
+struct Profile {
+  user_id int
+  @@JSON("mail") email_address string
+  @@JSON(rename = "custom", omit_empty = true) nick_name string = ""
+  @@JSON(skip = true) secret int = 17
+  @@JSON(skip = true) hidden Option[File]
+  @@JSON(omit_empty = true) notes []string = []string
+  @@JSON(omit_empty = true) counts map[string, int] = map[string, int]
+  @@JSON(omit_empty = true) age Option[int]
+}
+
+@@JSON(rename_all = "PascalCase")
+struct Pascal { first_name string }
+@@JSON(rename_all = "kebab-case")
+struct Kebab { firstName string }
+@@JSON(rename_all = "snake_case")
+struct Snake { userID int }
+
+test "wire names, skip, defaults, omit empty and explicit encode type" {
+  val value = json_decode[Profile]("{\"userId\":7,\"mail\":\"a\",\"secret\":99,\"age\":null}"):unwrap()
+  assert value:secret == 17
+  assert value:hidden:is_none()
+  assert json_encode[Profile](value) == "{\"userId\":7,\"mail\":\"a\"}"
+  val more = "{\"userId\":7,\"mail\":\"a\",\"custom\":\"b\",\"notes\":[\"ok\"],\"counts\":{\"a\":1},\"age\":0}"
+  assert json_encode(json_decode[Profile](more):unwrap()) == more
+  assert json_encode(Pascal { first_name: "one" }) == "{\"FirstName\":\"one\"}"
+  assert json_decode[Kebab]("{\"first-name\":\"two\"}"):unwrap():firstName == "two"
+  assert json_encode(Snake { userID: 3 }) == "{\"user_id\":3}"
+  assert json_encode[float](1) == "1.0"
+}
+
+@@Generic[T] struct Box { item T }
+struct Node { children []Node }
+
+@@Generic[T] fn roundtrip(value T) T {
+  return json_decode[T](json_encode(value)):unwrap()
+}
+
+fn fallback() Box[string] { return Box[string] { item: "a default string larger than SSO" } }
+
+struct Defaults {
+  inner Box[string] = fallback()
+  @@JSON(skip = true) other Box[string] = fallback()
+}
+
+test "generic calls and managed defaults are specialized per field" {
+  val d = json_decode[Defaults]("{}"):unwrap()
+  assert d:inner:item == d:other:item
+  assert roundtrip(d) == d
+  val explicit = json_decode[Defaults]("{\"inner\":{\"item\":\"given\"}}"):unwrap()
+  assert explicit:inner:item == "given"
+  assert explicit:other == d:other
+}
+
+test "specialization, recursive declarations, integer precision and depth" {
+  val n = json_decode[Box[int]]("{\"item\":9007199254740993}"):unwrap()
+  assert json_encode(n) == "{\"item\":9007199254740993}"
+  assert json_encode(json_decode[int]("-9223372036854775808"):unwrap()) == "-9223372036854775808"
+  assert json_decode[int]("9223372036854775808"):is_failure()
+  assert json_decode[Option[int]]("null"):unwrap():is_none()
+  assert json_encode(json_decode[[]byte]("[0,255]"):unwrap()) == "[0,255]"
+  var text = "{\"children\":[]}"
+  for 31 { text = "{\"children\":[" + text + "]}" }
+  assert json_encode(json_decode[Node](text):unwrap()) == text
+  assert json_decode[JSON]("[" + text + "]") == Result::Failure("Invalid JSON.")
+}
+
+struct Required {
+  name string
+  @@JSON("the-byte") code byte
+}
+
+test "exact syntax, range and field diagnostics release partial results" {
+  val long = "a string long enough to require a heap allocation"
+  val prefix = "{\"name\":\"$long\""
+  assert json_decode[Required](prefix) == Result::Failure("Invalid JSON.")
+  assert json_decode[Required](prefix + "}") == Result::Failure("Missing required JSON field 'the-byte'.")
+  assert json_decode[Required]("{\"name\":1}") == Result::Failure("Expected string for JSON field 'name'.")
+  for bad in ["-1", "256", "1.5", "true", "null"] {
+    val text = prefix + ",\"the-byte\":$bad}"
+    assert json_decode[Required](text) == Result::Failure("Expected byte for JSON field 'the-byte'.")
+  }
+  assert json_decode[[]string]("[\"$long\",false]"):is_failure()
+  assert json_decode[map[string, []string]]("{\"a\":[\"$long\"],\"b\":[1]}"):is_failure()
+  assert json_decode[JSON]("{\"$long\":[\"$long\",}"):is_failure()
+}
+
+fn rejects(text string, code string) {
+  val checked = check(SourceFile::new("invalid.pino", text))
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error and d:code == code { return }
+  }
+  panic("Expected $code for $text")
+}
+
+test "checker rejects unsupported types and malformed attributes" {
+  for typ in ["File", "TCPStream", "map[int, string]", "[]Option[File]", "fn(int) int", "rune", "Pool[int]", "Handle[int]"] {
+    rejects("struct X { item $typ } fn f(x X) { println(json_encode(x)) }", "PN3102")
+  }
+  rejects("interface X { fn size() int } fn f() { json_decode[X](\"{}\") }", "PN3102")
+  rejects("fn f() { json_decode(\"{}\") }", "PN3110")
+  rejects("fn f() { json_encode[int](true) }", "PN3102")
+  rejects("fn f() { json_decode[Option](\"null\") }", "PN3110")
+  rejects("@@Generic[T] struct Grow { next []Grow[[]T] } fn f(x Grow[int]) { json_encode(x) }", "PN3102")
+  rejects("@@Generic[T] fn save(x T) string { return json_encode(x) } fn f(v File) { save(v) }", "PN3102")
+  rejects("@@json(rename_all = \"camelCase\") struct X { n int }", "PN2003")
+  rejects("@@JSON(rename_all = \"lowercase\") struct X { n int }", "PN3102")
+  rejects("@@JSON(skip = true) struct X { n int }", "PN3102")
+  rejects("struct X { @@JSON(skip = true) id int }", "PN3102")
+  rejects("struct X { @@JSON(foo = true) id int }", "PN3102")
+  rejects("struct X { @@JSON(\"x\", rename = \"y\") id int }", "PN3102")
+  rejects("struct X { @@JSON(omit_empty = \"yes\") id int }", "PN3102")
+  rejects("@@JSON(rename_all = \"camelCase\") struct X { user_id int @@JSON(\"userId\") other int }", "PN3102")
+}
+
+test "JSON attributes format idempotently alongside other modifiers" {
+  val input = "@@JSON( rename_all=\"camelCase\" )\n@@Generic[T] pub struct Box{@@JSON(rename=\"n\",omit_empty=true) pub item T}"
+  val formatted = format_source("a.pino", input)
+  assert not formatted:skipped
+  assert formatted:formatted == "@@JSON(rename_all = \"camelCase\")\n@@Generic[T] pub struct Box { @@JSON(rename = \"n\", omit_empty = true) pub item T }\n"
+  assert not format_source("a.pino", formatted:formatted):changed
+}
+
+test "URL, UUID and UTC builtins use the runtime result types" {
+  val s = "a +é/?"
+  assert url_encode(s) == "a%20%2B%C3%A9%2F%3F"
+  val decoded Result[string, IOError] = url_decode(url_encode(s))
+  assert decoded:unwrap() == s
+  assert url_decode("+%2b"):unwrap() == "++"
+  assert url_decode("%xy") == Result::Failure(IOError::Gremlin("Invalid URL encoding."))
+  val id = uuid_v4()
+  assert id:len == 36 and id:substring(14, 1) == "4"
+  assert "89ab":contains(id:substring(19, 1))
+  assert format_iso8601(-1) == "1969-12-31T23:59:59.999Z"
+  val stamp Result[int, IOError] = parse_iso8601("1970-01-01T01:00:00+01:00")
+  assert stamp:unwrap() == 0
+  val now = now_unix_ms()
+  assert parse_iso8601(format_iso8601(now)):unwrap() == now
+  assert parse_iso8601("2023-02-29T00:00:00Z") == Result::Failure(IOError::Gremlin("Invalid ISO-8601 timestamp."))
+}
+
+struct Req { name string }
+struct Resp { id string created string method string name string }
+
+fn handler(req HTTPRequest) HTTPResponse {
+  val input = if req:method == "HEAD" then "{\"name\":\"\"}" else req:body
+  val value = json_decode[Req](input) or { return HTTPResponse { status: 400, headers: []HTTPHeader, body: err } }
+  val response = Resp { id: uuid_v4(), created: format_iso8601(now_unix_ms()), method: req:method, name: value:name }
+  return HTTPResponse { status: 200, headers: []HTTPHeader, body: json_encode(response) }
+}
+
+test "REST handler releases both successful and rejected requests" {
+  for text in ["{}", "invalid", "{\"name\":\"some long JSON request body\"}"] {
+    val response = handler(HTTPRequest { method: "PUT", target: "/", headers: []HTTPHeader, body: text })
+    if response:status == 200 { assert json_decode[Resp](response:body):unwrap():method == "PUT" }
+    else { assert response:status == 400 }
+  }
+}
+
+# Bootstrap starts this file as a server and as a separate client. Exercise
+# the same handler in the strict test runner above for per-request leak checks.
+fn main {
+  val addr = args()[0]
+  if args():len == 1 {
+    http_serve(addr, handler) or { panic(str(err)) }
+    return
+  }
+  val url = "http://$addr/items"
+  for method in ["PUT", "POST", "DELETE", "HEAD"] {
+    val body = if method == "HEAD" then "" else json_encode(Req { name: "loopback" })
+    val r = http_request(method, url, []HTTPHeader, body):unwrap()
+    assert r:status == 200
+    if method == "HEAD" { assert r:body == "" continue }
+    val data = json_decode[Resp](r:body):unwrap()
+    assert data:method == method and data:name == "loopback"
+    assert data:id:len == 36 and parse_iso8601(data:created):is_success()
+  }
+  assert http_request("POST", url, []HTTPHeader, "{}"):unwrap():status == 400
+  println("REST JSON passed")
+}

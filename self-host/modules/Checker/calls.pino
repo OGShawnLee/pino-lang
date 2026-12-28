@@ -15,6 +15,7 @@ fn check_identifier(mut c State, id int) int {
   }
   c:resolved[id] = sym
   val s = c:symbols[sym]
+  if s:kind == Binding::Builtin and (name == "json_decode" or name == "json_encode") { c:error(token, "PN3110", "Call '$name' directly.") }
   if s:kind == Binding::Builtin and name == "channel" { c:error(token, "PN3110", "Call channel with an explicit element type.") }
   if s:kind == Binding::Variable and not s:ready { c:error(token, "PN3001", "'$name' has not been initialized yet.") }
   if s:kind == Binding::Argument and s:mods:mutable and c:ctx:boundary > s:scope {
@@ -161,6 +162,7 @@ fn check_call(mut c State, e Expr, hint int) int {
   val count = e:items:count
   var sig = unknown
   var builtin = ""
+  var codec = ""
   var mapping = false
   if target:kind == ExprKind::Member or target:kind == ExprKind::StaticMember {
     var arity = 1
@@ -175,7 +177,18 @@ fn check_call(mut c State, e Expr, hint int) int {
     val sym = c:lookup(name)
     if sym >= 0 and c:symbols[sym]:kind == Binding::Builtin {
       c:resolved[callee] = sym
-      if name == "channel" {
+      if name == "json_decode" or name == "json_encode" {
+        codec = name
+        if explicit:len > 1 or (name == "json_decode" and explicit:len == 0) {
+          c:error(e:first, "PN3110", "Specify one JSON type.")
+          return unknown
+        }
+        val item = if explicit:len > 0 then explicit[0] else unknown
+        if name == "json_decode" {
+          val ret = result_type(mut c, item, text_type)
+          sig = builtin_signature(mut c, [text_type], ret)
+        } else { sig = builtin_signature(mut c, [item], text_type) }
+      } else if name == "channel" {
         if explicit:len != 1 { c:error(e:first, "PN3110", "Specify one channel element type.") return unknown }
         transfer(mut c, explicit[0], e:first)
         val result = c:types:intern(TypeTag::Resource, "Channel", -1, explicit, []string)
@@ -234,6 +247,12 @@ fn check_call(mut c State, e Expr, hint int) int {
       }
     }
     expect(mut c, token, want, actual, if sym >= 0 and c:symbols[sym]:kind == Binding::Variant then "PN3313" else "PN3102")
+  }
+  if codec != "" {
+    val item = if explicit:len > 0 then explicit[0] else first
+    if codec == "json_encode" { sig = builtin_signature(mut c, [item], text_type) }
+    if not codec_bound(c, item) { c:error(e:first, "PN3110", "Specify the JSON type arguments.") }
+    c:codecs:push(CodecUse { typ: item, operation: codec, file: c:file, span: c:a:span(e:first, e:end) })
   }
   if builtin != "" {
     sig = check_builtin(mut c, builtin, count, first, second)
