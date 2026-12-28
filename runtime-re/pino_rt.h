@@ -779,6 +779,7 @@ int64_t pino_sb_len(const PinoStringBuilder* sb);
 PinoString pino_sb_to_string(const PinoStringBuilder* sb);
 
 /* Value formatters (D-022, POOL-6). The result is owned unless noted. */
+size_t pino_format_f64_buf(double v, char out[64]); /* finite double; matches pino_f64_to_str */
 PinoString pino_i64_to_str(int64_t v);
 PinoString pino_f64_to_str(double v);   /* whole floats keep ".0" */
 PinoString pino_bool_to_str(bool v);    /* static literal, needs no release */
@@ -883,6 +884,7 @@ typedef struct PinoProcessResult {
 
 /* Success transfers both captured strings to the caller, even on nonzero exit. */
 PinoFileResult pino_exec_process(PinoString command, const PinoVec_string* args, PinoProcessResult* out);
+PinoString pino_executable_path(void);
 PinoString pino_temp_dir(void);
 void pino_eprintln(const PinoString* parts, int64_t n);
 void pino_println_n(const PinoString* parts, int64_t n);

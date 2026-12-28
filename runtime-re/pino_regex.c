@@ -29,7 +29,7 @@
 #define PINO_RE_MAX_RUNE 0x10FFFF
 #define PINO_RE_MAX_REPEAT 1000
 #define PINO_DFA_MAX_STATES 1024
-#define PINO_DFA_HASH_CAP 2048 /* power of two >= 2 * PINO_DFA_MAX_STATES */
+#define PINO_DFA_HASH_INIT_CAP 64u /* power of two; doubles when load > 50% */
 #define PINO_DFA_UNKNOWN (-1)
 #define PINO_DFA_DEAD (-2)
 #define PINO_DFA_RESET_BIT 0x40000000
@@ -103,7 +103,8 @@ typedef struct ReDfa {
   int32_t* pc_slab;
   size_t pc_len;
   size_t pc_cap;
-  int32_t hash_slots[PINO_DFA_HASH_CAP];
+  int32_t* hash_slots;
+  uint32_t hash_cap; /* power of two */
 } ReDfa;
 
 struct PinoReProg {
@@ -1910,9 +1911,27 @@ static int32_t dfa_epsilon_closure(const PinoReProg* prog, const int32_t* seeds,
   return count;
 }
 
+static void dfa_rehash(ReDfa* dfa, uint32_t new_cap) {
+  int32_t* new_slots = (int32_t*)PINO_ALLOC(pino_cur_alloc, (size_t)new_cap * sizeof(int32_t), "re dfa hash");
+  for (uint32_t i = 0; i < new_cap; i++) {
+    new_slots[i] = -1;
+  }
+  uint32_t mask = new_cap - 1u;
+  for (int32_t sid = 0; sid < dfa->state_count; sid++) {
+    uint32_t slot = dfa->states[sid].hash & mask;
+    while (new_slots[slot] >= 0) {
+      slot = (slot + 1u) & mask;
+    }
+    new_slots[slot] = sid;
+  }
+  pino_dealloc(pino_cur_alloc, dfa->hash_slots, (size_t)dfa->hash_cap * sizeof(int32_t));
+  dfa->hash_slots = new_slots;
+  dfa->hash_cap = new_cap;
+}
+
 static int32_t dfa_get_or_add_state(ReDfa* dfa, const int32_t* sorted_pcs, int32_t count, bool is_match) {
   uint32_t h = hash_pcs(sorted_pcs, count);
-  uint32_t mask = PINO_DFA_HASH_CAP - 1u;
+  uint32_t mask = dfa->hash_cap - 1u;
   uint32_t slot = h & mask;
   while (dfa->hash_slots[slot] >= 0) {
     int32_t sid = dfa->hash_slots[slot];
@@ -1927,6 +1946,14 @@ static int32_t dfa_get_or_add_state(ReDfa* dfa, const int32_t* sorted_pcs, int32
 
   if (dfa->state_count >= PINO_DFA_MAX_STATES) {
     return -1;
+  }
+  if ((uint32_t)(dfa->state_count + 1) * 2u > dfa->hash_cap) {
+    dfa_rehash(dfa, dfa->hash_cap * 2u);
+    mask = dfa->hash_cap - 1u;
+    slot = h & mask;
+    while (dfa->hash_slots[slot] >= 0) {
+      slot = (slot + 1u) & mask;
+    }
   }
   if (dfa->state_count == dfa->state_cap) {
     int32_t old_cap = dfa->state_cap;
@@ -1993,10 +2020,12 @@ static ReDfa* dfa_create(const PinoReProg* prog, bool anchored) {
   dfa->pc_slab = NULL;
   dfa->pc_len = 0u;
   dfa->pc_cap = 0u;
+  dfa->hash_cap = PINO_DFA_HASH_INIT_CAP;
+  dfa->hash_slots = (int32_t*)PINO_ALLOC(pino_cur_alloc, (size_t)dfa->hash_cap * sizeof(int32_t), "re dfa hash");
   for (size_t i = 0; i < tlen; i++) {
     dfa->trans[i] = PINO_DFA_UNKNOWN;
   }
-  for (size_t i = 0; i < PINO_DFA_HASH_CAP; i++) {
+  for (uint32_t i = 0; i < dfa->hash_cap; i++) {
     dfa->hash_slots[i] = -1;
   }
 
@@ -2015,6 +2044,9 @@ static ReDfa* dfa_create(const PinoReProg* prog, bool anchored) {
 static void dfa_free(ReDfa* dfa) {
   if (dfa == NULL) {
     return;
+  }
+  if (dfa->hash_slots != NULL) {
+    pino_dealloc(pino_cur_alloc, dfa->hash_slots, (size_t)dfa->hash_cap * sizeof(int32_t));
   }
   if (dfa->pc_slab != NULL) {
     pino_dealloc(pino_cur_alloc, dfa->pc_slab, dfa->pc_cap * sizeof(int32_t));
@@ -2941,7 +2973,23 @@ static void re_out_append(ReOutBuf* b, const char* p, int64_t n, bool src_ascii)
                                        re_strbuf_size(new_cap), "string buffer");
     b->buf->cap = new_cap;
   }
-  memcpy(b->buf->data + b->len, p, (size_t)n);
+  if (src_ascii || (b->or_all & 0x80u) != 0u) {
+    memcpy(b->buf->data + b->len, p, (size_t)n);
+  } else {
+    unsigned char or_acc = b->or_all;
+    for (int64_t i = 0; i < n; i++) {
+      unsigned char c = (unsigned char)p[i];
+      b->buf->data[b->len + i] = (char)c;
+      or_acc |= c;
+      if ((or_acc & 0x80u) != 0u) {
+        if (i + 1 < n) {
+          memcpy(b->buf->data + b->len + i + 1, p + i + 1, (size_t)(n - i - 1));
+        }
+        break;
+      }
+    }
+    b->or_all = or_acc;
+  }
   b->len += n;
 }
 
@@ -3007,7 +3055,7 @@ PinoString pino_regex_replace(const PinoRegex* r, PinoString text, PinoString re
   re_out_append(&out, text_data + copy_from, (int64_t)(text_len - copy_from), text_ascii);
   if (out.len == 0) {
     if (out.buf != NULL) {
-      pino_str_release(pino_strbuf_seal(out.buf, 0));
+      pino_str_release(pino_strbuf_seal_ascii(out.buf, 0));
     }
     return PINO_STR_EMPTY;
   }
@@ -3021,8 +3069,11 @@ PinoString pino_regex_replace(const PinoRegex* r, PinoString text, PinoString re
     PinoString inl = (out.or_all & 0x80u) == 0u
                          ? pino_str_make_inline_ascii(out.buf->data, (size_t)out.len)
                          : pino_str_make_inline(out.buf->data, (size_t)out.len);
-    pino_str_release(pino_strbuf_seal(out.buf, 0));
+    pino_str_release(pino_strbuf_seal_ascii(out.buf, 0));
     return inl;
+  }
+  if ((out.or_all & 0x80u) == 0u) {
+    return pino_strbuf_seal_ascii(out.buf, out.len);
   }
   return pino_strbuf_seal(out.buf, out.len);
 }

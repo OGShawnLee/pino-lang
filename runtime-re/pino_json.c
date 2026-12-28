@@ -1031,114 +1031,25 @@ bool pino_json_write_bool(PinoJsonWriter* w, bool value) {
   return value ? writer_append_bytes(w, "true", 4u) : writer_append_bytes(w, "false", 5u);
 }
 
-/* Formats a finite double into `out` matching pino_f64_to_str byte-for-byte. */
-static size_t json_format_f64(double v, char out[64]) {
-  uint64_t bits = 0;
-  memcpy(&bits, &v, sizeof bits);
-  bool neg = (bits >> 63) != 0;
-  if (v == 0.0) {
-    if (neg) {
-      memcpy(out, "-0.0", 4u);
-      return 4u;
-    }
-    memcpy(out, "0.0", 3u);
-    return 3u;
-  }
-
-  double av = neg ? -v : v;
-  char ebuf[64];
-  int e_len = 0;
-  for (int prec = 1; prec <= 17; prec++) {
-    e_len = snprintf(ebuf, sizeof ebuf, "%.*e", prec - 1, av);
-    if (prec == 17 || strtod(ebuf, NULL) == av) {
-      break;
-    }
-  }
-  if (e_len <= 0) {
-    memcpy(out, "0.0", 3u);
-    return 3u;
-  }
-  if (e_len >= (int)sizeof ebuf) {
-    e_len = (int)sizeof ebuf - 1;
-  }
-
-  char digits[32];
-  int ndigits = 0;
-  int i = 0;
-  while (i < e_len && ebuf[i] != 'e' && ebuf[i] != 'E') {
-    if (ebuf[i] >= '0' && ebuf[i] <= '9' && ndigits < (int)sizeof digits) {
-      digits[ndigits++] = ebuf[i];
-    }
-    i++;
-  }
-  while (ndigits > 1 && digits[ndigits - 1] == '0') {
-    ndigits--;
-  }
-
-  int exp10 = 0;
-  if (i < e_len && (ebuf[i] == 'e' || ebuf[i] == 'E')) {
-    exp10 = atoi(ebuf + i + 1);
-  }
-
-  size_t pos = 0u;
-  if (neg) {
-    out[pos++] = '-';
-  }
-
-  if (exp10 < -4 || exp10 >= 17) {
-    out[pos++] = digits[0];
-    if (ndigits > 1) {
-      out[pos++] = '.';
-      memcpy(out + pos, digits + 1, (size_t)(ndigits - 1));
-      pos += (size_t)(ndigits - 1);
-    }
-    out[pos++] = 'E';
-    out[pos++] = exp10 < 0 ? '-' : '+';
-    int abs_exp = exp10 < 0 ? -exp10 : exp10;
-    if (abs_exp >= 100) {
-      out[pos++] = (char)('0' + (abs_exp / 100));
-      out[pos++] = (char)('0' + ((abs_exp / 10) % 10));
-      out[pos++] = (char)('0' + (abs_exp % 10));
-    } else {
-      out[pos++] = (char)('0' + (abs_exp / 10));
-      out[pos++] = (char)('0' + (abs_exp % 10));
-    }
-  } else if (exp10 < 0) {
-    out[pos++] = '0';
-    out[pos++] = '.';
-    for (int z = 0; z < -exp10 - 1; z++) {
-      out[pos++] = '0';
-    }
-    memcpy(out + pos, digits, (size_t)ndigits);
-    pos += (size_t)ndigits;
-  } else {
-    int int_digits = exp10 + 1;
-    if (ndigits <= int_digits) {
-      memcpy(out + pos, digits, (size_t)ndigits);
-      pos += (size_t)ndigits;
-      for (int z = ndigits; z < int_digits; z++) {
-        out[pos++] = '0';
-      }
-      out[pos++] = '.';
-      out[pos++] = '0';
-    } else {
-      memcpy(out + pos, digits, (size_t)int_digits);
-      pos += (size_t)int_digits;
-      out[pos++] = '.';
-      memcpy(out + pos, digits + int_digits, (size_t)(ndigits - int_digits));
-      pos += (size_t)(ndigits - int_digits);
-    }
-  }
-  return pos;
-}
-
 bool pino_json_write_number(PinoJsonWriter* w, double value) {
   if (!json_is_finite(value)) {
     return false;
   }
   char buf[64];
-  size_t n = json_format_f64(value, buf);
+  size_t n = pino_format_f64_buf(value, buf);
   return writer_append_bytes(w, buf, n);
+}
+
+/* Returns true if any byte in `word` is < 0x20, '"', or '\\'. UTF-8 bytes >= 0x80 pass through. */
+static inline bool json_word_needs_escape(uint64_t word) {
+  const uint64_t lo = 0x0101010101010101ull;
+  const uint64_t hi = 0x8080808080808080ull;
+  uint64_t ctrl = (word - 0x2020202020202020ull) & ~word & hi;
+  uint64_t q = word ^ 0x2222222222222222ull;
+  uint64_t quote = (q - lo) & ~q & hi;
+  uint64_t s = word ^ 0x5C5C5C5C5C5C5C5Cull;
+  uint64_t slash = (s - lo) & ~s & hi;
+  return (ctrl | quote | slash) != 0u;
 }
 
 bool pino_json_write_string(PinoJsonWriter* w, const char* utf8, size_t len) {
@@ -1151,16 +1062,32 @@ bool pino_json_write_string(PinoJsonWriter* w, const char* utf8, size_t len) {
   }
 
   size_t run_start = 0u;
-  for (size_t i = 0u; i < len; i++) {
-    unsigned char c = (unsigned char)utf8[i];
-    if (c >= 0x20u && c != '"' && c != '\\') {
-      continue;
+  size_t i = 0u;
+  for (;;) {
+    while (i + 8u <= len) {
+      uint64_t word = 0u;
+      memcpy(&word, utf8 + i, 8u);
+      if (json_word_needs_escape(word)) {
+        break;
+      }
+      i += 8u;
+    }
+    while (i < len) {
+      unsigned char c = (unsigned char)utf8[i];
+      if (c < 0x20u || c == '"' || c == '\\') {
+        break;
+      }
+      i++;
     }
     if (i > run_start) {
       if (!writer_append_bytes(w, utf8 + run_start, i - run_start)) {
         return false;
       }
     }
+    if (i >= len) {
+      break;
+    }
+    unsigned char c = (unsigned char)utf8[i];
     switch (c) {
       case '"':
         if (!writer_append_bytes(w, "\\\"", 2u)) return false;
@@ -1195,14 +1122,10 @@ bool pino_json_write_string(PinoJsonWriter* w, const char* utf8, size_t len) {
         break;
       }
     }
-    run_start = i + 1u;
+    i++;
+    run_start = i;
   }
 
-  if (len > run_start) {
-    if (!writer_append_bytes(w, utf8 + run_start, len - run_start)) {
-      return false;
-    }
-  }
   return pino_json_write_char(w, '"');
 }
 

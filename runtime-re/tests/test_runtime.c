@@ -2052,7 +2052,44 @@ static void test_regex(void) {
     pino_str_release(utf8_22);
     pino_regex_release(rx_e);
 
-    /* ReDfa pc_slab growth well past initial 128-entry slab capacity (zero leaks under PINO_FAIL_ON_LEAK=1). */
+    /* ReOutBuf heap (> 22 B) pure-ASCII seal_ascii vs non-ASCII sealing parity. */
+    PinoRegex* rx_nonascii_h = pino_regex_compile(LIT("\xC3\xA9+"), PINO_HERE);
+    PinoString heap_scrubbed = pino_regex_replace(
+        rx_nonascii_h, LIT("01234567890123456789012345\xC3\xA9" "6789"), LIT("e"));
+    CHECK(!pino_str_is_inline(&heap_scrubbed) && pino_str_is_ascii(&heap_scrubbed));
+    CHECK(str_is(heap_scrubbed, "01234567890123456789012345e6789"));
+    pino_str_release(heap_scrubbed);
+    PinoString heap_kept_start = pino_regex_replace(
+        rx_nonascii_h, LIT("\xC3\xB1" "01234567890123456789012345\xC3\xA9"), LIT("e"));
+    CHECK(!pino_str_is_inline(&heap_kept_start) && !pino_str_is_ascii(&heap_kept_start));
+    CHECK(str_is(heap_kept_start, "\xC3\xB1" "01234567890123456789012345e"));
+    pino_str_release(heap_kept_start);
+    PinoString heap_kept_end = pino_regex_replace(
+        rx_nonascii_h, LIT("01234567890123456789012345\xC3\xA9" "end\xC3\xB1"), LIT("e"));
+    CHECK(!pino_str_is_inline(&heap_kept_end) && !pino_str_is_ascii(&heap_kept_end));
+    CHECK(str_is(heap_kept_end, "01234567890123456789012345eend\xC3\xB1"));
+    pino_str_release(heap_kept_end);
+    pino_regex_release(rx_nonascii_h);
+
+    PinoRegex* rx_e_h = pino_regex_compile(LIT("e"), PINO_HERE);
+    PinoString heap_ascii = pino_regex_replace(
+        rx_e_h, LIT("01234567890123456789012345e6789"), LIT("E"));
+    CHECK(!pino_str_is_inline(&heap_ascii) && pino_str_is_ascii(&heap_ascii));
+    CHECK(str_is(heap_ascii, "01234567890123456789012345E6789"));
+    pino_str_release(heap_ascii);
+    PinoString heap_spill_ascii = pino_regex_replace(
+        rx_e_h, LIT("01234567890123456789e"), LIT("ABCDEF"));
+    CHECK(!pino_str_is_inline(&heap_spill_ascii) && pino_str_is_ascii(&heap_spill_ascii));
+    CHECK(str_is(heap_spill_ascii, "01234567890123456789ABCDEF"));
+    pino_str_release(heap_spill_ascii);
+    PinoString heap_spill_utf8 = pino_regex_replace(
+        rx_e_h, LIT("01234567890123456789e"), LIT("ABC\xC3\xA9"));
+    CHECK(!pino_str_is_inline(&heap_spill_utf8) && !pino_str_is_ascii(&heap_spill_utf8));
+    CHECK(str_is(heap_spill_utf8, "01234567890123456789ABC\xC3\xA9"));
+    pino_str_release(heap_spill_utf8);
+    pino_regex_release(rx_e_h);
+
+    /* ReDfa pc_slab & growable hash_slots (rehashes 64 -> 128 -> 256 -> 512+, zero leaks under PINO_FAIL_ON_LEAK=1). */
     PinoRegex* rx_slab = pino_regex_compile(LIT("a[ab]{10}c"), PINO_HERE);
     char slab_in[512];
     uint32_t lfsr = 0xACE1u;
@@ -2066,6 +2103,25 @@ static void test_regex(void) {
     slab_in[sizeof(slab_in) - 12] = 'a';
     CHECK(pino_regex_has_match(rx_slab, PINO_STR_STATIC(slab_in, (int64_t)sizeof(slab_in))));
     pino_regex_release(rx_slab);
+
+    /* Deterministic sweep guaranteeing > 64 distinct DFA states for growable ReDfa.hash_slots rehashes. */
+    uint64_t dfa_a0 = pino_stat_alloc_count;
+    uint64_t dfa_f0 = pino_stat_dealloc_count;
+    PinoRegex* rx_rehash = pino_regex_compile(LIT("a[ab]{7}c"), PINO_HERE);
+    char rehash_in[256 * 9 + 16];
+    size_t rpos = 0;
+    for (int pat = 0; pat < 256; pat++) {
+      rehash_in[rpos++] = 'a';
+      for (int b = 0; b < 7; b++) {
+        rehash_in[rpos++] = ((pat >> b) & 1) ? 'a' : 'b';
+      }
+      rehash_in[rpos++] = 'd';
+    }
+    CHECK(!pino_regex_has_match(rx_rehash, PINO_STR_STATIC(rehash_in, (int64_t)rpos)));
+    rehash_in[rpos - 1] = 'c';
+    CHECK(pino_regex_has_match(rx_rehash, PINO_STR_STATIC(rehash_in, (int64_t)rpos)));
+    pino_regex_release(rx_rehash);
+    CHECK(pino_stat_alloc_count - dfa_a0 == pino_stat_dealloc_count - dfa_f0);
   }
 }
 
@@ -2773,6 +2829,20 @@ static void test_clocks_paths(void) {
   PinoString base = pino_path_base(path);
   pino_str_release(path);
   check_owned_string(base, "abcdefghijklmnopqrstuvwxyz");
+
+  uint64_t exe_a0 = pino_stat_alloc_count;
+  uint64_t exe_f0 = pino_stat_dealloc_count;
+  PinoString exe = pino_executable_path();
+  PinoString exe_base = pino_path_base(exe);
+  CHECK(pino_str_len(&exe) > 0);
+  CHECK(pino_str_contains(exe_base, LIT("test_runtime")));
+#ifdef _WIN32
+  CHECK(pino_str_ends_with(exe, LIT(".exe")));
+#endif
+  CHECK(pino_file_exists(exe));
+  pino_str_release(exe_base);
+  pino_str_release(exe);
+  CHECK(pino_stat_alloc_count - exe_a0 == pino_stat_dealloc_count - exe_f0);
 }
 
 #ifdef PINO_TEST_ENCODING
@@ -3762,6 +3832,73 @@ static void test_json(void) {
       CHECK(!pino_json_write_number(&w, bad_nums[i]));
       pino_json_writer_free(&w);
     }
+    /* SWAR pino_json_write_string escapes at every byte offset 0..39 plus UTF-8 and DEL. */
+    const struct {
+      unsigned char ch;
+      const char* esc;
+    } esc_cases[] = {
+        {'"', "\\\""},
+        {'\\', "\\\\"},
+        {'\n', "\\n"},
+        {0x00u, "\\u0000"},
+        {0x01u, "\\u0001"},
+        {0x1Fu, "\\u001f"},
+    };
+    for (size_t c = 0; c < sizeof(esc_cases) / sizeof(esc_cases[0]); c++) {
+      for (size_t pos = 0; pos < 40u; pos++) {
+        char raw[40];
+        memset(raw, 'a', sizeof raw);
+        raw[pos] = (char)esc_cases[c].ch;
+        char expected[64];
+        size_t elen = strlen(esc_cases[c].esc);
+        size_t k = 0;
+        expected[k++] = '"';
+        if (pos > 0) {
+          memset(expected + k, 'a', pos);
+          k += pos;
+        }
+        memcpy(expected + k, esc_cases[c].esc, elen);
+        k += elen;
+        if (pos + 1u < 40u) {
+          memset(expected + k, 'a', 40u - pos - 1u);
+          k += 40u - pos - 1u;
+        }
+        expected[k++] = '"';
+        expected[k] = '\0';
+
+        pino_json_writer_init(&w);
+        CHECK(pino_json_write_string(&w, raw, sizeof raw));
+        PinoString got = pino_json_writer_finish(&w);
+        CHECK(str_is(got, expected));
+        pino_str_release(got);
+      }
+    }
+    /* UTF-8 multibyte (é, 🚀) and DEL (0x7F) pass through unescaped across 8-byte boundaries. */
+    for (size_t pos = 0; pos < 16u; pos++) {
+      const char* mb = "\xC3\xA9" "x\xF0\x9F\x9A\x80"; /* 7 bytes */
+      char raw[32];
+      memset(raw, 'z', sizeof raw);
+      memcpy(raw + pos, mb, 7u);
+      raw[pos + 7u] = (char)0x7Fu;
+      char expected[40];
+      expected[0] = '"';
+      memcpy(expected + 1, raw, sizeof raw);
+      expected[1 + sizeof raw] = '"';
+      expected[2 + sizeof raw] = '\0';
+
+      pino_json_writer_init(&w);
+      CHECK(pino_json_write_string(&w, raw, sizeof raw));
+      PinoString got = pino_json_writer_finish(&w);
+      CHECK((size_t)pino_str_len(&got) == sizeof raw + 2u &&
+            memcmp(pino_str_data(&got), expected, sizeof raw + 2u) == 0);
+      pino_str_release(got);
+    }
+    /* Mixed UTF-8 and escape sequences in the same word. */
+    pino_json_writer_init(&w);
+    CHECK(pino_json_write_string(&w, "\xC3\xA9\n\xF0\x9F\x9A\x80\"", 8u));
+    PinoString mixed_utf8 = pino_json_writer_finish(&w);
+    CHECK(str_is(mixed_utf8, "\"\xC3\xA9\\n\xF0\x9F\x9A\x80\\\"\""));
+    pino_str_release(mixed_utf8);
   }
 
   /* 10. Zero leaks across every single JSON parser & writer test above. */

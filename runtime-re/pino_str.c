@@ -1010,22 +1010,18 @@ PinoString pino_sb_to_string(const PinoStringBuilder* sb) {
   return pino_str_from_bytes(sb->buf->data, sb->buf->used);
 }
 
-PinoString pino_f64_to_str(double v) {
-  if (v != v) {
-    return PINO_STR_LIT("NaN");
-  }
-  if (v > 1.7976931348623157e308) {
-    return PINO_STR_LIT("Infinity");
-  }
-  if (v < -1.7976931348623157e308) {
-    return PINO_STR_LIT("-Infinity");
-  }
-
+/* Formats a finite double into `out` matching .NET InvariantCulture + D-022 (".0"). */
+size_t pino_format_f64_buf(double v, char out[64]) {
   uint64_t bits = 0;
   memcpy(&bits, &v, sizeof bits);
   bool neg = (bits >> 63) != 0;
   if (v == 0.0) {
-    return neg ? PINO_STR_LIT("-0.0") : PINO_STR_LIT("0.0");
+    if (neg) {
+      memcpy(out, "-0.0", 4u);
+      return 4u;
+    }
+    memcpy(out, "0.0", 3u);
+    return 3u;
   }
 
   double av = neg ? -v : v;
@@ -1038,7 +1034,11 @@ PinoString pino_f64_to_str(double v) {
     }
   }
   if (e_len <= 0) {
-    return PINO_STR_LIT("0.0");
+    memcpy(out, "0.0", 3u);
+    return 3u;
+  }
+  if (e_len >= (int)sizeof ebuf) {
+    e_len = (int)sizeof ebuf - 1;
   }
 
   /* Parse mantissa digits and base-10 exponent from snprintf("%.*e") output. */
@@ -1060,9 +1060,7 @@ PinoString pino_f64_to_str(double v) {
     exp10 = atoi(ebuf + i + 1);
   }
 
-  /* Match .NET double.ToString(CultureInfo.InvariantCulture) + D-022 (".0" on fixed whole values). */
-  char out[64];
-  int pos = 0;
+  size_t pos = 0u;
   if (neg) {
     out[pos++] = '-';
   }
@@ -1072,10 +1070,19 @@ PinoString pino_f64_to_str(double v) {
     if (ndigits > 1) {
       out[pos++] = '.';
       memcpy(out + pos, digits + 1, (size_t)(ndigits - 1));
-      pos += ndigits - 1;
+      pos += (size_t)(ndigits - 1);
     }
+    out[pos++] = 'E';
+    out[pos++] = exp10 < 0 ? '-' : '+';
     int abs_exp = exp10 < 0 ? -exp10 : exp10;
-    pos += snprintf(out + pos, sizeof out - (size_t)pos, "E%c%02d", exp10 < 0 ? '-' : '+', abs_exp);
+    if (abs_exp >= 100) {
+      out[pos++] = (char)('0' + (abs_exp / 100));
+      out[pos++] = (char)('0' + ((abs_exp / 10) % 10));
+      out[pos++] = (char)('0' + (abs_exp % 10));
+    } else {
+      out[pos++] = (char)('0' + (abs_exp / 10));
+      out[pos++] = (char)('0' + (abs_exp % 10));
+    }
   } else if (exp10 < 0) {
     out[pos++] = '0';
     out[pos++] = '.';
@@ -1083,12 +1090,12 @@ PinoString pino_f64_to_str(double v) {
       out[pos++] = '0';
     }
     memcpy(out + pos, digits, (size_t)ndigits);
-    pos += ndigits;
+    pos += (size_t)ndigits;
   } else {
     int int_digits = exp10 + 1;
     if (ndigits <= int_digits) {
       memcpy(out + pos, digits, (size_t)ndigits);
-      pos += ndigits;
+      pos += (size_t)ndigits;
       for (int z = ndigits; z < int_digits; z++) {
         out[pos++] = '0';
       }
@@ -1096,14 +1103,28 @@ PinoString pino_f64_to_str(double v) {
       out[pos++] = '0';
     } else {
       memcpy(out + pos, digits, (size_t)int_digits);
-      pos += int_digits;
+      pos += (size_t)int_digits;
       out[pos++] = '.';
       memcpy(out + pos, digits + int_digits, (size_t)(ndigits - int_digits));
-      pos += ndigits - int_digits;
+      pos += (size_t)(ndigits - int_digits);
     }
   }
-  out[pos] = '\0';
-  return pino_str_from_bytes(out, pos);
+  return pos;
+}
+
+PinoString pino_f64_to_str(double v) {
+  if (v != v) {
+    return PINO_STR_LIT("NaN");
+  }
+  if (v > 1.7976931348623157e308) {
+    return PINO_STR_LIT("Infinity");
+  }
+  if (v < -1.7976931348623157e308) {
+    return PINO_STR_LIT("-Infinity");
+  }
+  char out[64];
+  size_t n = pino_format_f64_buf(v, out);
+  return pino_str_from_bytes(out, (int64_t)n);
 }
 
 PinoString pino_bool_to_str(bool v) { return v ? PINO_STR_LIT("true") : PINO_STR_LIT("false"); }

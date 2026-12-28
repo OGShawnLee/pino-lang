@@ -25,9 +25,10 @@
 #include <process.h>
 #include <windows.h>
 #ifndef CP_UTF8
-/* Bundled TCC imports this kernel32 function but omits winnls.h. */
+/* Bundled TCC imports these kernel32 functions but omits winnls.h. */
 #define CP_UTF8 65001
 WINBASEAPI int WINAPI MultiByteToWideChar(UINT, DWORD, LPCSTR, int, LPWSTR, int);
+WINBASEAPI int WINAPI WideCharToMultiByte(UINT, DWORD, LPCWSTR, int, LPSTR, int, LPCSTR, LPBOOL);
 #endif
 #else
 #include <dirent.h>
@@ -37,6 +38,9 @@ WINBASEAPI int WINAPI MultiByteToWideChar(UINT, DWORD, LPCSTR, int, LPWSTR, int)
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 /* ------------------------------------------------------------------------- */
@@ -860,6 +864,114 @@ static int windows_file_error(DWORD code) {
   }
 }
 #endif
+
+PinoString pino_executable_path(void) {
+#ifdef _WIN32
+  wchar_t stack_buf[512];
+  wchar_t* buf = stack_buf;
+  size_t cap = sizeof(stack_buf) / sizeof(stack_buf[0]);
+  DWORD len = 0;
+  for (;;) {
+    len = GetModuleFileNameW(NULL, buf, (DWORD)cap);
+    if (len == 0) {
+      if (buf != stack_buf) {
+        pino_dealloc(pino_cur_alloc, buf, cap * sizeof(wchar_t));
+      }
+      return PINO_STR_EMPTY;
+    }
+    if ((size_t)len < cap) {
+      break;
+    }
+    if (cap >= (1u << 20)) {
+      if (buf != stack_buf) {
+        pino_dealloc(pino_cur_alloc, buf, cap * sizeof(wchar_t));
+      }
+      return PINO_STR_EMPTY;
+    }
+    size_t next_cap = cap * 2u;
+    wchar_t* next_buf = (wchar_t*)PINO_ALLOC(pino_cur_alloc, next_cap * sizeof(wchar_t), "executable path wide");
+    if (buf != stack_buf) {
+      pino_dealloc(pino_cur_alloc, buf, cap * sizeof(wchar_t));
+    }
+    buf = next_buf;
+    cap = next_cap;
+  }
+  int utf8_len = WideCharToMultiByte(CP_UTF8, 0, buf, (int)len, NULL, 0, NULL, NULL);
+  PinoString result = PINO_STR_EMPTY;
+  if (utf8_len > 0) {
+    if ((uint64_t)utf8_len <= PINO_STR_INLINE_MAX) {
+      char inl[PINO_STR_INLINE_CAP];
+      int wrote = WideCharToMultiByte(CP_UTF8, 0, buf, (int)len, inl, utf8_len, NULL, NULL);
+      if (wrote == utf8_len) {
+        result = pino_str_make_inline(inl, (size_t)wrote);
+      }
+    } else {
+      PinoStrBuf* sb = pino_strbuf_alloc((int64_t)utf8_len);
+      int wrote = WideCharToMultiByte(CP_UTF8, 0, buf, (int)len, sb->data, utf8_len, NULL, NULL);
+      if (wrote == utf8_len) {
+        result = pino_strbuf_seal(sb, (int64_t)wrote);
+      } else {
+        pino_str_release(pino_strbuf_seal_ascii(sb, 0));
+      }
+    }
+  }
+  if (buf != stack_buf) {
+    pino_dealloc(pino_cur_alloc, buf, cap * sizeof(wchar_t));
+  }
+  return result;
+#elif defined(__linux__)
+  char stack_buf[512];
+  char* buf = stack_buf;
+  size_t cap = sizeof(stack_buf);
+  for (;;) {
+    ssize_t n = readlink("/proc/self/exe", buf, cap);
+    if (n < 0) {
+      if (buf != stack_buf) {
+        pino_dealloc(pino_cur_alloc, buf, cap);
+      }
+      return PINO_STR_EMPTY;
+    }
+    if ((size_t)n < cap) {
+      PinoString result = pino_str_from_bytes(buf, (int64_t)n);
+      if (buf != stack_buf) {
+        pino_dealloc(pino_cur_alloc, buf, cap);
+      }
+      return result;
+    }
+    if (cap >= (1u << 20)) {
+      if (buf != stack_buf) {
+        pino_dealloc(pino_cur_alloc, buf, cap);
+      }
+      return PINO_STR_EMPTY;
+    }
+    size_t next_cap = cap * 2u;
+    char* next_buf = (char*)PINO_ALLOC(pino_cur_alloc, next_cap, "executable path");
+    if (buf != stack_buf) {
+      pino_dealloc(pino_cur_alloc, buf, cap);
+    }
+    buf = next_buf;
+    cap = next_cap;
+  }
+#elif defined(__APPLE__)
+  char stack_buf[512];
+  uint32_t sz = (uint32_t)sizeof(stack_buf);
+  if (_NSGetExecutablePath(stack_buf, &sz) == 0) {
+    return pino_str_from_bytes(stack_buf, (int64_t)strlen(stack_buf));
+  }
+  if (sz == 0) {
+    return PINO_STR_EMPTY;
+  }
+  char* heap_buf = (char*)PINO_ALLOC(pino_cur_alloc, (size_t)sz, "executable path");
+  PinoString result = PINO_STR_EMPTY;
+  if (_NSGetExecutablePath(heap_buf, &sz) == 0) {
+    result = pino_str_from_bytes(heap_buf, (int64_t)strlen(heap_buf));
+  }
+  pino_dealloc(pino_cur_alloc, heap_buf, (size_t)sz);
+  return result;
+#else
+  return PINO_STR_EMPTY;
+#endif
+}
 
 PinoFileResult pino_cwd(void) {
   size_t cap = 256;
