@@ -70,11 +70,11 @@ pub enum DeclKind { Module Import From Fn Struct Interface Union Enum Test Val V
 
 pub struct ImportSpec {
   pub module_name int
-  pub is_std bool
+  pub qualifier string
   pub items Slice
 
   pub fn key(name string) string {
-    return if is_std then "STD::" + name else name
+    return if qualifier == "" then name else qualifier + "::" + name
   }
 }
 
@@ -121,7 +121,7 @@ pub struct Decl {
 }
 
 pub fn decl(kind DeclKind, first int, mods Modifiers) Decl {
-  return Decl { kind: kind, first: first, end: first, name: -1, mods: mods, parameters: empty(), typ: -1, body: -1, value: -1, bindings: empty(), fields: empty(), methods: empty(), variants: empty(), spec: ImportSpec { module_name: -1, is_std: false, items: empty() } }
+  return Decl { kind: kind, first: first, end: first, name: -1, mods: mods, parameters: empty(), typ: -1, body: -1, value: -1, bindings: empty(), fields: empty(), methods: empty(), variants: empty(), spec: ImportSpec { module_name: -1, qualifier: "", items: empty() } }
 }
 
 pub enum TypeKind { Missing Named Vector Function Tuple }

@@ -14,7 +14,36 @@ The compiler imports each [directory module](../spec/decisions/D-200-directory-m
 | [CEmitter](modules/CEmitter/) | [emitter.pino](modules/CEmitter/emitter.pino) assembles the translation unit. [body.pino](modules/CEmitter/body.pino) plans blocks and [instructions.pino](modules/CEmitter/instructions.pino) dispatches individual instructions. |
 | [LSP](modules/LSP/) | [protocol.pino](modules/LSP/protocol.pino) handles framing and positions. [server.pino](modules/LSP/server.pino) tracks documents and routes requests to symbol, completion and import helpers. |
 
-The remaining modules are single files. Source, Tokens, Lexer and AST represent source text and syntax. Modules resolves imports, Types interns types, and IR and RCPasses implement PIR and ownership. Driver, Formatter and MCP provide CLI and tooling support.
+The remaining modules are single files. Source, Tokens, Lexer and AST represent source text and syntax. Workspace reads `pino.toml`, Modules resolves imports, Types interns types, and IR and RCPasses implement PIR and ownership. Driver, Formatter and MCP provide CLI and tooling support.
+
+## Workspaces
+
+Put a `pino.toml` at the repository root. Each trailing `/*` expands to the immediate child directories in UTF-8 filename order.
+
+```toml
+[workspace]
+members = ["libs/shared", "services/*"]
+```
+
+A member can declare its own `pino.toml`. For example, `libs/shared/pino.toml` can choose a custom module directory.
+
+```toml
+[package]
+name = "Shared"
+modules = "src"
+```
+
+The default module directory is `modules`. A runnable member can set `entry = "app.pino"` to override `main.pino`. Without a member manifest, the directory name supplies the package name with its first letter capitalized. Use relative paths without `..` components.
+
+In a service, `import Shared::Money` binds `Money` from `libs/shared/src/Money.pino` or the directory module `libs/shared/src/Money/`. Use `from Shared::Money import cents` to select an export. A bare `import Shared` looks for a local module first, then the package's `Shared` module.
+
+From any member, the following commands use the nearest ancestor workspace. Supply a directory after `--workspace` to choose another starting point.
+
+```powershell
+pino check --workspace
+pino test --workspace --strict --cc tcc --filter bill
+pino fmt --workspace --check
+```
 
 ## Stage 6 bootstrap gate
 
@@ -26,7 +55,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap-selfhost.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap-selfhost.ps1 -RunConformance
 ```
 
-The installed compiler (Stage 0) builds Stage 1 with low optimization. Stage 1 builds Stage 2 and Stage 2 builds Stage 3 from the same entry point. The gate hashes the actual unity C inputs saved by `build --emit-c <path>` and fails on a SHA-256 mismatch. It checks the Stage 3 version and exercises Stage 2 with a sample program, help, formatting, both IR modes, diagnostic explanations, JSON checking and an MCP ping. Stage 2 runs eleven strict suites covering the lexer, parser, checker, IR, code generation, directory modules, formatter, MCP, LSP, standard library and concurrency. It also exercises live LSP stdio and `http_serve` requests. All stages use debug RC and inherit `PINO_FAIL_ON_LEAK=1`. The script restores the previous setting, removes its private temporary directory unless `-KeepTemp` is set, and reports elapsed milliseconds and binary sizes.
+The installed compiler (Stage 0) builds Stage 1 with low optimization. Stage 1 builds Stage 2 and Stage 2 builds Stage 3 from the same entry point. The gate hashes the actual unity C inputs saved by `build --emit-c <path>` and fails on a SHA-256 mismatch. It checks the Stage 3 version and exercises Stage 2 with a sample program, help, formatting, both IR modes, diagnostic explanations, JSON checking and an MCP ping. Stage 2 runs 36 strict suites covering the compiler, workspaces, tooling, concurrency and all 15 standard library modules, including Postgres. It also exercises live LSP stdio and `http_serve` requests. All stages use debug RC and inherit `PINO_FAIL_ON_LEAK=1`. The script restores the previous setting, removes its private temporary directory unless `-KeepTemp` is set, and reports elapsed milliseconds and binary sizes.
 
 The default is `-Cc tcc`. Select `-Cc gcc` or `-Cc ftlc` for optimized Stages 2 and 3. This choice also selects the compiler for the smoke test, suites and optional conformance run.
 

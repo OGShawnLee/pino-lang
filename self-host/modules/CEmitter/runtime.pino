@@ -263,10 +263,9 @@ static void sh_compact(ShObj *o) {
     dst+=2;
   }
   o->len=dst; o->tag=0;
-  /* Native maps rebuild lazily from saved hashes. Keep the allocation,
-   * but mark all offsets invalid, including any pre-compaction miss. */
-  if (o->elem==SH_STRING_INT && o->extra.index) o->extra.index->indexed=-1;
-  else sh_forget(o);
+  /* Offsets changed. Both map representations rebuild lazily and can
+   * reuse the allocation when the new bucket count is unchanged. */
+  if (o->extra.index) o->extra.index->indexed=-1;
 }
 /* Do not compact a full table on every remove/append pair. Reclaim
  * substantial holes in place, otherwise leave headroom for amortized
@@ -418,16 +417,18 @@ static inline int64_t *sh_map_at(SV *v,PinoString key,bool add,PinoLoc loc) {
 }
 int64_t sh_lookup(ShObj *o,SV key,int stride) {
   size_t count=(size_t)o->len/stride;
-  if (!o->extra.index || count>o->extra.index->size*3/4) {
+  ShIndex *idx=o->extra.index;
+  if (!idx || idx->indexed<0 || count>idx->size*3/4) {
     size_t size=16;
     while (count>size*3/4) size*=2;
-    sh_forget(o);
-    o->extra.index=SH_ALLOC(sizeof(ShIndex)+size*sizeof(int64_t));
-    o->extra.index->size=size;
-    o->extra.index->indexed=0;
-    memset(o->extra.index->slots,0,size*sizeof(int64_t));
+    if (!idx || idx->size!=size) {
+      sh_forget(o);
+      o->extra.index=idx=SH_ALLOC(sizeof *idx+size*sizeof(int64_t));
+      idx->size=size;
+    }
+    idx->indexed=0;
+    memset(idx->slots,0,size*sizeof(int64_t));
   }
-  ShIndex *idx=o->extra.index;
   size_t mask=idx->size-1;
   for (;idx->indexed<o->len;idx->indexed+=stride) {
     if (stride==2 && !o->a[idx->indexed].t) continue;

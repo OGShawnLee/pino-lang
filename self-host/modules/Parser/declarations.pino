@@ -228,7 +228,8 @@ fn parse_declaration(mut p Reader) int {
     when DeclKind::Module { d:name = p:name() }
     when DeclKind::Import, DeclKind::From {
       val qualified = p:peek(1) == TokenKind::ColonColon and p:at(TokenKind::Ident)
-      val invalid = qualified and not p:word(p:pos, "STD")
+      val qualifier = if qualified then p:arena:spelling(p:pos) else ""
+      val invalid = qualifier != "STD" and qualifier:lower() == "std"
       if qualified {
         if invalid {
           p:report("PN2006", "Use 'STD::' for standard library imports.")
@@ -239,7 +240,7 @@ fn parse_declaration(mut p Reader) int {
       d:name = p:name()
       if invalid { d:name = -1 }
       val items = if kind == DeclKind::From then parse_imports(mut p) else empty()
-      d:spec = ImportSpec { module_name: d:name, is_std: qualified, items: items }
+      d:spec = ImportSpec { module_name: d:name, qualifier: qualifier, items: items }
     }
     when DeclKind::Test {
       if not p:at(TokenKind::StringLit) and not p:at(TokenKind::InterpStart) { p:report("PN2002", "Expected string literal for test name.") }

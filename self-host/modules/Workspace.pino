@@ -1,0 +1,265 @@
+module Workspace
+
+from Source import SourceFile
+
+pub struct Package {
+  pub name string
+  pub dir string
+  pub entry string
+  pub modules string
+}
+
+pub struct Project {
+  pub root string
+  pub mut packages map[string, Package]
+
+  pub fn owner(path string) string {
+    var best = ""
+    var length = 0
+    for name, pkg in packages {
+      if pkg:dir:len > length and path:starts_with("$(pkg:dir)/") {
+        best = name
+        length = pkg:dir:len
+      }
+    }
+    return best
+  }
+}
+
+pub fn empty_project() Project {
+  return Project { root: "", packages: map[string, Package] }
+}
+
+# Keep import identities independent of the caller's cwd-relative spelling.
+pub fn absolute(raw string) string {
+  var path = raw:replace("\\", "/")
+  if not path:starts_with("/") and path:index_of(":/") != 1 {
+    val current = cwd() or { yield "." }
+    path = path_join(current:replace("\\", "/"), path)
+  }
+  var root = if path:starts_with("//") then "//" else "/"
+  if path:index_of(":/") == 1 {
+    root = path:byte_slice(0, 3)
+    path = path:byte_slice(3, path:byte_len)
+  }
+  var parts = []string
+  for part in path:split("/") {
+    if part == "" or part == "." { continue }
+    if part == ".." {
+      if parts:len > 0 { parts:pop() }
+    } else { parts:push(part) }
+  }
+  return root + parts:join("/")
+}
+
+fn less_utf8(a string, b string) bool {
+  val n = if a:byte_len < b:byte_len then a:byte_len else b:byte_len
+  for i in n {
+    val x = int(a:byte_at(i))
+    val y = int(b:byte_at(i))
+    if x != y { return x < y }
+  }
+  return a:byte_len < b:byte_len
+}
+
+pub fn sort_utf8(mut items []string) {
+  var i = 1
+  for i < items:len {
+    val current = items[i]
+    var j = i
+    for j > 0 and less_utf8(current, items[j - 1]) {
+      items[j] = items[j - 1]
+      j -= 1
+    }
+    items[j] = current
+    i += 1
+  }
+}
+
+struct Manifest {
+  mut members []string
+  mut name string
+  mut entry string
+  mut modules string
+}
+
+# Only the two manifest tables, string values and a string array are needed
+# during bootstrap. Comments and newlines are allowed between array elements.
+struct Reader {
+  source SourceFile
+  mut pos int
+
+  fn problem(message string) string {
+    val span = source:span(pos, 0)
+    return "$(source:path):$(span:line):$(span:col): $message"
+  }
+
+  fn peek() int {
+    return if pos < source:text:byte_len then int(source:text:byte_at(pos)) else -1
+  }
+
+  mut fn take(b int) bool {
+    if self:peek() != b { return false }
+    pos += 1
+    return true
+  }
+
+  mut fn skip(lines bool) {
+    for {
+      if self:take(32) or self:take(9) { continue }
+      if self:take(35) {
+        for self:peek() >= 0 and self:peek() != 10 { pos += 1 }
+      }
+      if lines and (self:take(13) or self:take(10)) { continue }
+      break
+    }
+  }
+
+  mut fn word() string {
+    self:skip(false)
+    val start = pos
+    for self:peek() >= 97 and self:peek() <= 122 { pos += 1 }
+    val key = source:text:byte_slice(start, pos)
+    self:skip(false)
+    return key
+  }
+
+  mut fn value() Result[string, string] {
+    self:skip(false)
+    val quote = self:peek()
+    if quote != 34 and quote != 39 { return Result::Failure(self:problem("Expected a quoted string.")) }
+    pos += 1
+    val start = pos
+    for self:peek() != quote {
+      if self:peek() < 32 { return Result::Failure(self:problem("Expected a closing quote.")) }
+      if quote == 34 and self:peek() == 92 {
+        pos += 1
+        if self:peek() != 92 and self:peek() != 34 { return Result::Failure(self:problem("Invalid string escape. Use '/' in paths.")) }
+      }
+      pos += 1
+    }
+    var text = source:text:byte_slice(start, pos)
+    if quote == 34 { text = text:replace("\\\\", "\\"):replace("\\\"", "\"") }
+    if text == "" { return Result::Failure(self:problem("Expected a nonempty string.")) }
+    pos += 1
+    return Result::Success(text)
+  }
+
+  mut fn path(glob bool) Result[string, string] {
+    val raw = self:value()?:replace("\\", "/")
+    if ".." in raw:split("/") { return Result::Failure(self:problem("Path '$raw' cannot contain '..'.")) }
+    val pattern = glob and raw:ends_with("/*")
+    val dir = if pattern then raw:byte_slice(0, raw:byte_len - 2) else raw
+    if dir == "" or dir:starts_with("/") or dir:contains(":") or dir:contains("*") or dir:contains("?") {
+      return Result::Failure(self:problem("Invalid relative path '$raw'."))
+    }
+    return Result::Success(raw)
+  }
+
+  mut fn parse() Result[Manifest, string] {
+    var result = Manifest { members: []string, name: "", entry: "", modules: "modules" }
+    var section = ""
+    var seen = set[string]
+    self:skip(true)
+    for self:peek() >= 0 {
+      if self:take(91) {
+        section = self:word()
+        if section not in ["workspace", "package"] or not self:take(93) {
+          return Result::Failure(self:problem("Expected [workspace] or [package]."))
+        }
+        if section in seen { return Result::Failure(self:problem("Duplicate [$section] table.")) }
+        seen:add(section)
+      } else {
+        val key = self:word()
+        if key == "" or not self:take(61) { return Result::Failure(self:problem("Expected a key followed by '='.")) }
+        if key in seen { return Result::Failure(self:problem("Duplicate key '$key'.")) }
+        seen:add(key)
+        self:skip(false)
+        if section == "workspace" and key == "members" {
+          if not self:take(91) { return Result::Failure(self:problem("Expected an array of members.")) }
+          self:skip(true)
+          for not self:take(93) {
+            result:members:push(self:path(true)?)
+            self:skip(true)
+            if self:take(93) { break }
+            if not self:take(44) { return Result::Failure(self:problem("Expected ',' or ']' after member.")) }
+            self:skip(true)
+          }
+        } else if section == "package" and key == "name" {
+          result:name = self:value()?
+          if result:name:lower() == "std" or not regex("^[A-Za-z_][A-Za-z0-9_]*$"):has_match(result:name) {
+            return Result::Failure(self:problem("Invalid package name '$(result:name)'."))
+          }
+        } else if section == "package" and key == "entry" { result:entry = self:path(false)? }
+        else if section == "package" and key == "modules" { result:modules = self:path(false)? }
+        else { return Result::Failure(self:problem("Unexpected key '$key'.")) }
+      }
+      self:skip(false)
+      if self:peek() not in [-1, 10, 13] { return Result::Failure(self:problem("Unexpected text after manifest item.")) }
+      self:skip(true)
+    }
+    if "package" in seen and result:name == "" { return Result::Failure(self:problem("Expected a package name.")) }
+    if "workspace" in seen and result:members:len == 0 { return Result::Failure(self:problem("Expected workspace members.")) }
+    return Result::Success(result)
+  }
+}
+
+fn manifest(path string) Result[Manifest, string] {
+  val text = read_file(path) or { return Result::Failure("Cannot read '$path'.") }
+  var reader = Reader { source: SourceFile::new(path, text), pos: 0 }
+  return reader:parse()
+}
+
+fn expand(root string, members []string) Result[Project, string] {
+  var project = Project { root: root, packages: map[string, Package] }
+  var dirs = []string
+  for member in members {
+    val glob = member:ends_with("/*")
+    val base = if glob then member:byte_slice(0, member:byte_len - 2) else member
+    val dir = absolute(path_join(root, base))
+    if not is_dir(dir) { return Result::Failure("$root/pino.toml: Missing member directory '$base'.") }
+    if not glob { dirs:push(dir) continue }
+    var names = list_dir(dir) or { return Result::Failure("Cannot list '$dir'.") }
+    sort_utf8(mut names)
+    for name in names {
+      val child = path_join(dir, name)
+      if is_dir(child) { dirs:push(child) }
+    }
+  }
+  if dirs:len == 0 { return Result::Failure("$root/pino.toml: No member directories matched.") }
+  for dir in dirs {
+    val path = path_join(dir, "pino.toml")
+    val base = path_base(dir)
+    var name = base:substring(0, 1):upper() + base:substring(1, base:len - 1)
+    var entry = ""
+    var modules = "modules"
+    if file_exists(path) {
+      val config = manifest(path)?
+      if config:name == "" { return Result::Failure("$path: Expected [package] with a name.") }
+      name = config:name
+      entry = config:entry
+      modules = config:modules
+    }
+    if name in project:packages {
+      return Result::Failure("Duplicate package name '$name' in '$dir' and '$(project:packages[name]:dir)'.")
+    }
+    project:packages[name] = Package { name: name, dir: dir, entry: entry, modules: absolute(path_join(dir, modules)) }
+  }
+  return Result::Success(project)
+}
+
+pub fn discover(start string) Result[Project, string] {
+  var dir = absolute(start)
+  if not is_dir(dir) { dir = path_dir(dir) }
+  for {
+    val path = path_join(dir, "pino.toml")
+    if file_exists(path) {
+      val config = manifest(path)?
+      if config:members:len > 0 { return expand(dir, config:members) }
+    }
+    val parent = path_dir(dir)
+    if parent == dir { break }
+    dir = parent
+  }
+  return Result::Success(empty_project())
+}

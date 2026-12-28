@@ -1,7 +1,8 @@
 module Driver
 
 from Source import SourceFile, Severity
-from Modules import load, CompiledUnit
+import Workspace
+from Modules import load, load_project, dir_module_of, CompiledUnit
 from Checker import check_unit, CheckResult
 from Lowerer import lower
 from IR import verify_module, IRModule, print_module
@@ -305,7 +306,10 @@ pub fn file(action string, path string, options Options) Output {
     return Output { code: if payload:ok then 0 else 1, stdout: payload:text, stderr: "" }
   }
   val source = read_file(path) or { return error("Cannot read '$path'. $(str(err))") }
-  val unit = load(SourceFile::new(path, source))
+  return process_unit(action, path, options, load(SourceFile::new(path, source)))
+}
+
+fn process_unit(action string, path string, options Options, unit CompiledUnit) Output {
   if action == "check" {
     val result = check_unit(unit)
     val problems = diagnostics(unit, result)
@@ -375,16 +379,85 @@ fn format_path(path string, check_only bool) int {
   return 0
 }
 
+# A nested member owns its own subtree. Check each D-200 module once,
+# including its siblings, even if none of the package entries import it.
+fn member_files(dir string, pkg Workspace::Package, project Workspace::Project, action string, mut paths []string) Result[void, string] {
+  var entries = list_dir(dir) or { return Result::Failure("Cannot list '$dir'. $(str(err))") }
+  Workspace::sort_utf8(mut entries)
+  var grouped = false
+  for name in entries {
+    val path = path_join(dir, name)
+    if is_dir(path) {
+      if project:owner("$path/") == pkg:name { member_files(path, pkg, project, action, mut paths)? }
+    } else if name:ends_with(".pino") {
+      if action == "fmt" or name:ends_with("_test.pino") { paths:push(path) }
+      else if action == "check" and path:starts_with("$(pkg:modules)/") {
+        if dir_module_of(path, project) != "" {
+          if grouped { continue }
+          grouped = true
+        }
+        paths:push(path)
+      }
+    }
+  }
+  return Result::Success
+}
+
+fn workspace_command(action string, start string, options Options, check_only bool) int {
+  val project = Workspace::discover(start) or { eprintln(err) return 1 }
+  if project:root == "" { eprintln("Cannot find a pino.toml with [workspace] above '$start'.") return 1 }
+  var failed = 0
+  var total = 0
+  for name, pkg in project:packages {
+    var paths = []string
+    member_files(pkg:dir, pkg, project, action, mut paths) or {
+      eprintln("[$name] $err")
+      failed += 1
+      continue
+    }
+    if action == "check" {
+      val entry = if pkg:entry == "" then "main.pino" else pkg:entry
+      val path = Workspace::absolute(path_join(pkg:dir, entry))
+      if (pkg:entry != "" or file_exists(path)) and path not in paths { paths:push(path) }
+    }
+    var ok = true
+    for path in paths {
+      if action == "fmt" {
+        if format_path(path, check_only) != 0 { ok = false }
+        continue
+      }
+      val source = read_file(path) or { eprintln("Cannot read '$path'. $(str(err))") ok = false continue }
+      val unit = load_project(SourceFile::new(path, source), []SourceFile, project)
+      val output = process_unit(action, path, options, unit)
+      if output:code != 0 { ok = false }
+      if action == "test" or output:code != 0 { report(output) }
+    }
+    if not ok { failed += 1 }
+    total += paths:len
+    val status = if ok then "ok" else "failed"
+    println("[$name] $status ($(paths:len))")
+  }
+  val label = if action == "test" then "test suites" else "files"
+  println("Workspace: $(project:packages:len) packages, $total $label, $failed packages failed.")
+  return if failed == 0 then 0 else 1
+}
+
 fn format_paths(argv []string) int {
+  var workspace = false
   var check_only = false
   var paths = []string
   for i, arg in argv {
     if i == 0 { continue }
     if arg == "--check" { check_only = true }
+    else if arg == "--workspace" { workspace = true }
     else if arg == "" or arg:starts_with("-") { return usage() }
     else { paths:push(arg) }
   }
   if paths:len == 0 { paths:push(".") }
+  if workspace {
+    if paths:len != 1 { return usage() }
+    return workspace_command("fmt", paths[0], defaults(), check_only)
+  }
   var status = 0
   for path in paths {
     if format_path(path, check_only) != 0 { status = 1 }
@@ -405,6 +478,7 @@ fn help_text() string {
   build <file> [-o path] [--emit-c path]
   run <file> [-- args...]
   test <path> [--strict] [--filter text]
+  check|test|fmt --workspace [dir]  Process all pino.toml members (default .)
   sql gen|check [--dir root]     Generate or check typed database queries
   sql pull <url> [--dir root]    Read a MySQL schema
   sql migrate create <name> [--dir root]
@@ -438,6 +512,7 @@ pub fn cli(argv []string) int {
     return report(ok(message))
   }
   if action not in ["check", "ir", "emit-c", "compile", "run", "test", "build"] { return usage() }
+  var workspace = false
   var options = defaults()
   var path = ""
   var i = 1
@@ -452,7 +527,8 @@ pub fn cli(argv []string) int {
       }
       break
     }
-    if arg == "--json" and action == "check" { options:json = true }
+    if arg == "--workspace" and action in ["check", "test"] { workspace = true }
+    else if arg == "--json" and action == "check" { options:json = true }
     else if arg == "--pass" and action == "ir" {
       if i >= argv:len or argv[i] not in ["pre-rc", "all"] { return usage() }
       options:pre_rc = argv[i] == "pre-rc"
@@ -481,6 +557,10 @@ pub fn cli(argv []string) int {
       }
     } else if arg:starts_with("-") or path != "" { return usage() }
     else { path = arg }
+  }
+  if workspace {
+    if options:json { return usage() }
+    return workspace_command(action, if path == "" then "." else path, options, false)
   }
   if path == "" { return usage() }
   if action == "test" and is_dir(path) { return directory(path, options) }

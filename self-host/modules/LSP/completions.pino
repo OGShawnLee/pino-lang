@@ -370,7 +370,7 @@ fn completions(original Snapshot, offset int, snippets bool, sources map[string,
     }
   if prefix != "" {
     for is_std in [false, true] {
-      for short, path in nearby(a:source:path, is_std, sources) {
+      for short, path in nearby(a:source:path, if is_std then "STD" else "", sources, true) {
         val name = if is_std then "STD::" + short else short
         for item in exports_of(path, sources, mut workspace) {
           if item:kind == 6 or item:name in list:seen or not item:name:lower():starts_with(prefix) { continue }

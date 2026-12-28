@@ -6,7 +6,8 @@ from AST import ASTArena, DeclKind, StmtKind
 from Checker import Symbol
 from Types import TypeTag
 from Parser import parse
-from Modules import collect_dir_files, search_dirs, installed_stdlib
+import Workspace
+from Modules import collect_dir_files, search_dirs, installed_stdlib, local_dirs
 
 struct Export {
   name string
@@ -41,13 +42,37 @@ fn has_qualifying_member(dir_path string, sources map[string, SourceFile]) bool 
 # Search nearest directories first, like Modules.locate. Overlay-only files
 # and directory modules are candidates even when their containing directory
 # does not exist on disk yet.
-fn nearby(path string, is_std bool, sources map[string, SourceFile]) map[string, string] {
-  var paths = map[string, string]
-  var roots = search_dirs(path, is_std)
-  if is_std {
+fn nearby(path string, qualifier string, sources map[string, SourceFile], auto_import bool) map[string, string] {
+  if qualifier == "STD" {
+    var roots = search_dirs(path, true)
     val installed = installed_stdlib()
     if installed != "" and installed not in roots { roots:push(installed) }
+    return candidates(path, roots, sources)
   }
+  val project = Workspace::discover(path) or { yield Workspace::empty_project() }
+  if qualifier != "" {
+    if qualifier not in project:packages { return map[string, string] }
+    return candidates(path, [project:packages[qualifier]:modules], sources)
+  }
+  var paths = candidates(path, local_dirs(path, project), sources)
+  for name, pkg in project:packages {
+    val modules = candidates(path, [pkg:modules], sources)
+    # A package without an eponymous module still starts a qualified import.
+    if name not in paths and name in modules { paths[name] = modules[name] }
+    if not auto_import {
+      if name not in paths and modules:len > 0 { paths[name] = "" }
+      continue
+    }
+    for short, file in modules {
+      if short in paths and paths[short] == file { continue }
+      paths["$name::$short"] = file
+    }
+  }
+  return paths
+}
+
+fn candidates(path string, roots []string, sources map[string, SourceFile]) map[string, string] {
+  var paths = map[string, string]
   for dir in roots {
     if is_dir(dir) {
       val entries = list_dir(dir) or { yield []string }
@@ -145,9 +170,9 @@ fn exports(path string, text string, mut workspace map[string, ExportIndex]) []E
 # A trailing comma or missing name can leave the import AST incomplete.
 fn import_items(a ASTArena, first int, before int, sources map[string, SourceFile], mut workspace map[string, ExportIndex], mut list Suggestions) {
   val qualified = before >= first + 2 and a:tokens[first + 2]:kind == TokenKind::ColonColon
-  if qualified and a:spelling(first + 1) != "STD" { return }
+  val qualifier = if qualified then a:spelling(first + 1) else ""
   val base = if qualified then first + 2 else first
-  val paths = nearby(a:source:path, qualified, sources)
+  val paths = nearby(a:source:path, qualifier, sources, false)
   if base == before {
     for name in paths:keys() { list:add(name, 9, "module " + name) }
     return
@@ -155,7 +180,7 @@ fn import_items(a ASTArena, first int, before int, sources map[string, SourceFil
   if a:tokens[first]:kind != TokenKind::FromKeyword or before < base + 2 or a:tokens[base + 2]:kind != TokenKind::ImportKeyword or a:tokens[before]:kind == TokenKind::AsKeyword { return }
   val name = a:spelling(base + 1)
   val key = if name in paths then name else name:lower()
-  if key not in paths { return }
+  if key not in paths or paths[key] == "" { return }
   var i = base + 3
   for i < a:tokens:len and a:tokens[i]:line == a:tokens[first]:line {
     if a:tokens[i]:kind == TokenKind::Ident and (i != before + 1 or list:prefix == "") {

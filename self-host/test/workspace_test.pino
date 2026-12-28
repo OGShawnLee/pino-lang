@@ -1,0 +1,172 @@
+import Workspace
+from Driver import cli, file, defaults
+from Modules import load
+from Source import SourceFile
+from LSP import LSPServer, feed_framed, frame_message, path_to_uri
+
+fn test_temp_root() string {
+  val user = env("USERPROFILE") or { yield env("HOME") or { yield "" } }
+  val pino_home = "$user/.pino"
+  if pino_home != "/.pino" and is_dir(pino_home) {
+    val local_tmp = "$pino_home/tmp"
+    if not is_dir(local_tmp) {
+      match make_dir(local_tmp) { else {} }
+    }
+    if is_dir(local_tmp) { return local_tmp }
+  }
+  val os = env("OS") or { yield "" }
+  if temp_dir():contains("\\") or os == "Windows_NT" {
+    return env("TEMP") or { yield temp_dir() }
+  }
+  return temp_dir()
+}
+
+fn cleanup_dir(dir string) {
+  val os = env("OS") or { yield "" }
+  if temp_dir():contains("\\") or os == "Windows_NT" {
+    assert path_dir(dir) == Workspace::absolute(test_temp_root()) and path_base(dir):starts_with("pino-workspace-")
+    val literal = "'" + dir:replace("'", "''") + "'"
+    val result = exec_process("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Remove-Item", "-LiteralPath", literal, "-Recurse"]):unwrap()
+    if result:exit_code != 0 { panic(result:stderr) }
+  } else {
+    for name in list_dir(dir):unwrap() {
+      val full = "$dir/$name"
+      if is_dir(full) { cleanup_dir(full) }
+      else { remove_file(full):unwrap() }
+    }
+    assert exec_process("rmdir", [dir]):unwrap():exit_code == 0
+  }
+  assert not is_dir(dir)
+}
+
+fn save(path string, text string) {
+  write_file(path, text) or { panic(str(err)) }
+}
+
+fn fixture() string {
+  val root = Workspace::absolute("$(test_temp_root())/pino-workspace-$(now_unix_ms())-$(rand(1000000000))")
+  val shared = "$root/libs/shared"
+  val billing = "$root/services/billing"
+  for dir in [root, "$root/libs", shared, "$shared/src", "$shared/src/Money", "$root/services", "$root/services/jobs", billing, "$billing/modules"] {
+    make_dir(dir) or { panic("Cannot create $dir. $(str(err))") }
+  }
+  save("$root/pino.toml", "[workspace]\nmembers = [\n  \"libs/shared\", # explicit\n  'services/*',\n]\n")
+  save("$shared/pino.toml", "[package]\nname = \"Shared\"\nmodules = \"src\"\n")
+  save("$shared/src/Shared.pino", "module Shared\n\nimport Money\n\npub fn price() int {\n  return Money::cents()\n}\n")
+  save("$shared/src/Money/a.pino", "module Money\n\npub fn cents() int {\n  return amount()\n}\n")
+  save("$shared/src/Money/b.pino", "module Money\n\nfn amount() int {\n  return 21\n}\n")
+  save("$billing/pino.toml", "[package]\nname = \"Billing\"\nentry = \"app.pino\"\n")
+  save("$billing/app.pino", "import Shared\nimport Shared::Money\n\nfn main {\n  println(Shared::price() + Money::cents())\n}\n")
+  save("$billing/bill_test.pino", "from Shared::Money import cents\n\ntest \"bill\" {\n  assert cents() == 21\n}\n")
+  save("$root/services/jobs/main.pino", "import Shared\n\nfn main {\n  println(Shared::price())\n}\n")
+  return root
+}
+
+test "workspace CLI checks entries and directory modules, builds, runs, tests and formats" {
+  val root = fixture()
+  val billing = "$root/services/billing"
+  val app = "$billing/app.pino"
+  val project = Workspace::discover(app):unwrap()
+  assert project:packages:keys() == ["Shared", "Billing", "Jobs"]
+  val unit = load(SourceFile::new("$billing/./app.pino", read_file(app):unwrap()))
+  assert unit:files:len == 4 and unit:modules:len == 3
+  assert cli(["check", app]) == 0
+  assert cli(["build", app, "--cc", "tcc", "-o", "$root/bill.exe"]) == 0
+  assert exec_process("$root/bill.exe", []string):unwrap():stdout:trim() == "42"
+  assert cli(["run", app, "--cc", "tcc"]) == 0
+  assert cli(["check", "--workspace", billing]) == 0
+  val original = read_file(app):unwrap()
+  save(app, "fn main { missing() }")
+  assert cli(["check", "--workspace", billing]) == 1
+  save(app, original)
+  assert cli(["test", "--workspace", root, "--cc", "tcc", "--strict", "--filter", "bill"]) == 0
+  assert cli(["fmt", "--workspace", "--check", root]) == 0
+  save("$billing/modules/Extra.pino", "module Extra\nval  n=1\n")
+  assert cli(["fmt", "--workspace", "--check", root]) == 1
+  assert cli(["fmt", "--workspace", root]) == 0
+  assert cli(["fmt", "--check", root, "--workspace"]) == 0
+  save("$billing/modules/Extra.pino", "module Extra\nval n = missing\n")
+  assert cli(["check", "--workspace", root]) == 1
+  save("$root/services/jobs/job_test.pino", "test \"job\" { assert false }")
+  assert cli(["test", "--workspace", root, "--cc", "tcc", "--strict"]) == 1
+  assert cli(["test", "--workspace", root, "--cc", "tcc", "--filter", "bill"]) == 0
+  cleanup_dir(root)
+}
+
+fn reject(root string, expected string) {
+  val project = Workspace::discover(root) or {
+    if not err:contains(expected) { panic(err) }
+    return
+  }
+  panic("Unexpected workspace $(project:root)")
+}
+
+test "manifest errors include the file and location and reject unsafe paths" {
+  val root = fixture()
+  val config = "$root/services/billing/pino.toml"
+  save(config, "[package]\nname='Shared'")
+  reject(root, "Duplicate package name 'Shared'")
+  save(config, "[package]\nname='Billing'\nmodules='../shared'")
+  reject(root, "cannot contain '..'")
+  save(config, "[package]\nname=42")
+  reject(root, "pino.toml:2:6:")
+  save("$root/pino.toml", "[workspace]\nmembers=['absent']")
+  reject(root, "Missing member directory")
+  save("$root/pino.toml", "[workspace]\nmembers=['libs/../shared']")
+  reject(root, "cannot contain '..'")
+  for bad in ["['a' 'b']", "['a'", "[1]", "[\"unterminated]", "['a'] junk", "['a/**']", "['/absolute']"] {
+    save("$root/pino.toml", "[workspace]\nmembers=$bad")
+    reject(root, "pino.toml:2:")
+  }
+  assert cli(["check", "--workspace", root]) == 1
+  cleanup_dir(root)
+}
+
+test "local siblings win and cross-package cycles use canonical module paths" {
+  val root = fixture()
+  val billing = "$root/services/billing"
+  val app = "$billing/app.pino"
+  save("$billing/modules/Shared.pino", "module Shared\npub fn local() int { return 1 }")
+  save(app, "import Shared\nval n = Shared::local()")
+  assert file("check", app, defaults()):code == 0
+  save("$billing/modules/Orders.pino", "module Orders\nimport Shared::Money")
+  save("$root/libs/shared/src/Money/b.pino", "module Money\nimport Billing::Orders")
+  val result = file("check", "$billing/modules/./Orders.pino", defaults())
+  assert result:code == 1 and result:stderr:contains("PN3005")
+  cleanup_dir(root)
+}
+
+fn query(mut server LSPServer, uri string, method string, line int, col int) string {
+  val params = "{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":$line,\"character\":$col}}"
+  val message = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/$method\",\"params\":$params}"
+  return feed_framed(mut server, frame_message(message))[0]
+}
+
+fn open_doc(mut server LSPServer, uri string, source string) string {
+  val doc = "{\"uri\":\"$uri\",\"text\":$(json_stringify(JSON::String(source)))}"
+  val message = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":$doc}}"
+  return feed_framed(mut server, frame_message(message)):join("")
+}
+
+test "workspace LSP resolves qualified imports, exported symbols and unsaved siblings" {
+  val root = fixture()
+  val uri = path_to_uri("$root/services/billing/app.pino")
+  val target = path_to_uri("$root/libs/shared/src/Money/a.pino")
+  var server = LSPServer::new()
+  val code = "import Shared::Money\nval n = Money::cents()"
+  assert open_doc(mut server, uri, code):contains("\"diagnostics\":[]")
+  assert query(mut server, uri, "definition", 0, 16):contains(target)
+  assert query(mut server, uri, "definition", 1, 16):contains(target)
+  assert query(mut server, uri, "hover", 1, 16):contains("cents() int")
+  assert query(mut server, uri, "completion", 0, 15):contains("\"label\":\"Money\"")
+  assert query(mut server, uri, "completion", 0, 7):contains("\"label\":\"Shared\"")
+  val extra = path_to_uri("$root/libs/shared/src/Money/extra.pino")
+  open_doc(mut server, extra, "module Money\npub fn converted() int { return 1 }")
+  val start = "from Shared::Money import "
+  open_doc(mut server, uri, start)
+  val items = query(mut server, uri, "completion", 0, start:len)
+  assert items:contains("converted") and items:contains("cents") and not items:contains("amount")
+  open_doc(mut server, uri, "val n = conv")
+  assert query(mut server, uri, "completion", 0, 12):contains("from Shared::Money import converted")
+  cleanup_dir(root)
+}

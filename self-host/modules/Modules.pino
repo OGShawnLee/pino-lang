@@ -1,5 +1,6 @@
 module Modules
 
+import Workspace
 from AST import DeclKind, StmtKind
 from Source import SourceFile, Diagnostic, Severity
 from Parser import parse, ParseResult
@@ -77,30 +78,6 @@ fn base_name(path string) string {
   return path:substring(i + 1, path:len - i - 1)
 }
 
-fn less_utf8(a string, b string) bool {
-  val n = if a:byte_len < b:byte_len then a:byte_len else b:byte_len
-  for i in n {
-    val x = int(a:byte_at(i))
-    val y = int(b:byte_at(i))
-    if x != y { return x < y }
-  }
-  return a:byte_len < b:byte_len
-}
-
-fn sort_utf8(mut items []string) {
-  var i = 1
-  for i < items:len {
-    val current = items[i]
-    var j = i
-    for j > 0 and less_utf8(current, items[j - 1]) {
-      items[j] = items[j - 1]
-      j -= 1
-    }
-    items[j] = current
-    i += 1
-  }
-}
-
 fn qualifying_member(name string) bool {
   return name:ends_with(".pino") and name:len > 5 and not name:ends_with("_test.pino")
 }
@@ -145,17 +122,21 @@ pub fn collect_dir_files(dir_path string, overlay map[string, SourceFile], extra
       names:push(tail)
     }
   }
-  sort_utf8(mut names)
+  Workspace::sort_utf8(mut names)
   var paths = []string
   for entry in names { paths:push("$prefix$entry") }
   return paths
 }
 
-fn dir_module_of(raw string) string {
+pub fn dir_module_of(raw string, project Workspace::Project) string {
   val path = raw:replace("\\", "/")
   val file = base_name(path)
   if not qualifying_member(file) { return "" }
   val dir = directory(path)
+  for pkg in project:packages:values() {
+    if pkg:modules == dir { return "" }
+    if pkg:modules == directory(dir) { return dir }
+  }
   if module_root(dir) != "" or module_root(directory(dir)) == "" { return "" }
   return dir
 }
@@ -250,9 +231,25 @@ pub fn search_dirs(importer string, is_std bool) []string {
   return roots
 }
 
-# An overlay allows in-memory projects to use exactly the disk lookup rules.
-fn locate(importer string, name string, is_std bool, overlay map[string, SourceFile], mut locations map[string, LocatedModule]) LocatedModule {
-  val roots = search_dirs(importer, is_std)
+pub fn local_dirs(importer string, project Workspace::Project) []string {
+  var roots = search_dirs(importer, false)
+  val owner = project:owner(importer)
+  if owner != "" {
+    val modules = project:packages[owner]:modules
+    if modules not in roots { roots:push(modules) }
+  }
+  return roots
+}
+
+# Qualified imports select a package directly. Bare names prefer local modules.
+fn locate(importer string, name string, qualifier string, project Workspace::Project, overlay map[string, SourceFile], mut locations map[string, LocatedModule]) LocatedModule {
+  val is_std = qualifier == "STD"
+  var roots = []string
+  if is_std { roots = search_dirs(importer, true) }
+  else if qualifier == "" {
+    roots = local_dirs(importer, project)
+    if name in project:packages { roots:push(project:packages[name]:modules) }
+  } else if qualifier in project:packages { roots:push(project:packages[qualifier]:modules) }
   for i in (roots:len + 1) {
     if i == roots:len and not is_std { break }
     val root = if i < roots:len then roots[i] else installed_stdlib()
@@ -297,16 +294,28 @@ pub fn load(source SourceFile) CompiledUnit {
 }
 
 pub fn load_with(source SourceFile, sources []SourceFile) CompiledUnit {
+  val project = Workspace::discover(source:path) or {
+    var unit = load_project(source, sources, Workspace::empty_project())
+    unit:report(0, 0, "PN3004", err)
+    return unit
+  }
+  return load_project(source, sources, project)
+}
+
+pub fn load_project(source SourceFile, sources []SourceFile, project Workspace::Project) CompiledUnit {
   var overlay = map[string, SourceFile]
-  for file in sources { overlay[file:path:replace("\\", "/")] = file }
+  for file in sources {
+    val path = if project:root == "" then file:path:replace("\\", "/") else Workspace::absolute(file:path)
+    overlay[path] = file
+  }
   var unit = CompiledUnit {
     files: []ModuleFile, modules: []LogicalModule, order: []int, module_order: []int,
     diagnostics: []Diagnostic, diagnostic_files: []int
   }
   var visited = map[string, int]
   var locations = map[string, LocatedModule]
-  val entry_path = source:path:replace("\\", "/")
-  val entry_dir = dir_module_of(entry_path)
+  val entry_path = if project:root == "" then source:path:replace("\\", "/") else Workspace::absolute(source:path)
+  val entry_dir = dir_module_of(entry_path, project)
   if entry_dir != "" {
     val entry_name = base_name(entry_dir)
     val root_mod = unit:add_module(entry_name, entry_dir, true)
@@ -359,7 +368,8 @@ pub fn load_with(source SourceFile, sources []SourceFile) CompiledUnit {
     val name = a:spelling(d:name)
     val key = d:spec:key(name)
     if key in unit:files[id]:links { continue }
-    val found = locate(a:source:path, name, d:spec:is_std, overlay, mut locations)
+    val importer = if project:root == "" then a:source:path else Workspace::absolute(a:source:path)
+    val found = locate(importer, name, d:spec:qualifier, project, overlay, mut locations)
     if not found:exists {
       unit:report(id, d:name, "PN3004", "Cannot find module '$key'.")
       continue
@@ -399,7 +409,7 @@ pub fn load_with(source SourceFile, sources []SourceFile) CompiledUnit {
     } else {
       val dep_mod = unit:add_module(key, found:path, false)
       val dep_file = load_source_file(mut unit, id, d:name, key, found:path, dep_mod, overlay)
-      if d:spec:is_std { validate_module_header(mut unit, dep_file, name) }
+      if d:spec:qualifier != "" { validate_module_header(mut unit, dep_file, name) }
       unit:modules[dep_mod]:files:push(dep_file)
       visited[found:path] = dep_mod
       unit:files[id]:links[key] = dep_file

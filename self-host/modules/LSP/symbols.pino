@@ -270,9 +270,11 @@ fn inspect(view Snapshot, offset int, definition bool, uris map[string, string])
   val binding = if id >= 0 and view:c:symbols[id]:kind == Binding::Module then view:c:symbols[id]:token else -1
   for d in a:decls {
     if d:kind != DeclKind::Import and d:kind != DeclKind::From { continue }
-    if d:name == token or (d:kind == DeclKind::Import and d:name >= 0 and d:name == binding) {
-      key = d:spec:key(name)
-      if d:name == token { break }
+    if d:name < 0 { continue }
+    val selected = d:name == token or (d:spec:qualifier != "" and token == d:name - 2)
+    if selected or (d:kind == DeclKind::Import and d:name == binding) {
+      key = d:spec:key(a:spelling(d:name))
+      if selected { break }
     }
   }
   if key in view:unit:files[0]:links {
@@ -281,7 +283,7 @@ fn inspect(view Snapshot, offset int, definition bool, uris map[string, string])
       for d in target:decls { if d:kind == DeclKind::Module { return location(target, d:name, uris) } }
       return location(target, -1, uris)
     }
-    text = "module " + name
+    text = "module " + key
   } else if id >= 0 {
     val s = view:c:symbols[id]
     if definition {

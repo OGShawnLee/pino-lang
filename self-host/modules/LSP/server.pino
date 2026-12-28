@@ -5,6 +5,7 @@ from AST import ASTArena, DeclKind
 from Modules import CompiledUnit, load_with, module_root
 from Checker import CheckResult, check_unit
 import Formatter
+import Workspace
 
 struct Snapshot {
   unit CompiledUnit
@@ -47,6 +48,11 @@ fn module_name_of(path string) string {
   val dir = path:substring(0, slash)
   val file = path:substring(slash + 1, path:len - slash - 1)
   if not file:ends_with(".pino") or file:len <= 5 { return "" }
+  val project = Workspace::discover(path) or { yield Workspace::empty_project() }
+  for pkg in project:packages:values() {
+    if dir == pkg:modules { return file:substring(0, file:len - 5):lower() }
+    if path_dir(dir) == pkg:modules and not file:ends_with("_test.pino") { return path_base(dir):lower() }
+  }
   val root = module_root(dir)
   if root != "" {
     val prefix = if root == "stdlib" then "std::" else ""
@@ -130,7 +136,10 @@ pub struct LSPServer {
       val a = mf:tree:arena
       for d in a:decls {
         if d:name < 0 or (d:kind != DeclKind::Import and d:kind != DeclKind::From) { continue }
-        val name = d:spec:key(a:spelling(d:name)):lower()
+        # New overlay files have no reverse path edge yet. Match their
+        # module name for bare and package-qualified imports alike.
+        val short = a:spelling(d:name):lower()
+        val name = if d:spec:qualifier == "STD" then "std::" + short else short
         if name not in seen_imports {
           seen_imports:add(name)
           imports:push(name)
