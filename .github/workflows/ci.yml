@@ -181,3 +181,180 @@ jobs:
           name: test-results-macos
           path: TestResults/**/*.trx
           if-no-files-found: ignore
+
+  self-host-linux:
+    name: Native bootstrap and tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      PINO_FAIL_ON_LEAK: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      # The codegen and directory module suites invoke these compilers directly.
+      - name: Install TinyCC and FTLC 0.4.26
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tcc
+          mkdir -p tooling
+          curl -fsSL --retry 5 https://rysana.com/ftlc/releases/0.4.26/ftlc-x64-linux -o tooling/ftlc
+          echo '35bc9b7788f7ef1c1d06a6cd2fb5c19b9ebf605885cfb7be2b5abb9445e9a61c  tooling/ftlc' | sha256sum -c -
+          chmod +x tooling/ftlc
+
+      - &bootstrap
+        name: Build Stage 0 and bootstrap the current Stage 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec </dev/null
+          dotnet build pino-csharp-re/Pino.Cli/Pino.Cli.csproj
+          # Frozen C# predates byte_slice, directory modules and executable_path.
+          # Each pinned compiler adds support needed to read the next source tree.
+          snapshot() {
+            mkdir -p "tooling/$1"
+            git archive "$2" self-host | tar -x -C "tooling/$1"
+          }
+          snapshot seed 0f4ebc1b9c90015735a31b33bb3952d514d55b89
+          snapshot directories 7355a4a089131832b83d6b8c82dc625f8b0cfb2c
+          snapshot builtins bb7b6ac88751ed70706f93f26710fa01d39f3686
+          pino-csharp-re/Pino.Cli/bin/Debug/net11.0/pino compile tooling/seed/self-host/main.pino tooling/seed.c
+          cc=gcc
+          compiler=gcc
+          libs=(-lm)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cc=tcc
+            compiler=tooling/tcc/tcc.exe
+            libs=()
+          fi
+          "$compiler" -Iruntime-re tooling/seed.c runtime-re/pino_{alloc,str,io,regex,json}.c "${libs[@]}" -o tooling/seed.exe
+          flags=(--cc "$cc" --unity)
+          tooling/seed.exe build tooling/directories/self-host/main.pino "${flags[@]}" -o tooling/directories.exe
+          tooling/directories.exe build tooling/builtins/self-host/main.pino "${flags[@]}" -o tooling/builtins.exe
+          tooling/builtins.exe build self-host/main.pino "${flags[@]}" -o stage1.exe
+
+      - name: Verify strict GCC bootstrap and formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec </dev/null
+          ./stage1.exe emit-c self-host/main.pino --unity -o stage2.c
+          gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror -O2 -DPINO_DEBUG_RC -Iruntime-re stage2.c -lm -o stage2
+          ./stage2 emit-c self-host/main.pino --unity -o stage3.c
+          sha256sum stage2.c stage3.c
+          sha256sum stage2.c | sed 's/stage2.c/stage3.c/' | sha256sum -c -
+          ./stage2 fmt --check self-host stdlib examples benchmarks/rest
+
+      - name: Run compiler and standard library suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          find stdlib -maxdepth 2 -name '*_test.pino' | sort > "$RUNNER_TEMP/stdlib-tests"
+          test -s "$RUNNER_TEMP/stdlib-tests"
+          mapfile -t suites < "$RUNNER_TEMP/stdlib-tests"
+          for suite in self-host/test/*_test.pino "${suites[@]}"; do
+            ./stage2 test "$suite" --cc gcc --unity --check-memory --strict </dev/null
+          done
+
+      - name: Run native standard library tests with ASan and UBSan
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          # Only "test" emits test entry points and runs each case by index.
+          # Wrap its GCC invocation to instrument the generated unity translation unit.
+          export REAL_GCC="$(command -v gcc)"
+          mkdir -p "$RUNNER_TEMP/sanitizers"
+          cat > "$RUNNER_TEMP/sanitizers/gcc" <<'EOF'
+          #!/bin/bash
+          exec "$REAL_GCC" -g -fsanitize=address,undefined -fno-omit-frame-pointer -DPINO_THREADS -pthread "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/sanitizers/gcc"
+          export PATH="$RUNNER_TEMP/sanitizers:$PATH"
+          for suite in stdlib/REST/rest_test.pino stdlib/MySQL/mysql_test.pino \
+                       stdlib/Redis/redis_test.pino stdlib/Cache/cache_test.pino; do
+            ./stage2 test "$suite" --cc gcc --unity --check-memory --strict </dev/null
+          done
+
+  self-host-windows:
+    name: Native bootstrap and tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PINO_FAIL_ON_LEAK: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Restore TinyCC 0.9.27 from cache
+        id: tcc-cache
+        uses: actions/cache@v6
+        with:
+          path: tooling/tcc
+          key: tinycc-0.9.27-win64-34a721949a2583fdff725312dda92fa0f5f1f284b702e6f811c6954714faabb2
+
+      - name: Download and verify TinyCC 0.9.27
+        if: steps.tcc-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          TCC_URL: https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27-win64-bin.zip
+          TCC_SHA256: 34A721949A2583FDFF725312DA092FA0F5F1F284B702E6F811C6954714FAABB2
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'tcc.zip'
+          curl.exe --fail --silent --show-error --location --retry 5 --retry-delay 5 --retry-all-errors --output $zip $env:TCC_URL
+          if ($LASTEXITCODE -ne 0) { throw "Downloading TinyCC from $env:TCC_URL failed." }
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash
+          if ($actual -ne $env:TCC_SHA256) { throw "TinyCC SHA256 mismatch: expected $env:TCC_SHA256 but got $actual." }
+          New-Item -ItemType Directory -Force -Path tooling | Out-Null
+          # The archive's top-level folder is tcc/, so this produces tooling/tcc/tcc.exe.
+          Expand-Archive -Path $zip -DestinationPath tooling -Force
+
+      - name: Check TinyCC is in place
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path tooling/tcc/tcc.exe)) { throw 'tooling/tcc/tcc.exe is missing after the TinyCC step.' }
+          & tooling/tcc/tcc.exe -v
+
+      - name: Verify C runtime
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify.ps1 -CRuntime
+
+      - *bootstrap
+
+      - name: Verify TinyCC bootstrap and formatting
+        shell: pwsh
+        run: |
+          foreach ($stage in 1, 2) {
+            $next = $stage + 1
+            cmd /c ".\stage$stage.exe build self-host/main.pino --cc tcc --unity --check-memory --emit-c stage$next.c -o stage$next.exe < NUL"
+            if ($LASTEXITCODE) { throw "Stage $next build failed" }
+          }
+          $hash2 = (Get-FileHash stage2.c -Algorithm SHA256).Hash
+          $hash3 = (Get-FileHash stage3.c -Algorithm SHA256).Hash
+          if ($hash2 -ne $hash3) { throw "Bootstrap mismatch $hash2 vs $hash3" }
+          cmd /c ".\stage2.exe fmt --check self-host stdlib examples < NUL"
+
+      - name: Run standard library suites
+        shell: pwsh
+        run: |
+          $suites = Get-ChildItem -Path 'stdlib/*/*_test.pino' -File | Sort-Object FullName
+          if (-not $suites) { throw 'No standard library tests found' }
+          foreach ($suite in $suites) {
+            $path = Resolve-Path -Relative $suite.FullName
+            cmd /c ".\stage2.exe test `"$path`" --cc tcc --unity --check-memory --strict < NUL"
+            if ($LASTEXITCODE) { throw "Failed $path" }
+          }
