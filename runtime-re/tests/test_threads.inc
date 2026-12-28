@@ -57,9 +57,15 @@ static void thread_leak(void* ctx, void* result, PinoString* panic) {
 
 static void thread_eprint_worker(void* ctx, void* result, PinoString* panic) {
   (void)result;
-  (void)panic;
   int id = *(const int*)ctx;
+  int64_t prev = pino_monotonic_ms();
   for (int j = 0; j < 16; j++) {
+    int64_t now = pino_monotonic_ms();
+    if (now < prev) {
+      *panic = LIT("monotonic clock moved backwards");
+      return;
+    }
+    prev = now;
     char buf[40];
     int n = snprintf(buf, sizeof buf, "SYNC:W%d:%02d:0123456789abcdef", id, j);
     PinoString line = pino_str_from_bytes(buf, n);
@@ -74,7 +80,14 @@ static void thread_child(const char* name) {
     PinoTask* tasks[4];
     for (int i = 0; i < 4; i++) tasks[i] = pino_task_spawn(thread_eprint_worker, &ids[i], 0, NULL);
     for (int i = 0; i < 4; i++) {
-      pino_task_join(tasks[i], NULL, NULL);
+      PinoString panic = PINO_STR_EMPTY;
+      bool ok = pino_task_join(tasks[i], NULL, &panic);
+      if (!ok || pino_str_len(&panic) != 0) {
+        pino_str_release(panic);
+        pino_task_release(tasks[i]);
+        exit(104);
+      }
+      pino_str_release(panic);
       pino_task_release(tasks[i]);
     }
     return;

@@ -189,29 +189,53 @@ PinoString pino_path_ext(PinoString p) {
 #ifdef _WIN32
 typedef void(WINAPI* PinoGetPreciseTimeFn)(LPFILETIME);
 static PinoGetPreciseTimeFn g_get_precise_time = NULL;
-static bool g_precise_time_init = false;
 #ifdef __TINYC__
 typedef ULONGLONG (WINAPI *PinoTickFn)(void);
 static PinoTickFn io_get_tick_count;
 #endif
+#ifdef PINO_THREADS
+static volatile long g_precise_time_state = 0; /* 0=uninit, 1=initializing, 2=ready */
+#else
+static bool g_precise_time_init = false;
+#endif
+
+static void io_win32_time_init_body(void) {
+  HMODULE k32 = GetModuleHandleA("kernel32.dll");
+  if (k32 != NULL) {
+#ifdef __TINYC__
+    io_get_tick_count = (PinoTickFn)GetProcAddress(k32, "GetTickCount64");
+#endif
+    FARPROC proc = GetProcAddress(k32, "GetSystemTimePreciseAsFileTime");
+    if (proc != NULL) {
+      g_get_precise_time = (PinoGetPreciseTimeFn)(void (*)(void))proc;
+    }
+  }
+}
+
+static void io_win32_time_init(void) {
+#ifdef PINO_THREADS
+  for (;;) {
+    long cur = InterlockedCompareExchange(&g_precise_time_state, 0, 0);
+    if (cur == 2) return;
+    if (cur == 0 && InterlockedCompareExchange(&g_precise_time_state, 1, 0) == 0) {
+      io_win32_time_init_body();
+      InterlockedExchange(&g_precise_time_state, 2);
+      return;
+    }
+    Sleep(0);
+  }
+#else
+  if (!g_precise_time_init) {
+    io_win32_time_init_body();
+    g_precise_time_init = true;
+  }
+#endif
+}
 #endif
 
 double pino_time(void) {
 #ifdef _WIN32
-  if (!g_precise_time_init) {
-    HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    if (k32 != NULL) {
-#ifdef __TINYC__
-      /* pino_task_spawn initializes these cached lookups before workers start. */
-      io_get_tick_count = (PinoTickFn)GetProcAddress(k32, "GetTickCount64");
-#endif
-      FARPROC proc = GetProcAddress(k32, "GetSystemTimePreciseAsFileTime");
-      if (proc != NULL) {
-        g_get_precise_time = (PinoGetPreciseTimeFn)(void (*)(void))proc;
-      }
-    }
-    g_precise_time_init = true;
-  }
+  io_win32_time_init();
   FILETIME ft;
   if (g_get_precise_time != NULL) {
     g_get_precise_time(&ft);
@@ -244,7 +268,7 @@ int64_t pino_now_unix_ms(void) {
 int64_t pino_monotonic_ms(void) {
 #ifdef _WIN32
 #ifdef __TINYC__
-  if (!g_precise_time_init) (void)pino_time();
+  io_win32_time_init();
   if (!io_get_tick_count) pino_panic_cstr_at("The monotonic clock is unavailable.", PINO_HERE);
   return (int64_t)io_get_tick_count();
 #else

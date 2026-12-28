@@ -315,13 +315,7 @@ static bool parser_parse_string(PinoJsonParser* p, const char** out_ptr, size_t*
       }
       continue;
     }
-    if (c < 0x80u) {
-      if (escaped && !parser_scratch_append_byte(p, (char)c)) {
-        return false;
-      }
-      p->pos++;
-      continue;
-    }
+    /* Tail scan already handled all plain ASCII (0x20..0x7F except '"' and '\\'), so c >= 0x80u. */
     size_t ulen = json_validate_utf8_scalar((const unsigned char*)(p->data + p->pos), p->len - p->pos);
     if (ulen == 0u) {
       return false;

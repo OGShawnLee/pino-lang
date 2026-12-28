@@ -11,11 +11,17 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 static CRITICAL_SECTION pino_stderr_mutex;
-static bool pino_stderr_mutex_ready;
+static volatile long pino_stderr_mutex_state = 0; /* 0=uninit, 1=initializing, 2=ready */
 static void pino_stderr_mutex_init(void) {
-  if (!pino_stderr_mutex_ready) {
-    InitializeCriticalSection(&pino_stderr_mutex);
-    pino_stderr_mutex_ready = true;
+  for (;;) {
+    long cur = InterlockedCompareExchange(&pino_stderr_mutex_state, 0, 0);
+    if (cur == 2) return;
+    if (cur == 0 && InterlockedCompareExchange(&pino_stderr_mutex_state, 1, 0) == 0) {
+      InitializeCriticalSection(&pino_stderr_mutex);
+      InterlockedExchange(&pino_stderr_mutex_state, 2);
+      return;
+    }
+    Sleep(0);
   }
 }
 #else
