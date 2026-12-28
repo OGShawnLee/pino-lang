@@ -1,5 +1,5 @@
 {
-  "ruleCount": 746,
+  "ruleCount": 755,
   "rules": [
     {
       "id": "IF-1",
@@ -3511,238 +3511,245 @@
     {
       "id": "BUILTIN-1",
       "file": "spec/stdlib/builtins.md",
-      "line": 60,
+      "line": 61,
       "section": "Rules",
       "summary": "Every built-in function is globally available in any Pino source file without an import. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"]"
     },
     {
       "id": "BUILTIN-2",
       "file": "spec/stdlib/builtins.md",
-      "line": 61,
+      "line": 62,
       "section": "Rules",
       "summary": "`println(args...)` prints its arguments separated by single spaces and followed by a newline. `println()` with no arguments prints only a newline. `println` returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-013-null-primitive-versus-option.md]"
     },
     {
       "id": "BUILTIN-5",
       "file": "spec/stdlib/builtins.md",
-      "line": 62,
+      "line": 63,
       "section": "Rules",
       "summary": "`rand()` with no argument returns a `float` in the range `[0.0, 1.0)`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestRandFunction]"
     },
     {
       "id": "BUILTIN-6",
       "file": "spec/stdlib/builtins.md",
-      "line": 63,
+      "line": 64,
       "section": "Rules",
       "summary": "`rand(limit)` with an integer `limit` returns an `int` in the range `[0, limit)`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestRandFunction]"
     },
     {
       "id": "BUILTIN-7",
       "file": "spec/stdlib/builtins.md",
-      "line": 64,
+      "line": 65,
       "section": "Rules",
       "summary": "`time()` returns a `float`: the number of milliseconds since the Unix epoch, 1970-01-01 00:00:00 UTC, on every platform (including Windows; it is wall-clock time, not a monotonic boot timer). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestTimeFunction; spec/decisions/D-186-print-forms-and-ir-prereqs.md]"
     },
     {
       "id": "BUILTIN-9",
       "file": "spec/stdlib/builtins.md",
-      "line": 65,
+      "line": 66,
       "section": "Rules",
       "summary": "`readline(prompt)` optionally prints `prompt`, then blocks reading one line from standard input and returns `Result[string, string]`, yielding `Result::Failure(\"There is no more input to read.\")` at end of input or on read errors. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-030-readline-end-of-input.md; spec/decisions/D-189-runtime-texts.md] [no-case: reads standard input, which the conformance runner leaves empty]"
     },
     {
       "id": "BUILTIN-10",
       "file": "spec/stdlib/builtins.md",
-      "line": 66,
+      "line": 67,
       "section": "Rules",
       "summary": "`sleep(ms)` pauses the current thread for `ms` milliseconds and returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; StdlibTests.TestSleepFunction; spec/decisions/D-013-null-primitive-versus-option.md] [no-case: the observable effect is elapsed wall-clock time, which is not deterministic]"
     },
     {
       "id": "BUILTIN-11",
       "file": "spec/stdlib/builtins.md",
-      "line": 67,
+      "line": 68,
       "section": "Rules",
       "summary": "`clear()` clears the terminal and returns no value (`void`). [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-013-null-primitive-versus-option.md] [no-case: the effect is on the terminal, not on captured standard output]"
     },
     {
       "id": "BUILTIN-12",
       "file": "spec/stdlib/builtins.md",
-      "line": 68,
+      "line": 69,
       "section": "Rules",
       "summary": "`read_file(path)` returns the whole text content of the file at `path` as a `Result[string, IOError]`. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"] [no-case: depends on file-system state outside the case]"
     },
     {
       "id": "BUILTIN-13",
       "file": "spec/stdlib/builtins.md",
-      "line": 69,
+      "line": 70,
       "section": "Rules",
       "summary": "`write_file(path, content)` writes `content` to the file at `path` and returns `Result[string, IOError]`, yielding `Result::Success(path)` on success. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"; spec/decisions/D-189-runtime-texts.md] [no-case: writes to the file system]"
     },
     {
       "id": "BUILTIN-14",
       "file": "spec/stdlib/builtins.md",
-      "line": 70,
+      "line": 71,
       "section": "Rules",
       "summary": "`file_exists(path)` returns `true` when a file or directory exists at `path` and `false` otherwise. [src: LANGUAGE_REFERENCE.md §9 \"Global Built-in Functions\"] [no-case: depends on file-system state outside the case]"
     },
     {
       "id": "BUILTIN-17",
       "file": "spec/stdlib/builtins.md",
-      "line": 71,
+      "line": 72,
       "section": "Rules",
       "summary": "On failure, `read_file(path)` and `write_file(path, content)` return `Result::Failure(err)` where `err` is `IOError::NotFound(path)`, `IOError::PermissionDenied(path)` (or a host-supplied message when file access is disabled by the host), `IOError::AlreadyExists(path)`, or `IOError::Gremlin(message)` carrying the host's OS error message. [src: spec/decisions/D-189-runtime-texts.md]"
     },
     {
       "id": "BUILTIN-18",
       "file": "spec/stdlib/builtins.md",
-      "line": 72,
+      "line": 73,
       "section": "Rules",
       "summary": "`sqrt` computes the square root, `floor` and `ceil` round down and up, `pow(x, y)` raises x to y, `sin` and `cos` take radians and `log` is the natural logarithm. Each accepts float operands with int widening and returns float. These pure operations use platform floating-point math without panicking. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-19",
       "file": "spec/stdlib/builtins.md",
-      "line": 73,
+      "line": 74,
       "section": "Rules",
       "summary": "`round(x)` accepts float with int widening and returns the nearest integral float, rounding halfway cases away from zero. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-20",
       "file": "spec/stdlib/builtins.md",
-      "line": 74,
+      "line": 75,
       "section": "Rules",
       "summary": "`abs(x)` preserves the numeric type and returns the magnitude. The minimum signed int wraps to itself. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-21",
       "file": "spec/stdlib/builtins.md",
-      "line": 75,
+      "line": 76,
       "section": "Rules",
       "summary": "`min(a, b)` and `max(a, b)` return the lesser and greater numeric value respectively. Two ints produce int. Otherwise int operands widen to float and the result is float. [src: spec/decisions/D-191-math-builtins.md]"
     },
     {
       "id": "BUILTIN-22",
       "file": "spec/stdlib/builtins.md",
-      "line": 76,
+      "line": 77,
       "section": "Rules",
       "summary": "`byte(x)` keeps the low eight bits of an `int` or `rune`, and for a byte `b`, `int(b)` and `rune(b)` preserve its unsigned value, `str(b)` formats it in decimal and `type(b)` is `\"byte\"`. [src: spec/decisions/D-192-byte-type.md]"
     },
     {
       "id": "BUILTIN-23",
       "file": "spec/stdlib/builtins.md",
-      "line": 77,
+      "line": 78,
       "section": "Rules",
       "summary": "`args()` returns the program arguments in order, excluding the executable or script path. With `pino run file.pino -- arg1 arg2` and `./prog arg1 arg2`, the first element is `\"arg1\"`. [src: spec/decisions/D-193-os-and-fs-builtins.md]"
     },
     {
       "id": "BUILTIN-24",
       "file": "spec/stdlib/builtins.md",
-      "line": 78,
+      "line": 79,
       "section": "Rules",
       "summary": "`env(key)` returns `Option::Some(value)` if the environment variable is set (including an empty value) and `Option::None` otherwise. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: depends on the host environment]"
     },
     {
       "id": "BUILTIN-25",
       "file": "spec/stdlib/builtins.md",
-      "line": 79,
+      "line": 80,
       "section": "Rules",
       "summary": "`exit(code)` flushes standard output and standard error, then immediately stops the program with status `code`. It never returns and emits no panic. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: terminates the process hosting a batch of cases]"
     },
     {
       "id": "BUILTIN-26",
       "file": "spec/stdlib/builtins.md",
-      "line": 80,
+      "line": 81,
       "section": "Rules",
       "summary": "`cwd()` returns the current working directory path on success or an `IOError` on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: the working directory depends on the host and is unavailable in the sandbox]"
     },
     {
       "id": "BUILTIN-27",
       "file": "spec/stdlib/builtins.md",
-      "line": 81,
+      "line": 82,
       "section": "Rules",
       "summary": "`list_dir(path)` returns the immediate entry names of a directory, excluding `.` and `..`, sorted lexicographically by UTF-8 bytes. It returns an `IOError` on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md]"
     },
     {
       "id": "BUILTIN-28",
       "file": "spec/stdlib/builtins.md",
-      "line": 82,
+      "line": 83,
       "section": "Rules",
       "summary": "`make_dir(path)` creates one directory without creating missing parents. An existing entry gives `IOError::AlreadyExists(path)`. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: creates a directory]"
     },
     {
       "id": "BUILTIN-29",
       "file": "spec/stdlib/builtins.md",
-      "line": 83,
+      "line": 84,
       "section": "Rules",
       "summary": "`remove_file(path)` removes a file. It fails for directories and returns `IOError::NotFound(path)` for a missing file. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: removes a file]"
     },
     {
       "id": "BUILTIN-30",
       "file": "spec/stdlib/builtins.md",
-      "line": 84,
+      "line": 85,
       "section": "Rules",
       "summary": "`is_dir(path)` returns `true` if the path exists and names a directory and `false` otherwise. [src: spec/decisions/D-193-os-and-fs-builtins.md]"
     },
     {
       "id": "BUILTIN-31",
       "file": "spec/stdlib/builtins.md",
-      "line": 85,
+      "line": 86,
       "section": "Rules",
       "summary": "`append_file(path, content)` appends the text to the file, creating the file if absent. It returns `Result::Success(path)` on success or `Result::Failure(err)` as in BUILTIN-17 on failure. [src: spec/decisions/D-193-os-and-fs-builtins.md] [no-case: writes to the file system]"
     },
     {
       "id": "BUILTIN-32",
       "file": "spec/stdlib/builtins.md",
-      "line": 86,
+      "line": 87,
       "section": "Rules",
       "summary": "`rand_seed(seed)` returns `void` and resets the shared sequence for `rand()` and `rand(limit)`. The same integer seed and sequence of calls produce identical results on both engines using SplitMix64 and xoshiro256** as specified in D-194. [src: spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md]"
     },
     {
       "id": "BUILTIN-33",
       "file": "spec/stdlib/builtins.md",
-      "line": 88,
+      "line": 89,
       "section": "Rules",
       "summary": "`eprintln(args...)` returns void and writes the same space-separated text and final newline as `println` to standard error, then flushes it. [src: spec/decisions/D-199-selfhost-process-and-stderr.md]"
     },
     {
       "id": "BUILTIN-34",
       "file": "spec/stdlib/builtins.md",
-      "line": 89,
+      "line": 90,
       "section": "Rules",
       "summary": "`exec_process(cmd, argv)` runs an executable directly with the exact argument list and closed stdin. It waits and returns `Result::Success` containing a public `ProcessResult` with public fields `exit_code int`, `stdout string` and `stderr string`, including for nonzero exits. Output streams are captured separately as UTF-8. Launch failures return `IOError::NotFound`, `PermissionDenied` or `Gremlin`, including Gremlin for embedded NUL. Sandboxed hosts return `IOError::PermissionDenied(\"Process execution is disabled.\")` without launching. [src: spec/decisions/D-199-selfhost-process-and-stderr.md] [no-case: depends on host executables and process permissions]"
     },
     {
       "id": "BUILTIN-35",
       "file": "spec/stdlib/builtins.md",
-      "line": 90,
+      "line": 91,
       "section": "Rules",
       "summary": "`temp_dir()` returns the host temporary directory without redundant trailing separators, preserving roots. A sandbox may return a virtual directory or an empty string. [src: spec/decisions/D-199-selfhost-process-and-stderr.md]"
     },
     {
       "id": "BUILTIN-36",
       "file": "spec/stdlib/builtins.md",
-      "line": 91,
+      "line": 92,
       "section": "Rules",
       "summary": "`eprint_line_sync(line)` borrows `line`, atomically writes `line` followed by a newline to standard error and flushes it under an OS mutex, and returns `void`. [src: spec/decisions/D-202-http-rest-verbs-and-keepalive.md] [no-case: native 0.6 synchronized logging contract verified by self-host/test/http_pool_test.pino and runtime-re/tests/test_runtime.c]"
     },
     {
-      "id": "TIME-1",
+      "id": "BUILTIN-37",
       "file": "spec/stdlib/builtins.md",
       "line": 93,
+      "section": "Rules",
+      "summary": "`bytes_to_string(b)` validates `b` as UTF-8 bytes and returns `Result::Success(s)` containing the resulting `string`, or `Result::Failure(msg)` if `b` contains invalid UTF-8. [src: ticket 202e] [no-case: native 0.6 builtin outside the frozen C# suite]"
+    },
+    {
+      "id": "TIME-1",
+      "file": "spec/stdlib/builtins.md",
+      "line": 95,
       "section": "Rules",
       "summary": "`now_unix_ms()` returns whole milliseconds since 1970-01-01 00:00:00 UTC using the host wall clock. [src: ticket 173, runtime-re/tests/test_runtime.c test_clocks_paths] [no-case: depends on the system clock]"
     },
     {
       "id": "TIME-2",
       "file": "spec/stdlib/builtins.md",
-      "line": 94,
+      "line": 96,
       "section": "Rules",
       "summary": "`monotonic_ms()` returns nondecreasing whole milliseconds from a host-defined origin for measuring elapsed time. [src: ticket 173, runtime-re/tests/test_runtime.c test_clocks_paths] [no-case: depends on the monotonic clock]"
     },
     {
       "id": "TIME-3",
       "file": "spec/stdlib/builtins.md",
-      "line": 95,
+      "line": 97,
       "section": "Rules",
       "summary": "`sleep_ms(ms)` pauses the calling thread for the requested milliseconds and returns immediately for zero or negative input. [src: ticket 173, runtime-re/tests/test_runtime.c test_clocks_paths] [no-case: elapsed time depends on host scheduling]"
     },
@@ -4055,30 +4062,37 @@
       "summary": "`http_serve_pool` and `http_serve_pool_with[T]` require a compile-time named, capture-free factory function (`PN3605`: `\"Use a named HTTP factory without captures.\"`). Each worker invokes the factory once and owns its handler, heap, and streams with no local RC value crossing workers. Ordinary task restrictions from D-198 remain in force, and `http_serve_pool_with[T]` restricts the shared `Channel[T]` element type `T` to the `CONC-6` snapshot transfer whitelist. [src: spec/decisions/D-202-http-rest-verbs-and-keepalive.md] [no-case: native 0.6 pooled HTTP contract verified by self-host/test/http_pool_test.pino]"
     },
     {
+      "id": "HTTP-10",
+      "file": "spec/stdlib/http.md",
+      "line": 48,
+      "section": "Rules",
+      "summary": "The native HTTP/1.1 client supports `https://` URLs (default port `443`) using opt-in `PINO_TLS` with SNI and OS CA verification, and decodes RFC 9112 `Transfer-Encoding: chunked` responses within HTTP-3 body size and deadline limits while rejecting responses that combine `Content-Length` with `Transfer-Encoding` as `IOError::Gremlin`; server `HTTPRequest` handling continues to reject `Transfer-Encoding` with `501`. [src: spec/decisions/D-206-optin-tls-and-https.md] [no-case: native 0.6 opt-in TLS/HTTPS client outside the frozen C# suite]"
+    },
+    {
       "id": "HTTP-E1",
       "file": "spec/stdlib/http.md",
-      "line": 51,
+      "line": 52,
       "section": "Errors",
       "summary": "A host with networking disabled returns `IOError::PermissionDenied(\"Network access is disabled.\")` before parsing or resolving the URL. Invalid requests return `IOError::Gremlin` on enabled hosts. Reject unsupported schemes, user information, fragments, invalid targets, NUL or CR/LF injection, invalid field names or values, and caller overrides of Host, Connection, Content-Length or Transfer-Encoding. [src: spec/decisions/D-197-tcp-and-http-stdlib.md]"
     },
     {
       "id": "HTTP-E2",
       "file": "spec/stdlib/http.md",
-      "line": 52,
+      "line": 53,
       "section": "Errors",
       "summary": "Transport or framing errors return Failure. Malformed start lines, interim responses, missing CRLF, folded fields, control bytes in fields, Transfer-Encoding, repeated or invalid decimal lengths, limit violations, truncation and invalid UTF-8 return `IOError::Gremlin`. [src: spec/decisions/D-197-tcp-and-http-stdlib.md] [no-case: requires a peer, covered by HttpClientTests]"
     },
     {
       "id": "HTTP-E3",
       "file": "spec/stdlib/http.md",
-      "line": 53,
+      "line": 54,
       "section": "Errors",
       "summary": "Invalid peer requests bypass the handler. The server answers malformed requests with 400, timeouts with 408, excessive body lengths with 413, excessive header blocks or field counts with 431 and unsupported methods or Transfer-Encoding with 501. Invalid handler output, including a status outside 200 through 599, invalid fields, reserved header overrides or a body on 204 or 304, produces 500. The server closes the peer and continues accepting connections after these errors or a failed peer write. [src: spec/decisions/D-197-tcp-and-http-stdlib.md] [no-case: requires a listener, covered by HttpServerTests]"
     },
     {
       "id": "HTTP-E4",
       "file": "spec/stdlib/http.md",
-      "line": 54,
+      "line": 55,
       "section": "Errors",
       "summary": "Invalid `HTTPServerOptions` values (non-positive `workers`, `queue_capacity`, or `max_keepalive_requests`, invalid timeout phases, or overflowing allocations) return `Result::Failure(IOError::Gremlin(\"Invalid HTTP pool options.\"))` before binding. Running a second pool concurrently returns `IOError::Gremlin(\"An HTTP pool is already running.\")`. If any worker factory returns `Result::Failure`, the pool stops admission, closes queued and idle peers, drains and joins started workers after local cleanup, and returns the factory error. [src: spec/decisions/D-202-http-rest-verbs-and-keepalive.md] [no-case: native 0.6 pooled HTTP contract verified by self-host/test/http_pool_test.pino]"
     },
@@ -5089,6 +5103,55 @@
       "line": 59,
       "section": "Errors",
       "summary": "`s:byte_at(i)` panics with exit code 101 when `i < 0` or `i >= s:byte_len` and reports `Byte index <i> is out of range for a string of byte length <len>.` where `<len>` is `s:byte_len`. [src: spec/decisions/D-192-byte-type.md]"
+    },
+    {
+      "id": "TLS-1",
+      "file": "spec/stdlib/tls.md",
+      "line": 19,
+      "section": "Rules",
+      "summary": "The native runtime gates TLS behind `-DPINO_TLS`, contributing zero runtime bytes or TLS library dependencies when a program does not use `TLSStream`, `tls_connect`, `tls_upgrade`, or `https://` HTTP calls; Windows uses dynamic SChannel (`secur32.dll`) with zero OpenSSL dependency, and POSIX uses OpenSSL memory BIOs over `PinoTcpStream*`. [src: spec/decisions/D-206-optin-tls-and-https.md, runtime-re/pino_tls.h] [no-case: native 0.6 opt-in TLS engine outside the frozen C# suite]"
+    },
+    {
+      "id": "TLS-2",
+      "file": "spec/stdlib/tls.md",
+      "line": 20,
+      "section": "Rules",
+      "summary": "`tls_connect(addr, host)` connects TCP to `addr` and performs a TLS 1.2/1.3 handshake verifying `host` against SNI, hostname matching, and the OS CA store, closing and releasing TCP on failure. [src: spec/decisions/D-206-optin-tls-and-https.md, runtime-re/pino_tls.h] [no-case: native 0.6 opt-in TLS engine outside the frozen C# suite]"
+    },
+    {
+      "id": "TLS-3",
+      "file": "spec/stdlib/tls.md",
+      "line": 21,
+      "section": "Rules",
+      "summary": "`tls_upgrade(stream, host)` performs a StartTLS upgrade over an existing `TCPStream` verifying `host`, retaining `stream` on success and leaving the caller's reference open for cleanup on failure. [src: spec/decisions/D-206-optin-tls-and-https.md, runtime-re/pino_tls.h] [no-case: native 0.6 opt-in TLS engine outside the frozen C# suite]"
+    },
+    {
+      "id": "TLS-4",
+      "file": "spec/stdlib/tls.md",
+      "line": 22,
+      "section": "Rules",
+      "summary": "`TLSStream:read` and `read_bytes` read up to `max_bytes` (1 through 1048576, returning empty `[]byte` only at orderly EOF), `write` and `write_bytes` send all bytes including NUL under a 30-second phase deadline, and `close()` sends a best-effort `close_notify`, frees TLS state, and closes TCP idempotently. [src: spec/decisions/D-206-optin-tls-and-https.md, runtime-re/pino_tls.h] [no-case: native 0.6 opt-in TLS engine outside the frozen C# suite]"
+    },
+    {
+      "id": "TLS-5",
+      "file": "spec/stdlib/tls.md",
+      "line": 23,
+      "section": "Rules",
+      "summary": "On Windows, `--cc ftlc` automatically falls back to TCC/GCC when `uses_tls` is true so the native SChannel runtime compiles and links cleanly. [src: spec/decisions/D-206-optin-tls-and-https.md] [no-case: native toolchain fallback outside the frozen C# suite]"
+    },
+    {
+      "id": "TLS-E1",
+      "file": "spec/stdlib/tls.md",
+      "line": 27,
+      "section": "Errors",
+      "summary": "`TLSStream` is an opaque nominal resource that forbids direct construction, field access, equality, inequality, hashing, map-key or set-element use, and crossing task boundaries (`PN3606` non-transferable), while worker-local `TLSStream` values are allowed. [src: spec/decisions/D-206-optin-tls-and-https.md, spec/decisions/D-195-opaque-resource-types-and-all-caps-acronyms.md] [no-case: native 0.6 opt-in TLS engine outside the frozen C# suite]"
+    },
+    {
+      "id": "TLS-E2",
+      "file": "spec/stdlib/tls.md",
+      "line": 28,
+      "section": "Errors",
+      "summary": "Hosts without network access return `IOError::PermissionDenied(\"Network access is disabled.\")` before parsing or resolving addresses, while invalid addresses, failed handshakes, certificate or hostname mismatches, timeouts, and operations on closed streams return `IOError::Gremlin`. [src: spec/decisions/D-206-optin-tls-and-https.md, runtime-re/pino_tls.h] [no-case: native 0.6 opt-in TLS engine outside the frozen C# suite]"
     },
     {
       "id": "VECLIB-1",

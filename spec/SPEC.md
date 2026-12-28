@@ -53,6 +53,7 @@ Stdlib files have a `## Signatures` table (`Member | Signature | Returns`) follo
 | `stdlib/regex.md` | `RGX` | 005 | migrated |
 | `stdlib/json.md` | `JSON` | 140 | migrated |
 | `stdlib/net.md` | `NET` | 142 | migrated |
+| [`stdlib/tls.md`](stdlib/tls.md) | `TLS` | 206c | native runtime |
 | `stdlib/http.md` | `HTTP` | 143 | migrated |
 | [`stdlib/io.md`](stdlib/io.md) | `IO`, `SB`, `PATH` | 173 | native runtime |
 | [`stdlib/encoding.md`](stdlib/encoding.md) | `ENC` | 173 | native runtime |

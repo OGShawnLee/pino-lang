@@ -53,6 +53,7 @@ Global built-ins are available in every Pino source file without an import. Ther
 | `remove_file` | `remove_file(path string)` | `Result[string, IOError]` |
 | `is_dir` | `is_dir(path string)` | `bool` |
 | `append_file` | `append_file(path string, content string)` | `Result[string, IOError]` |
+| `bytes_to_string` | `bytes_to_string(b []byte)` | `Result[string, string]` |
 
 Semantics of `panic` are in [`features/errors.md`](../features/errors.md). Semantics of the conversions and inspectors `int`, `float`, `rune`, `str` and `type` are in [`features/types.md`](../features/types.md). See BUILTIN-22 for byte conversions.
 
@@ -89,6 +90,7 @@ Semantics of `panic` are in [`features/errors.md`](../features/errors.md). Seman
 - BUILTIN-34: `exec_process(cmd, argv)` runs an executable directly with the exact argument list and closed stdin. It waits and returns `Result::Success` containing a public `ProcessResult` with public fields `exit_code int`, `stdout string` and `stderr string`, including for nonzero exits. Output streams are captured separately as UTF-8. Launch failures return `IOError::NotFound`, `PermissionDenied` or `Gremlin`, including Gremlin for embedded NUL. Sandboxed hosts return `IOError::PermissionDenied("Process execution is disabled.")` without launching. [src: spec/decisions/D-199-selfhost-process-and-stderr.md] [no-case: depends on host executables and process permissions]
 - BUILTIN-35: `temp_dir()` returns the host temporary directory without redundant trailing separators, preserving roots. A sandbox may return a virtual directory or an empty string. [src: spec/decisions/D-199-selfhost-process-and-stderr.md]
 - BUILTIN-36: `eprint_line_sync(line)` borrows `line`, atomically writes `line` followed by a newline to standard error and flushes it under an OS mutex, and returns `void`. [src: spec/decisions/D-202-http-rest-verbs-and-keepalive.md] [no-case: native 0.6 synchronized logging contract verified by self-host/test/http_pool_test.pino and runtime-re/tests/test_runtime.c]
+- BUILTIN-37: `bytes_to_string(b)` validates `b` as UTF-8 bytes and returns `Result::Success(s)` containing the resulting `string`, or `Result::Failure(msg)` if `b` contains invalid UTF-8. [src: ticket 202e] [no-case: native 0.6 builtin outside the frozen C# suite]
 
 - TIME-1: `now_unix_ms()` returns whole milliseconds since 1970-01-01 00:00:00 UTC using the host wall clock. [src: ticket 173, runtime-re/tests/test_runtime.c test_clocks_paths] [no-case: depends on the system clock]
 - TIME-2: `monotonic_ms()` returns nondecreasing whole milliseconds from a host-defined origin for measuring elapsed time. [src: ticket 173, runtime-re/tests/test_runtime.c test_clocks_paths] [no-case: depends on the monotonic clock]

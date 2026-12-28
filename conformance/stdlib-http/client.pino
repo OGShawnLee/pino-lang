@@ -15,5 +15,5 @@ fn rejected(r Result[HTTPResponse, IOError]) {
     }
   }
 }
-rejected(http_get("https://example.invalid"))
+rejected(http_get("ftp://example.invalid"))
 rejected(http_request(req:method, "http://invalid#fragment", req:headers, req:body))
