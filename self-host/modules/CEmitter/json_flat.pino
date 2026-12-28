@@ -1,0 +1,118 @@
+module CEmitter
+
+from IR import IRModule, MemberKind
+from Types import TypeTag, integer, decimal, text_type, boolean, octet
+
+fn flat_record(m IRModule, t int) bool {
+  if m:types:types[t]:kind != TypeTag::Struct { return false }
+  for field in m:defs[t]:members {
+    if field:kind != MemberKind::Field or field:skip { continue }
+    var ft = field:typ
+    if m:types:types[ft]:name == "Option" { ft = m:types:arg(ft, 0) }
+    if ft != integer and ft != decimal and ft != text_type and ft != boolean and ft != octet { return false }
+  }
+  return true
+}
+
+# A seen slot holding SH_ZERO means a mismatch. Defer diagnostics until
+# syntax is valid and all duplicates have replaced their earlier values.
+fn flat_callbacks() string {
+  return """
+typedef struct {
+  SjInput *input;
+  SV record;
+  const int *options;
+  uint64_t *seen;
+  int depth,slot,type;
+  bool object;
+} SjFlat;
+static bool sj_flat_key(void *ctx,const char *p,size_t n) {
+  SjFlat *f=ctx;
+  sj_cursor_after_str(f->input,p,n);
+  if (f->depth==1 && f->object) {
+    f->slot=-1;
+    f->type=sj_key_type(f->record.t,p,n,&f->slot);
+  }
+  return true;
+}
+static bool sj_flat_store(SjFlat *f,SV x,bool null_value) {
+  int i=f->slot;
+  if (i<0) return true;
+  f->slot=-1;
+  f->seen[i/64]|=UINT64_C(1)<<(i%64);
+  int opt=f->options[i];
+  if (opt && null_value) x=sh_new(opt,1,0);
+  else if (opt && x.t) x=sh_wrap(opt,0,x);
+  sh_store(&f->record.u.o->a[i],x);
+  return true;
+}
+static bool sj_flat_null(void *ctx) { return sj_flat_store(ctx,SH_ZERO,true); }
+static bool sj_flat_bool(void *ctx,bool b) {
+  SjFlat *f=ctx;
+  return sj_flat_store(f,f->type==$boolean ? sh_bool(b) : SH_ZERO,false);
+}
+static bool sj_flat_string(void *ctx,const char *p,size_t n) {
+  SjFlat *f=ctx;
+  sj_cursor_after_str(f->input,p,n);
+  SV x=SH_ZERO;
+  if (f->slot>=0 && f->type==$text_type) x=sh_str(pino_str_from_bytes(p,(int64_t)n));
+  return sj_flat_store(f,x,false);
+}
+static bool sj_flat_number(void *ctx,double v) {
+  SjFlat *f=ctx;
+  int64_t i;
+  bool need_int=f->slot>=0 && (f->type==$integer || f->type==$octet);
+  bool integral=sj_integer(f->input,need_int ? &i : NULL);
+  SV x=SH_ZERO;
+  if (f->type==$decimal) x=sh_float(v);
+  else if (integral && (f->type==$integer || (f->type==$octet && i>=0 && i<=255))) x=sh_int(f->type,i);
+  return sj_flat_store(f,x,false);
+}
+static bool sj_flat_begin(SjFlat *f,bool object) {
+  if (!f->depth++) f->object=object;
+  else sj_flat_store(f,SH_ZERO,false);
+  return true;
+}
+static bool sj_flat_array(void *ctx) { return sj_flat_begin(ctx,false); }
+static bool sj_flat_object(void *ctx) { return sj_flat_begin(ctx,true); }
+static bool sj_flat_end(void *ctx) { SjFlat *f=ctx; f->depth--; return true; }
+static bool sj_flat_parse(SjInput *s,SV v,const int *options,uint64_t *seen,PinoString text) {
+  const PinoJsonCallbacks cb={sj_flat_null,sj_flat_bool,sj_flat_number,sj_flat_string,
+    sj_flat_array,sj_flat_end,sj_flat_object,sj_flat_key,sj_flat_end};
+  SjFlat f={s,v,options,seen,0,-1,0,false};
+  s->base=pino_str_data(&text); s->cursor=s->base; s->limit=s->base+pino_str_len(&text);
+  if (!pino_json_parse_bytes(s->base,(size_t)(s->limit-s->base),&cb,&f)) {
+    s->error=SH_S(PINO_JSON_INVALID_ERR); return false;
+  }
+  return f.object || sj_expected(s,"object",NULL);
+}
+"""
+}
+
+fn emit_flat_decoder(mut w Writer, t int) {
+  var options = []string
+  for field in w:m:defs[t]:members {
+    if field:kind != MemberKind::Field { continue }
+    options:push(if w:m:types:types[field:typ]:name == "Option" then str(field:typ) else "0")
+  }
+  val count = options:len
+  if count == 0 { options:push("0") }
+  w:add("SV sj_flat$t(int result,PinoString text){")
+  w:add("static const int options[]={$(options:join(","))};uint64_t seen[$(if count == 0 then 1 else (count + 63) // 64)]={0};")
+  w:add("SjInput input;SjInput *s=&input;SV v=sh_new($t,0,$count);")
+  w:add("v.u.o->len=$count;for(int i=0;i<$count;i++)v.u.o->a[i]=SH_ZERO;")
+  w:add("if(!sj_flat_parse(s,v,options,seen,text))goto fail;")
+  var j = 0
+  for field in w:m:defs[t]:members {
+    if field:kind != MemberKind::Field { continue }
+    val ft = field:typ
+    if not field:skip {
+      val expected = w:m:types:types[unwrap_json_opt(w:m, ft)]:name
+      w:add("if(seen[$(j // 64)]&(UINT64_C(1)<<$(j % 64))){")
+      w:add("if(!v.u.o->a[$j].t){PinoString key=SH_S($(quote(field:wire)));sj_expected(s,\"$expected\",&key);goto fail;}}else")
+    }
+    emit_json_default(mut w, field, j)
+    j += 1
+  }
+  w:add("return sh_wrap(result,0,v);fail:sh_drop(v);return sh_wrap(result,1,sh_str(s->error));}")
+}

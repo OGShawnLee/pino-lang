@@ -82,6 +82,7 @@ static SV sh_pack_edge(ShPacker *w,SV v) {
   if (!w->slots[k]) {
     ShObj *o=v.u.o;
     ShNode *node=&p->nodes[p->count++];
+    if (sh_kind(v.t)==SH_MAP) sh_compact(o);
     node->t=v.t; node->tag=o->tag; node->elem=o->elem; node->len=o->len; node->cap=o->cap;
     node->local=v;
     if (o->elem==6) {
@@ -103,6 +104,7 @@ static ShPacket *sh_snapshot(SV value) {
   int graph=sh_kind(value.t)>=SH_VECTOR;
   ShPacket *p=sh_packet_array(1,sh_packet_size(graph));
   p->count=0; p->cap=graph ? SH_INLINE_NODES : 0; p->nodes=p->inline_nodes;
+  if (!graph && value.t!=8) { p->root=sh_copy(value); return p; }
   ShPacker w; w.packet=p; w.slots=w.inline_slots;
   memset(w.inline_slots,0,sizeof w.inline_slots);
   p->root=sh_pack_edge(&w,sh_copy(value));

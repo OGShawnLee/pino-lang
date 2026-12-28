@@ -244,7 +244,7 @@ fn layouts(m IRModule, a ABI) string {
   var refs = ["void sh_items(ShObj *o,int64_t start,bool retain){switch(o->elem){"]
   width:push("case SH_STRING_INT:return sizeof(ShEntry)/2;")
   get:push("case SH_STRING_INT:{ShEntry *e=&sh_entries(o)[i/2];return i%2 ? sh_int(3,e->value) : sh_str(pino_str_retain(e->key));}")
-  put:push("case SH_STRING_INT:{ShEntry *e=&sh_entries(o)[i/2];if(i%2)e->value=v.u.i;else{e->key=v.u.s;e->hash=pino_str_hash(e->key);}return;}")
+  put:push("case SH_STRING_INT:{ShEntry *e=&sh_entries(o)[i/2];if(i%2)e->value=v.u.i;else{e->key=v.u.s;e->hash=sh_entry_hash(e->key);}return;}")
   refs:push("case SH_STRING_INT:for(int64_t i=start/2;i<o->len/2;i++){PinoString k=sh_entries(o)[i].key;if(retain)pino_str_retain(k);else pino_str_release(k);}return;")
   for t in elems {
     val typ = a:names[t]

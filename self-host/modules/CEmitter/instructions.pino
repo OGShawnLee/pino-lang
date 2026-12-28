@@ -73,7 +73,7 @@ fn emit_instruction(mut w Writer, f IRFunc, id int) {
         val src = "$a.f$(offset(w:m, left, x:text))"
         if dst != src { w:assign(t, dst, src, not w:plan:borrowed[id]) }
       } else if w:types:vector(left) { rhs = if x:text == "len" then "$a->len" else "$a->cap" }
-      else if string_int_map(w:m, left) and x:text == "len" { rhs = "$a.u.o->len/2" }
+      else if string_int_map(w:m, left) and x:text == "len" { rhs = "sh_map_len($a.u.o)" }
       else if left == text_type { rhs = if x:text == "byte_len" then "pino_str_len(&$a)" else "(pino_str_is_ascii(&$a) ? pino_str_len(&$a) : pino_str_rune_len($a))" }
       else { dynamic = "sh_field($a,$(quote(x:text)))" }
     }
@@ -103,7 +103,13 @@ fn emit_instruction(mut w Writer, f IRFunc, id int) {
       else if t == decimal { rhs = "-$a" }
       else { rhs = "(int64_t)(0-(uint64_t)$a)" }
     }
-    when Op::Binary { rhs = emit_binary(mut w, id, x, left, right, a, b) }
+    when Op::Binary {
+      if left == text_type and right == text_type and (x:text == "==" or x:text == "!=") and w:plan:borrowed[x:args[1]] and f:insts[x:args[1]]:op == Op::Literal {
+        val literal = spelling(f:insts[x:args[1]])
+        val negate = if x:text == "!=" then "!" else ""
+        rhs = "$(negate)sh_literal_eq($a,$(quote(literal)),$(literal:byte_len))"
+      } else { rhs = emit_binary(mut w, id, x, left, right, a, b) }
+    }
     when Op::Convert {
       if (t == decimal or t == octet) and left >= integer and left <= character { rhs = "($(w:types:names[t]))$a" }
       else {

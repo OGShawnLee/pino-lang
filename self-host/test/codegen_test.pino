@@ -620,8 +620,50 @@ fn queries(s string, needle string) {
 fn main { queries("abcabc", "ab") }
 """)
   val code = emit_c(m, true, false)
+  for method in ["starts_with", "ends_with", "index_of", "last_index_of", "contains"] {
+    assert code:contains("=pino_str_$method(")
+    assert not code:contains("sh_method(\"$method\"")
+  }
   assert not code:contains("pino_str_retain(p")
   assert not code:contains("pino_str_retain(x")
   assert not code:contains("pino_str_release(x")
   expect(run(m, "run", "tcc", true, []string), "true false 0 3 true\n")
+}
+
+test "map holes preserve order, lookup, copies and compaction across both layouts" {
+  var native = map[string, int]
+  var boxed = map[int, string]
+  for i in 48 {
+    native["a long heap allocated key $i"] = i
+    boxed[i] = "a long heap allocated key $i"
+  }
+  for i in [1, 17, 31] {
+    assert native:remove(boxed[i]):unwrap() == i
+    assert boxed:remove(i):unwrap() == "a long heap allocated key $i"
+  }
+  val saved = native
+  val other = boxed
+  assert saved:len == 45 and other:len == 45
+  assert saved:keys() == other:values() and saved:values() == other:keys()
+  assert json_decode[map[string, int]](json_encode(saved)):unwrap() == saved
+  for i in [31, 1, 17] {
+    native["a long heap allocated key $i"] = i
+    boxed[i] = "a long heap allocated key $i"
+  }
+  native[boxed[2]] = 99
+  boxed[2] = "changed"
+  assert native:values()[1] == 99 and boxed:values()[1] == "changed"
+  assert native:values()[45] == 31 and boxed:keys()[47] == 17
+  assert saved[other[2]] == 2 and 31 not in other
+  for i in 30 {
+    assert native:remove("a long heap allocated key $i"):is_some()
+    assert boxed:remove(i):is_some()
+  }
+  var keys = []int
+  for k, v in native { assert boxed[v] == k keys:push(v) }
+  assert keys == boxed:keys() and keys:len == 18 and keys[17] == 31
+  for k, v in boxed { assert native[v] == k }
+  native:clear()
+  boxed:clear()
+  assert native:len == 0 and boxed:len == 0
 }

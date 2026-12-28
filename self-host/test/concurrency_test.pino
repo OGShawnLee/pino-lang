@@ -101,10 +101,12 @@ test "shared recursive snapshots do not expand a DAG into a tree" {
 }
 
 test "map and set order, tuples and channel packet ownership" {
-  val data = map[string, int] { "b" -> 2, "a" -> 1 }
+  var original = map[string, int] { "b" -> 2, "gone" -> 0, "a" -> 1, "c" -> 3, "d" -> 4 }
+  assert original:remove("gone"):unwrap() == 0
+  val data = original
   val table = spawn fn { return data }
   val received = table:join()
-  assert received:keys() == ["b", "a"] and received["a"] == 1
+  assert received:keys() == ["b", "a", "c", "d"] and received["a"] == 1
   val members = spawn fn { return set[int] { 7, 3 } }
   val values = members:join()
   assert 7 in values and 3 in values

@@ -24,6 +24,15 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
     }
     return true
   }
+  if left == text_type and n == 2 and right == text_type {
+    match x:text {
+      when "starts_with", "ends_with", "contains", "index_of", "last_index_of" {
+        w:add("$dst=pino_str_$(x:text)($a,$b);")
+        return true
+      }
+      else {}
+    }
+  }
   if x:text == "byte_at" and n == 2 and left == text_type {
     w:add("$dst=sh_byte($a,$b,loc);")
     return true
@@ -120,7 +129,11 @@ fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right 
     when "uuid_v4" { w:add("$dst=pino_uuid_v4();") return true }
     when "url_decode" { w:add("$dst=sh_url_result($t,pino_url_decode($a));") return true }
     when "parse_iso8601" { w:add("$dst=sh_iso_result($t,pino_parse_iso8601($a));") return true }
-    when "json_decode" { w:add("$dst=sj_decode($t,$(x:aux),$a,sj_read$(x:aux));") return true }
+    when "json_decode" {
+      if flat_record(w:m, x:aux) { w:add("$dst=sj_flat$(x:aux)($t,$a);") }
+      else { w:add("$dst=sj_decode($t,$(x:aux),$a,sj_read$(x:aux));") }
+      return true
+    }
     when "json_encode" {
       w:add("{PinoJsonWriter jw;pino_json_writer_init(&jw);")
       w:add("if(!sj_write$(x:aux)(&jw,$a,0)){pino_json_writer_free(&jw);pino_panic_cstr_at(PINO_JSON_WRITE_PANIC,loc);}")

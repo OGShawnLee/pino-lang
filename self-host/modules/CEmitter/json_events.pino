@@ -9,7 +9,7 @@ enum { SJ_NULL, SJ_BOOL, SJ_NUMBER, SJ_STRING, SJ_ARRAY, SJ_OBJECT, SJ_KEY };
 enum { SJ_T_SKIP = -1, SJ_T_DYNAMIC = -2 };
 enum { SJ_MODE_SCALAR = 0, SJ_MODE_ARRAY = 1, SJ_MODE_STRUCT = 2, SJ_MODE_MAP = 3, SJ_MODE_DYNAMIC = 4, SJ_MODE_SKIP_CONTAINER = 5 };
 static void sj_type_mode(int t,uint8_t *mode,int *child_t);
-static int sj_key_type(int t,const char *p,size_t n);
+static int sj_key_type(int t,const char *p,size_t n,int *slot);
 typedef struct {
   int kind;
   size_t end, value;
@@ -59,11 +59,7 @@ bool sj_bool(void *ctx,bool b) {
   if (s->skip_val) { if (!s->skip_depth) s->skip_val=false; return true; }
   sj_event(s,SJ_BOOL)->value=b; return true;
 }
-bool sj_number(void *ctx,double v) {
-  SjInput *s=ctx;
-  if (s->skip_val) { if (!s->skip_depth) s->skip_val=false; return true; }
-  SjEvent *e=sj_event(s,SJ_NUMBER);
-  e->u.num.real=v;
+static bool sj_integer(SjInput *s,int64_t *out) {
   /* The callback reports binary64. Recover the original integer token
      from the validated input to avoid rounding beyond 2^53. */
   const char *p=s->cursor;
@@ -85,27 +81,28 @@ bool sj_number(void *ctx,double v) {
     break;
   }
   s->cursor=p;
-  if (is_float) {
-    e->u.num.i=0;
-    e->u.num.integral=false;
-  } else {
-    const char *q=start;
-    bool neg=false;
-    if (q<p && *q=='-') { neg=true; q++; }
-    size_t digits=(size_t)(p-q);
-    if (digits>0 && digits<=18) {
-      int64_t acc=0;
-      for (;q<p && *q>='0' && *q<='9';q++) acc=acc*10+(int64_t)(*q-'0');
-      if (q==p) {
-        e->u.num.i=neg ? -acc : acc;
-        e->u.num.integral=true;
-        return true;
-      }
-    }
-    PinoString raw=pino_str_from_bytes(start,(int64_t)(p-start));
-    e->u.num.integral=pino_parse_int(raw,&e->u.num.i);
-    pino_str_release(raw);
+  if (is_float || !out) return false;
+  const char *q=start;
+  bool neg=q<p && *q=='-';
+  if (neg) q++;
+  size_t digits=(size_t)(p-q);
+  if (digits>0 && digits<=18) {
+    int64_t acc=0;
+    for (;q<p;q++) acc=acc*10+(int64_t)(*q-'0');
+    *out=neg ? -acc : acc;
+    return true;
   }
+  PinoString raw=pino_str_from_bytes(start,(int64_t)(p-start));
+  bool ok=pino_parse_int(raw,out);
+  pino_str_release(raw);
+  return ok;
+}
+bool sj_number(void *ctx,double v) {
+  SjInput *s=ctx;
+  if (s->skip_val) { if (!s->skip_depth) s->skip_val=false; return true; }
+  SjEvent *e=sj_event(s,SJ_NUMBER);
+  e->u.num.real=v;
+  e->u.num.integral=sj_integer(s,&e->u.num.i);
   return true;
 }
 bool sj_string(void *ctx,const char *p,size_t n) {
@@ -121,7 +118,7 @@ bool sj_key(void *ctx,const char *p,size_t n) {
   if (s->depth>0) {
     SjFrame *top=&s->stack[s->depth-1];
     if (top->mode==SJ_MODE_STRUCT) {
-      int ft=sj_key_type(top->child_t,p,n);
+      int ft=sj_key_type(top->child_t,p,n,NULL);
       if (ft==SJ_T_SKIP) { s->skip_val=true; s->skip_depth=0; return true; }
       s->next_t=ft;
     } else if (top->mode==SJ_MODE_MAP) {

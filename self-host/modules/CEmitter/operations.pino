@@ -37,6 +37,7 @@ SV sh_show(SV v,bool nested) {
   ShObj *o=v.u.o;
   bool first=true;
   for (int64_t i=0;i<o->len;i++) {
+    if (k==SH_MAP && sh_dead(o,i)) { i++; continue; }
     if (k==SH_POOL && !o->a[i+1].t) { i++; continue; }
     if (!first) sh_append(&s,SH_S(", "));
     else if (k!=SH_VECTOR && k!=SH_UNION && k!=SH_TUPLE) sh_append(&s,SH_S(" "));
@@ -232,7 +233,7 @@ SV sh_collection(const char *name,int t,SV **a,PinoLoc loc) {
   if (SH_IS("keys") || SH_IS("values") || SH_IS("handles")) {
     SV v=sh_new(t,0,o->len/2);
     for (int64_t i=0;i<o->len;i+=2) {
-      if (kind==SH_MAP || o->a[i+1].t) sh_push(v.u.o,sh_get(o,i+SH_IS("values")));
+      if (kind==SH_MAP ? !sh_dead(o,i) : o->a[i+1].t) sh_push(v.u.o,sh_get(o,i+SH_IS("values")));
     }
     return v;
   }
@@ -245,6 +246,7 @@ SV sh_collection(const char *name,int t,SV **a,PinoLoc loc) {
   o=sh_unique(seq);
   if (SH_IS("reserve")) { sh_reserve(o,a[1]->u.i*(kind==SH_MAP ? 2 : 1)); return SH_ZERO; }
   if (SH_IS("clear")) {
+    if (kind==SH_MAP) o->tag=0;
     if (kind==SH_MAP || kind==SH_SET) sh_forget(o);
     if (kind==SH_POOL) {
       o->extra.free_head=-1;
@@ -277,20 +279,26 @@ SV sh_collection(const char *name,int t,SV **a,PinoLoc loc) {
       sh_free_slot(o,pos);
       return sh_wrap(t,0,removed);
     }
-    sh_forget(o);
+    if (kind==SH_SET) {
+      sh_forget(o);
+      sh_drop(o->a[pos]); o->len--;
+      memmove(o->a+pos,o->a+pos+1,(size_t)(o->len-pos)*sizeof(SV));
+      return SH_ZERO;
+    }
+    /* Keep the bucket occupied so collision chains stay intact. New
+     * entries always append. Rebuild once a quarter of pairs are dead. */
+    SV removed;
     if (o->elem==SH_STRING_INT) {
       ShEntry *e=&sh_entries(o)[pos/2];
-      SV result=sh_wrap(t,0,sh_int(3,e->value));
+      removed=sh_int(3,e->value);
       pino_str_release(e->key);
-      o->len-=2;
-      memmove(e,e+1,(size_t)(o->len-pos)/2*sizeof *e);
-      return result;
+      e->key=PINO_STR_EMPTY; e->hash=0;
+    } else {
+      sh_drop(sh_take(&o->a[pos]));
+      removed=sh_take(&o->a[pos+1]);
     }
-    int size=kind==SH_MAP ? 2 : 1;
-    SV result=kind==SH_MAP ? sh_wrap(t,0,o->a[pos+1]) : SH_ZERO;
-    sh_drop(o->a[pos]); o->len-=size;
-    memmove(o->a+pos,o->a+pos+size,(size_t)(o->len-pos)*sizeof(SV));
-    return result;
+    if ((int64_t)++o->tag*8>=o->len) sh_compact(o);
+    return sh_wrap(t,0,removed);
   }
   if (kind==SH_POOL) {
     if (o->extra.free_head>=0) {

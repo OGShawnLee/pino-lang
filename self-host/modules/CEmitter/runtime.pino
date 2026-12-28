@@ -216,11 +216,14 @@ int sh_field_id(int t,const char *name) {
   pino_panic_cstr_at("Missing field.",PINO_HERE); return 0;
 }
 SV *sh_field_ptr(SV *v,const char *name) { return &sh_unique(v)->a[sh_field_id(v->t,name)]; }
+/* Maps use the otherwise unused tag for the number of dead pairs.
+ * Copy-on-write preserves physical offsets until a structural mutation. */
+static inline int64_t sh_map_len(ShObj *o) { return o->len/2-o->tag; }
 int64_t sh_len(SV v) {
   if (v.t==8) return pino_str_rune_len(v.u.s);
   if (v.t==3) return v.u.i;
   ShObj *o=v.u.o;
-  if (sh_kind(v.t)==SH_MAP) return o->len/2;
+  if (sh_kind(v.t)==SH_MAP) return sh_map_len(o);
   if (sh_kind(v.t)!=SH_POOL) return o->len;
   int64_t n=0;
   for (int64_t i=1;i<o->len;i+=2) n+=o->a[i].t!=0;
@@ -232,6 +235,29 @@ SV sh_field(SV v,const char *name) {
   if (SH_IS("byte_len")) return sh_int(3,pino_str_len(&v.u.s));
   if (SH_IS("cap") || SH_IS("capacity")) return sh_int(3,v.u.o->cap);
   return sh_int(3,sh_len(v));
+}
+static inline ShEntry *sh_entries(ShObj *o) { return (ShEntry *)o->a; }
+/* Zero marks a deleted native entry. Hash collisions still compare keys. */
+static inline uint64_t sh_entry_hash(PinoString key) {
+  uint64_t hash=pino_str_hash(key);
+  return hash ? hash : 1;
+}
+static inline bool sh_dead(ShObj *o,int64_t i) {
+  return o->elem==SH_STRING_INT ? !sh_entries(o)[i/2].hash : !o->a[i].t;
+}
+static void sh_compact(ShObj *o) {
+  if (!o->tag) return;
+  int64_t dst=0;
+  for (int64_t i=0;i<o->len;i+=2) {
+    if (sh_dead(o,i)) continue;
+    if (dst!=i) {
+      if (o->elem==SH_STRING_INT) sh_entries(o)[dst/2]=sh_entries(o)[i/2];
+      else { o->a[dst]=o->a[i]; o->a[dst+1]=o->a[i+1]; }
+    }
+    dst+=2;
+  }
+  o->len=dst; o->tag=0;
+  sh_forget(o);
 }
 bool sh_eq(SV a,SV b);
 /* The entries vector owns keys and fixes iteration order. Buckets contain
@@ -262,8 +288,9 @@ uint64_t sh_hash(SV v) {
   if (k<SH_VECTOR) return sh_mix((uint64_t)v.u.i);
   if (k==SH_FUNCTION) return sh_mix((uintptr_t)v.u.o);
   ShObj *o=v.u.o;
-  uint64_t hash=(uint64_t)o->tag;
+  uint64_t hash=k==SH_MAP ? 0 : (uint64_t)o->tag;
   for (int64_t i=0;i<o->len;i++) {
+    if (k==SH_MAP && sh_dead(o,i)) { i++; continue; }
     SV item=sh_get(o,i);
     uint64_t h=sh_hash(item);
     sh_drop(item);
@@ -283,7 +310,6 @@ void sh_forget(ShObj *o) {
     o->extra.index=NULL;
   }
 }
-static inline ShEntry *sh_entries(ShObj *o) { return (ShEntry *)o->a; }
 static inline size_t sh_bucket(ShIndex *idx,uint64_t hash) {
   size_t bucket=hash&(idx->size-1);
   while (idx->slots[bucket]) bucket=(bucket+1)&(idx->size-1);
@@ -300,9 +326,17 @@ static ShIndex *sh_reindex(ShObj *o) {
   idx->indexed=o->len;
   memset(idx->slots,0,size*sizeof(int64_t));
   for (int64_t i=0;i<o->len/2;i++)
-    idx->slots[sh_bucket(idx,sh_entries(o)[i].hash)]=i+1;
+    if (sh_entries(o)[i].hash) idx->slots[sh_bucket(idx,sh_entries(o)[i].hash)]=i+1;
   o->extra.index=idx;
   return idx;
+}
+/* A nonempty literal can never equal the zero-initialized string.
+ * Avoid feeding the one-byte empty fallback to a fixed-width compare. */
+static inline bool sh_literal_eq(PinoString s,const char *lit,size_t n) {
+  if ((size_t)pino_str_len(&s)!=n) return false;
+  if (!n) return true;
+  const char *p=pino_str_is_inline(&s) ? s.u.inl.buf : s.u.heap.ptr;
+  return p && memcmp(p,lit,n)==0;
 }
 static inline bool sh_key_equal(const PinoString *a,const PinoString *b) {
   if (pino_str_is_inline(a) && pino_str_is_inline(b)) {
@@ -317,7 +351,7 @@ static inline bool sh_key_equal(const PinoString *a,const PinoString *b) {
 static inline ShProbe sh_probe(ShObj *o,PinoString key) {
   ShIndex *idx=o->extra.index;
   if (!idx) idx=sh_reindex(o);
-  uint64_t hash=pino_str_hash(key);
+  uint64_t hash=sh_entry_hash(key);
   size_t mask=idx->size-1,bucket=hash&mask;
   while (idx->slots[bucket]) {
     int64_t i=idx->slots[bucket]-1;
@@ -375,6 +409,7 @@ int64_t sh_lookup(ShObj *o,SV key,int stride) {
   ShIndex *idx=o->extra.index;
   size_t mask=idx->size-1;
   for (;idx->indexed<o->len;idx->indexed+=stride) {
+    if (stride==2 && !o->a[idx->indexed].t) continue;
     size_t slot=sh_hash(o->a[idx->indexed])&mask;
     while (idx->slots[slot]) slot=(slot+1)&mask;
     idx->slots[slot]=idx->indexed+1;
@@ -419,9 +454,11 @@ bool sh_eq(SV a,SV b) {
   if (k<SH_VECTOR) return a.u.i==b.u.i;
   ShObj *x=a.u.o,*y=b.u.o;
   if (x==y) return true;
-  if (x->len!=y->len || x->tag!=y->tag || k==SH_FUNCTION) return false;
+  if (k==SH_MAP) { if (sh_map_len(x)!=sh_map_len(y)) return false; }
+  else if (x->len!=y->len || x->tag!=y->tag || k==SH_FUNCTION) return false;
   for (int64_t i=0;i<x->len;i++) {
     if (k==SH_SET || k==SH_MAP) {
+      if (k==SH_MAP && sh_dead(x,i)) { i++; continue; }
       SV key=sh_get(x,i);
       int64_t j=sh_find(b,key);
       sh_drop(key);
@@ -460,7 +497,7 @@ SV sh_index(SV v,SV key,const char *collection,PinoLoc loc) {
 SV sh_iter(SV v,int64_t i,bool key) {
   ShObj *o=v.u.o;
   if (sh_kind(v.t)==SH_SET) return sh_copy(o->a[i]);
-  if (sh_kind(v.t)==SH_MAP) return sh_get(o,i*2+!key);
+  if (sh_kind(v.t)==SH_MAP) { sh_compact(o); return sh_get(o,i*2+!key); }
   for (int64_t j=0;j<o->len;j+=2) {
     if (o->a[j+1].t && i--==0) return sh_copy(o->a[j+!key]);
   }

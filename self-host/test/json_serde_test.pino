@@ -255,3 +255,31 @@ fn main {
   assert http_request("POST", url, []HTTPHeader, "{}"):unwrap():status == 400
   println("REST JSON passed")
 }
+
+@@JSON(rename_all = "camelCase")
+struct FlatRow {
+  row_id int
+  @@JSON("title") name string
+  @@JSON(skip = true) secret string = "default"
+  enabled Option[bool]
+  score Option[float]
+  comment Option[string]
+  count Option[int]
+}
+
+test "flat slots replace owned values and report only final field errors" {
+  val long = "a heap allocated string longer than twenty two bytes"
+  val prefix = "{\"rowId\":1,\"title\":\"$long\",\"comment\":\"$long\""
+  val raw = """
+  $prefix,"title":"last","comment":null,"enabled":true,"score":1.5,"count":[1],"count":42,
+  "secret":"ignored","unknown":{"title":2,"rowId":false},"rowId":9007199254740993}
+  """
+  val row = json_decode[FlatRow](raw):unwrap()
+  assert row:row_id == 9007199254740993 and row:name == "last" and row:secret == "default"
+  assert row:enabled:unwrap() and row:score:unwrap() == 1.5 and row:count:unwrap() == 42
+  assert row:comment:is_none()
+  assert json_decode[FlatRow](prefix + ",\"title\":false}") == Result::Failure("Expected string for JSON field 'title'.")
+  assert json_decode[FlatRow](prefix + ",\"count\":false,}") == Result::Failure("Invalid JSON.")
+  assert json_decode[FlatRow](prefix + ",\"enabled\":{}}") == Result::Failure("Expected bool for JSON field 'enabled'.")
+  assert json_decode[FlatRow]("[]") == Result::Failure("Expected object.")
+}
