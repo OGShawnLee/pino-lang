@@ -26,9 +26,14 @@ pub struct SSEParser {
     self:name = ""
   }
 
-  mut fn finish_line(mut events []SSEEvent) {
-    var line = bytes_to_string(self:partial):unwrap()
+  mut fn take_partial() string {
+    val line = bytes_to_string(self:partial):unwrap()
     self:partial = []byte
+    return line
+  }
+
+  mut fn finish_line(raw string, mut events []SSEEvent) {
+    var line = raw
     if self:first {
       self:first = false
       if line:starts_with(str(rune(0xfeff))) { line = line:byte_slice(3, line:byte_len) }
@@ -62,19 +67,33 @@ pub struct SSEParser {
 
   pub mut fn feed(chunk string) []SSEEvent {
     var events = []SSEEvent
-    for b in chunk:bytes() {
+    var start = 0
+    for i in chunk:byte_len {
+      val b = chunk:byte_at(i)
       val skip = self:after_cr and b == byte(10)
       self:after_cr = b == byte(13)
-      if skip { continue }
-      if self:after_cr or b == byte(10) { self:finish_line(mut events) }
-      else { self:partial:push(b) }
+      if not self:after_cr and b != byte(10) { continue }
+      if not skip {
+        if self:partial:len == 0 {
+          self:finish_line(chunk:byte_slice(start, i), mut events)
+        } else {
+          for j in start .. i { self:partial:push(chunk:byte_at(j)) }
+          val line = self:take_partial()
+          self:finish_line(line, mut events)
+        }
+      }
+      start = i + 1
     }
+    for j in start .. chunk:byte_len { self:partial:push(chunk:byte_at(j)) }
     return events
   }
 
   pub mut fn flush() []SSEEvent {
     var events = []SSEEvent
-    if self:partial:len > 0 { self:finish_line(mut events) }
+    if self:partial:len > 0 {
+      val line = self:take_partial()
+      self:finish_line(line, mut events)
+    }
     self:dispatch(mut events)
     self:after_cr = false
     return events

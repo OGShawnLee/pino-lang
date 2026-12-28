@@ -44,8 +44,13 @@ pub struct JobStats {
   pub mut dead_lettered int = 0
 }
 
-struct Outcome {
+struct WorkItem {
+  index int
   job Job
+}
+
+struct Outcome {
+  index int
   attempts int
   failure Option[string] = Option::None
 }

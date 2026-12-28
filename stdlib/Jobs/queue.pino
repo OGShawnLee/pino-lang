@@ -1,29 +1,29 @@
 module Jobs
 
 @@Generic[H is JobHandler]
-fn execute(job Job, policy RetryPolicy, handler H) Outcome {
+fn execute(item WorkItem, policy RetryPolicy, handler H) Outcome {
   var attempt = 1
   for {
-    handler:handle(job, attempt) or {
+    handler:handle(item:job, attempt) or {
       if attempt >= policy:max_attempts {
-        return Outcome { job: job, attempts: attempt, failure: Option::Some(err) }
+        return Outcome { index: item:index, attempts: attempt, failure: Option::Some(err) }
       }
       val delay = policy:delay_ms(attempt)
       if delay > 0 { sleep_ms(delay) }
       attempt += 1
       continue
     }
-    return Outcome { job: job, attempts: attempt }
+    return Outcome { index: item:index, attempts: attempt }
   }
 }
 
 # Each worker owns its handler copy. Only the coordinator updates the
 # queue, deduplication map, statistics and dead letters.
 @@Generic[H is JobHandler]
-fn worker(input Channel[Job], output Channel[Outcome], policy RetryPolicy, handler H) bool {
+fn worker(input Channel[WorkItem], output Channel[Outcome], policy RetryPolicy, handler H) bool {
   for {
-    val job = input:recv() or { break }
-    output:send(execute(job, policy, handler))
+    val item = input:recv() or { break }
+    output:send(execute(item, policy, handler))
   }
   return true
 }
@@ -31,7 +31,7 @@ fn worker(input Channel[Job], output Channel[Outcome], policy RetryPolicy, handl
 # Tasks must join in their lexical block. The output channel fits one
 # outcome per submitted job so workers never wait for a joining caller.
 @@Generic[H is JobHandler]
-fn drain(n int, input Channel[Job], output Channel[Outcome], policy RetryPolicy, handler H) {
+fn drain(n int, input Channel[WorkItem], output Channel[Outcome], policy RetryPolicy, handler H) {
   if n == 0 { return }
   val task = spawn fn { return worker(input, output, policy, handler) }
   drain(n - 1, input, output, policy, handler)
@@ -104,21 +104,21 @@ pub struct JobQueue {
     }
     val count = self:size()
     if count == 0 { return Result::Success }
-    val input = channel[Job](count)
+    val input = channel[WorkItem](count)
     val output = channel[Outcome](count)
-    for job in self:pending { input:send(job) }
+    for i, job in self:pending { input:send(WorkItem { index: i, job: job }) }
     input:close()
     drain(min(workers, count), input, output, self:policy, handler)
     output:close()
-    self:pending = []Job
     for count {
       val result = output:recv():unwrap()
       self:counts:retried += result:attempts - 1
       if result:failure is Option::Some(reason) {
-        self:failed:push(DeadLetter { job: result:job, attempts: result:attempts, error: reason })
+        self:failed:push(DeadLetter { job: self:pending[result:index], attempts: result:attempts, error: reason })
         self:counts:dead_lettered += 1
       } else { self:counts:succeeded += 1 }
     }
+    self:pending = []Job
     return Result::Success
   }
 }

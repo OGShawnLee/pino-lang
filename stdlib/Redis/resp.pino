@@ -41,37 +41,6 @@ fn decimal(text string) Result[int, RedisError] {
   return Result::Success(n)
 }
 
-# Bulk strings have no encoding tag. Preserve arbitrary octets, including
-# overlong encodings, surrogates and truncated sequences, as Reply::Bytes.
-fn utf8(data []byte) bool {
-  var left = 0
-  var lo = 128
-  var hi = 191
-  for b in data {
-    val n = int(b)
-    if left > 0 {
-      if n < lo or n > hi { return false }
-      left -= 1
-      lo = 128
-      hi = 191
-    } else if n >= 128 {
-      if n < 194 or n > 244 { return false }
-      left = if n < 224 then 1 else if n < 240 then 2 else 3
-      if n == 224 { lo = 160 }
-      if n == 237 { hi = 159 }
-      if n == 240 { lo = 144 }
-      if n == 244 { hi = 143 }
-    }
-  }
-  return left == 0
-}
-
-fn as_text(data []byte) string {
-  val sb = string_builder(data:len)
-  for b in data { sb:write_byte(b) }
-  return sb:to_string()
-}
-
 # Only replace the read buffer once exhausted. A single TCP read may
 # contain the end of one reply and any number of subsequent replies.
 pub struct RespReader {
@@ -137,9 +106,17 @@ pub struct RespReader {
     } else {
       self:payload(mut data, decimal(header)?)?
     }
-    if tag == byte('!') { return Result::Success(Reply::Error(as_text(data))) }
-    if not utf8(data) { return Result::Success(Reply::Bytes(data)) }
-    return Result::Success(Reply::Bulk(as_text(data)))
+    val value = bytes_to_string(data) or {
+      # RESP3 blob errors remain errors even when their payload is binary.
+      if tag == byte('!') {
+        val raw = string_builder(data:len)
+        for b in data { raw:write_byte(b) }
+        return Result::Success(Reply::Error(raw:to_string()))
+      }
+      return Result::Success(Reply::Bytes(data))
+    }
+    if tag == byte('!') { return Result::Success(Reply::Error(value)) }
+    return Result::Success(Reply::Bulk(value))
   }
 
   mut fn aggregate(tag byte, header string, depth int) Result[Reply, RedisError] {

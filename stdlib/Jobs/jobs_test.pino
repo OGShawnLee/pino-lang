@@ -106,7 +106,6 @@ test "strictly later minutes, leap days and Gregorian century rules" {
   val leap = parse_cron("0 0 29 2 *"):unwrap()
   assert next_run_ms(leap, utc("2023-02-28T23:59:59Z")):unwrap() == utc("2024-02-29T00:00:00Z")
   assert next_run_ms(leap, utc("2096-02-29T00:00:00Z")):unwrap() == utc("2104-02-29T00:00:00Z")
-  assert next_run_ms(parse_cron("0 0 31 2 *"):unwrap(), 0) is Result::Failure
   assert next_run_ms(every, 9223372036854775807) is Result::Failure
 }
 
@@ -114,4 +113,13 @@ test "invalid field counts, bounds, ranges, lists and steps" {
   for expr in ["", "* * * *", "* * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "* * * * 8", "5-1 * * * *", "*/0 * * * *", "-1 * * * *", "2,,3 * * * *", "1, * * * *", "*/ * * * *", "x * * * *", "1/2 * * * *", "1-2/3/4 * * * *"] {
     assert parse_cron(expr) is Result::Failure
   }
+}
+
+test "impossible month days still allow independent weekdays and alternative months" {
+  for expr in ["0 0 31 2 *", "0 0 31 4 *", "0 0 30,31 2 */2"] {
+    assert next_run_ms(parse_cron(expr):unwrap(), 0) is Result::Failure
+  }
+  val start = utc("2024-02-01T00:00:00Z")
+  assert next_run_ms(parse_cron("0 0 31 2 1"):unwrap(), start):unwrap() == utc("2024-02-05T00:00:00Z")
+  assert next_run_ms(parse_cron("0 0 31 2,3 *"):unwrap(), start):unwrap() == utc("2024-03-31T00:00:00Z")
 }

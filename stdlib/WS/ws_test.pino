@@ -180,14 +180,13 @@ test "server requires GET, Upgrade, version 13 and one 16-byte nonce" {
   assert peer:join()
 }
 
-fn reject_frames(listener TCPListener, count int, oversized bool) {
+fn reject_frames(listener TCPListener, count int, expected WSError) {
   val cfg = Config { max_frame_bytes: 8, max_message_bytes: 9 }
   for count {
     val c = accept_with(listener:accept():unwrap(), cfg):unwrap()
     match c:recv() {
       when Result::Failure(e) {
-        if oversized { assert e is WSError::FrameTooLarge }
-        else { assert e is WSError::Protocol }
+        assert e == expected
       }
       else { panic("Accepted an invalid frame.") }
     }
@@ -195,7 +194,7 @@ fn reject_frames(listener TCPListener, count int, oversized bool) {
   }
 }
 
-fn check_frames(frames []string, oversized bool) {
+fn check_frames(frames []string, expected WSError) {
   val listener = tcp_listen("127.0.0.1:0"):unwrap()
   val addr = listener:local_addr():unwrap()
   val peer = spawn fn {
@@ -205,21 +204,22 @@ fn check_frames(frames []string, oversized bool) {
     }
     return true
   }
-  reject_frames(listener, frames:len, oversized)
+  reject_frames(listener, frames:len, expected)
   listener:close()
   assert peer:join()
 }
 
 test "reject unmasked, RSV, reserved opcode, control, fragmentation and length violations" {
-  check_frames(["8100", "c180", "a180", "9180", "8380", "0980", "89fe", "8080", "0180000000008280", "82fe007d", "82ff000000000000ffff", "82ff8000000000000000"], false)
+  check_frames(["8100", "c180", "a180", "9180", "8380", "0980", "89fe", "8080", "0180000000008280", "82fe007d", "82ff000000000000ffff", "82ff8000000000000000"], WSError::Protocol("Invalid WebSocket frame."))
 }
 
 test "reject invalid UTF-8, one-byte Close, reserved status and malformed reason" {
-  check_frames(["818200000000c080", "818300000000eda080", "818100000000e2", "88810000000000", "88820000000003ed", "88830000000003e8ff"], false)
+  check_frames(["818200000000c080", "818300000000eda080", "818100000000e2"], WSError::Protocol("Invalid UTF-8 text."))
+  check_frames(["88810000000000", "88820000000003ed", "88830000000003e8ff"], WSError::Protocol("Invalid WebSocket frame."))
 }
 
 test "enforce frame and reassembled message bounds before reading bodies" {
-  check_frames(["8289", "82ff7fffffffffffffff", "02850000000001020304058085"], true)
+  check_frames(["8289", "82ff7fffffffffffffff", "02850000000001020304058085"], WSError::FrameTooLarge("WebSocket frame or message exceeds the configured limit."))
 }
 
 test "empty Close interrupts a partial message and receives an empty reply" {

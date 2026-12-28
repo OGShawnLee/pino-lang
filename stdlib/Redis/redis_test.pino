@@ -50,7 +50,9 @@ test "one-byte reads decode nested RESP2, RESP3, binary blobs and premature EOF"
     stream:write_bytes(binary()):unwrap()
     stream:write_bytes("\r\n%2\r\n+a\r\n~2\r\n#t\r\n#f\r\n+b\r\n*2\r\n_\r\n,3.25\r\n":bytes()):unwrap()
     stream:write_bytes(hex_decode("24350d0a61000d0a620d0a"):unwrap()):unwrap()
-    stream:write_bytes("|1\r\n+k\r\n+v\r\n*?\r\n\$?\r\n;3\r\nabc\r\n;0\r\n.\r\n\$3\r\nab":bytes()):unwrap()
+    stream:write_bytes("!3\r\nERR\r\n!4\r\n":bytes()):unwrap()
+    stream:write_bytes(binary()):unwrap()
+    stream:write_bytes("\r\n|1\r\n+k\r\n+v\r\n*?\r\n\$?\r\n;3\r\nabc\r\n;0\r\n.\r\n\$3\r\nab":bytes()):unwrap()
     stream:close()
     return true
   }
@@ -64,6 +66,9 @@ test "one-byte reads decode nested RESP2, RESP3, binary blobs and premature EOF"
   val nul = r:read():unwrap()
   if nul is Reply::Bulk(value) { assert hex_encode(value:bytes()) == "61000d0a62" }
   else { panic("Lost embedded NUL.") }
+  assert r:read():unwrap() == Reply::Error("ERR")
+  if r:read():unwrap() is Reply::Error(raw) { assert raw:bytes() == binary() }
+  else { panic("Lost binary blob error.") }
   assert r:read():unwrap() == Reply::Array([Reply::Bulk("abc")])
   match r:read() {
     when Result::Failure(e) { assert e is RedisError::IO }

@@ -94,7 +94,7 @@ pub struct WSConn {
 
   pub fn send_text(s string) Result[void, WSError] {
     val data = s:bytes()
-    if not utf8(data) { return Result::Failure(invalid()) }
+    if bytes_to_string(data) is Result::Failure { return Result::Failure(invalid()) }
     return self:send(Opcode::Text, data, Status {})
   }
 
@@ -103,7 +103,7 @@ pub struct WSConn {
   pub fn send_pong(payload []byte) Result[void, WSError] { return self:send(Opcode::Pong, payload, Status {}) }
 
   pub fn close(code int, reason string) Result[void, WSError] {
-    if not valid_code(code) or reason:byte_len > 123 or not utf8(reason:bytes()) { return Result::Failure(invalid()) }
+    if not valid_code(code) or reason:byte_len > 123 or bytes_to_string(reason:bytes()) is Result::Failure { return Result::Failure(invalid()) }
     return self:send(Opcode::Close, close_body(code, reason), Status { code: code, reason: reason })
   }
 

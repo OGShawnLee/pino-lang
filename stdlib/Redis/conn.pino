@@ -170,7 +170,8 @@ pub struct Conn {
 
   pub fn cmd_bytes(args [][]byte) Result[Reply, RedisError] {
     if args:len == 0 { return Result::Failure(RedisError::Protocol("Expected a Redis command.")) }
-    val name = as_text(args[0])
+    # A binary command name cannot match a session or streaming command.
+    val name = bytes_to_string(args[0]) or { yield "" }
     validate(name)?
     val replies = self:exchange(encode_bytes_command(args), 1, changes_session(name))?
     return checked(replies[0])
