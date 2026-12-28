@@ -1,0 +1,143 @@
+module Postgres
+
+pub fn connect_url(url string) Result[PGConn, PGError] { return connect(parse_url(url)?) }
+
+pub fn connect(cfg PGConfig) Result[PGConn, PGError] {
+  if not valid_config(cfg) { return Result::Failure(config_error()) }
+  val started = monotonic_ms()
+  val stream = tcp_connect("$(cfg:host):$(cfg:port)") or { return Result::Failure(io_error(str(err))) }
+  return open_stream(stream, cfg, started)
+}
+
+pub fn from_stream(stream TCPStream, cfg PGConfig) Result[PGConn, PGError] {
+  if not valid_config(cfg) {
+    stream:close()
+    return Result::Failure(config_error())
+  }
+  return open_stream(stream, cfg, monotonic_ms())
+}
+
+fn open_stream(stream TCPStream, cfg PGConfig, started int) Result[PGConn, PGError] {
+  var s = State { started: started, timeout_ms: cfg:connect_timeout_ms }
+  login(mut s, stream, cfg) or {
+    stream:close()
+    return Result::Failure(err)
+  }
+  s:timeout_ms = 0
+  val state = channel[State](1)
+  state:send(s)
+  return Result::Success(PGConn { stream: stream, state: state })
+}
+
+fn identifier(name string) Result[string, PGError] {
+  if name == "" or name:byte_len > 63 or has_nul(name) { return Result::Failure(protocol("Invalid PostgreSQL identifier.")) }
+  return Result::Success("\"" + name:replace("\"", "\"\"") + "\"")
+}
+
+# Connection copies refer to the same stream. Hold its token for the
+# complete request/response cycle, including the drain after an error.
+pub struct PGConn {
+  stream TCPStream
+  state Channel[State]
+  mut lease int = 0
+  mut owner string = ""
+  mut slot int = -1
+
+  fn snapshot() State {
+    val s = self:state:recv():unwrap()
+    self:state:send(s)
+    return s
+  }
+
+  fn take() Result[State, PGError] {
+    val s = self:state:recv():unwrap()
+    if s:closed or s:broken or s:lease != self:lease {
+      self:state:send(s)
+      return Result::Failure(io_error("This PostgreSQL connection is closed, broken or returned."))
+    }
+    return Result::Success(s)
+  }
+
+  pub fn in_tx() bool { return self:snapshot():status != "I" }
+  pub fn broken() bool { return self:snapshot():broken }
+
+  fn run(data []byte) Result[PGResult, PGError] {
+    var s = self:take()?
+    val result = exchange(mut s, self:stream, data)
+    if result is Result::Failure(e) {
+      if e:kind != PGErrorKind::Server {
+        s:broken = true
+        self:stream:close()
+      }
+    }
+    self:state:send(s)
+    return result
+  }
+
+  pub fn query_simple(sql string) Result[PGResult, PGError] {
+    return self:run(simple(sql)?)
+  }
+
+  pub fn query(sql string, params []PGValue) Result[PGResult, PGError] {
+    return self:run(extended(sql, params)?)
+  }
+
+  pub fn exec(sql string, params []PGValue) Result[int, PGError] {
+    val r = self:query(sql, params)?
+    return Result::Success(r:affected_rows)
+  }
+
+  pub fn ping() Result[bool, PGError] {
+    self:query_simple("SELECT 1")?
+    return Result::Success(true)
+  }
+
+  pub fn listen(channel string) Result[void, PGError] {
+    self:query_simple("LISTEN " + identifier(channel)?)?
+    return Result::Success
+  }
+
+  pub fn unlisten(channel string) Result[void, PGError] {
+    self:query_simple("UNLISTEN " + identifier(channel)?)?
+    return Result::Success
+  }
+
+  pub fn notify(channel string, payload string) Result[void, PGError] {
+    self:query("SELECT pg_notify($1, $2)", [PGValue::Text(channel), PGValue::Text(payload)])?
+    return Result::Success
+  }
+
+  pub fn poll_notification() Result[Option[PGNotification], PGError] {
+    # An empty query gives idle sockets a finite ReadyForQuery boundary.
+    if self:snapshot():pending:len == 0 { self:query_simple("")? }
+    var s = self:take()?
+    var item Option[PGNotification] = Option::None
+    if s:head < s:pending:len {
+      item = Option::Some(s:pending[s:head])
+      s:head += 1
+      if s:head == s:pending:len {
+        s:pending = []PGNotification
+        s:head = 0
+      }
+    }
+    self:state:send(s)
+    return Result::Success(item)
+  }
+
+  pub fn begin(iso PGIsolation) Result[PGTx, PGError] { return start_tx(self, iso) }
+
+  pub fn transaction(iso PGIsolation, body fn (PGTx) -> Result[void, PGError]) Result[void, PGError] {
+    return scoped(self:begin(iso)?, body)
+  }
+
+  pub fn close() {
+    var s = self:state:recv():unwrap()
+    if not s:closed and self:lease == s:lease {
+      if not s:broken { val _ = send(self:stream, byte('X'), []byte) }
+      self:stream:close()
+      s:closed = true
+      s:status = "I"
+    }
+    self:state:send(s)
+  }
+}

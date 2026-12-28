@@ -1,0 +1,196 @@
+module Postgres
+
+fn add(mut data []byte, more []byte) {
+  for b in more { data:push(b) }
+}
+
+fn put(mut data []byte, n int, width int) {
+  for i in width { data:push(byte(n >> (8 * (width - i - 1)))) }
+}
+
+fn cstring(mut data []byte, s string) {
+  add(mut data, s:bytes())
+  data:push(byte(0))
+}
+
+fn text(data []byte) string {
+  val sb = string_builder(data:len)
+  for b in data { sb:write_byte(b) }
+  return sb:to_string()
+}
+
+fn frame(mut data []byte, tag byte, payload []byte) Result[void, PGError] {
+  if payload:len > 16777212 { return Result::Failure(protocol("PostgreSQL frame exceeds 16 MiB.")) }
+  if tag != byte(0) { data:push(tag) }
+  put(mut data, payload:len + 4, 4)
+  add(mut data, payload)
+  return Result::Success
+}
+
+fn write(stream TCPStream, data []byte) Result[void, PGError] {
+  stream:write_bytes(data) or { return Result::Failure(io_error(str(err))) }
+  return Result::Success
+}
+
+fn send(stream TCPStream, tag byte, payload []byte) Result[void, PGError] {
+  var data = []byte
+  frame(mut data, tag, payload)?
+  return write(stream, data)
+}
+
+fn startup(stream TCPStream, cfg PGConfig) Result[void, PGError] {
+  var data = []byte
+  put(mut data, 196608, 4)
+  val database = if cfg:database == "" then cfg:user else cfg:database
+  for s in ["user", cfg:user, "database", database, "application_name", cfg:application_name, "client_encoding", "UTF8", ""] {
+    cstring(mut data, s)
+  }
+  return send(stream, byte(0), data)
+}
+
+struct Packet {
+  data []byte
+  tag string = ""
+  mut pos int = 0
+  mut failed bool = false
+
+  fn remaining() int { return self:data:len - self:pos }
+  fn done() bool { return not self:failed and self:remaining() == 0 }
+
+  mut fn skip(n int) bool {
+    if self:failed or n < 0 or n > self:remaining() {
+      self:failed = true
+      return false
+    }
+    self:pos += n
+    return true
+  }
+
+  mut fn number(n int) int {
+    val start = self:pos
+    if not self:skip(n) { return 0 }
+    var result = 0
+    for i in n { result = (result << 8) | int(self:data[start + i]) }
+    return result
+  }
+
+  mut fn take(n int) []byte {
+    val start = self:pos
+    if not self:skip(n) { return []byte }
+    var bytes = []byte
+    bytes:reserve(n)
+    for i in n { bytes:push(self:data[start + i]) }
+    return bytes
+  }
+
+  mut fn string_field() string {
+    var n = 0
+    for n < self:remaining() and self:data[self:pos + n] != byte(0) { n += 1 }
+    val value = text(self:take(n))
+    self:skip(1)
+    return value
+  }
+}
+
+pub fn parse_error(data []byte) PGError {
+  var p = Packet { data: data }
+  var code = ""
+  var message = ""
+  var detail = ""
+  var hint = ""
+  for {
+    val field = p:number(1)
+    if field == 0 { break }
+    val value = p:string_field()
+    match str(rune(field)) {
+      when "C" { code = value }
+      when "M" { message = value }
+      when "D" { detail = value }
+      when "H" { hint = value }
+      else {}
+    }
+  }
+  if not p:done() or code:byte_len != 5 or message == "" { return protocol("Malformed PostgreSQL error.") }
+  return PGError { kind: PGErrorKind::Server, code: code, message: message, detail: detail, hint: hint }
+}
+
+# Keep read-ahead, transaction status and notifications with the socket's
+# single state token. A read may already include data past ReadyForQuery.
+struct State {
+  started int = 0
+  mut timeout_ms int = 0
+  mut buf []byte = []byte
+  mut pos int = 0
+  mut pending []PGNotification = []PGNotification
+  mut head int = 0
+  mut listening bool = false
+  mut status string = "I"
+  mut epoch int = 0
+  mut lease int = 0
+  mut closed bool = false
+  mut broken bool = false
+
+  fn check_timeout() Result[void, PGError] {
+    if self:timeout_ms > 0 and monotonic_ms() - self:started >= self:timeout_ms {
+      return Result::Failure(io_error("PostgreSQL startup timed out."))
+    }
+    return Result::Success
+  }
+
+  mut fn read(stream TCPStream, n int) Result[[]byte, PGError] {
+    var data = []byte
+    data:reserve(n)
+    for data:len < n {
+      if self:pos == self:buf:len {
+        self:check_timeout()?
+        val chunk = stream:read_bytes(16384) or { return Result::Failure(io_error(str(err))) }
+        self:check_timeout()?
+        if chunk:len == 0 { return Result::Failure(io_error("Unexpected end of PostgreSQL stream.")) }
+        self:buf = chunk
+        self:pos = 0
+      }
+      val count = min(n - data:len, self:buf:len - self:pos)
+      for i in count { data:push(self:buf[self:pos + i]) }
+      self:pos += count
+    }
+    return Result::Success(data)
+  }
+
+  mut fn receive(stream TCPStream) Result[Packet, PGError] {
+    var h = Packet { data: self:read(stream, 5)? }
+    val tag = str(rune(h:number(1)))
+    val size = h:number(4)
+    if size < 4 or size > 16777216 { return Result::Failure(protocol("Invalid PostgreSQL frame length.")) }
+    return Result::Success(Packet { tag: tag, data: self:read(stream, size - 4)? })
+  }
+
+  mut fn next(stream TCPStream) Result[Packet, PGError] {
+    for {
+      var p = self:receive(stream)?
+      match p:tag {
+        when "N" { continue }
+        when "S" {
+          p:string_field()
+          p:string_field()
+          if not p:done() { return Result::Failure(protocol("Invalid ParameterStatus.")) }
+        }
+        when "A" {
+          val pid = p:number(4)
+          val name = p:string_field()
+          val payload = p:string_field()
+          if not p:done() { return Result::Failure(protocol("Invalid NotificationResponse.")) }
+          self:pending:push(PGNotification { pid: pid, channel: name, payload: payload })
+        }
+        else { return Result::Success(p) }
+      }
+    }
+  }
+
+  mut fn ready(data []byte) Result[void, PGError] {
+    val status = text(data)
+    if status not in ["I", "T", "E"] { return Result::Failure(protocol("Invalid ReadyForQuery status.")) }
+    if (self:status == "I") != (status == "I") { self:epoch += 1 }
+    self:status = status
+    return Result::Success
+  }
+}

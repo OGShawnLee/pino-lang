@@ -1,0 +1,282 @@
+module Postgres
+
+pub struct PGPoolStats {
+  pub open int
+  pub idle int
+}
+
+fn closed_error() PGError { return PGError { kind: PGErrorKind::PoolClosed, message: "The Postgres pool is closed." } }
+fn busy_error() PGError { return PGError { kind: PGErrorKind::PoolTimeout, message: "No Postgres connection became available." } }
+
+# Retain each live socket, including borrowed ones, so close can drain all
+# of them. Increment the lease on return to reject stale user handles.
+pub struct PGLocalPool {
+  cfg PGPoolConfig
+  owner string
+  mut sockets []Option[PGConn] = []Option[PGConn]
+  mut idle []int = []int
+  mut open int = 0
+  mut closed bool = false
+
+  pub static fn new(cfg PGPoolConfig) PGLocalPool {
+    return PGLocalPool { cfg: cfg, owner: uuid_v4() }
+  }
+
+  pub fn stats() PGPoolStats { return PGPoolStats { open: self:open, idle: self:idle:len } }
+
+  pub mut fn acquire() Result[PGConn, PGError] {
+    if self:closed { return Result::Failure(closed_error()) }
+    for self:idle:len > 0 {
+      val i = self:idle[self:idle:len - 1]
+      self:idle:pop()
+      val conn = self:sockets[i]:unwrap()
+      val s = conn:snapshot()
+      if not s:closed and not s:broken {
+        if not self:cfg:ping_on_borrow or conn:ping() is Result::Success {
+          return Result::Success(conn)
+        }
+      }
+      self:discard(conn)
+    }
+    if self:open >= self:cfg:max_open { return Result::Failure(busy_error()) }
+    var conn = connect(self:cfg:config)?
+    conn:owner = self:owner
+    var i = 0
+    for i < self:sockets:len and self:sockets[i] is Option::Some { i += 1 }
+    conn:slot = i
+    if i == self:sockets:len { self:sockets:push(Option::None) }
+    self:sockets[i] = Option::Some(conn)
+    self:open += 1
+    return Result::Success(conn)
+  }
+
+  fn owns(conn PGConn) bool {
+    if self:closed or conn:owner != self:owner or conn:slot < 0 or conn:slot >= self:sockets:len { return false }
+    val live = self:sockets[conn:slot] or { return false }
+    return live:lease == conn:lease and conn:snapshot():lease == conn:lease
+  }
+
+  pub mut fn discard(conn PGConn) {
+    if not self:owns(conn) { return }
+    conn:close()
+    var s = conn:state:recv():unwrap()
+    s:lease += 1
+    conn:state:send(s)
+    self:sockets[conn:slot] = Option::None
+    self:open -= 1
+  }
+
+  pub mut fn release(conn PGConn) {
+    if not self:owns(conn) { return }
+    val status = conn:snapshot()
+    if status:closed or status:broken or status:listening or status:pending:len > 0 or self:idle:len >= self:cfg:max_idle {
+      self:discard(conn)
+      return
+    }
+    if status:status != "I" {
+      val tx = PGTx { conn: conn, epoch: status:epoch }
+      tx:rollback() or {
+        self:discard(conn)
+        return
+      }
+    }
+    var next = conn
+    next:lease += 1
+    var s = conn:state:recv():unwrap()
+    s:lease = next:lease
+    conn:state:send(s)
+    self:sockets[conn:slot] = Option::Some(next)
+    self:idle:push(conn:slot)
+  }
+
+  pub mut fn query_simple(sql string) Result[PGResult, PGError] {
+    val c = self:acquire()?
+    val result = c:query_simple(sql)
+    self:release(c)
+    return result
+  }
+
+  pub mut fn query(sql string, params []PGValue) Result[PGResult, PGError] {
+    val c = self:acquire()?
+    val result = c:query(sql, params)
+    self:release(c)
+    return result
+  }
+
+  pub mut fn exec(sql string, params []PGValue) Result[int, PGError] {
+    val result = self:query(sql, params)?
+    return Result::Success(result:affected_rows)
+  }
+
+  pub mut fn transaction(iso PGIsolation, body fn (PGTx) -> Result[void, PGError]) Result[void, PGError] {
+    val c = self:acquire()?
+    val result = c:transaction(iso, body)
+    self:release(c)
+    return result
+  }
+
+  pub mut fn close() {
+    self:closed = true
+    for slot in self:sockets {
+      match slot {
+        when Option::Some(c) { c:close() }
+        else {}
+      }
+    }
+    self:sockets = []Option[PGConn]
+    self:idle = []int
+    self:open = 0
+  }
+}
+
+pub struct PGStatement {
+  pub sql string
+  pub params []PGValue = []PGValue
+}
+
+pub struct PGPoolReq {
+  slot int
+  batch []PGStatement
+  atomic bool
+  prepared bool
+}
+
+pub struct PGPoolReply {
+  slot int
+  result Result[PGResult, PGError]
+}
+
+fn execute_batch(c PGConn, req PGPoolReq) Result[PGResult, PGError] {
+  if not req:atomic {
+    val cmd = req:batch[0]
+    if req:prepared { return c:query(cmd:sql, cmd:params) }
+    return c:query_simple(cmd:sql)
+  }
+  val tx = c:begin(PGIsolation::ReadCommitted)?
+  var affected = 0
+  for cmd in req:batch {
+    val r = tx:exec(cmd:sql, cmd:params) or {
+      val _ = tx:rollback()
+      return Result::Failure(err)
+    }
+    affected += r
+  }
+  tx:commit()?
+  return Result::Success(PGResult { affected_rows: affected })
+}
+
+fn serve_request(mut local PGLocalPool, req PGPoolReq) Result[PGResult, PGError] {
+  val c = local:acquire()?
+  val result = execute_batch(c, req)
+  local:release(c)
+  return result
+}
+
+fn worker(cfg PGPoolConfig, requests Channel[PGPoolReq], replies Channel[PGPoolReply], remaining Channel[int], drained Channel[bool]) bool {
+  var local = PGLocalPool::new(cfg)
+  for {
+    val req = requests:recv() or { break }
+    val result = serve_request(mut local, req)
+    replies:send(PGPoolReply { slot: req:slot, result: result })
+  }
+  local:close()
+  val n = remaining:recv():unwrap()
+  if n == 1 { drained:close() } else { remaining:send(n - 1) }
+  return true
+}
+
+# One permit per worker bounds both the queue and all outstanding replies.
+# A caller can time out only before enqueueing, never during a pending write.
+pub struct PGSharedPool {
+  pub permits Channel[int]
+  pub requests Channel[PGPoolReq]
+  pub replies Channel[PGPoolReply]
+  pub timeout_ms int
+  drained Option[Channel[bool]] = Option::None
+
+  pub static fn run(cfg PGPoolConfig, body fn (PGSharedPool)) Result[void, PGError] {
+    if cfg:max_open < 1 or cfg:max_open > 128 or cfg:max_idle < 0 or cfg:acquire_timeout_ms < 0 {
+      return Result::Failure(PGError { kind: PGErrorKind::Protocol, message: "Expected 1 to 128 workers and nonnegative idle and timeout limits." })
+    }
+    val permits = channel[int](cfg:max_open)
+    for i in cfg:max_open { permits:send(i) }
+    val remaining = channel[int](1)
+    remaining:send(cfg:max_open)
+    val pool = PGSharedPool {
+      permits: permits,
+      requests: channel[PGPoolReq](cfg:max_open),
+      replies: channel[PGPoolReply](cfg:max_open),
+      timeout_ms: cfg:acquire_timeout_ms,
+      drained: Option::Some(channel[bool](1))
+    }
+    run_workers(cfg, pool, cfg:max_open, remaining, body)
+    return Result::Success
+  }
+
+  fn submit(batch []PGStatement, atomic bool, prepared bool) Result[PGResult, PGError] {
+    val slot = self:permits:recv_timeout(self:timeout_ms) or {
+      if err == RecvError::Closed { return Result::Failure(closed_error()) }
+      return Result::Failure(busy_error())
+    }
+    val req = PGPoolReq { slot: slot, batch: batch, atomic: atomic, prepared: prepared }
+    if not self:requests:send(req) { return Result::Failure(closed_error()) }
+    for {
+      val reply = self:replies:recv() or { return Result::Failure(closed_error()) }
+      if reply:slot == slot {
+        self:permits:send(slot)
+        return reply:result
+      }
+      # Channels cannot be nested inside messages. Return another caller's
+      # response to the bounded FIFO, then give its owner a turn.
+      self:replies:send(reply)
+      sleep_ms(1 + (slot % 4))
+    }
+  }
+
+  pub fn query_simple(sql string) Result[PGResult, PGError] {
+    return self:submit([PGStatement { sql: sql }], false, false)
+  }
+
+  pub fn query(sql string, params []PGValue) Result[PGResult, PGError] {
+    return self:submit([PGStatement { sql: sql, params: params }], false, true)
+  }
+
+  pub fn exec(sql string, params []PGValue) Result[int, PGError] {
+    val result = self:query(sql, params)?
+    return Result::Success(result:affected_rows)
+  }
+
+  pub fn exec_tx(batch []PGStatement) Result[PGResult, PGError] {
+    return self:submit(batch, true, false)
+  }
+
+  pub fn shutdown() {
+    self:requests:close()
+    self:permits:close()
+    # The owner waits for the last socket close. Repeated waits are safe.
+    val drained = self:drained or { return }
+    val _ = drained:recv()
+  }
+}
+
+# Tasks must be joined in their declaring lexical block. One stack frame
+# per worker lets the caller select a runtime width without escaping a task.
+fn run_workers(cfg PGPoolConfig, pool PGSharedPool, n int, remaining Channel[int], body fn (PGSharedPool)) {
+  if n == 0 {
+    body(pool)
+    pool:shutdown()
+    return
+  }
+  val requests = pool:requests
+  val replies = pool:replies
+  val local = PGPoolConfig {
+    config: cfg:config,
+    max_open: 1,
+    max_idle: if n <= cfg:max_idle then 1 else 0,
+    ping_on_borrow: cfg:ping_on_borrow
+  }
+  val drained = pool:drained:unwrap()
+  val task = spawn fn { return worker(local, requests, replies, remaining, drained) }
+  run_workers(cfg, pool, n - 1, remaining, body)
+  task:join()
+}

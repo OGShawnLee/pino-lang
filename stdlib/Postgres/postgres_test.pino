@@ -1,0 +1,519 @@
+from STD::Postgres import from_stream, PGError, PGTx, PGIsolation, PGPoolConfig, PGLocalPool, PGSharedPool, transaction, connect_url, PGValue, PGConfig, connect, parse_url, parse_error, hi, scram_proof, PGErrorKind
+
+test "PostgreSQL URL options, credentials and defaults" {
+  val cfg = parse_url("postgres://a%40b:p%3Ass@localhost:5433/a%20b?application_name=test%20driver&connect_timeout_ms=1200"):unwrap()
+  assert cfg:user == "a@b" and cfg:password == "p:ss" and cfg:database == "a b"
+  assert cfg:host == "localhost" and cfg:port == 5433 and cfg:application_name == "test driver"
+  assert cfg:connect_timeout_ms == 1200
+  val defaults = parse_url("postgresql://u@localhost/db"):unwrap()
+  assert defaults:port == 5432 and defaults:application_name == "pino" and defaults:connect_timeout_ms == 5000
+  for bad in ["mysql://u@h/d", "postgres://u@h:0/d", "postgres://u@h:65536/d", "postgres://u@h/d?sslmode=require", "postgres://u%00x@h/d"] {
+    assert parse_url(bad) is Result::Failure
+  }
+}
+
+fn fields(code string) []byte {
+  val nul = str(rune(0))
+  return "SERROR$(nul)C$code$(nul)Mfailed$(nul)Ddetail$(nul)Hhint$(nul)$nul":bytes()
+}
+
+test "ErrorResponse SQLSTATE and diagnostics" {
+  for code in ["23505", "40P01"] {
+    val e = parse_error(fields(code))
+    assert e:kind == PGErrorKind::Server and e:code == code
+    assert e:message == "failed" and e:detail == "detail" and e:hint == "hint"
+  }
+  assert parse_error("C23505":bytes()):kind == PGErrorKind::Protocol
+}
+
+test "PBKDF2-HMAC-SHA256 and RFC 7677 section 3" {
+  assert hex_encode(hi("password":bytes(), "salt":bytes(), 2):unwrap()) == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+  val nonce = "rOprNGfwEbeRWgbNEkqO"
+  val both = "$nonce%hvYDpWUa2RaTCAfuxFIlj)hNlF$(str(rune(36)))k0"
+  val challenge = "r=$both,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+  val proof = scram_proof("user", "pencil", nonce, challenge):unwrap()
+  assert proof:response == "c=biws,r=$both,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+  proof:verify("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="):unwrap()
+  assert proof:verify("v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=") is Result::Failure
+  for bad in ["r=other,s=YQ==,i=4096", "r=abc,s=YQ==,i=4096", "r=abcd,s=YQ==,i=4095", "r=abcd,s=!,i=4096", "r=abcd,s=YQ==,i=1000001"] {
+    assert scram_proof("", "p", "abc", bad) is Result::Failure
+  }
+}
+
+# Independent mock frontend decoder. Compare complete bodies so extra
+# fields, interpolated SQL and missing Sync messages fail the tests.
+fn join_bytes(mut dst []byte, data []byte) {
+  for b in data { dst:push(b) }
+}
+
+fn be(mut dst []byte, n int, size int) {
+  for i in size { dst:push(byte(n >> ((size - 1 - i) * 8))) }
+}
+
+fn z(value string) []byte {
+  var data = value:bytes()
+  data:push(byte(0))
+  return data
+}
+
+fn ascii(data []byte) string {
+  val sb = string_builder(data:len)
+  for b in data { sb:write_byte(b) }
+  return sb:to_string()
+}
+
+fn read_n(s TCPStream, n int) []byte {
+  var data = []byte
+  for data:len < n {
+    val chunk = s:read_bytes(n - data:len):unwrap()
+    assert chunk:len > 0
+    join_bytes(mut data, chunk)
+  }
+  return data
+}
+
+fn receive(s TCPStream, tag string) []byte {
+  if tag != "" { assert read_n(s, 1) == tag:bytes() }
+  var size = 0
+  for b in read_n(s, 4) { size = size * 256 + int(b) }
+  assert size >= 4 and size < 100000
+  return read_n(s, size - 4)
+}
+
+fn packet(tag string, data []byte) []byte {
+  var out = tag:bytes()
+  be(mut out, data:len + 4, 4)
+  join_bytes(mut out, data)
+  return out
+}
+
+fn send(s TCPStream, tag string, data []byte) {
+  s:write_bytes(packet(tag, data)):unwrap()
+}
+
+fn auth(s TCPStream, kind int, bytes []byte) {
+  var data = []byte
+  be(mut data, kind, 4)
+  join_bytes(mut data, bytes)
+  send(s, "R", data)
+}
+
+fn ready(s TCPStream, status string) { send(s, "Z", status:bytes()) }
+
+fn config(addr string) PGConfig { return parse_url("postgres://tester:secret@$addr/db"):unwrap() }
+
+fn handshake(s TCPStream, mode string) {
+  var startup = hex_decode("00030000"):unwrap()
+  for word in ["user", "tester", "database", "db", "application_name", "pino", "client_encoding", "UTF8", ""] {
+    join_bytes(mut startup, z(word))
+  }
+  assert receive(s, "") == startup
+  if mode == "clear" {
+    auth(s, 3, []byte)
+    assert receive(s, "p") == z("secret")
+  } else if mode == "md5" {
+    auth(s, 5, "abcd":bytes())
+    assert receive(s, "p") == z("md5f7428928469e20a949885f12f3f87159")
+  } else if mode == "scram" or mode == "bad" {
+    var list = z("SCRAM-SHA-256-PLUS")
+    join_bytes(mut list, z("SCRAM-SHA-256"))
+    list:push(byte(0))
+    auth(s, 10, list)
+    val initial = receive(s, "p")
+    val nonce = ascii(initial):byte_slice(26, initial:len)
+    assert base64_decode(nonce):unwrap():len == 18
+    var expected = z("SCRAM-SHA-256")
+    val first = "n,,n=,r=$nonce"
+    be(mut expected, first:byte_len, 4)
+    join_bytes(mut expected, first:bytes())
+    assert initial == expected
+    val challenge = "r=$(nonce)server,s=c2FsdA==,i=4096"
+    auth(s, 11, challenge:bytes())
+    val proof = scram_proof("", "secret", nonce, challenge):unwrap()
+    assert receive(s, "p") == proof:response:bytes()
+    if mode == "bad" {
+      auth(s, 12, "v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=":bytes())
+      return
+    }
+    auth(s, 12, "v=$(base64_encode(proof:signature))":bytes())
+  }
+  auth(s, 0, []byte)
+  var setting = z("client_encoding")
+  join_bytes(mut setting, z("UTF8"))
+  send(s, "S", setting)
+  send(s, "K", hex_decode("0000002a00000010"):unwrap())
+  ready(s, "I")
+}
+
+fn quit(s TCPStream) {
+  assert receive(s, "X"):len == 0
+  assert s:read_bytes(1):unwrap():len == 0
+  s:close()
+}
+
+fn command(s TCPStream, sql string, tag string, status string) {
+  assert receive(s, "Q") == z(sql)
+  send(s, "C", z(tag))
+  ready(s, status)
+}
+
+test "startup with SCRAM, cleartext, MD5, forged signature and clean termination" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val client = spawn fn {
+    for i in 3 {
+      val c = connect(config(addr)):unwrap()
+      assert c:ping():unwrap()
+      c:close()
+      c:close()
+      assert c:ping() is Result::Failure
+    }
+    match connect(config(addr)) {
+      when Result::Failure(e) { assert e:kind == PGErrorKind::Auth }
+      else { panic("Accepted a forged SCRAM signature.") }
+    }
+    return true
+  }
+  for mode in ["scram", "clear", "md5", "bad"] {
+    val s = listener:accept():unwrap()
+    handshake(s, mode)
+    if mode == "bad" {
+      assert s:read_bytes(1):unwrap():len == 0
+      s:close()
+    } else {
+      command(s, "SELECT 1", "SELECT 1", "I")
+      quit(s)
+    }
+  }
+  listener:close()
+  assert client:join()
+}
+
+fn extended(s TCPStream, sql string, oids []int, bind []byte) {
+  var parse = [byte(0)]
+  join_bytes(mut parse, z(sql))
+  be(mut parse, oids:len, 2)
+  for oid in oids { be(mut parse, oid, 4) }
+  assert receive(s, "P") == parse
+  assert receive(s, "B") == bind
+  assert receive(s, "D") == z("P")
+  assert receive(s, "E") == hex_decode("0000000000"):unwrap()
+  assert receive(s, "C") == z("S")
+  assert receive(s, "S"):len == 0
+}
+
+fn empty_bind() []byte { return hex_decode("0000000000000000"):unwrap() }
+
+fn describe(s TCPStream, oids []int) {
+  var cols = []byte
+  be(mut cols, oids:len, 2)
+  for i, oid in oids {
+    join_bytes(mut cols, z("col$i"))
+    be(mut cols, 0, 6)
+    be(mut cols, oid, 4)
+    be(mut cols, -1, 6)
+    be(mut cols, 0, 2)
+  }
+  send(s, "T", cols)
+}
+
+fn sized(mut data []byte, bytes []byte) {
+  be(mut data, bytes:len, 4)
+  join_bytes(mut data, bytes)
+}
+
+fn notification(payload string) []byte {
+  var data = hex_decode("0000002a"):unwrap()
+  join_bytes(mut data, z("events"))
+  join_bytes(mut data, z(payload))
+  return packet("A", data)
+}
+
+test "bound values, typed rows, Sync recovery and interleaved LISTEN notifications" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val sql = "SELECT $1::text, $2, $3, $4, $5, $6"
+  val attack = "x'); DROP TABLE secrets; --"
+  val blob = [byte(0), byte(255), byte(7)]
+  val client = spawn fn {
+    val c = connect(config(addr)):unwrap()
+    c:listen("events"):unwrap()
+    val params = [PGValue::Null, PGValue::Int(-9), PGValue::Float(1.5), PGValue::Bool(true), PGValue::Text(attack), PGValue::Bytes(blob)]
+    val result = c:query(sql, params):unwrap()
+    assert result:rows:len == 1 and result:columns[5]:oid == 17
+    val row = result:rows[0]
+    assert row:is_null_by_name("col0"):unwrap()
+    assert row:get_int(1):unwrap() == -9 and row:get_float_by_name("col2"):unwrap() == 1.5
+    assert row:get_bool_by_name("col3"):unwrap() and row:get_string(4):unwrap() == attack
+    assert row:get_bytes(5):unwrap() == blob
+    assert row:get_string(0) is Result::Failure and row:get_int(-1) is Result::Failure
+    assert row:get_float_by_name("unknown") is Result::Failure
+    val event = c:poll_notification():unwrap():unwrap()
+    assert event:pid == 42 and event:channel == "events" and event:payload == "before"
+    assert c:poll_notification():unwrap():unwrap():payload == "after"
+    assert c:poll_notification():unwrap():unwrap():payload == "idle"
+    assert c:poll_notification():unwrap() is Option::None
+    match c:exec("duplicate", []PGValue) {
+      when Result::Failure(e) { assert e:code == "23505" }
+      else { panic("Expected a unique violation.") }
+    }
+    assert not c:broken()
+    assert c:exec("UPDATE jobs SET done = true", []PGValue):unwrap() == 9
+    c:unlisten("events"):unwrap()
+    c:close()
+    return true
+  }
+  val s = listener:accept():unwrap()
+  listener:close()
+  handshake(s, "trust")
+  command(s, "LISTEN \"events\"", "LISTEN", "I")
+  var bind = hex_decode("000000060000000000000000000000010006ffffffff"):unwrap()
+  for v in ["-9", "1.5", "t", attack] { sized(mut bind, v:bytes()) }
+  sized(mut bind, blob)
+  be(mut bind, 0, 2)
+  extended(s, sql, [0, 20, 701, 16, 25, 17], bind)
+  send(s, "1", []byte)
+  send(s, "2", []byte)
+  describe(s, [25, 20, 701, 16, 25, 17])
+  s:write_bytes(notification("before")):unwrap()
+  send(s, "N", fields("00000"))
+  var data = hex_decode("0006ffffffff"):unwrap()
+  for v in ["-9", "1.5", "t", attack, "\\x00ff07"] { sized(mut data, v:bytes()) }
+  send(s, "D", data)
+  s:write_bytes(notification("after")):unwrap()
+  send(s, "C", z("SELECT 1"))
+  send(s, "3", []byte)
+  var tail = packet("Z", "I":bytes())
+  join_bytes(mut tail, notification("idle"))
+  s:write_bytes(tail):unwrap()
+  for i in 2 {
+    assert receive(s, "Q") == z("")
+    send(s, "I", []byte)
+    ready(s, "I")
+  }
+  extended(s, "duplicate", []int, empty_bind())
+  send(s, "E", fields("23505"))
+  ready(s, "I")
+  extended(s, "UPDATE jobs SET done = true", []int, empty_bind())
+  for tag in ["1", "2", "n"] { send(s, tag, []byte) }
+  send(s, "C", z("UPDATE 9"))
+  send(s, "3", []byte)
+  ready(s, "I")
+  command(s, "UNLISTEN \"events\"", "UNLISTEN", "I")
+  quit(s)
+  assert client:join()
+}
+
+fn savepoints(tx PGTx) Result[void, PGError] {
+  tx:savepoint("one")?
+  tx:rollback_to("one")?
+  tx:release_savepoint("one")?
+  return Result::Success
+}
+
+fn deadlock(tx PGTx) Result[void, PGError] {
+  tx:query_simple("locked")?
+  return Result::Success
+}
+
+test "scoped commit, savepoints, deadlock rollback and stale transactions" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val server = spawn fn {
+    val s = tcp_connect(addr):unwrap()
+    handshake(s, "trust")
+    command(s, "BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", "T")
+    command(s, "SAVEPOINT \"one\"", "SAVEPOINT", "T")
+    command(s, "ROLLBACK TO SAVEPOINT \"one\"", "ROLLBACK", "T")
+    command(s, "RELEASE SAVEPOINT \"one\"", "RELEASE", "T")
+    command(s, "COMMIT", "COMMIT", "I")
+    command(s, "BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", "T")
+    assert receive(s, "Q") == z("locked")
+    send(s, "E", fields("40P01"))
+    ready(s, "E")
+    command(s, "ROLLBACK", "ROLLBACK", "I")
+    command(s, "BEGIN ISOLATION LEVEL READ COMMITTED", "BEGIN", "T")
+    command(s, "ROLLBACK", "ROLLBACK", "I")
+    quit(s)
+    return true
+  }
+  var c = from_stream(listener:accept():unwrap(), config(addr)):unwrap()
+  listener:close()
+  transaction(mut c, PGIsolation::Serializable, savepoints):unwrap()
+  match c:transaction(PGIsolation::RepeatableRead, deadlock) {
+    when Result::Failure(e) { assert e:code == "40P01" }
+    else { panic("Expected a deadlock.") }
+  }
+  assert not c:in_tx()
+  val tx = c:begin(PGIsolation::ReadCommitted):unwrap()
+  assert c:begin(PGIsolation::Serializable) is Result::Failure
+  tx:rollback():unwrap()
+  assert tx:commit() is Result::Failure
+  c:close()
+  assert server:join()
+}
+
+test "local pool checks leases, rolls back, reuses and replaces a broken socket" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val client = spawn fn {
+    var pool = PGLocalPool::new(PGPoolConfig { config: config(addr), max_open: 1, max_idle: 1 })
+    val a = pool:acquire():unwrap()
+    assert pool:acquire() is Result::Failure
+    a:begin(PGIsolation::Serializable):unwrap()
+    pool:release(a)
+    assert pool:stats():idle == 1 and not a:in_tx()
+    val b = pool:acquire():unwrap()
+    assert a:ping() is Result::Failure
+    pool:release(a)
+    assert pool:stats():idle == 0
+    pool:release(b)
+    pool:query_simple("reconnected"):unwrap()
+    assert pool:stats():open == 1
+    pool:close()
+    assert pool:stats():open == 0 and pool:acquire() is Result::Failure
+    return true
+  }
+  val first = listener:accept():unwrap()
+  handshake(first, "trust")
+  command(first, "BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", "T")
+  command(first, "ROLLBACK", "ROLLBACK", "I")
+  command(first, "SELECT 1", "SELECT 1", "I")
+  assert receive(first, "Q") == z("SELECT 1")
+  first:close()
+  val second = listener:accept():unwrap()
+  listener:close()
+  handshake(second, "trust")
+  command(second, "reconnected", "UPDATE 1", "I")
+  quit(second)
+  assert client:join()
+}
+
+fn busy_clients(pool PGSharedPool, listener TCPListener) {
+  val permits = pool:permits
+  val requests = pool:requests
+  val replies = pool:replies
+  val a = spawn fn {
+    val p = PGSharedPool { permits: permits, requests: requests, replies: replies, timeout_ms: 5000 }
+    return p:query_simple("first"):unwrap():affected_rows
+  }
+  val first = listener:accept():unwrap()
+  handshake(first, "trust")
+  assert receive(first, "Q") == z("first")
+  val b = spawn fn {
+    val p = PGSharedPool { permits: permits, requests: requests, replies: replies, timeout_ms: 5000 }
+    return p:query_simple("second"):unwrap():affected_rows
+  }
+  val second = listener:accept():unwrap()
+  listener:close()
+  handshake(second, "trust")
+  assert receive(second, "Q") == z("second")
+  match pool:query_simple("busy") {
+    when Result::Failure(e) { assert e:kind == PGErrorKind::PoolTimeout }
+    else { panic("Exceeded max_open.") }
+  }
+  send(second, "C", z("UPDATE 2"))
+  ready(second, "I")
+  send(first, "C", z("UPDATE 1"))
+  ready(first, "I")
+  assert b:join() == 2
+  assert a:join() == 1
+  val one = permits:try_recv():unwrap()
+  val two = permits:try_recv():unwrap()
+  assert one != two
+  permits:send(one)
+  permits:send(two)
+  pool:shutdown()
+  quit(first)
+  quit(second)
+  match pool:query_simple("closed") {
+    when Result::Failure(e) { assert e:kind == PGErrorKind::PoolClosed }
+    else { panic("Accepted work after shutdown.") }
+  }
+}
+
+test "shared pool bounds concurrent requests, times out and returns permits" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val cfg = PGPoolConfig { config: config(listener:local_addr():unwrap()), max_open: 2, acquire_timeout_ms: 10 }
+  PGSharedPool::run(cfg, fn (pool PGSharedPool) { busy_clients(pool, listener) }):unwrap()
+}
+
+test "split frames, truncated rows and invalid lengths invalidate the socket" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val client = spawn fn {
+    for i in 3 {
+      val c = connect(config(addr)):unwrap()
+      assert c:query_simple("test") is Result::Failure
+      assert c:broken()
+      c:close()
+    }
+    return true
+  }
+  for header in ["4400000003", "4401000001", "440000000a000100000004"] {
+    val s = listener:accept():unwrap()
+    handshake(s, "trust")
+    assert receive(s, "Q") == z("test")
+    describe(s, [23])
+    for b in hex_decode(header):unwrap() { s:write_bytes([b]):unwrap() }
+    assert s:read_bytes(1):unwrap():len == 0
+    s:close()
+  }
+  listener:close()
+  assert client:join()
+}
+
+test "live PostgreSQL only with PINO_POSTGRES_URL" {
+  match env("PINO_POSTGRES_URL") {
+    when Option::Some(url) {
+      if url != "" {
+        val c = connect_url(url) or { panic(err:message) }
+        assert c:query_simple("SELECT 1 + 1"):unwrap():rows[0]:get_int(0):unwrap() == 2
+        val result = c:query("SELECT $1::bigint AS answer", [PGValue::Int(42)]):unwrap()
+        assert result:rows[0]:get_int_by_name("answer"):unwrap() == 42
+        c:close()
+      }
+    }
+    else {}
+  }
+}
+
+test "simple rows and pg_notify bind values stay separate from SQL" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val payload = "can't interpolate $1"
+  val client = spawn fn {
+    val c = connect(config(addr)):unwrap()
+    assert c:query_simple("SELECT " + str(rune(0))) is Result::Failure
+    assert c:listen("") is Result::Failure
+    val r = c:query_simple("SELECT 42"):unwrap()
+    assert r:rows[0]:get_int_by_name("col0"):unwrap() == 42
+    c:listen("a\"b"):unwrap()
+    c:notify("a\"b", payload):unwrap()
+    c:close()
+    return true
+  }
+  val s = listener:accept():unwrap()
+  listener:close()
+  handshake(s, "trust")
+  assert receive(s, "Q") == z("SELECT 42")
+  describe(s, [23])
+  send(s, "D", hex_decode("0001000000023432"):unwrap())
+  send(s, "C", z("SELECT 1"))
+  ready(s, "I")
+  command(s, "LISTEN \"a\"\"b\"", "LISTEN", "I")
+  var bind = hex_decode("00000002000000000002"):unwrap()
+  sized(mut bind, "a\"b":bytes())
+  sized(mut bind, payload:bytes())
+  be(mut bind, 0, 2)
+  extended(s, "SELECT pg_notify($1, $2)", [25, 25], bind)
+  send(s, "1", []byte)
+  send(s, "2", []byte)
+  describe(s, [2278])
+  send(s, "D", hex_decode("000100000000"):unwrap())
+  send(s, "C", z("SELECT 1"))
+  send(s, "3", []byte)
+  ready(s, "I")
+  quit(s)
+  assert client:join()
+}

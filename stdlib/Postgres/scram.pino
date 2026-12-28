@@ -1,0 +1,131 @@
+module Postgres
+
+fn auth_error(message string) PGError { return PGError { kind: PGErrorKind::Auth, message: message } }
+
+fn xor_digest(mut out []byte, other []byte) {
+  for i in 32 { out[i] = byte(int(out[i]) ^ int(other[i])) }
+}
+
+# SCRAM needs exactly one SHA-256 block of PBKDF2 output. hmac_sha256
+# returns raw bytes, whereas sha256 returns a hexadecimal digest.
+pub fn hi(password []byte, salt []byte, rounds int) Result[[]byte, PGError] {
+  if rounds < 1 or rounds > 1000000 { return Result::Failure(auth_error("Invalid iteration count.")) }
+  var first = salt
+  put(mut first, 1, 4)
+  var u = hmac_sha256(password, first)
+  var result = u
+  for i in 1 .. rounds {
+    u = hmac_sha256(password, u)
+    xor_digest(mut result, u)
+  }
+  return Result::Success(result)
+}
+
+pub struct SCRAMProof {
+  pub response string
+  pub signature []byte
+
+  pub fn verify(final_message string) Result[void, PGError] {
+    val failure = auth_error("Invalid SCRAM server signature.")
+    if not final_message:starts_with("v=") or final_message:byte_len != 46 { return Result::Failure(failure) }
+    val sig = base64_decode(final_message:byte_slice(2, 46)) or { return Result::Failure(failure) }
+    if not constant_time_eq(self:signature, sig) { return Result::Failure(failure) }
+    return Result::Success
+  }
+}
+
+pub fn scram_proof(user string, password string, nonce string, challenge string) Result[SCRAMProof, PGError] {
+  val failure = auth_error("Invalid SCRAM challenge.")
+  if challenge:byte_len > 8192 or nonce == "" { return Result::Failure(failure) }
+  val parts = challenge:split(",")
+  if parts:len != 3 or not parts[0]:starts_with("r=$nonce") or parts[0]:byte_len <= nonce:byte_len + 2 or not parts[1]:starts_with("s=") or not parts[2]:starts_with("i=") {
+    return Result::Failure(failure)
+  }
+  for b in parts[0]:bytes() { if int(b) < 33 or int(b) > 126 { return Result::Failure(failure) } }
+  val encoded = parts[1]:byte_slice(2, parts[1]:byte_len)
+  val salt = base64_decode(encoded) or { return Result::Failure(failure) }
+  val count = parts[2]:byte_slice(2, parts[2]:byte_len)
+  val rounds = decimal(count)
+  if salt:len == 0 or base64_encode(salt) != encoded or rounds < 4096 or count:starts_with("0") { return Result::Failure(failure) }
+  val salted = hi(password:bytes(), salt, rounds)?
+  val client_key = hmac_sha256(salted, "Client Key":bytes())
+  val stored_key = hex_decode(sha256(client_key)):unwrap()
+  val final_bare = "c=biws,$(parts[0])"
+  val escaped = user:replace("=", "=3D"):replace(",", "=2C")
+  val transcript = "n=$escaped,r=$nonce,$challenge,$final_bare":bytes()
+  var proof = hmac_sha256(stored_key, transcript)
+  xor_digest(mut proof, client_key)
+  val server_key = hmac_sha256(salted, "Server Key":bytes())
+  return Result::Success(SCRAMProof { response: "$final_bare,p=$(base64_encode(proof))", signature: hmac_sha256(server_key, transcript) })
+}
+
+fn authentication(mut s State, stream TCPStream, expected int) Result[string, PGError] {
+  var p = s:next(stream)?
+  if p:tag == "E" { return Result::Failure(parse_error(p:data)) }
+  if p:tag != "R" or p:number(4) != expected or p:failed { return Result::Failure(auth_error("Unexpected authentication step.")) }
+  return Result::Success(text(p:take(p:remaining())))
+}
+
+fn sasl(mut s State, stream TCPStream, cfg PGConfig, mechanisms []byte) Result[void, PGError] {
+  var p = Packet { data: mechanisms }
+  var found = false
+  for {
+    val name = p:string_field()
+    if name == "" { break }
+    if name == "SCRAM-SHA-256" { found = true }
+  }
+  if not p:done() or not found { return Result::Failure(auth_error("Server did not offer SCRAM-SHA-256.")) }
+  val random = random_bytes(18) or { return Result::Failure(auth_error("Cannot generate a SCRAM nonce.")) }
+  val nonce = base64_encode(random)
+  val first = "n,,n=,r=$nonce"
+  var data = []byte
+  cstring(mut data, "SCRAM-SHA-256")
+  put(mut data, first:byte_len, 4)
+  add(mut data, first:bytes())
+  send(stream, byte('p'), data)?
+  val challenge = authentication(mut s, stream, 11)?
+  val proof = scram_proof("", cfg:password, nonce, challenge)?
+  s:check_timeout()?
+  send(stream, byte('p'), proof:response:bytes())?
+  return proof:verify(authentication(mut s, stream, 12)?)
+}
+
+fn login(mut s State, stream TCPStream, cfg PGConfig) Result[void, PGError] {
+  s:check_timeout()?
+  startup(stream, cfg)?
+  var authenticated = false
+  var responded = false
+  for {
+    s:check_timeout()?
+    var p = s:next(stream)?
+    match p:tag {
+      when "E" { return Result::Failure(parse_error(p:data)) }
+      when "R" {
+        val kind = p:number(4)
+        if authenticated or p:failed or (responded and kind != 0) { return Result::Failure(auth_error("Unexpected authentication request.")) }
+        if kind == 0 and p:done() {
+          authenticated = true
+        } else if kind == 10 {
+          sasl(mut s, stream, cfg, p:take(p:remaining()))?
+        } else if (kind == 3 and p:done()) or (kind == 5 and p:remaining() == 4) {
+          var password = cfg:password
+          if kind == 5 { password = md5_password(cfg, p:take(4)) }
+          var data = []byte
+          cstring(mut data, password)
+          send(stream, byte('p'), data)?
+        } else { return Result::Failure(auth_error("Unsupported PostgreSQL authentication request.")) }
+        responded = true
+      }
+      when "K" {
+        if not authenticated or p:data:len != 8 { return Result::Failure(protocol("Invalid BackendKeyData.")) }
+      }
+      when "Z" {
+        if not authenticated { return Result::Failure(auth_error("Missing AuthenticationOk.")) }
+        s:ready(p:data)?
+        if s:status != "I" { return Result::Failure(protocol("Expected an idle connection.")) }
+        return Result::Success
+      }
+      else { return Result::Failure(protocol("Unexpected PostgreSQL startup message.")) }
+    }
+  }
+}

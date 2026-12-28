@@ -1,0 +1,197 @@
+module Postgres
+
+fn simple(sql string) Result[[]byte, PGError] {
+  if sql:byte_len > 16777211 { return Result::Failure(protocol("Query exceeds 16 MiB.")) }
+  if has_nul(sql) { return Result::Failure(protocol("SQL contains a NUL byte.")) }
+  var payload = []byte
+  cstring(mut payload, sql)
+  var data = []byte
+  frame(mut data, byte('Q'), payload)?
+  return Result::Success(data)
+}
+
+fn parameter_oid(v PGValue) int {
+  return match v {
+    when PGValue::Null -> 0
+    when PGValue::Bool -> 16
+    when PGValue::Int -> 20
+    when PGValue::Float -> 701
+    when PGValue::Text -> 25
+    when PGValue::Bytes -> 17
+  }
+}
+
+fn bind_value(mut bind []byte, v PGValue) Result[void, PGError] {
+  var raw = []byte
+  match v {
+    when PGValue::Null {
+      put(mut bind, -1, 4)
+      return Result::Success
+    }
+    when PGValue::Bool(b) { raw = (if b then "t" else "f"):bytes() }
+    when PGValue::Int(n) { raw = str(n):bytes() }
+    when PGValue::Float(x) { raw = str(x):bytes() }
+    when PGValue::Text(s) {
+      if has_nul(s) { return Result::Failure(mismatch("PostgreSQL text cannot contain NUL.")) }
+      raw = s:bytes()
+    }
+    when PGValue::Bytes(bytes) { raw = bytes }
+  }
+  if raw:len > 16777212 - bind:len - 4 { return Result::Failure(protocol("Bind exceeds 16 MiB.")) }
+  put(mut bind, raw:len, 4)
+  add(mut bind, raw)
+  return Result::Success
+}
+
+# Both names are empty. Only bytea uses binary input. Sync is already on
+# the wire if the server skips the rest of the batch after an error.
+fn extended(sql string, params []PGValue) Result[[]byte, PGError] {
+  if sql:byte_len + 4 * params:len > 16777208 { return Result::Failure(protocol("Parse exceeds 16 MiB.")) }
+  if has_nul(sql) or params:len > 65535 { return Result::Failure(protocol("Invalid SQL or parameter count.")) }
+  var parse = [byte(0)]
+  cstring(mut parse, sql)
+  put(mut parse, params:len, 2)
+  var bind = [byte(0), byte(0)]
+  put(mut bind, params:len, 2)
+  for v in params {
+    put(mut parse, parameter_oid(v), 4)
+    put(mut bind, if v is PGValue::Bytes then 1 else 0, 2)
+  }
+  put(mut bind, params:len, 2)
+  for v in params { bind_value(mut bind, v)? }
+  put(mut bind, 0, 2)
+  var data = []byte
+  frame(mut data, byte('P'), parse)?
+  frame(mut data, byte('B'), bind)?
+  frame(mut data, byte('D'), [byte('P'), byte(0)])?
+  frame(mut data, byte('E'), [byte(0), byte(0), byte(0), byte(0), byte(0)])?
+  frame(mut data, byte('C'), [byte('S'), byte(0)])?
+  frame(mut data, byte('S'), []byte)?
+  return Result::Success(data)
+}
+
+fn describe(data []byte) Result[[]PGColumn, PGError] {
+  var p = Packet { data: data }
+  val count = p:number(2)
+  var columns = []PGColumn
+  for count {
+    val name = p:string_field()
+    p:skip(6)
+    val oid = p:number(4)
+    p:skip(6)
+    if p:number(2) != 0 or p:failed { return Result::Failure(protocol("Expected text column metadata.")) }
+    columns:push(PGColumn { name: name, oid: oid })
+  }
+  if not p:done() { return Result::Failure(protocol("Invalid RowDescription.")) }
+  return Result::Success(columns)
+}
+
+fn decode_value(oid int, s string) Result[PGValue, PGError] {
+  match oid {
+    when 16 {
+      if s != "t" and s != "f" { return Result::Failure(protocol("Invalid PostgreSQL boolean.")) }
+      return Result::Success(PGValue::Bool(s == "t"))
+    }
+    when 20, 21, 23, 26 {
+      val n = int(s) or { return Result::Failure(protocol("Invalid PostgreSQL integer.")) }
+      return Result::Success(PGValue::Int(n))
+    }
+    when 700, 701 {
+      val x = float(s) or { return Result::Failure(protocol("Invalid PostgreSQL float.")) }
+      return Result::Success(PGValue::Float(x))
+    }
+    when 17 {
+      if not s:starts_with("\\x") { return Result::Failure(protocol("Expected hex bytea output.")) }
+      val bytes = hex_decode(s:byte_slice(2, s:byte_len)) or { return Result::Failure(protocol("Invalid PostgreSQL bytea.")) }
+      return Result::Success(PGValue::Bytes(bytes))
+    }
+    else { return Result::Success(PGValue::Text(s)) }
+  }
+}
+
+fn row(data []byte, columns []PGColumn) Result[PGRow, PGError] {
+  var p = Packet { data: data }
+  if p:number(2) != columns:len { return Result::Failure(protocol("DataRow column count mismatch.")) }
+  var values = []PGValue
+  for col in columns {
+    val n = p:number(4)
+    if n == 0xffffffff {
+      values:push(PGValue::Null)
+    } else {
+      if p:failed or n > p:remaining() { return Result::Failure(protocol("Truncated DataRow field.")) }
+      values:push(decode_value(col:oid, text(p:take(n)))?)
+    }
+  }
+  if not p:done() { return Result::Failure(protocol("Invalid DataRow.")) }
+  return Result::Success(PGRow { columns: columns, values: values })
+}
+
+fn affected(tag string) int {
+  val words = tag:split(" ")
+  if words:len < 2 or words[0] not in ["INSERT", "UPDATE", "DELETE", "MERGE", "SELECT", "MOVE", "FETCH", "COPY"] { return 0 }
+  return max(0, decimal(words[words:len - 1]))
+}
+
+fn exchange(mut s State, stream TCPStream, data []byte) Result[PGResult, PGError] {
+  write(stream, data)?
+  val prepared = data[0] == byte('P')
+  var expected = if prepared then "1" else ""
+  var columns = []PGColumn
+  var rows = []PGRow
+  var result = PGResult {}
+  var failure Option[PGError] = Option::None
+  var described = false
+  var complete = false
+  for {
+    var p = s:next(stream)?
+    if p:tag != "E" and expected != "" and p:tag != expected and not (expected == "T" and p:tag == "n") {
+      return Result::Failure(protocol("Unexpected PostgreSQL response while waiting for $expected."))
+    }
+    match p:tag {
+      when "1", "2", "3", "n" {
+        if expected == "" or not p:done() { return Result::Failure(protocol("Unexpected completion message.")) }
+        expected = match p:tag {
+          when "1" -> "2"
+          when "2" -> "T"
+          when "3" -> "Z"
+          else -> ""
+        }
+      }
+      when "T" {
+        if described or (prepared and expected != "T") { return Result::Failure(protocol("Unexpected RowDescription.")) }
+        expected = ""
+        columns = describe(p:data)?
+        described = true
+      }
+      when "D" {
+        if not described { return Result::Failure(protocol("DataRow without RowDescription.")) }
+        rows:push(row(p:data, columns)?)
+      }
+      when "C", "I" {
+        var tag = ""
+        if p:tag == "C" { tag = p:string_field() }
+        if not p:done() { return Result::Failure(protocol("Invalid command completion.")) }
+        if tag == "LISTEN" { s:listening = true }
+        result = PGResult { columns: columns, rows: rows, command: tag, affected_rows: affected(tag) }
+        columns = []PGColumn
+        rows = []PGRow
+        described = false
+        complete = true
+        if prepared { expected = "3" }
+      }
+      when "E" {
+        val e = parse_error(p:data)
+        if e:kind != PGErrorKind::Server { return Result::Failure(e) }
+        failure = Option::Some(e)
+        expected = "Z"
+      }
+      when "Z" {
+        s:ready(p:data)?
+        if failure is Option::Some(e) { return Result::Failure(e) }
+        if not complete or described { return Result::Failure(protocol("Missing command completion.")) }
+        return Result::Success(result)
+      }
+      else { return Result::Failure(protocol("Unexpected PostgreSQL query response.")) }
+    }
+  }
+}

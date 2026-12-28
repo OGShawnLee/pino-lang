@@ -1,0 +1,88 @@
+module Postgres
+
+fn isolation(level PGIsolation) string {
+  return match level {
+    when PGIsolation::ReadCommitted -> "READ COMMITTED"
+    when PGIsolation::RepeatableRead -> "REPEATABLE READ"
+    when PGIsolation::Serializable -> "SERIALIZABLE"
+  }
+}
+
+pub fn begin(mut conn PGConn, iso PGIsolation) Result[PGTx, PGError] { return conn:begin(iso) }
+
+pub fn transaction(mut conn PGConn, iso PGIsolation, body fn (PGTx) -> Result[void, PGError]) Result[void, PGError] {
+  return conn:transaction(iso, body)
+}
+
+fn start_tx(conn PGConn, iso PGIsolation) Result[PGTx, PGError] {
+  if conn:in_tx() { return Result::Failure(protocol("A transaction is already active.")) }
+  conn:query_simple("BEGIN ISOLATION LEVEL $(isolation(iso))")?
+  val s = conn:snapshot()
+  if s:status != "T" {
+    conn:close()
+    return Result::Failure(protocol("PostgreSQL did not start a transaction."))
+  }
+  return Result::Success(PGTx { conn: conn, epoch: s:epoch })
+}
+
+fn scoped(tx PGTx, body fn (PGTx) -> Result[void, PGError]) Result[void, PGError] {
+  body(tx) or {
+    val _ = tx:rollback()
+    return Result::Failure(err)
+  }
+  return tx:commit()
+}
+
+pub struct PGTx {
+  conn PGConn
+  epoch int
+
+  fn active() Result[void, PGError] {
+    val s = self:conn:snapshot()
+    if s:status == "I" or s:epoch != self:epoch or s:lease != self:conn:lease or s:broken {
+      return Result::Failure(protocol("This transaction is no longer active."))
+    }
+    return Result::Success
+  }
+
+  pub fn query_simple(sql string) Result[PGResult, PGError] {
+    self:active()?
+    return self:conn:query_simple(sql)
+  }
+
+  pub fn query(sql string, params []PGValue) Result[PGResult, PGError] {
+    self:active()?
+    return self:conn:query(sql, params)
+  }
+
+  pub fn exec(sql string, params []PGValue) Result[int, PGError] {
+    self:active()?
+    return self:conn:exec(sql, params)
+  }
+
+  fn finish(sql string) Result[void, PGError] {
+    self:active()?
+    val result = self:conn:query_simple(sql) or {
+      if self:conn:in_tx() { self:conn:close() }
+      return Result::Failure(err)
+    }
+    if self:conn:in_tx() {
+      self:conn:close()
+      return Result::Failure(protocol("PostgreSQL did not finish the transaction."))
+    }
+    if result:command != sql { return Result::Failure(protocol("PostgreSQL did not complete $sql.")) }
+    return Result::Success
+  }
+
+  pub fn commit() Result[void, PGError] { return self:finish("COMMIT") }
+  pub fn rollback() Result[void, PGError] { return self:finish("ROLLBACK") }
+
+  fn checkpoint(op string, name string) Result[void, PGError] {
+    self:query_simple("$op " + identifier(name)?)?
+    return Result::Success
+  }
+
+  pub fn savepoint(name string) Result[void, PGError] { return self:checkpoint("SAVEPOINT", name) }
+  pub fn rollback_to(name string) Result[void, PGError] { return self:checkpoint("ROLLBACK TO SAVEPOINT", name) }
+  pub fn release_savepoint(name string) Result[void, PGError] { return self:checkpoint("RELEASE SAVEPOINT", name) }
+}

@@ -1,0 +1,201 @@
+module Postgres
+
+pub struct PGConfig {
+  pub host string = "127.0.0.1"
+  pub port int = 5432
+  pub user string
+  pub password string = ""
+  pub database string = ""
+  pub application_name string = "pino"
+  pub connect_timeout_ms int = 5000
+}
+
+pub struct PGPoolConfig {
+  pub config PGConfig
+  pub max_open int = 4
+  pub max_idle int = 4
+  pub acquire_timeout_ms int = 5000
+  pub ping_on_borrow bool = true
+}
+
+pub enum PGErrorKind { IO Protocol Auth Server PoolTimeout PoolClosed TypeMismatch Config }
+
+pub struct PGError {
+  pub kind PGErrorKind
+  pub code string = ""
+  pub message string
+  pub detail string = ""
+  pub hint string = ""
+}
+
+fn protocol(message string) PGError { return PGError { kind: PGErrorKind::Protocol, message: message } }
+fn io_error(message string) PGError { return PGError { kind: PGErrorKind::IO, message: message } }
+fn mismatch(message string) PGError { return PGError { kind: PGErrorKind::TypeMismatch, message: message } }
+fn config_error() PGError { return PGError { kind: PGErrorKind::Config, message: "Invalid PostgreSQL configuration or URL." } }
+fn has_nul(s string) bool { return s:contains(str(rune(0))) }
+
+fn valid_config(cfg PGConfig) bool {
+  if cfg:port < 1 or cfg:port > 65535 or cfg:connect_timeout_ms < 1 or cfg:user == "" or cfg:host == "" or cfg:host:contains(":") { return false }
+  for s in [cfg:host, cfg:user, cfg:password, cfg:database, cfg:application_name] {
+    if has_nul(s) { return false }
+  }
+  return true
+}
+
+fn decode(s string) Result[string, PGError] {
+  val value = url_decode(s) or { return Result::Failure(config_error()) }
+  return Result::Success(value)
+}
+
+fn decimal(s string) int {
+  for b in s:bytes() { if b < byte('0') or b > byte('9') { return -1 } }
+  return int(s) or { yield -1 }
+}
+
+pub fn parse_url(url string) Result[PGConfig, PGError] {
+  val parts = url:split("://")
+  if parts:len != 2 or parts[0] not in ["postgres", "postgresql"] or url:contains("#") { return Result::Failure(config_error()) }
+  val uri = parts[1]:split("?")
+  if uri:len < 1 or uri:len > 2 { return Result::Failure(config_error()) }
+  val path = uri[0]:split("/")
+  if path:len != 2 or path[1] == "" { return Result::Failure(config_error()) }
+  val authority = path[0]:split("@")
+  if authority:len != 2 { return Result::Failure(config_error()) }
+  val address = authority[1]:split(":")
+  if address:len < 1 or address:len > 2 { return Result::Failure(config_error()) }
+  val login = authority[0]:split(":")
+  if login:len == 0 { return Result::Failure(config_error()) }
+  var password = ""
+  if login:len > 1 { password = decode(authority[0]:byte_slice(login[0]:byte_len + 1, authority[0]:byte_len))? }
+  var port = 5432
+  if address:len == 2 { port = decimal(address[1]) }
+  var app = "pino"
+  var timeout = 5000
+  if uri:len == 2 {
+    for arg in uri[1]:split("&") {
+      val pair = arg:split("=")
+      if pair:len != 2 { return Result::Failure(config_error()) }
+      match pair[0] {
+        when "application_name" { app = decode(pair[1])? }
+        when "connect_timeout_ms" { timeout = decimal(pair[1]) }
+        when "sslmode" { if pair[1] != "disable" { return Result::Failure(config_error()) } }
+        else { return Result::Failure(config_error()) }
+      }
+    }
+  }
+  val cfg = PGConfig { host: address[0], port: port, user: decode(login[0])?, password: password, database: decode(path[1])?, application_name: app, connect_timeout_ms: timeout }
+  if not valid_config(cfg) { return Result::Failure(config_error()) }
+  return Result::Success(cfg)
+}
+
+pub enum PGIsolation { ReadCommitted RepeatableRead Serializable }
+
+pub union PGValue {
+  Null
+  Bool(bool)
+  Int(int)
+  Float(float)
+  Text(string)
+  Bytes([]byte)
+}
+
+pub struct PGColumn {
+  pub name string
+  pub oid int
+}
+
+pub struct PGNotification {
+  pub pid int
+  pub channel string
+  pub payload string
+}
+
+pub struct PGResult {
+  pub columns []PGColumn = []PGColumn
+  pub rows []PGRow = []PGRow
+  pub affected_rows int = 0
+  pub command string = ""
+}
+
+pub struct PGRow {
+  pub columns []PGColumn
+  pub values []PGValue
+
+  pub fn index(name string) Result[int, PGError] {
+    for i, col in self:columns {
+      if col:name == name { return Result::Success(i) }
+    }
+    return Result::Failure(mismatch("Unknown column '$name'."))
+  }
+
+  fn at(i int) Result[PGValue, PGError] {
+    if i < 0 or i >= self:values:len {
+      return Result::Failure(mismatch("Column index $i is out of bounds."))
+    }
+    return Result::Success(self:values[i])
+  }
+
+  pub fn is_null(i int) Result[bool, PGError] {
+    val v = self:at(i)?
+    return Result::Success(v is PGValue::Null)
+  }
+
+  pub fn get_bool(i int) Result[bool, PGError] {
+    match self:at(i)? {
+      when PGValue::Bool(x) { return Result::Success(x) }
+      else { return Result::Failure(mismatch("Expected Bool at column $i.")) }
+    }
+  }
+
+  pub fn get_bool_by_name(name string) Result[bool, PGError] {
+    return self:get_bool(self:index(name)?)
+  }
+
+  pub fn get_int(i int) Result[int, PGError] {
+    match self:at(i)? {
+      when PGValue::Int(x) { return Result::Success(x) }
+      else { return Result::Failure(mismatch("Expected Int at column $i.")) }
+    }
+  }
+
+  pub fn get_float(i int) Result[float, PGError] {
+    match self:at(i)? {
+      when PGValue::Float(x) { return Result::Success(x) }
+      else { return Result::Failure(mismatch("Expected Float at column $i.")) }
+    }
+  }
+
+  pub fn get_string(i int) Result[string, PGError] {
+    match self:at(i)? {
+      when PGValue::Text(x) { return Result::Success(x) }
+      else { return Result::Failure(mismatch("Expected Text at column $i.")) }
+    }
+  }
+
+  pub fn get_bytes(i int) Result[[]byte, PGError] {
+    match self:at(i)? {
+      when PGValue::Bytes(x) { return Result::Success(x) }
+      else { return Result::Failure(mismatch("Expected Bytes at column $i.")) }
+    }
+  }
+
+  pub fn get_int_by_name(name string) Result[int, PGError] {
+    return self:get_int(self:index(name)?)
+  }
+
+  pub fn get_float_by_name(name string) Result[float, PGError] {
+    return self:get_float(self:index(name)?)
+  }
+
+  pub fn get_string_by_name(name string) Result[string, PGError] {
+    return self:get_string(self:index(name)?)
+  }
+
+  pub fn get_bytes_by_name(name string) Result[[]byte, PGError] {
+    return self:get_bytes(self:index(name)?)
+  }
+
+  pub fn is_null_by_name(name string) Result[bool, PGError] {
+    return self:is_null(self:index(name)?)
+  }
+}
