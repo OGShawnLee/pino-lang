@@ -624,12 +624,68 @@ int64_t pino_str_last_index_of(PinoString s, PinoString sub) {
   if (sublen > slen) return -1;
   const char* sdata = pino_str_data(&s);
   const char* subdata = pino_str_data(&sub);
+  char first = subdata[0];
+  if (sublen == 1) {
+    for (int64_t i = slen - 1; i >= 0; i--) {
+      if (sdata[i] == first) {
+        return pino_str_is_ascii(&s) ? i : count_runes(sdata, i);
+      }
+    }
+    return -1;
+  }
+  size_t tail_len = (size_t)(sublen - 1);
+  const char* sub_tail = subdata + 1;
   for (int64_t i = slen - sublen; i >= 0; i--) {
-    if (sdata[i] == subdata[0] && memcmp(sdata + i, subdata, (size_t)sublen) == 0) {
+    if (sdata[i] == first && memcmp(sdata + i + 1, sub_tail, tail_len) == 0) {
       return pino_str_is_ascii(&s) ? i : count_runes(sdata, i);
     }
   }
   return -1;
+}
+
+typedef struct PinoRepAccum {
+  char inline_buf[PINO_STR_INLINE_CAP];
+  PinoStrBuf* heap;
+  int64_t len;
+  int64_t hint_cap;
+} PinoRepAccum;
+
+static void rep_accum_append(PinoRepAccum* acc, const char* data, int64_t n) {
+  if (n <= 0) return;
+  if (acc->len > PINO_STR_MAX_BYTES - n) {
+    pino_panic_cstr_at("The string is too long.", PINO_HERE);
+  }
+  int64_t needed = acc->len + n;
+  if (acc->heap == NULL) {
+    if ((uint64_t)needed <= PINO_STR_INLINE_MAX) {
+      memcpy(acc->inline_buf + acc->len, data, (size_t)n);
+      acc->len = needed;
+      return;
+    }
+    int64_t cap = acc->hint_cap > needed ? acc->hint_cap : needed;
+    if (cap < 64) cap = 64;
+    if (cap > PINO_STR_MAX_BYTES) cap = PINO_STR_MAX_BYTES;
+    PinoStrBuf* b = pino_strbuf_alloc(cap);
+    if (acc->len > 0) {
+      memcpy(b->data, acc->inline_buf, (size_t)acc->len);
+    }
+    memcpy(b->data + acc->len, data, (size_t)n);
+    acc->heap = b;
+    acc->len = needed;
+    return;
+  }
+  if (needed > acc->heap->cap) {
+    int64_t old_cap = acc->heap->cap;
+    int64_t new_cap = old_cap > PINO_STR_MAX_BYTES / 2 ? PINO_STR_MAX_BYTES : old_cap * 2;
+    while (new_cap < needed) {
+      new_cap = new_cap > PINO_STR_MAX_BYTES / 2 ? PINO_STR_MAX_BYTES : new_cap * 2;
+    }
+    acc->heap = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, acc->heap, strbuf_total_size(old_cap),
+                                          strbuf_total_size(new_cap), "string buffer");
+    acc->heap->cap = new_cap;
+  }
+  memcpy(acc->heap->data + acc->len, data, (size_t)n);
+  acc->len = needed;
 }
 
 PinoString pino_str_replace(PinoString s, PinoString old_sub, PinoString new_sub) {
@@ -643,58 +699,70 @@ PinoString pino_str_replace(PinoString s, PinoString old_sub, PinoString new_sub
   const char* newdata = pino_str_data(&new_sub);
   int64_t newlen = pino_str_len(&new_sub);
 
-  int64_t count = 0;
+  const char* pos = find_bytes(sdata, slen, olddata, oldlen);
+  if (pos == NULL) {
+    return pino_str_retain(s);
+  }
+
+  /* Equal-length replacement keeps output size == slen in a single pass. */
+  if (newlen == oldlen) {
+    char inline_tmp[PINO_STR_INLINE_CAP];
+    PinoStrBuf* b = NULL;
+    char* dst;
+    if ((uint64_t)slen <= PINO_STR_INLINE_MAX) {
+      dst = inline_tmp;
+    } else {
+      b = pino_strbuf_alloc(slen);
+      dst = b->data;
+    }
+    const char* cur = sdata;
+    int64_t rem = slen;
+    for (;;) {
+      int64_t part = pos - cur;
+      if (part > 0) {
+        memcpy(dst, cur, (size_t)part);
+        dst += part;
+      }
+      memcpy(dst, newdata, (size_t)newlen);
+      dst += newlen;
+      int64_t adv = part + oldlen;
+      cur += adv;
+      rem -= adv;
+      if (rem < oldlen) break;
+      pos = find_bytes(cur, rem, olddata, oldlen);
+      if (pos == NULL) break;
+    }
+    if (rem > 0) {
+      memcpy(dst, cur, (size_t)rem);
+    }
+    if (b == NULL) {
+      return pino_str_make_inline(inline_tmp, (size_t)slen);
+    }
+    return pino_strbuf_seal(b, slen);
+  }
+
+  PinoRepAccum acc;
+  acc.heap = NULL;
+  acc.len = 0;
+  acc.hint_cap = newlen < oldlen ? slen : (slen > PINO_STR_MAX_BYTES / 2 ? slen : slen + (slen >> 1));
   const char* cur = sdata;
   int64_t rem = slen;
   for (;;) {
-    const char* pos = find_bytes(cur, rem, olddata, oldlen);
-    if (pos == NULL) break;
-    count++;
-    int64_t adv = (pos - cur) + oldlen;
-    cur += adv;
-    rem -= adv;
-  }
-  if (count == 0) {
-    return pino_str_retain(s);
-  }
-  int64_t total = slen + count * (newlen - oldlen);
-  if (total <= 0) {
-    return PINO_STR_EMPTY;
-  }
-  char inline_tmp[PINO_STR_INLINE_CAP];
-  PinoStrBuf* b = NULL;
-  char* dst;
-  if ((uint64_t)total <= PINO_STR_INLINE_MAX) {
-    dst = inline_tmp;
-  } else {
-    b = pino_strbuf_alloc(total);
-    dst = b->data;
-  }
-  cur = sdata;
-  rem = slen;
-  for (;;) {
-    const char* pos = find_bytes(cur, rem, olddata, oldlen);
-    if (pos == NULL) break;
     int64_t part = pos - cur;
-    if (part > 0) {
-      memcpy(dst, cur, (size_t)part);
-      dst += part;
-    }
-    if (newlen > 0) {
-      memcpy(dst, newdata, (size_t)newlen);
-      dst += newlen;
-    }
+    rep_accum_append(&acc, cur, part);
+    rep_accum_append(&acc, newdata, newlen);
     int64_t adv = part + oldlen;
     cur += adv;
     rem -= adv;
+    if (rem < oldlen) break;
+    pos = find_bytes(cur, rem, olddata, oldlen);
+    if (pos == NULL) break;
   }
-  if (rem > 0) {
-    memcpy(dst, cur, (size_t)rem);
+  rep_accum_append(&acc, cur, rem);
+  if (acc.heap == NULL) {
+    return acc.len == 0 ? PINO_STR_EMPTY : pino_str_make_inline(acc.inline_buf, (size_t)acc.len);
   }
-  if (b == NULL) {
-    return pino_str_make_inline(inline_tmp, (size_t)total);
-  }
-  return pino_strbuf_seal(b, total);
+  return pino_strbuf_seal(acc.heap, acc.len);
 }
 
 /* ------------------------------------------------------------------------- */

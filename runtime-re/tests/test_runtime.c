@@ -857,12 +857,37 @@ static void test_strings(void) {
   CHECK(pino_stat_alloc_count == allocs_before && pino_str_is_inline(&rep));
   CHECK(str_is(rep, "1 two 1"));
   pino_str_release(rep);
+  allocs_before = pino_stat_alloc_count;
+  PinoString rep_eq = pino_str_replace(text, LIT("one"), LIT("ONE"));
+  CHECK(pino_stat_alloc_count == allocs_before && pino_str_is_inline(&rep_eq));
+  CHECK(str_is(rep_eq, "ONE two ONE"));
+  pino_str_release(rep_eq);
   PinoString none = pino_str_replace(long_hw, LIT("zzz"), LIT("y"));
   CHECK(!pino_str_is_inline(&none) && none.u.heap.owner == long_hw.u.heap.owner);
   pino_str_release(none);
   PinoString del = pino_str_replace(LIT("a-b-c"), LIT("-"), PINO_STR_EMPTY);
   CHECK(pino_str_is_inline(&del) && str_is(del, "abc"));
   pino_str_release(del);
+  /* single-pass replace: inline -> heap growth, heap equal-length, heap -> inline shrink, heap -> empty */
+  PinoString grow_rep = pino_str_replace(LIT("aaaaaaaaaaaa"), LIT("a"), LIT("XYZ"));
+  CHECK(!pino_str_is_inline(&grow_rep) && str_is(grow_rep, "XYZXYZXYZXYZXYZXYZXYZXYZXYZXYZXYZXYZ"));
+  pino_str_release(grow_rep);
+  PinoString eq_long = pino_str_replace(long_hw, LIT("world"), LIT("WORLD"));
+  CHECK(!pino_str_is_inline(&eq_long) && str_is(eq_long, "hello WORLD from a heap string buffer"));
+  pino_str_release(eq_long);
+  PinoString shrink_rep = pino_str_replace(long_hw, LIT("hello world from a heap string "), LIT("ok:"));
+  CHECK(pino_str_is_inline(&shrink_rep) && str_is(shrink_rep, "ok:buffer"));
+  pino_str_release(shrink_rep);
+  PinoString all_del = pino_str_replace(LIT("xxxxxx"), LIT("xx"), PINO_STR_EMPTY);
+  CHECK(pino_str_len(&all_del) == 0 && !pino_str_is_inline(&all_del));
+  pino_str_release(all_del);
+  /* last_index_of single-byte and multi-byte fast paths */
+  CHECK(pino_str_last_index_of(LIT("ababa"), LIT("a")) == 4);
+  CHECK(pino_str_last_index_of(LIT("ababa"), LIT("b")) == 3);
+  CHECK(pino_str_last_index_of(LIT("ababa"), LIT("z")) == -1);
+  CHECK(pino_str_last_index_of(LIT("ababa"), LIT("ba")) == 3);
+  CHECK(pino_str_last_index_of(LIT("ababa"), LIT("ab")) == 2);
+  CHECK(pino_str_last_index_of(LIT("ab"), LIT("abc")) == -1);
 
   /* split: short parts are inline SSO (0 RC ops on parent), long parts share parent owner */
   PinoString csv = pino_str_concat(LIT("a,b,,"), LIT("this-segment-is-longer-than-22-bytes"));
@@ -2004,6 +2029,53 @@ static void test_files(void) {
   CHECK(pino_str_rune_len(r.value) == 17);
   pino_str_release(r.value);
 
+  /* Perf pass 5: zero-alloc read_file for 0 B and 22 B; exact pre-sized alloc for 23 B and multi-KiB. */
+  {
+    uint64_t a_start = pino_stat_alloc_count, f_start = pino_stat_dealloc_count;
+    PinoFileResult we = pino_write_file(p, PINO_STR_EMPTY);
+    CHECK(we.ok);
+    pino_str_release(we.value);
+    uint64_t a0 = pino_stat_alloc_count;
+    PinoFileResult re = pino_read_file(p);
+    CHECK(re.ok && pino_str_len(&re.value) == 0 && pino_stat_alloc_count == a0);
+    pino_str_release(re.value);
+
+    const char s22[] = "0123456789012345678901";
+    PinoFileResult w22 = pino_write_file(p, PINO_STR_STATIC(s22, 22));
+    CHECK(w22.ok);
+    pino_str_release(w22.value);
+    a0 = pino_stat_alloc_count;
+    PinoFileResult r22 = pino_read_file(p);
+    CHECK(r22.ok && pino_str_is_inline(&r22.value) && str_is(r22.value, s22) && pino_stat_alloc_count == a0);
+    pino_str_release(r22.value);
+
+    const char s23[] = "01234567890123456789012";
+    PinoFileResult w23 = pino_write_file(p, PINO_STR_STATIC(s23, 23));
+    CHECK(w23.ok);
+    pino_str_release(w23.value);
+    a0 = pino_stat_alloc_count;
+    PinoFileResult r23 = pino_read_file(p);
+    CHECK(r23.ok && !pino_str_is_inline(&r23.value) && str_is(r23.value, s23) &&
+          r23.value.u.heap.owner->cap == 23 && pino_stat_alloc_count == a0 + 1);
+    pino_str_release(r23.value);
+
+    enum { BIG_LEN = 12345 };
+    char* big = (char*)malloc(BIG_LEN);
+    CHECK(big != NULL);
+    for (int i = 0; i < BIG_LEN; i++) big[i] = (char)('A' + (i % 26));
+    PinoFileResult wb = pino_write_file(p, PINO_STR_STATIC(big, BIG_LEN));
+    CHECK(wb.ok);
+    pino_str_release(wb.value);
+    a0 = pino_stat_alloc_count;
+    PinoFileResult rb = pino_read_file(p);
+    CHECK(rb.ok && !pino_str_is_inline(&rb.value) && pino_str_len(&rb.value) == BIG_LEN &&
+          memcmp(pino_str_data(&rb.value), big, BIG_LEN) == 0 &&
+          rb.value.u.heap.owner->cap == BIG_LEN && pino_stat_alloc_count == a0 + 1);
+    pino_str_release(rb.value);
+    free(big);
+    CHECK(pino_stat_alloc_count - a_start == pino_stat_dealloc_count - f_start);
+  }
+
   remove(path);
   CHECK(!pino_file_exists(p));
   PinoFileResult missing = pino_read_file(p);
@@ -2492,6 +2564,153 @@ static void test_encoding(void) {
   check_owned_string(pino_sha256_bytes(many, 1000000),
                      "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
   pino_dealloc(pino_cur_alloc, many, 1000000);
+
+  /* URL percent-encoding (RFC 3986) */
+  check_owned_string(pino_url_encode(PINO_STR_EMPTY), "");
+  {
+    PinoString unres = LIT("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~");
+    PinoString enc = pino_url_encode(unres);
+    CHECK(pino_str_is_ascii(&enc) && pino_str_eq(enc, unres));
+    pino_str_release(enc);
+  }
+  {
+    PinoString enc_sp = pino_url_encode(LIT("a b+c/d?e=f&g%h"));
+    CHECK(pino_str_is_ascii(&enc_sp) && str_is(enc_sp, "a%20b%2Bc%2Fd%3Fe%3Df%26g%25h"));
+    PinoStrResult dec = pino_url_decode(enc_sp);
+    CHECK(dec.ok && str_is(dec.value, "a b+c/d?e=f&g%h"));
+    pino_str_release(dec.value);
+    pino_str_release(dec.err);
+    pino_str_release(enc_sp);
+  }
+  {
+    const char raw_utf8_nul[] = "caf\xC3\xA9\0!\xF0\x9F\x8C\xB2";
+    PinoString orig = PINO_STR_STATIC(raw_utf8_nul, (int64_t)(sizeof(raw_utf8_nul) - 1));
+    PinoString enc = pino_url_encode(orig);
+    CHECK(pino_str_is_ascii(&enc) && str_is(enc, "caf%C3%A9%00%21%F0%9F%8C%B2"));
+    PinoStrResult dec = pino_url_decode(enc);
+    CHECK(dec.ok && pino_str_len(&dec.value) == pino_str_len(&orig) &&
+          memcmp(pino_str_data(&dec.value), raw_utf8_nul, sizeof(raw_utf8_nul) - 1) == 0);
+    pino_str_release(dec.value);
+    pino_str_release(dec.err);
+    pino_str_release(enc);
+  }
+  {
+    PinoStrResult dec_lo = pino_url_decode(LIT("hi%2fthere+ok%c3%a9"));
+    CHECK(dec_lo.ok && str_is(dec_lo.value, "hi/there+ok\xC3\xA9"));
+    pino_str_release(dec_lo.value);
+    pino_str_release(dec_lo.err);
+    PinoStrResult dec_empty = pino_url_decode(PINO_STR_EMPTY);
+    CHECK(dec_empty.ok && pino_str_len(&dec_empty.value) == 0);
+    pino_str_release(dec_empty.value);
+    pino_str_release(dec_empty.err);
+    const char* bad_urls[] = {"%", "%2", "abc%", "abc%a", "%GG", "%2g", "%z0"};
+    for (size_t i = 0; i < sizeof bad_urls / sizeof bad_urls[0]; i++) {
+      PinoStrResult br = pino_url_decode(PINO_STR_STATIC(bad_urls[i], strlen(bad_urls[i])));
+      CHECK(!br.ok && str_is(br.err, "Invalid URL encoding."));
+      pino_str_release(br.value);
+      pino_str_release(br.err);
+    }
+  }
+
+  /* RFC 4122 UUID v4 */
+  {
+    enum { NUUID = 100 };
+    PinoString uuids[NUUID];
+    for (int i = 0; i < NUUID; i++) {
+      PinoString u = pino_uuid_v4();
+      CHECK(pino_str_len(&u) == 36 && !pino_str_is_inline(&u));
+      CHECK((u.u.heap.owner->hdr.flags & PINO_FLAG_ASCII) != 0);
+      const char* s = pino_str_data(&u);
+      for (int k = 0; k < 36; k++) {
+        if (k == 8 || k == 13 || k == 18 || k == 23) {
+          CHECK(s[k] == '-');
+        } else {
+          CHECK((s[k] >= '0' && s[k] <= '9') || (s[k] >= 'a' && s[k] <= 'f'));
+        }
+      }
+      CHECK(s[14] == '4');
+      CHECK(s[19] == '8' || s[19] == '9' || s[19] == 'a' || s[19] == 'b');
+      uuids[i] = u;
+    }
+    int dupes = 0;
+    for (int i = 0; i < NUUID; i++) {
+      for (int j = i + 1; j < NUUID; j++) {
+        if (pino_str_eq(uuids[i], uuids[j])) dupes++;
+      }
+    }
+    CHECK(dupes == 0);
+    for (int i = 0; i < NUUID; i++) pino_str_release(uuids[i]);
+  }
+
+  /* ISO-8601 UTC datetime */
+  {
+    const struct {
+      int64_t ms;
+      const char* iso;
+    } cases[] = {
+        {0, "1970-01-01T00:00:00.000Z"},
+        {-1, "1969-12-31T23:59:59.999Z"},
+        {-86400000, "1969-12-31T00:00:00.000Z"},
+        {951782400000LL, "2000-02-29T00:00:00.000Z"},
+        {1709164800123LL, "2024-02-29T00:00:00.123Z"},
+        {-2203891200000LL, "1900-03-01T00:00:00.000Z"},
+        {-62167219200000LL, "0000-01-01T00:00:00.000Z"},
+        {253402300799999LL, "9999-12-31T23:59:59.999Z"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+      PinoString f = pino_format_iso8601(cases[i].ms);
+      CHECK(pino_str_len(&f) == 24 && !pino_str_is_inline(&f));
+      CHECK((f.u.heap.owner->hdr.flags & PINO_FLAG_ASCII) != 0);
+      CHECK(str_is(f, cases[i].iso));
+      PinoIntResult pr = pino_parse_iso8601(f);
+      CHECK(pr.ok && pr.value == cases[i].ms);
+      pino_str_release(pr.err);
+      pino_str_release(f);
+    }
+    /* Clamping outside 0000..9999 */
+    check_owned_string(pino_format_iso8601(-62167219200001LL), "0000-01-01T00:00:00.000Z");
+    check_owned_string(pino_format_iso8601(253402300800000LL), "9999-12-31T23:59:59.999Z");
+    /* Timezone offsets and variable fractional digits */
+    PinoIntResult p;
+    p = pino_parse_iso8601(LIT("2026-01-01T05:30:00+05:30"));
+    CHECK(p.ok && p.value == 1767225600000LL);
+    p = pino_parse_iso8601(LIT("2025-12-31T18:00:00-06:00"));
+    CHECK(p.ok && p.value == 1767225600000LL);
+    p = pino_parse_iso8601(LIT("1970-01-01T00:00:00.5Z"));
+    CHECK(p.ok && p.value == 500);
+    p = pino_parse_iso8601(LIT("1970-01-01T00:00:00.25Z"));
+    CHECK(p.ok && p.value == 250);
+    p = pino_parse_iso8601(LIT("1970-01-01T00:00:00.125Z"));
+    CHECK(p.ok && p.value == 125);
+    p = pino_parse_iso8601(LIT("1970-01-01T00:00:00Z"));
+    CHECK(p.ok && p.value == 0);
+    const char* bad_iso[] = {
+        "",
+        "1970-01-01 00:00:00Z",
+        "1970-01-01T00:00:00",
+        "1970-01-01T00:00:00.Z",
+        "1970-01-01T00:00:00.1234Z",
+        "1970-01-01T00:00:00Z ",
+        "2023-02-29T00:00:00Z",
+        "1900-02-29T00:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-00-01T00:00:00Z",
+        "2026-04-31T00:00:00Z",
+        "2026-01-01T24:00:00Z",
+        "2026-01-01T00:60:00Z",
+        "2026-01-01T00:00:60Z",
+        "2026-01-01T00:00:00+24:00",
+        "2026-01-01T00:00:00-00:60",
+        "2026-01-01T00:00:00+0530",
+        "2026-01-01t00:00:00Z",
+        "2026-01-01T00:00:00z",
+    };
+    for (size_t i = 0; i < sizeof bad_iso / sizeof bad_iso[0]; i++) {
+      PinoIntResult br = pino_parse_iso8601(PINO_STR_STATIC(bad_iso[i], strlen(bad_iso[i])));
+      CHECK(!br.ok && str_is(br.err, "Invalid ISO-8601 timestamp."));
+      pino_str_release(br.err);
+    }
+  }
   CHECK(pino_stat_alloc_count - allocs == pino_stat_dealloc_count - frees);
 }
 #endif

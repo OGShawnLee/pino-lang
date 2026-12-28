@@ -738,40 +738,92 @@ PinoFileResult pino_read_file(PinoString path) {
     return file_failure(err, path);
   }
   pino_str_release(cpath);
+
+  /* Avoid an upfront 4 KiB heap alloc for empty and <= 22-byte files. */
+  char probe[PINO_STR_INLINE_MAX + 1u];
+  size_t probe_len = fread(probe, 1, sizeof probe, f);
+  if (ferror(f) != 0) {
+    int err = errno;
+    fclose(f);
+    return file_failure(err != 0 ? err : EIO, path);
+  }
+  if (probe_len <= PINO_STR_INLINE_MAX) {
+    fclose(f);
+    PinoFileResult r;
+    r.ok = true;
+    r.err_tag = 0;
+    r.value = probe_len == 0 ? PINO_STR_EMPTY : pino_str_make_inline(probe, probe_len);
+    return r;
+  }
+
+  /* Pre-size PinoStrBuf on seekable regular files; fall back to streaming growth otherwise. */
   int64_t cap = 4096;
-  int64_t len = 0;
+  bool exact_eof = false;
+  if (fseek(f, 0, SEEK_END) == 0) {
+    long end_pos = ftell(f);
+    if (end_pos >= (long)probe_len) {
+      if (end_pos == (long)probe_len) {
+        exact_eof = true;
+        cap = (int64_t)probe_len;
+      } else if (fseek(f, (long)probe_len, SEEK_SET) != 0) {
+        int err = errno;
+        fclose(f);
+        return file_failure(err != 0 ? err : EIO, path);
+      } else {
+        int64_t file_size = (int64_t)end_pos;
+        int64_t max_bytes = PINO_STR_MAX_BYTES;
+        if (file_size <= max_bytes) {
+          cap = file_size;
+        }
+      }
+    } else if (fseek(f, (long)probe_len, SEEK_SET) != 0) {
+      int err = errno;
+      fclose(f);
+      return file_failure(err != 0 ? err : EIO, path);
+    }
+  }
+
+  int64_t len = (int64_t)probe_len;
   PinoStrBuf* b = pino_strbuf_alloc(cap);
-  for (;;) {
-    if (len == cap) {
-      b = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, b, strbuf_size(cap), strbuf_size(cap * 2), "string buffer");
-      cap *= 2;
-      b->cap = cap;
+  memcpy(b->data, probe, probe_len);
+  if (!exact_eof) {
+    for (;;) {
+      if (len == cap) {
+        char extra;
+        size_t more = fread(&extra, 1, 1, f);
+        if (more == 0) {
+          break;
+        }
+        int64_t next_cap = cap > PINO_STR_MAX_BYTES / 2 ? PINO_STR_MAX_BYTES : cap * 2;
+        if (next_cap <= cap) {
+          if (pino_rc_dec(&b->hdr)) pino_str_free_buf(b);
+          fclose(f);
+          return file_failure(EIO, path);
+        }
+        b = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, b, strbuf_size(cap), strbuf_size(next_cap), "string buffer");
+        cap = next_cap;
+        b->cap = cap;
+        b->data[len++] = extra;
+        continue;
+      }
+      size_t got = fread(b->data + len, 1, (size_t)(cap - len), f);
+      if (got == 0) {
+        break;
+      }
+      len += (int64_t)got;
     }
-    size_t got = fread(b->data + len, 1, (size_t)(cap - len), f);
-    if (got == 0) {
-      break;
-    }
-    len += (int64_t)got;
   }
   bool failed = ferror(f) != 0;
   int err = errno;
   fclose(f);
   if (failed) {
-    pino_str_release(pino_strbuf_seal(b, 0));
+    if (pino_rc_dec(&b->hdr)) pino_str_free_buf(b);
     return file_failure(err != 0 ? err : EIO, path);
   }
   PinoFileResult r;
   r.ok = true;
   r.err_tag = 0;
-  if (len == 0) {
-    pino_str_release(pino_strbuf_seal(b, 0));
-    r.value = PINO_STR_EMPTY;
-  } else if ((uint64_t)len <= PINO_STR_INLINE_MAX) {
-    r.value = pino_str_make_inline(b->data, (size_t)len);
-    pino_str_release(pino_strbuf_seal(b, 0));
-  } else {
-    r.value = pino_strbuf_seal(b, len);
-  }
+  r.value = pino_strbuf_seal(b, len);
   return r;
 }
 

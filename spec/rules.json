@@ -1,5 +1,5 @@
 {
-  "ruleCount": 709,
+  "ruleCount": 716,
   "rules": [
     {
       "id": "IF-1",
@@ -3833,51 +3833,100 @@
     {
       "id": "ENC-1",
       "file": "spec/stdlib/encoding.md",
-      "line": 18,
+      "line": 23,
       "section": "Rules",
       "summary": "`base64_encode` uses the standard Base64 alphabet with `+` and `/`, required trailing `=` padding and no line breaks. [src: ticket 173, RFC 4648 sections 3 and 4, runtime-re/tests/test_runtime.c test_encoding] [no-case: native 0.6 stdlib contract verified by self-host/test/stdlib06_test.pino]"
     },
     {
       "id": "ENC-2",
       "file": "spec/stdlib/encoding.md",
-      "line": 19,
+      "line": 24,
       "section": "Rules",
       "summary": "`base64_decode` accepts canonical standard Base64 and returns the original bytes. [src: ticket 173, RFC 4648 sections 3 and 4, runtime-re/tests/test_runtime.c test_encoding] [no-case: native 0.6 stdlib contract verified by self-host/test/stdlib06_test.pino]"
     },
     {
       "id": "ENC-3",
       "file": "spec/stdlib/encoding.md",
-      "line": 20,
+      "line": 25,
       "section": "Rules",
       "summary": "`hex_encode` emits two lowercase hexadecimal digits per byte, and `hex_decode` accepts either case. [src: ticket 173, RFC 4648 section 8, runtime-re/tests/test_runtime.c test_encoding] [no-case: native 0.6 stdlib contract verified by self-host/test/stdlib06_test.pino]"
     },
     {
       "id": "ENC-4",
       "file": "spec/stdlib/encoding.md",
-      "line": 21,
+      "line": 26,
       "section": "Rules",
       "summary": "Both encoders and both decoders accept empty input and return empty output. [src: ticket 173, runtime-re/tests/test_runtime.c test_encoding] [no-case: native 0.6 stdlib contract verified by self-host/test/stdlib06_test.pino]"
     },
     {
       "id": "ENC-5",
       "file": "spec/stdlib/encoding.md",
-      "line": 22,
+      "line": 27,
       "section": "Rules",
       "summary": "`sha256` hashes the supplied bytes and `sha256_str` hashes the exact string bytes including any NUL, each returning 64 lowercase hexadecimal digits. [src: ticket 173, FIPS 180-4 section 6.2, runtime-re/tests/test_runtime.c test_encoding] [no-case: native 0.6 stdlib contract verified by self-host/test/stdlib06_test.pino]"
     },
     {
+      "id": "ENC-6",
+      "file": "spec/stdlib/encoding.md",
+      "line": 28,
+      "section": "Rules",
+      "summary": "`url_encode` applies RFC 3986 percent-encoding, keeping unreserved ASCII bytes (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`) verbatim and encoding every other byte (including spaces, UTF-8 multi-byte octets and NUL) as uppercase `%XX`. [src: ticket 184, runtime-re/tests/test_runtime.c] [no-case: native 0.6 runtime contract pending compiler wiring]"
+    },
+    {
+      "id": "ENC-7",
+      "file": "spec/stdlib/encoding.md",
+      "line": 29,
+      "section": "Rules",
+      "summary": "`url_decode` decodes `%XX` escapes case-insensitively while leaving `+` literal per RFC 3986 and preserving raw bytes including UTF-8 and NUL. Empty input returns an empty string. [src: ticket 184, runtime-re/tests/test_runtime.c] [no-case: native 0.6 runtime contract pending compiler wiring]"
+    },
+    {
+      "id": "ENC-8",
+      "file": "spec/stdlib/encoding.md",
+      "line": 30,
+      "section": "Rules",
+      "summary": "`uuid_v4` reads 16 cryptographically random bytes from the OS CSPRNG, sets RFC 4122 version 4 and variant bits (`10xx`), and returns a 36-byte lowercase ASCII string `xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`. [src: ticket 184, runtime-re/tests/test_runtime.c] [no-case: native 0.6 runtime contract pending compiler wiring]"
+    },
+    {
+      "id": "ENC-9",
+      "file": "spec/stdlib/encoding.md",
+      "line": 31,
+      "section": "Rules",
+      "summary": "`format_iso8601` formats Unix epoch milliseconds (including negative pre-1970 timestamps and leap years) as locale- and TZ-invariant UTC `YYYY-MM-DDTHH:MM:SS.sssZ` (24-byte ASCII), clamping timestamps outside `0000-01-01T00:00:00.000Z` through `9999-12-31T23:59:59.999Z` to those bounds. [src: ticket 184, runtime-re/tests/test_runtime.c] [no-case: native 0.6 runtime contract pending compiler wiring]"
+    },
+    {
+      "id": "ENC-10",
+      "file": "spec/stdlib/encoding.md",
+      "line": 32,
+      "section": "Rules",
+      "summary": "`parse_iso8601` parses strict `YYYY-MM-DDTHH:MM:SS[.f[f[f]]](Z|+HH:MM|-HH:MM)` with Gregorian leap-year validation, hour `00..23`, minute `00..59`, second `00..59`, optional 1–3 fractional millisecond digits, and offset range `00..23`/`00..59` into exact Unix epoch milliseconds. [src: ticket 184, runtime-re/tests/test_runtime.c] [no-case: native 0.6 runtime contract pending compiler wiring]"
+    },
+    {
       "id": "ENC-E1",
       "file": "spec/stdlib/encoding.md",
-      "line": 26,
+      "line": 36,
       "section": "Errors",
       "summary": "Base64 input with a length other than a multiple of four, a nonalphabet character including whitespace, incorrect padding or nonzero unused bits returns `IOError::Gremlin(\"Invalid Base64 input.\")`. [src: ticket 173, RFC 4648 section 3, runtime-re/tests/test_runtime.c test_encoding] [no-case: native 0.6 stdlib contract verified by self-host/test/stdlib06_test.pino]"
     },
     {
       "id": "ENC-E2",
       "file": "spec/stdlib/encoding.md",
-      "line": 27,
+      "line": 37,
       "section": "Errors",
       "summary": "Odd-length hexadecimal input or a non-hexadecimal character returns `IOError::Gremlin(\"Invalid hexadecimal input.\")`. [src: ticket 173, runtime-re/tests/test_runtime.c test_encoding] [no-case: native 0.6 stdlib contract verified by self-host/test/stdlib06_test.pino]"
+    },
+    {
+      "id": "ENC-E3",
+      "file": "spec/stdlib/encoding.md",
+      "line": 38,
+      "section": "Errors",
+      "summary": "Truncated `%` escapes or non-hexadecimal escape digits in `url_decode` return `ok = false` with `\"Invalid URL encoding.\"`. [src: ticket 184, runtime-re/tests/test_runtime.c] [no-case: native 0.6 runtime contract pending compiler wiring]"
+    },
+    {
+      "id": "ENC-E4",
+      "file": "spec/stdlib/encoding.md",
+      "line": 39,
+      "section": "Errors",
+      "summary": "Malformed syntax, impossible calendar dates (such as `2023-02-29` or `2026-13-01`), out-of-range times or offsets, wrong fractional digit count, lowercase `t`/`z`, or trailing bytes in `parse_iso8601` return `ok = false` with `\"Invalid ISO-8601 timestamp.\"`. [src: ticket 184, runtime-re/tests/test_runtime.c] [no-case: native 0.6 runtime contract pending compiler wiring]"
     },
     {
       "id": "HTTP-1",

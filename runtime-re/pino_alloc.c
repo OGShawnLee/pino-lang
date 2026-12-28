@@ -606,17 +606,35 @@ void* pino_alloc_at(PinoAlloc* a, size_t size, const char* type_name, const char
   (void)file;
   (void)line;
 #ifdef PINO_THREADS
-  PinoThreadState* ts = pino_thread_state();
-  ts->counts.allocs++;
-  ts->counts.bytes += size;
+  PinoLocalHeap* heap = pino_local_heap();
+  heap->state.counts.allocs++;
+  heap->state.counts.bytes += size;
+#ifdef PINO_STATS
+  stats_on_alloc(size);
+#endif
+  if (a == &pino_sys_alloc) {
+#ifdef PINO_USE_FREELIST
+    size_t eff = size == 0 ? 1u : size;
+    int cls = pino_fl_class_for(eff);
+    if (cls >= 0) {
+      return sys_alloc_small(heap, cls);
+    }
+#endif
+    void* p = malloc(size == 0 ? 1u : size);
+    if (p == NULL) {
+      pino_out_of_memory(size);
+    }
+    return p;
+  }
+  return a->alloc(a->ctx, size);
 #else
   pino_stat_alloc_count++;
   pino_stat_alloc_bytes += size;
-#endif
 #ifdef PINO_STATS
   stats_on_alloc(size);
 #endif
   return a->alloc(a->ctx, size);
+#endif
 }
 
 void* pino_realloc_at(PinoAlloc* a, void* p, size_t old_size, size_t new_size, const char* type_name,

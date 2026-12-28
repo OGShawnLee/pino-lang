@@ -1,7 +1,26 @@
-/* RFC 4648 sections 3, 4 and 8. FIPS 180-4 section 6.2. */
+/* RFC 4648 sections 3, 4 and 8. FIPS 180-4 section 6.2.
+ * RFC 3986 percent-encoding, RFC 4122 UUID v4, ISO-8601 UTC datetime. */
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "pino_encoding.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 static const char enc_hex[] = "0123456789abcdef";
+static const char enc_hex_upper[] = "0123456789ABCDEF";
 static const char enc_base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 static void enc_check(const uint8_t* data, int64_t len, int64_t limit) {
@@ -192,4 +211,346 @@ PinoString pino_sha256_bytes(const uint8_t* data, int64_t len) {
 
 PinoString pino_sha256_str(PinoString s) {
   return pino_sha256_bytes((const uint8_t*)pino_str_data(&s), pino_str_len(&s));
+}
+
+/* ------------------------------------------------------------------------- */
+/* RFC 3986 URL percent-encoding                                              */
+/* ------------------------------------------------------------------------- */
+
+static bool enc_is_unreserved(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+         c == '-' || c == '_' || c == '.' || c == '~';
+}
+
+PinoString pino_url_encode(PinoString text) {
+  int64_t n = pino_str_len(&text);
+  if (n <= 0) return PINO_STR_EMPTY;
+  const unsigned char* p = (const unsigned char*)pino_str_data(&text);
+  int64_t out_len = n;
+  for (int64_t i = 0; i < n; i++) {
+    if (!enc_is_unreserved(p[i])) {
+      if (out_len > PINO_STR_MAX_BYTES - 2) {
+        pino_panic_cstr_at("Invalid input size for encoding.", PINO_HERE);
+      }
+      out_len += 2;
+    }
+  }
+  char small[PINO_STR_INLINE_CAP];
+  bool is_small = (uint64_t)out_len <= PINO_STR_INLINE_MAX;
+  PinoStrBuf* buf = is_small ? NULL : pino_strbuf_alloc(out_len);
+  char* out = is_small ? small : buf->data;
+  if (out_len == n) {
+    memcpy(out, p, (size_t)n);
+  } else {
+    char* w = out;
+    for (int64_t i = 0; i < n; i++) {
+      unsigned char c = p[i];
+      if (enc_is_unreserved(c)) {
+        *w++ = (char)c;
+      } else {
+        *w++ = '%';
+        *w++ = enc_hex_upper[c >> 4];
+        *w++ = enc_hex_upper[c & 15u];
+      }
+    }
+  }
+  return is_small ? pino_str_make_inline_ascii(small, (size_t)out_len) : pino_strbuf_seal_ascii(buf, out_len);
+}
+
+static PinoStrResult enc_url_invalid(void) {
+  static const char msg[] = "Invalid URL encoding.";
+  PinoStrResult r = {0};
+  r.err = PINO_STR_STATIC(msg, sizeof(msg) - 1);
+  return r;
+}
+
+PinoStrResult pino_url_decode(PinoString text) {
+  PinoStrResult r = {0};
+  int64_t n = pino_str_len(&text);
+  if (n <= 0) {
+    r.ok = true;
+    return r;
+  }
+  const char* p = pino_str_data(&text);
+  int64_t out_len = 0;
+  bool escaped = false;
+  for (int64_t i = 0; i < n; i++) {
+    if (p[i] == '%') {
+      if (i + 2 >= n || enc_nibble(p[i + 1]) < 0 || enc_nibble(p[i + 2]) < 0) {
+        return enc_url_invalid();
+      }
+      escaped = true;
+      i += 2;
+    }
+    out_len++;
+  }
+  char small[PINO_STR_INLINE_CAP];
+  bool is_small = (uint64_t)out_len <= PINO_STR_INLINE_MAX;
+  PinoStrBuf* buf = is_small ? NULL : pino_strbuf_alloc(out_len);
+  char* out = is_small ? small : buf->data;
+  if (!escaped) {
+    memcpy(out, p, (size_t)n);
+  } else {
+    char* w = out;
+    for (int64_t i = 0; i < n; i++) {
+      if (p[i] == '%') {
+        int hi = enc_nibble(p[i + 1]);
+        int lo = enc_nibble(p[i + 2]);
+        *w++ = (char)((hi << 4) | lo);
+        i += 2;
+      } else {
+        *w++ = p[i];
+      }
+    }
+  }
+  r.ok = true;
+  r.value = is_small ? pino_str_make_inline(small, (size_t)out_len) : pino_strbuf_seal(buf, out_len);
+  return r;
+}
+
+/* ------------------------------------------------------------------------- */
+/* RFC 4122 UUID v4                                                           */
+/* ------------------------------------------------------------------------- */
+
+#ifdef _WIN32
+typedef BOOLEAN (WINAPI *PinoRtlGenRandomFn)(PVOID, ULONG);
+typedef char pino_assert_rtlgenrandom_size[(sizeof(FARPROC) == sizeof(PinoRtlGenRandomFn)) ? 1 : -1];
+
+static PinoRtlGenRandomFn enc_get_rtl_gen_random(void) {
+  static PinoRtlGenRandomFn cached = NULL;
+#if defined(__GNUC__) || defined(__clang__)
+  PinoRtlGenRandomFn fn = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+#else
+  PinoRtlGenRandomFn fn = cached;
+#endif
+  if (fn != NULL) return fn;
+  HMODULE mod = LoadLibraryA("advapi32.dll");
+  if (mod == NULL) return NULL;
+  FARPROC proc = GetProcAddress(mod, "SystemFunction036");
+  if (proc == NULL) return NULL;
+  memcpy(&fn, &proc, sizeof fn);
+#if defined(__GNUC__) || defined(__clang__)
+  __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);
+#else
+  cached = fn;
+#endif
+  return fn;
+}
+
+static bool enc_csprng_fill(uint8_t* out, size_t n) {
+  PinoRtlGenRandomFn fn = enc_get_rtl_gen_random();
+  if (fn == NULL) return false;
+  return fn(out, (ULONG)n) != 0;
+}
+#else
+static bool enc_csprng_fill(uint8_t* out, size_t n) {
+  int fd = open("/dev/urandom", O_RDONLY);
+  if (fd < 0) return false;
+  size_t got = 0;
+  while (got < n) {
+    ssize_t r = read(fd, out + got, n - got);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return false;
+    }
+    if (r == 0) {
+      close(fd);
+      return false;
+    }
+    got += (size_t)r;
+  }
+  close(fd);
+  return true;
+}
+#endif
+
+PinoString pino_uuid_v4(void) {
+  uint8_t b[16];
+  if (!enc_csprng_fill(b, sizeof b)) {
+    pino_panic_cstr_at("OS random source failed.", PINO_HERE);
+  }
+  b[6] = (uint8_t)((b[6] & 0x0Fu) | 0x40u);
+  b[8] = (uint8_t)((b[8] & 0x3Fu) | 0x80u);
+  PinoStrBuf* buf = pino_strbuf_alloc(36);
+  char* w = buf->data;
+  for (int i = 0; i < 16; i++) {
+    *w++ = enc_hex[b[i] >> 4];
+    *w++ = enc_hex[b[i] & 15u];
+    if (i == 3 || i == 5 || i == 7 || i == 9) {
+      *w++ = '-';
+    }
+  }
+  return pino_strbuf_seal_ascii(buf, 36);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Locale- and TZ-invariant ISO-8601 UTC DateTime                             */
+/* ------------------------------------------------------------------------- */
+
+/* Howard Hinnant's civil_from_days / days_from_civil (public domain). */
+static void enc_civil_from_days(int64_t z, int64_t* y_out, unsigned* m_out, unsigned* d_out) {
+  z += 719468;
+  int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  uint64_t doe = (uint64_t)(z - era * 146097);
+  uint64_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+  int64_t y = (int64_t)yoe + era * 400;
+  uint64_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+  uint64_t mp = (5u * doy + 2u) / 153u;
+  unsigned d = (unsigned)(doy - (153u * mp + 2u) / 5u + 1u);
+  unsigned m = (unsigned)(mp < 10u ? mp + 3u : mp - 9u);
+  y += (m <= 2u);
+  *y_out = y;
+  *m_out = m;
+  *d_out = d;
+}
+
+static int64_t enc_days_from_civil(int64_t y, unsigned m, unsigned d) {
+  y -= (m <= 2u);
+  int64_t era = (y >= 0 ? y : y - 399) / 400;
+  uint64_t yoe = (uint64_t)(y - era * 400);
+  uint64_t m_adj = m > 2u ? (uint64_t)(m - 3u) : (uint64_t)(m + 9u);
+  uint64_t doy = (153u * m_adj + 2u) / 5u + d - 1u;
+  uint64_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  return era * 146097 + (int64_t)doe - 719468;
+}
+
+static void enc_write_digits(char* dst, unsigned v, int width) {
+  for (int i = width - 1; i >= 0; i--) {
+    dst[i] = (char)('0' + (v % 10u));
+    v /= 10u;
+  }
+}
+
+PinoString pino_format_iso8601(int64_t unix_ms) {
+  static const int64_t ms_per_day = 86400000;
+  int64_t min_ms = enc_days_from_civil(0, 1, 1) * ms_per_day;
+  int64_t max_ms = enc_days_from_civil(9999, 12, 31) * ms_per_day + (ms_per_day - 1);
+  if (unix_ms < min_ms) unix_ms = min_ms;
+  if (unix_ms > max_ms) unix_ms = max_ms;
+
+  int64_t days = unix_ms / ms_per_day;
+  int64_t rem = unix_ms % ms_per_day;
+  if (rem < 0) {
+    rem += ms_per_day;
+    days -= 1;
+  }
+
+  int64_t y = 0;
+  unsigned mo = 0, d = 0;
+  enc_civil_from_days(days, &y, &mo, &d);
+  unsigned ms = (unsigned)(rem % 1000);
+  unsigned sec_of_day = (unsigned)(rem / 1000);
+  unsigned hh = sec_of_day / 3600u;
+  unsigned mm = (sec_of_day % 3600u) / 60u;
+  unsigned ss = sec_of_day % 60u;
+
+  PinoStrBuf* buf = pino_strbuf_alloc(24);
+  char* w = buf->data;
+  enc_write_digits(w + 0, (unsigned)y, 4);
+  w[4] = '-';
+  enc_write_digits(w + 5, mo, 2);
+  w[7] = '-';
+  enc_write_digits(w + 8, d, 2);
+  w[10] = 'T';
+  enc_write_digits(w + 11, hh, 2);
+  w[13] = ':';
+  enc_write_digits(w + 14, mm, 2);
+  w[16] = ':';
+  enc_write_digits(w + 17, ss, 2);
+  w[19] = '.';
+  enc_write_digits(w + 20, ms, 3);
+  w[23] = 'Z';
+  return pino_strbuf_seal_ascii(buf, 24);
+}
+
+static bool enc_is_leap_year(unsigned y) {
+  return (y % 4u == 0u && y % 100u != 0u) || (y % 400u == 0u);
+}
+
+static unsigned enc_days_in_month(unsigned y, unsigned m) {
+  static const unsigned dim[12] = {31u, 28u, 31u, 30u, 31u, 30u, 31u, 31u, 30u, 31u, 30u, 31u};
+  if (m == 2u && enc_is_leap_year(y)) return 29u;
+  return dim[m - 1u];
+}
+
+static bool enc_parse_digits(const char* p, int count, unsigned* out) {
+  unsigned v = 0;
+  for (int i = 0; i < count; i++) {
+    unsigned char c = (unsigned char)p[i];
+    if (c < '0' || c > '9') return false;
+    v = v * 10u + (unsigned)(c - '0');
+  }
+  *out = v;
+  return true;
+}
+
+static PinoIntResult enc_iso_invalid(void) {
+  static const char msg[] = "Invalid ISO-8601 timestamp.";
+  PinoIntResult r = {0};
+  r.err = PINO_STR_STATIC(msg, sizeof(msg) - 1);
+  return r;
+}
+
+PinoIntResult pino_parse_iso8601(PinoString text) {
+  int64_t n = pino_str_len(&text);
+  const char* p = pino_str_data(&text);
+  if (n < 20) return enc_iso_invalid();
+
+  unsigned y = 0, mo = 0, d = 0, hh = 0, mm = 0, ss = 0;
+  if (!enc_parse_digits(p + 0, 4, &y) || p[4] != '-' ||
+      !enc_parse_digits(p + 5, 2, &mo) || p[7] != '-' ||
+      !enc_parse_digits(p + 8, 2, &d) || p[10] != 'T' ||
+      !enc_parse_digits(p + 11, 2, &hh) || p[13] != ':' ||
+      !enc_parse_digits(p + 14, 2, &mm) || p[16] != ':' ||
+      !enc_parse_digits(p + 17, 2, &ss)) {
+    return enc_iso_invalid();
+  }
+  if (mo < 1u || mo > 12u || d < 1u || d > enc_days_in_month(y, mo) ||
+      hh > 23u || mm > 59u || ss > 59u) {
+    return enc_iso_invalid();
+  }
+
+  int64_t idx = 19;
+  unsigned ms = 0;
+  if (idx < n && p[idx] == '.') {
+    idx++;
+    int frac = 0;
+    unsigned scale = 100u;
+    while (idx < n && p[idx] >= '0' && p[idx] <= '9') {
+      if (frac >= 3) return enc_iso_invalid();
+      ms += (unsigned)(p[idx] - '0') * scale;
+      scale /= 10u;
+      frac++;
+      idx++;
+    }
+    if (frac == 0) return enc_iso_invalid();
+  }
+
+  if (idx >= n) return enc_iso_invalid();
+  int64_t offset_ms = 0;
+  if (p[idx] == 'Z') {
+    idx++;
+  } else if (p[idx] == '+' || p[idx] == '-') {
+    int64_t sign = (p[idx] == '+') ? 1 : -1;
+    if (idx + 6 != n || p[idx + 3] != ':') return enc_iso_invalid();
+    unsigned oh = 0, om = 0;
+    if (!enc_parse_digits(p + idx + 1, 2, &oh) ||
+        !enc_parse_digits(p + idx + 4, 2, &om) ||
+        oh > 23u || om > 59u) {
+      return enc_iso_invalid();
+    }
+    offset_ms = sign * ((int64_t)oh * 3600 + (int64_t)om * 60) * 1000;
+    idx += 6;
+  } else {
+    return enc_iso_invalid();
+  }
+  if (idx != n) return enc_iso_invalid();
+
+  int64_t days = enc_days_from_civil((int64_t)y, mo, d);
+  int64_t day_ms = ((int64_t)hh * 3600 + (int64_t)mm * 60 + (int64_t)ss) * 1000 + (int64_t)ms;
+  PinoIntResult r = {0};
+  r.ok = true;
+  r.value = days * 86400000 + day_ms - offset_ms;
+  return r;
 }
