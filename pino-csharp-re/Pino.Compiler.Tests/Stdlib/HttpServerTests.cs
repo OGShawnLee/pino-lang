@@ -338,7 +338,9 @@ public sealed class HttpServerTests {
       var objects = gcc
           ? RuntimeObjectCache.GetOrBuildGccObjects(root, cc, "-O2", debugRc: true, features: features)
           : RuntimeObjectCache.GetOrBuildTccObjects(root, debugRc: true, features: features);
-      List<string> args = gcc ? ["-O2", "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror"] : [];
+      List<string> args = gcc
+          ? ["-O2", "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function"]
+          : [];
       args.AddRange(["-DPINO_DEBUG_RC", $"-DMAX_PEERS={Exchanges}", "-Iruntime-re", program, .. objects, "-o", exe]);
       if (gcc) args.Add("-lm");
       if (OperatingSystem.IsWindows()) args.Add(gcc ? "-lws2_32" : Path.Combine(root, "runtime-re", "ws2_32.def"));

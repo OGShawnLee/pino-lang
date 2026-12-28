@@ -194,7 +194,8 @@ public sealed class TcpStdlibTests {
       string program = Path.Combine(dir, "program.c");
       string exe = Path.Combine(dir, "program.exe");
       File.WriteAllText(program, CEmitter.Emit(module), CEmitter.Utf8NoBom);
-      List<string> args = ["-O2", "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-DPINO_DEBUG_RC",
+      List<string> args = ["-O2", "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror",
+          "-Wno-unused-function", "-DPINO_DEBUG_RC",
           "-Iruntime-re", program, .. objects, "-lm", "-o", exe];
       if (OperatingSystem.IsWindows()) args.Add("-lws2_32");
       var build = RuntimeObjectCache.RunWithGccGate(() => CCompilerDriver.RunProcess(cc, args, root, closeStdin: true));

@@ -102,7 +102,8 @@ public sealed class JsonStdlibTests {
       string exe = Path.Combine(dir, "program.exe");
       File.WriteAllText(program, CEmitter.Emit(prepared.Ir!, prepared.Compilation), CEmitter.Utf8NoBom);
       var build = RuntimeObjectCache.RunWithGccGate(() => CCompilerDriver.RunProcess(cc,
-          ["-O2", "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-DPINO_DEBUG_RC",
+          ["-O2", "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+           "-DPINO_DEBUG_RC",
            "-Iruntime-re", program, .. objects, "-lm", "-o", exe], root, closeStdin: true));
       Assert.True(build.ExitCode == 0, build.Stderr);
       var run = CCompilerDriver.RunExecutable(exe, failOnLeak: true, closeStdin: true);

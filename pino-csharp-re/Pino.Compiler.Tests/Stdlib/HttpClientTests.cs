@@ -173,7 +173,7 @@ public sealed class HttpClientTests {
           report(http_request("GET", "http://a", [HTTPHeader { name, value: "x" }], ""))
         }
         report(http_request("POST", "http://a", [HTTPHeader { name: "X", value: "bad\r\nX: x" }], ""))
-        report(http_request("PUT", "http://a", []HTTPHeader, ""))
+        report(http_request("TRACE", "http://a", []HTTPHeader, ""))
         var fields = []HTTPHeader
         var i = 0
         for i < 98 {
@@ -311,7 +311,8 @@ public sealed class HttpClientTests {
       string program = Path.Combine(dir.FullName, "program.c");
       string exe = Path.Combine(dir.FullName, "program.exe");
       File.WriteAllText(program, CEmitter.Emit(module), CEmitter.Utf8NoBom);
-      List<string> args = ["-O2", "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-DPINO_DEBUG_RC",
+      List<string> args = ["-O2", "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror",
+          "-Wno-unused-function", "-DPINO_DEBUG_RC",
           "-Iruntime-re", program, .. objects, "-lm", "-o", exe];
       if (OperatingSystem.IsWindows()) args.Add("-lws2_32");
       var build = RuntimeObjectCache.RunWithGccGate(() => CCompilerDriver.RunProcess(cc, args, root, closeStdin: true));

@@ -29,7 +29,7 @@ static int child_readline_stack(void) {
   if (!freopen(input, "rb", stdin)) return 2;
 
   bool ok = true;
-  PinoString out;
+  PinoString out = PINO_STR_EMPTY;
   uint64_t a0, f0;
 
   /* 1. Empty CRLF line: 0 allocs, 0 frees */
