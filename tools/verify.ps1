@@ -199,8 +199,7 @@ try {
     Write-Host '--- C Runtime Verification ---'
 
     $runtimeFiles = @(Get-ChildItem -Path 'runtime-re' -File | Where-Object { $_.Extension -in @('.c', '.h', '.def') } | Sort-Object Name)
-    $testFile = Get-Item -Path 'runtime-re\tests\test_runtime.c'
-    $allFiles = @($runtimeFiles) + @($testFile)
+    $allFiles = @(Get-ChildItem -Path 'runtime-re' -Recurse -File | Where-Object { $_.Extension -in @('.c', '.h', '.def', '.inc') } | Sort-Object FullName)
     $cFiles = @($runtimeFiles | Where-Object { $_.Extension -eq '.c' })
 
     # 1. UTF-8 without BOM and LF line endings check.

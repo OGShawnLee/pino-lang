@@ -515,6 +515,22 @@ static bool parser_parse_string(PinoJsonParser* p, const char** out_ptr, size_t*
         break;
       }
     }
+    if (escaped) {
+      size_t tail_start = p->pos;
+      while (p->pos < p->len) {
+        unsigned char tc = (unsigned char)p->data[p->pos];
+        if (tc < 0x20u || tc >= 0x80u || tc == '"' || tc == '\\') {
+          break;
+        }
+        p->pos++;
+      }
+      if (p->pos > tail_start && !parser_scratch_append(p, p->data + tail_start, p->pos - tail_start)) {
+        return false;
+      }
+      if (p->pos >= p->len) {
+        break;
+      }
+    }
     unsigned char c = (unsigned char)p->data[p->pos];
     if (c == '"') {
       if (!escaped) {

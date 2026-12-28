@@ -4,6 +4,7 @@
 *.c text=auto eol=lf
 *.h text=auto eol=lf
 *.def text=auto eol=lf
+*.inc text=auto eol=lf
 *.pino text=auto eol=lf
 *.out text=auto eol=lf
 *.err text=auto eol=lf

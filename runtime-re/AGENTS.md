@@ -7,8 +7,13 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - `pino_alloc.c`: default allocator (`pino_sys_alloc`), 6-class slab free list, `-DPINO_DEBUG_RC` poisoning/quarantine/leak tracker, `-DPINO_STATS` telemetry, and `pino_frame_top`/`pino_test_mode`.
 - `pino_str.c`: UTF-8 decoding, `PinoStrBuf` allocation/sealing, `PinoString` helpers, and `PinoVec_string`.
   - `pino_str_byte_slice` checks both UTF-8 endpoints in constant time and copies the half-open byte range into an owned string (inline through 22 bytes).
-- `pino_io.c`: file/console I/O. For binary framing, `pino_read_stdin_bytes` reads up to the requested count through EOF and `pino_write_stdout_raw` flushes exact bytes. On Windows use these before text I/O on the same stream because each switches its stream to binary mode once.
-- `pino_io.c` also implements opaque binary file streams, lexical paths, integer clocks and sleep. File copies share one cursor. Check `ok` before interpreting `has_line` or a byte length.
+- `pino_io.c`: thin hub (`51` LOC) compiling `io/*.inc` for panics, console/binary stdio, streaming files, processes, lexical paths, clocks, PRNG, and sleep.
+  - For binary framing, `pino_read_stdin_bytes` reads up to the requested count through EOF and `pino_write_stdout_raw` flushes exact bytes. On Windows use these before text I/O on the same stream because each switches its stream to binary mode once.
+  - Opaque binary file streams share one cursor across copies; check `ok` before interpreting `has_line` or a byte length.
+  - `io/io_console.inc`: panics, math shims, raw stdio, console I/O.
+  - `io/io_files.inc`: args/env/exit, streaming `PinoFile` handles, whole-file text I/O.
+  - `io/io_process.inc`: `pino_executable_path`, `cwd`, `temp_dir`, subprocess capture.
+  - `io/io_paths_os.inc`: dir/entry ops, lexical paths, clocks, PRNG, sleep.
 - `pino_str.c` implements reusable `PinoStringBuilder` handles. Reserve takes a total byte capacity. Snapshots own independent bytes.
 - `pino_encoding.h` / `pino_encoding.c` provide strict Base64, hexadecimal, SHA-256, RFC 3986 URL percent-encoding (`pino_url_encode`/`pino_url_decode`), RFC 4122 UUID v4 (`pino_uuid_v4`, Win32 cached `advapi32.dll` `SystemFunction036` / POSIX `/dev/urandom`, zero extra TCC `.def`/libs), and locale-/TZ-invariant ISO-8601 UTC datetime (`pino_format_iso8601`/`pino_parse_iso8601`). Enable the vectors with `-DPINO_TEST_ENCODING`. File reads and byte decoders share `PinoBytesResult`; URL decode and ISO-8601 parse use `PinoStrResult` and `PinoIntResult`. Free successful data with `pino_dealloc(pino_cur_alloc, data, (size_t)len)` and release error/value strings with `pino_str_release`.
 - `pino_threads.h` / `pino_threads.c` implement D-198 OS tasks and bounded FIFO channels. Define `PINO_THREADS` consistently for every translation unit and use `-pthread` on POSIX. Enable the stress suite with `PINO_TEST_THREADS`.
@@ -16,7 +21,13 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - `pino_http.h` / `pino_http.c` implement HTTP/1.1 over TCP (D-197, D-202) for GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS. The sequential reader and writer share bit 15 of the stream's leading `PinoRcHeader.flags` for a pending HEAD response. Preserve this layout and flag when changing `pino_net.c`. HEAD validates the equivalent GET body and sends only headers. The client stops after the headers even without EOF. Enable framing and loopback tests with `-DPINO_TEST_HTTP`.
 - `pino_winsock_tcc.h` and `ws2_32.def` supply the private Win64 Winsock declarations and imports for bundled TCC. Link the absolute `.def` path with TCC or append `-lws2_32` with Windows GCC/Clang. POSIX needs neither.
 - `pino_json.h` / `pino_json.c`: strict RFC 8259 / D-196 UTF-8 JSON parser (explicit depth-64 stack, typed `PinoJsonCallbacks`, locale-invariant exact binary64 parsing) and streaming `PinoJsonWriter` sealing into `PinoString`.
-- `pino_regex.h` / `pino_regex.c` / `pino_casefold.h`: linear-time Thompson NFA regex engine and Unicode casefolding table.
+- `pino_regex.h` / `pino_regex.c` / `pino_casefold.h`: linear-time Thompson NFA + lazy DFA regex engine and Unicode casefolding table. `pino_regex.c` is a thin hub (`23` LOC) compiling `regex/*.inc`:
+  - `regex/re_types.inc`: constants, AST/NFA/DFA types, UTF-8/ASCII helpers, character classes.
+  - `regex/re_parse_1.inc` / `regex/re_parse_2.inc`: arena AST pool, escapes/classes/groups, concat/alt parser.
+  - `regex/re_compile.inc`: AST simplification, static analysis, NFA compiler, ASCII byte classes.
+  - `regex/re_dfa.inc`: ASCII byte-class lazy DFA, search prefilters, inner-start scan.
+  - `regex/re_pike.inc`: Pike VM leftmost-first matcher and literal substring search.
+  - `regex/re_api.inc`: public `pino_re_*` C API and `PinoRegex` runtime entry points.
 - `tests/test_runtime.c`: single compiled C test hub (`<= 250` LOC) including modular domain suites (`<= 750` LOC each) and keeping panic/leak child cases in `test_runtime.c` so `__FILE__` stays `"test_runtime.c:"`.
 
 ### Test Suite Map (`runtime-re/tests/`)

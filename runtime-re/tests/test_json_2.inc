@@ -242,6 +242,31 @@ static void test_json_writer(void) {
       const char* mixed_esc = "\"\\t0123456789abcdef0123456789abcdef\\\"end\"";
       CHECK(json_roundtrip_eq(mixed_esc, strlen(mixed_esc), mixed_esc));
     }
+    /* Escaped tail-batching regression: 1..7 plain ASCII bytes after SWAR stop and before terminator/escape. */
+    for (size_t tail = 1u; tail <= 7u; tail++) {
+      char in_close[64];
+      size_t k = 0u;
+      in_close[k++] = '"';
+      in_close[k++] = '\\';
+      in_close[k++] = 'n';
+      for (size_t j = 0u; j < tail; j++) in_close[k++] = (char)('a' + (j % 26u));
+      in_close[k++] = '"';
+      in_close[k] = '\0';
+      CHECK(json_roundtrip_eq(in_close, k, in_close));
+
+      char in_esc[64];
+      k = 0u;
+      in_esc[k++] = '"';
+      in_esc[k++] = '\\';
+      in_esc[k++] = 't';
+      for (size_t j = 0u; j < 8u + tail; j++) in_esc[k++] = (char)('0' + (j % 10u));
+      in_esc[k++] = '\\';
+      in_esc[k++] = '"';
+      for (size_t j = 0u; j < tail; j++) in_esc[k++] = (char)('A' + (j % 26u));
+      in_esc[k++] = '"';
+      in_esc[k] = '\0';
+      CHECK(json_roundtrip_eq(in_esc, k, in_esc));
+    }
   }
 }
 

@@ -252,6 +252,37 @@ static void test_encoding(void) {
     CHECK(!br_nul.ok && str_is(br_nul.err, "Invalid Base64url input."));
     pino_str_release(br_nul.value);
     pino_str_release(br_nul.err);
+
+    /* Validate-before-alloc regression: invalid >22 B Base64/Base64url inputs do 0 heap allocs. */
+    const char* bad_b64_long[] = {
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!", /* invalid char at end (40 chars -> 30 B) */
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB==", /* non-zero trailing bits with == (40 chars) */
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB=", /* non-zero trailing bits with = (40 chars) */
+        "AAAA____AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", /* URL chars in standard Base64 */
+    };
+    const char* bad_b64u_long[] = {
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!", /* invalid char at end */
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==", /* padding rejected in Base64url */
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB",   /* rem==2 non-zero trailing bits (38 chars) */
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB",  /* rem==3 non-zero trailing bits (39 chars) */
+        "AAAA++++AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", /* standard chars rejected in Base64url */
+    };
+    uint64_t a0 = pino_stat_alloc_count, f0 = pino_stat_dealloc_count;
+    for (size_t i = 0; i < sizeof bad_b64_long / sizeof bad_b64_long[0]; i++) {
+      PinoString s = PINO_STR_STATIC(bad_b64_long[i], strlen(bad_b64_long[i]));
+      PinoBytesResult br = pino_base64_decode(s);
+      CHECK(!br.ok && br.data == NULL && str_is(br.err_msg, "Invalid Base64 input."));
+      if (br.ok && br.data != NULL) pino_dealloc(pino_cur_alloc, br.data, (size_t)br.len);
+      pino_str_release(br.err_msg);
+    }
+    for (size_t i = 0; i < sizeof bad_b64u_long / sizeof bad_b64u_long[0]; i++) {
+      PinoString s = PINO_STR_STATIC(bad_b64u_long[i], strlen(bad_b64u_long[i]));
+      PinoStrResult br = pino_base64url_decode(s);
+      CHECK(!br.ok && str_is(br.err, "Invalid Base64url input."));
+      pino_str_release(br.value);
+      pino_str_release(br.err);
+    }
+    CHECK(pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0);
   }
 
   /* RFC 4231 HMAC-SHA256 test vectors (cases 1, 2, 3, 4, 6, 7) */
