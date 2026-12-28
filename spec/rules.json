@@ -1,5 +1,5 @@
 {
-  "ruleCount": 722,
+  "ruleCount": 732,
   "rules": [
     {
       "id": "IF-1",
@@ -1693,7 +1693,7 @@
       "file": "spec/features/modules.md",
       "line": 10,
       "section": "Rules",
-      "summary": "A module file begins with `module Name` naming the module. [src: ParserTests.TestParseModuleAndImports; TranspilerCTests.TestTranspilerModuleCompilation]"
+      "summary": "A module header, when present, begins the file with `module Name` naming the module. Directory modules require this header and single-file modules may omit it. [src: ParserTests.TestParseModuleAndImports; TranspilerCTests.TestTranspilerModuleCompilation; spec/decisions/D-200-directory-modules.md]"
     },
     {
       "id": "MOD-2",
@@ -1738,67 +1738,88 @@
       "summary": "A declaration marked `@@Testable` can be imported from a test file (a file named `*_test.pino` or a file inside a `test/` directory) and is private to its module for every other importing file. [src: spec/decisions/D-064-pub-testing-semantics.md; spec/decisions/D-163-visibility-and-testable.md]"
     },
     {
+      "id": "MOD-9",
+      "file": "spec/features/modules.md",
+      "line": 17,
+      "section": "Rules",
+      "summary": "`import STD::Name` exposes `Name::member` and `from STD::Name import a, b` imports the named members under the usual visibility rules. Search only standard library roots in order, taking the first match: `PINO_STDLIB` if set, `stdlib/` in the importing directory and each ancestor nearest first, then `<exe_dir>/stdlib/`. Local `modules/` cannot shadow or supply a standard import. Unprefixed imports remain local. [src: spec/decisions/D-203-stdlib-modules.md] [no-case: native 0.6 feature outside the frozen C# suite]"
+    },
+    {
+      "id": "MOD-10",
+      "file": "spec/features/modules.md",
+      "line": 18,
+      "section": "Rules",
+      "summary": "Each standard library root accepts `<Name>.pino` or a D-200 directory `<Name>/`. A single-file header is optional. Directory sources must declare `module Name` and load in UTF-8 filename order from direct `*.pino` children excluding `*_test.pino` and subdirectories. [src: spec/decisions/D-203-stdlib-modules.md] [no-case: native 0.6 feature outside the frozen C# suite]"
+    },
+    {
       "id": "MOD-E1",
       "file": "spec/features/modules.md",
-      "line": 19,
+      "line": 21,
       "section": "Errors",
       "summary": "Using a struct that the module does not mark `pub`, as in `Name::S { ... }`, is rejected with a message containing \"Struct 'Name::S' is not public\" (with the real names). [src: CheckerTests.TestNamespacedEntityVisibility]"
     },
     {
       "id": "MOD-E2",
       "file": "spec/features/modules.md",
-      "line": 20,
+      "line": 22,
       "section": "Errors",
       "summary": "Using an interface that the module does not mark `pub` as a type is rejected with a message containing \"Interface 'Name::I' is not public\" (with the real names). [src: CheckerTests.TestNamespacedEntityVisibility]"
     },
     {
       "id": "MOD-E3",
       "file": "spec/features/modules.md",
-      "line": 21,
+      "line": 23,
       "section": "Errors",
       "summary": "Naming a struct that the module does not define, as in `Name::Missing { }`, is rejected with a message containing \"Struct 'Missing' is not defined in module 'Name'\" (with the real names). [src: CheckerTests.TestNamespacedEntityNotDefined]"
     },
     {
       "id": "MOD-E4",
       "file": "spec/features/modules.md",
-      "line": 22,
+      "line": 24,
       "section": "Errors",
       "summary": "An imported module that defines a `main` function is rejected with a type check error. [src: LANGUAGE_REFERENCE.md §6 \"Modules and Imports\"; CheckerTests.TestModuleMainFunctionRestriction]"
     },
     {
       "id": "MOD-E5",
       "file": "spec/features/modules.md",
-      "line": 23,
+      "line": 25,
       "section": "Errors",
       "summary": "Combining `pub` and `@@Testable` on one declaration, in either order, is rejected as a parse error. [src: ParserTests.TestParseModuleAndImports; spec/decisions/D-163-visibility-and-testable.md]"
     },
     {
       "id": "MOD-E6",
       "file": "spec/features/modules.md",
-      "line": 24,
+      "line": 26,
       "section": "Errors",
       "summary": "A qualified call `Name::f(...)` to a function that the module does not mark `pub` is rejected by the checker with a message containing \"is private\". [src: spec/decisions/D-062-private-function-access-across-modules.md]"
     },
     {
       "id": "MOD-E7",
       "file": "spec/features/modules.md",
-      "line": 25,
+      "line": 27,
       "section": "Errors",
       "summary": "`from Name import f` for a function that the module does not mark `pub` is rejected by the checker with a message containing \"does not export\". [src: spec/decisions/D-062-private-function-access-across-modules.md]"
     },
     {
       "id": "MOD-E8",
       "file": "spec/features/modules.md",
-      "line": 26,
+      "line": 28,
       "section": "Errors",
       "summary": "Importing a `@@Testable` declaration with `from Name import f` from a file that is not a test file is rejected by the checker with a message containing \"does not export\". [src: spec/decisions/D-064-pub-testing-semantics.md]"
     },
     {
       "id": "MOD-E9",
       "file": "spec/features/modules.md",
-      "line": 27,
+      "line": 29,
       "section": "Errors",
       "summary": "Marking a top-level `var` or `val mut` as `pub` (`pub var`, `pub val mut`) or `@@Testable` (`@@Testable var`, `@@Testable val mut`) is rejected by the checker with a message suggesting `pub val` or a `pub fn` (or a `@@Testable fn` for tests). [src: spec/decisions/D-163-visibility-and-testable.md; spec/decisions/D-182-union-payload-and-loop-variable-immutability.md; spec/decisions/D-183-val-mut-and-module-state.md]"
+    },
+    {
+      "id": "MOD-E10",
+      "file": "spec/features/modules.md",
+      "line": 30,
+      "section": "Errors",
+      "summary": "Reject any spelling of the `STD::` prefix other than uppercase, including `std::`, in both import forms. Reject missing standard modules, directories without qualifying sources and file/directory ambiguity in the same root. [src: spec/decisions/D-203-stdlib-modules.md] [no-case: native 0.6 feature outside the frozen C# suite]"
     },
     {
       "id": "POOL-1",
@@ -2837,46 +2858,81 @@
       "summary": "Two bytes compare by unsigned value with `==`, `!=`, `<`, `<=`, `>` and `>=`, produce a byte with `+`, `-` and `*` (wrapping modulo 256) or `//` and `%`, and require explicit conversions for mixed operands or `/`. [src: spec/decisions/D-192-byte-type.md]"
     },
     {
-      "id": "TYPE-E1",
+      "id": "TYPE-25",
+      "file": "spec/features/types.md",
+      "line": 36,
+      "section": "Rules",
+      "summary": "Bitwise AND (`&`), OR (`|`) and XOR (`^`) require two `int` operands or two `byte` operands without implicit widening. Unary `~` complements all bits. Each result retains the operand type and width (64-bit two's-complement `int` or unsigned 8-bit `byte`). [src: spec/decisions/D-204-bitwise-and-binary-tcp.md] [no-case: native 0.6 feature outside the frozen C# suite]"
+    },
+    {
+      "id": "TYPE-26",
+      "file": "spec/features/types.md",
+      "line": 37,
+      "section": "Rules",
+      "summary": "Shifts take an `int` count and retain the left operand's type. `<<` discards high bits and fills with zeros. `>>` shifts `byte` logically with zero fill and `int` arithmetically with sign fill. [src: spec/decisions/D-204-bitwise-and-binary-tcp.md] [no-case: native 0.6 feature outside the frozen C# suite]"
+    },
+    {
+      "id": "TYPE-27",
       "file": "spec/features/types.md",
       "line": 38,
+      "section": "Rules",
+      "summary": "`~` binds like unary `-`. `<<`, `>>` and `&` group left with `*`, `/`, `//` and `%`. `|` and `^` group left with `+` and `-`. All bind above comparisons, so `a & b == 0` means `(a & b) == 0`. Boolean `not`, `and` and `or` are unchanged. [src: spec/decisions/D-204-bitwise-and-binary-tcp.md] [no-case: native 0.6 feature outside the frozen C# suite]"
+    },
+    {
+      "id": "TYPE-28",
+      "file": "spec/features/types.md",
+      "line": 39,
+      "section": "Rules",
+      "summary": "`&=`, `|=`, `^=`, `<<=` and `>>=` store the corresponding binary result in the target, evaluating its path once left-to-right (VAR-4). They group right at assignment precedence (VAR-9). [src: spec/decisions/D-204-bitwise-and-binary-tcp.md] [no-case: native 0.6 feature outside the frozen C# suite]"
+    },
+    {
+      "id": "TYPE-E1",
+      "file": "spec/features/types.md",
+      "line": 42,
       "section": "Errors",
       "summary": "A division or modulo (`/`, `//` or `%`) whose divisor is a compile-time constant zero is rejected by the checker before execution with a message containing \"Division by Zero\"; a divisor is a compile-time constant when it is a literal (`0` or `0.0`), constant arithmetic or a unary operation on constants, or an immutable `val` initialized with a constant expression, so `val z = 0` followed by `1 / z` is rejected, while a `var`, a parameter and a call result are never constants. [src: spec/decisions/D-166-constant-diagnostics.md]"
     },
     {
       "id": "TYPE-E2",
       "file": "spec/features/types.md",
-      "line": 39,
+      "line": 43,
       "section": "Errors",
       "summary": "`void` written as the type of a parameter, a variable, a field or a collection element is rejected by the checker with a message containing \"void\". [src: spec/decisions/D-162-void-as-a-writable-type.md]"
     },
     {
       "id": "TYPE-E3",
       "file": "spec/features/types.md",
-      "line": 40,
+      "line": 44,
       "section": "Errors",
       "summary": "A `float` is never implicitly narrowed to `int`: a `float` initializer for an annotated `int` variable (`val n int = 1.5`), a `float` argument for an `int` parameter and a `float` returned from a function declared to return `int` are rejected by the checker with a message containing \"float\". [src: spec/decisions/D-172-int-to-float-widening-positions.md]"
     },
     {
       "id": "TYPE-E4",
       "file": "spec/features/types.md",
-      "line": 41,
+      "line": 45,
       "section": "Errors",
       "summary": "Division or modulo by zero at run time (`/`, `//` or `%`, on `int`, `float` or `byte` operands) panics: it ends the program with exit code 101 and a message containing \"divide by zero\". [src: spec/decisions/D-170-runtime-division-by-zero.md; ERR-3; ERR-5]"
     },
     {
       "id": "TYPE-E5",
       "file": "spec/features/types.md",
-      "line": 42,
+      "line": 46,
       "section": "Errors",
       "summary": "Declaring a user `struct`, `enum`, `union` or `interface` named `Option` or `Result` is rejected by the checker with `PN3002` (`'Option' is a built-in type and can't be declared again.`, help `choose another name`), and using either name as a `@@Generic` type parameter name is rejected per `GEN-E4`; they are reserved exactly like `Pool` and `Handle` (`POOL-E5`). [src: spec/decisions/D-185-pool-and-handle.md]"
     },
     {
       "id": "TYPE-E6",
       "file": "spec/features/types.md",
-      "line": 43,
+      "line": 47,
       "section": "Errors",
       "summary": "`INT64_MIN // -1` and `INT64_MIN % -1` (where `INT64_MIN` is `-9223372036854775808`, computed at run time) panic: they end the program with exit code 101 and a message containing \"Integer division overflowed\" (`Integer division overflowed: the smallest 64-bit integer cannot be divided by -1.`). Other integer overflow stays unspecified until sized integer types are decided (`OQ-6`). [src: spec/decisions/D-186-print-forms-and-ir-prereqs.md; ERR-3; ERR-5]"
+    },
+    {
+      "id": "TYPE-E7",
+      "file": "spec/features/types.md",
+      "line": 48,
+      "section": "Errors",
+      "summary": "A shift, including a compound shift, panics before shifting if the count is negative or at least the left operand's bit width (8 for `byte`, 64 for `int`). [src: spec/decisions/D-204-bitwise-and-binary-tcp.md] [no-case: native 0.6 feature outside the frozen C# suite]"
     },
     {
       "id": "UNION-1",
@@ -4365,42 +4421,56 @@
     {
       "id": "NET-1",
       "file": "spec/stdlib/net.md",
-      "line": 18,
+      "line": 20,
       "section": "Rules",
       "summary": "The prelude provides `tcp_listen` and `tcp_connect` for IPv4 `host:port` addresses. Ports are decimal from 1 through 65535. A listener requires a numeric address, accepts port 0 for an ephemeral port and requires explicit `0.0.0.0` for a wildcard bind. Connect resolves host names to IPv4 before its 30-second deadline starts. [src: spec/decisions/D-197-tcp-and-http-stdlib.md]"
     },
     {
       "id": "NET-2",
       "file": "spec/stdlib/net.md",
-      "line": 19,
+      "line": 21,
       "section": "Rules",
       "summary": "A listener's `local_addr()` returns its bound IPv4 address and port. Its `accept()` waits for a peer or listener error and returns a new stream on success. [src: spec/decisions/D-197-tcp-and-http-stdlib.md] [no-case: requires an enabled loopback host, covered by TcpStdlibTests]"
     },
     {
       "id": "NET-3",
       "file": "spec/stdlib/net.md",
-      "line": 20,
+      "line": 22,
       "section": "Rules",
       "summary": "A stream's `read(max_bytes)` accepts 1 through 1048576 and returns one to that many bytes, or empty bytes at orderly EOF. Its `write(data)` sends all bytes, including NUL, and succeeds immediately on empty input. Each call has one 30-second deadline. A failed write may have sent a prefix. [src: spec/decisions/D-197-tcp-and-http-stdlib.md] [no-case: requires a connected stream, covered by TcpStdlibTests]"
     },
     {
       "id": "NET-4",
       "file": "spec/stdlib/net.md",
-      "line": 21,
+      "line": 23,
       "section": "Rules",
       "summary": "`TCPListener` and `TCPStream` are opaque nominal resources. Methods may perform I/O through a `val`. Copies refer to the same resource. Closing any alias closes all aliases, repeated close has no effect and the last release closes an open socket. [src: spec/decisions/D-195-opaque-resource-types-and-all-caps-acronyms.md] [no-case: requires an open socket, covered by TcpStdlibTests]"
     },
     {
-      "id": "NET-E1",
+      "id": "NET-5",
+      "file": "spec/stdlib/net.md",
+      "line": 24,
+      "section": "Rules",
+      "summary": "`TCPStream:read_bytes(max)` requires 1 through 1048576 (1 MiB) and returns an `IOError` outside that range. Success returns 1 through `max` raw bytes or an empty `[]byte` only at orderly EOF. [src: spec/decisions/D-204-bitwise-and-binary-tcp.md] [no-case: native 0.6 feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NET-6",
       "file": "spec/stdlib/net.md",
       "line": 25,
+      "section": "Rules",
+      "summary": "`TCPStream:write_bytes(data)` sends all bytes on success, succeeds immediately for empty data and may send a prefix on failure. Both byte methods preserve `0x00` through `0xFF` without UTF-8 validation or encoding and retain the deadline, resource, host denial and error rules of NET-3, NET-4 and NET-E2. [src: spec/decisions/D-204-bitwise-and-binary-tcp.md] [no-case: native 0.6 feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NET-E1",
+      "file": "spec/stdlib/net.md",
+      "line": 29,
       "section": "Errors",
       "summary": "Neither resource type permits direct construction, field access, equality, inequality, hashing, use as a map key or use as a set element. [src: spec/decisions/D-195-opaque-resource-types-and-all-caps-acronyms.md]"
     },
     {
       "id": "NET-E2",
       "file": "spec/stdlib/net.md",
-      "line": 26,
+      "line": 30,
       "section": "Errors",
       "summary": "Hosts without network access return `IOError::PermissionDenied(\"Network access is disabled.\")` before parsing or resolving an address. Embedded NUL and invalid ports fail on enabled hosts with `IOError::Gremlin(\"Invalid network address.\")`. Timeouts and operations on closed sockets return `Gremlin` with `The connection timed out.` and `This socket is closed.` respectively. [src: spec/decisions/D-197-tcp-and-http-stdlib.md]"
     },
