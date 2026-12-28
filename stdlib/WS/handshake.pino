@@ -1,0 +1,169 @@
+module WS
+
+fn rol32(x int, shift int) int {
+  return ((x << shift) | (x >> (32 - shift))) & 0xffffffff
+}
+
+# FIPS 180-4. SHA-1 is needed only for the RFC 6455 handshake.
+fn sha1(input []byte) []byte {
+  var data = input
+  data:push(byte(128))
+  for data:len % 64 != 56 { data:push(byte(0)) }
+  for i in 8 { data:push(byte((input:len * 8) >> (56 - 8 * i))) }
+  var h = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
+  var w = []int { len: 80, init: 0 }
+  for block in (data:len // 64) {
+    for i in 16 {
+      var word = 0
+      for j in 4 { word = (word << 8) | int(data[block * 64 + i * 4 + j]) }
+      w[i] = word
+    }
+    for i in 16 .. 80 { w[i] = rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1) }
+    var a = h[0]
+    var b = h[1]
+    var c = h[2]
+    var d = h[3]
+    var e = h[4]
+    for i in 80 {
+      var f = b ^ c ^ d
+      var k = 0xca62c1d6
+      if i < 20 {
+        f = (b & c) | (~b & d)
+        k = 0x5a827999
+      } else if i < 40 {
+        k = 0x6ed9eba1
+      } else if i < 60 {
+        f = (b & c) | (b & d) | (c & d)
+        k = 0x8f1bbcdc
+      }
+      val t = (rol32(a, 5) + f + e + k + w[i]) & 0xffffffff
+      e = d
+      d = c
+      c = rol32(b, 30)
+      b = a
+      a = t
+    }
+    for i, v in [a, b, c, d, e] { h[i] = (h[i] + v) & 0xffffffff }
+  }
+  var out = []byte
+  for word in h { for i in 4 { out:push(byte(word >> (24 - 8 * i))) } }
+  return out
+}
+
+pub fn accept_key(key string) string {
+  return base64_encode(sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"):bytes()))
+}
+
+fn handshake_error() WSError {
+  return WSError::Handshake("Invalid WebSocket upgrade.")
+}
+
+fn has_token(value string, token string) bool {
+  for part in value:lower():split(",") {
+    if part:trim() == token { return true }
+  }
+  return false
+}
+
+fn valid_target(s string) bool {
+  if s == "" or s:contains("#") { return false }
+  for b in s:bytes() {
+    if int(b) <= 32 or int(b) >= 127 { return false }
+  }
+  return true
+}
+
+# Read exactly through the blank line, retaining the buffer and cursor.
+fn read_headers(mut reader Reader) Result[[]string, WSError] {
+  val sb = string_builder(512)
+  var end = 0
+  for i in 16384 {
+    val b = int(reader:next_byte()?)
+    if b == 13 and end % 2 == 0 {
+      end += 1
+    } else if b == 10 and end % 2 == 1 {
+      end += 1
+    } else {
+      if end % 2 == 1 or (b < 32 and b != 9) or b == 127 { return Result::Failure(handshake_error()) }
+      end = 0
+    }
+    if end == 4 { return Result::Success(sb:to_string():byte_slice(0, i - 3):split("\r\n")) }
+    sb:write_byte(byte(b))
+  }
+  return Result::Failure(WSError::Handshake("Upgrade headers exceed 16 KiB."))
+}
+
+fn validate(lines []string, client bool, key string) Result[string, WSError] {
+  if lines:len == 0 { return Result::Failure(handshake_error()) }
+  if client {
+    if not lines[0]:starts_with("HTTP/1.1 101 ") { return Result::Failure(handshake_error()) }
+  } else {
+    val first = lines[0]:split(" ")
+    if first:len != 3 or first[0] != "GET" or not first[1]:starts_with("/") or not valid_target(first[1]) or first[2] != "HTTP/1.1" {
+      return Result::Failure(handshake_error())
+    }
+  }
+  var upgrade = false
+  var connection = false
+  var host = false
+  var version = false
+  var challenge = ""
+  var accepted = false
+  for i in 1 .. lines:len {
+    val line = lines[i]
+    val pos = line:index_of(":")
+    if pos < 1 { return Result::Failure(handshake_error()) }
+    val name = line:byte_slice(0, pos):lower()
+    for b in name:bytes() {
+      val n = int(b)
+      if not ((n >= 97 and n <= 122) or (n >= 48 and n <= 57) or "!#\$%&'*+-.^_|`~":contains(str(rune(n)))) {
+        return Result::Failure(handshake_error())
+      }
+    }
+    val value = line:byte_slice(pos + 1, line:byte_len):trim()
+    # No HTTP body may precede the first WebSocket frame.
+    if name == "transfer-encoding" or (name == "content-length" and value != "0") { return Result::Failure(handshake_error()) }
+    if name == "upgrade" { upgrade = upgrade or has_token(value, "websocket") }
+    if name == "connection" { connection = connection or has_token(value, "upgrade") }
+    if client {
+      if name == "sec-websocket-extensions" or name == "sec-websocket-protocol" { return Result::Failure(handshake_error()) }
+      if name == "sec-websocket-accept" {
+        if accepted or value != accept_key(key) { return Result::Failure(handshake_error()) }
+        accepted = true
+      }
+    } else if name == "host" {
+      if host or not valid_target(value) { return Result::Failure(handshake_error()) }
+      host = true
+    } else if name == "sec-websocket-version" {
+      if version or value != "13" { return Result::Failure(handshake_error()) }
+      version = true
+    } else if name == "sec-websocket-key" {
+      if challenge != "" or value:byte_len != 24 { return Result::Failure(handshake_error()) }
+      val nonce = base64_decode(value) or { return Result::Failure(handshake_error()) }
+      if nonce:len != 16 or base64_encode(nonce) != value { return Result::Failure(handshake_error()) }
+      challenge = value
+    }
+  }
+  if not upgrade or not connection { return Result::Failure(handshake_error()) }
+  if client and accepted { return Result::Success("") }
+  if not client and host and version and challenge != "" { return Result::Success(accept_key(challenge)) }
+  return Result::Failure(handshake_error())
+}
+
+fn upgrade(mut reader Reader, addr string, path string) Result[void, WSError] {
+  val headers = "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+  var key = ""
+  if reader:client {
+    val nonce = random_bytes(16) or { return Result::Failure(WSError::IO(str(err))) }
+    key = base64_encode(nonce)
+    val request = "GET $path HTTP/1.1\r\nHost: $addr\r\n$(headers)Sec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    reader:stream:write_bytes(request:bytes()) or { return Result::Failure(WSError::IO(str(err))) }
+  }
+  val lines = read_headers(mut reader)?
+  val answer = validate(lines, reader:client, key)?
+  if not reader:client {
+    val response = "HTTP/1.1 101 Switching Protocols\r\n$(headers)Sec-WebSocket-Accept: $answer\r\n\r\n"
+    reader:stream:write_bytes(response:bytes()) or { return Result::Failure(WSError::IO(str(err))) }
+  }
+  return Result::Success
+}

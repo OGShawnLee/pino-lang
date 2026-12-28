@@ -1,0 +1,238 @@
+from STD::WS import accept_key, accept, accept_with, connect, connect_with, Config, Message, WSError, WSConn
+
+test "RFC 6455 section 1.3" {
+  assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+fn payload(size int) []byte {
+  var data = []byte
+  for i in size { data:push(byte(i)) }
+  return data
+}
+
+fn exchange(c WSConn) {
+  assert c:send_ping(payload(126)) is Result::Failure
+  assert c:close(1005, "") is Result::Failure
+  c:send_text("hello"):unwrap()
+  assert c:recv():unwrap() == Message::Text("café 世界")
+  for size in [0, 125, 1024, 70000] {
+    val data = payload(size)
+    c:send_binary(data):unwrap()
+    assert c:recv():unwrap() == Message::Binary(data)
+  }
+  c:send_ping("echo":bytes()):unwrap()
+  assert c:recv():unwrap() == Message::Pong("echo":bytes())
+  c:close(1000, "bye"):unwrap()
+}
+
+test "client and server exchange text, binary, ping and close" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val peer = spawn fn {
+    exchange(connect_with(addr, "/chat?q=1", Config {}):unwrap())
+    return true
+  }
+  val c = accept(listener:accept():unwrap()):unwrap()
+  listener:close()
+  serve(c)
+  assert peer:join()
+}
+
+fn serve(c WSConn) {
+  assert c:recv():unwrap() == Message::Text("hello")
+  c:send_text("café 世界"):unwrap()
+  for size in [0, 125, 1024, 70000] {
+    val data = payload(size)
+    assert c:recv():unwrap() == Message::Binary(data)
+    c:send_binary(data):unwrap()
+  }
+  assert c:recv():unwrap() == Message::Ping("echo":bytes())
+  assert c:recv():unwrap() == Message::Close(1000, "bye")
+  match c:recv() {
+    when Result::Failure(e) { assert e == WSError::Closed(1000, "bye") }
+    else { panic("Read past Close.") }
+  }
+}
+
+fn request() string {
+  return "GET / HTTP/1.1\r\nHost: localhost\r\nuPgRaDe: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+}
+
+fn response(key string) string {
+  return "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $key\r\n\r\n"
+}
+
+fn read_exact(stream TCPStream, size int) []byte {
+  var out = []byte
+  for out:len < size {
+    val chunk = stream:read_bytes(size - out:len):unwrap()
+    assert chunk:len > 0
+    for b in chunk { out:push(b) }
+  }
+  return out
+}
+
+fn pipeline(stream TCPStream, header string, frames string) {
+  var data = header:bytes()
+  for b in hex_decode(frames):unwrap() { data:push(b) }
+  stream:write_bytes(data):unwrap()
+}
+
+fn raw_client(addr string, frames string) TCPStream {
+  val stream = tcp_connect(addr):unwrap()
+  pipeline(stream, request(), frames)
+  val expected = response("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="):bytes()
+  assert read_exact(stream, expected:len) == expected
+  return stream
+}
+
+test "pipelined fragments split UTF-8 across Ping and Pong and echo Close" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val peer = spawn fn {
+    # Mask 01020304 on each frame. Text is e2 82 ac (Euro sign).
+    val s = raw_client(addr, "018101020304e3898101020304408a81010203044380820102030483ae88850102030402ea617d64")
+    assert hex_encode(read_exact(s, 10)) == "8a0141880503e8627965"
+    s:close()
+    return true
+  }
+  val c = accept(listener:accept():unwrap()):unwrap()
+  listener:close()
+  assert c:recv_raw():unwrap() == Message::Ping("A":bytes())
+  c:send_pong("A":bytes()):unwrap()
+  assert c:recv():unwrap() == Message::Pong("B":bytes())
+  assert c:recv():unwrap() == Message::Text("€")
+  assert c:recv():unwrap() == Message::Close(1000, "bye")
+  assert peer:join()
+}
+
+fn client_key(s TCPStream) string {
+  var header = ""
+  for not header:ends_with("\r\n\r\n") {
+    header += str(rune(int(read_exact(s, 1)[0])))
+    assert header:byte_len < 1024
+  }
+  assert header:starts_with("GET /chat HTTP/1.1\r\n")
+  val key = header:split("Sec-WebSocket-Key: ")[1]:split("\r\n")[0]
+  assert base64_decode(key):unwrap():len == 16
+  return key
+}
+
+test "client rejects wrong Accept, missing Upgrade and masked server frames" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val peer = spawn fn {
+    for 2 {
+      match connect(addr, "/chat") {
+        when Result::Failure(e) { assert e is WSError::Handshake }
+        else { panic("Accepted an invalid response.") }
+      }
+    }
+    val c = connect(addr, "/chat"):unwrap()
+    assert c:recv():unwrap() == Message::Text("Hi")
+    match c:recv() {
+      when Result::Failure(e) { assert e is WSError::Protocol }
+      else { panic("Accepted a masked response.") }
+    }
+    return true
+  }
+  bad_responses(listener)
+  listener:close()
+  assert peer:join()
+}
+
+fn bad_responses(listener TCPListener) {
+  for i in 3 {
+    val s = listener:accept():unwrap()
+    val answer = response(accept_key(client_key(s)))
+    if i == 0 { s:write_bytes(response("bad"):bytes()):unwrap() }
+    if i == 1 { s:write_bytes(answer:replace("Upgrade: websocket\r\n", ""):bytes()):unwrap() }
+    if i == 2 { pipeline(s, answer, "81024869818001020304") }
+    s:close()
+  }
+}
+
+fn reject_requests(listener TCPListener, count int) {
+  for count {
+    match accept(listener:accept():unwrap()) {
+      when Result::Failure(e) { assert e is WSError::Handshake }
+      else { panic("Accepted an invalid request.") }
+    }
+  }
+}
+
+test "server requires GET, Upgrade, version 13 and one 16-byte nonce" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val req = request()
+  val bad = [req:replace("GET", "POST"), req:replace("Host:", "Content-Length: 3\r\nHost:"), req:replace("uPgRaDe: WebSocket\r\n", ""), req:replace("13", "12"), req:replace("dGhl", "X"), req:replace("Host:", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nHost:")]
+  val peer = spawn fn {
+    for header in bad {
+      val s = tcp_connect(addr):unwrap()
+      s:write_bytes(header:bytes()):unwrap()
+      assert s:read_bytes(1):unwrap():len == 0
+      s:close()
+    }
+    return true
+  }
+  reject_requests(listener, bad:len)
+  listener:close()
+  assert peer:join()
+}
+
+fn reject_frames(listener TCPListener, count int, oversized bool) {
+  val cfg = Config { max_frame_bytes: 8, max_message_bytes: 9 }
+  for count {
+    val c = accept_with(listener:accept():unwrap(), cfg):unwrap()
+    match c:recv() {
+      when Result::Failure(e) {
+        if oversized { assert e is WSError::FrameTooLarge }
+        else { assert e is WSError::Protocol }
+      }
+      else { panic("Accepted an invalid frame.") }
+    }
+    assert c:send_text("x") is Result::Failure
+  }
+}
+
+fn check_frames(frames []string, oversized bool) {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val peer = spawn fn {
+    for frame in frames {
+      val s = raw_client(addr, frame)
+      s:close()
+    }
+    return true
+  }
+  reject_frames(listener, frames:len, oversized)
+  listener:close()
+  assert peer:join()
+}
+
+test "reject unmasked, RSV, reserved opcode, control, fragmentation and length violations" {
+  check_frames(["8100", "c180", "a180", "9180", "8380", "0980", "89fe", "8080", "0180000000008280", "82fe007d", "82ff000000000000ffff", "82ff8000000000000000"], false)
+}
+
+test "reject invalid UTF-8, one-byte Close, reserved status and malformed reason" {
+  check_frames(["818200000000c080", "818300000000eda080", "818100000000e2", "88810000000000", "88820000000003ed", "88830000000003e8ff"], false)
+}
+
+test "enforce frame and reassembled message bounds before reading bodies" {
+  check_frames(["8289", "82ff7fffffffffffffff", "02850000000001020304058085"], true)
+}
+
+test "empty Close interrupts a partial message and receives an empty reply" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val peer = spawn fn {
+    val s = raw_client(addr, "01810000000061888000000000")
+    assert hex_encode(read_exact(s, 2)) == "8800"
+    s:close()
+    return true
+  }
+  val c = accept(listener:accept():unwrap()):unwrap()
+  listener:close()
+  assert c:recv():unwrap() == Message::Close(1005, "")
+  assert peer:join()
+}

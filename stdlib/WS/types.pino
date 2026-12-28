@@ -1,0 +1,24 @@
+module WS
+
+pub union WSError {
+  IO(string)
+  Handshake(string)
+  Protocol(string)
+  FrameTooLarge(string)
+  Closed(int, string)
+}
+
+pub enum Opcode { Continuation Text Binary Close Ping Pong }
+
+pub union Message {
+  Text(string)
+  Binary([]byte)
+  Ping([]byte)
+  Pong([]byte)
+  Close(int, string)
+}
+
+pub struct Config {
+  pub max_frame_bytes int = 1048576
+  pub max_message_bytes int = 4194304
+}

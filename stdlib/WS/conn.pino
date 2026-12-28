@@ -1,0 +1,146 @@
+module WS
+
+struct Status {
+  code int = 0
+  reason string = ""
+}
+
+struct Input {
+  buf []byte
+  pos int
+  pending Opcode
+  mut data []byte
+}
+
+fn save(reader Reader) Input {
+  return Input { buf: reader:buf, pos: reader:pos, pending: reader:pending, data: reader:data }
+}
+
+fn open_ws(stream TCPStream, cfg Config, client bool, addr string, path string) Result[WSConn, WSError] {
+  var reader = Reader { stream: stream, client: client, cfg: cfg }
+  upgrade(mut reader, addr, path) or {
+    stream:close()
+    return Result::Failure(err)
+  }
+  val input = channel[Input](1)
+  input:send(save(reader))
+  val output = channel[Status](1)
+  output:send(Status {})
+  return Result::Success(WSConn { stream: stream, client: client, cfg: cfg, input: input, output: output })
+}
+
+pub fn connect(addr string, path string) Result[WSConn, WSError] {
+  return connect_with(addr, path, Config {})
+}
+
+pub fn connect_with(addr string, path string, cfg Config) Result[WSConn, WSError] {
+  if not valid_target(addr) or not path:starts_with("/") or not valid_target(path) { return Result::Failure(handshake_error()) }
+  val stream = tcp_connect(addr) or { return Result::Failure(WSError::IO(str(err))) }
+  return open_ws(stream, cfg, true, addr, path)
+}
+
+pub fn accept(stream TCPStream) Result[WSConn, WSError] {
+  return accept_with(stream, Config {})
+}
+
+pub fn accept_with(stream TCPStream, cfg Config) Result[WSConn, WSError] {
+  return open_ws(stream, cfg, false, "", "")
+}
+
+fn close_body(code int, reason string) []byte {
+  var body = [byte(code >> 8), byte(code)]
+  for b in reason:bytes() { body:push(b) }
+  return body
+}
+
+pub struct WSConn {
+  stream TCPStream
+  cfg Config
+  client bool
+  # Aliases share one read cursor. Serialize writes separately so a
+  # blocked receiver does not prevent another task from sending.
+  input Channel[Input]
+  output Channel[Status]
+
+  fn stop() {
+    val status = self:output:recv():unwrap()
+    if status:code == 0 {
+      self:stream:close()
+      self:output:send(Status { code: 1006 })
+    } else {
+      self:output:send(status)
+    }
+  }
+
+  fn send(op Opcode, data []byte, next Status) Result[void, WSError] {
+    val control = wire_code(op) >= 8
+    if control and data:len > 125 { return Result::Failure(invalid()) }
+    if data:len > self:cfg:max_frame_bytes or (not control and data:len > self:cfg:max_message_bytes) {
+      return Result::Failure(too_large())
+    }
+    val status = self:output:recv():unwrap()
+    if status:code != 0 {
+      self:output:send(status)
+      if op == Opcode::Close { return Result::Success }
+      return Result::Failure(WSError::Closed(status:code, status:reason))
+    }
+    val result = write_frame(self:stream, self:client, op, data)
+    val done = op == Opcode::Close or result is Result::Failure
+    if done { self:stream:close() }
+    if result is Result::Failure { self:output:send(Status { code: 1006 }) }
+    else { self:output:send(next) }
+    return result
+  }
+
+  pub fn send_text(s string) Result[void, WSError] {
+    val data = s:bytes()
+    if not utf8(data) { return Result::Failure(invalid()) }
+    return self:send(Opcode::Text, data, Status {})
+  }
+
+  pub fn send_binary(b []byte) Result[void, WSError] { return self:send(Opcode::Binary, b, Status {}) }
+  pub fn send_ping(payload []byte) Result[void, WSError] { return self:send(Opcode::Ping, payload, Status {}) }
+  pub fn send_pong(payload []byte) Result[void, WSError] { return self:send(Opcode::Pong, payload, Status {}) }
+
+  pub fn close(code int, reason string) Result[void, WSError] {
+    if not valid_code(code) or reason:byte_len > 123 or not utf8(reason:bytes()) { return Result::Failure(invalid()) }
+    return self:send(Opcode::Close, close_body(code, reason), Status { code: code, reason: reason })
+  }
+
+  fn receive(auto_pong bool) Result[Message, WSError] {
+    var state = self:input:recv():unwrap()
+    var reader = Reader { stream: self:stream, cfg: self:cfg, client: self:client, buf: state:buf, pos: state:pos, pending: state:pending, data: state:data }
+    state:data = []byte
+    val status = self:output:recv():unwrap()
+    self:output:send(status)
+    if status:code != 0 {
+      self:input:send(save(reader))
+      return Result::Failure(WSError::Closed(status:code, status:reason))
+    }
+    val msg = reader:read_frame() or {
+      self:stop()
+      self:input:send(save(reader))
+      return Result::Failure(err)
+    }
+    if msg is Message::Ping(body) {
+      if auto_pong {
+        self:send_pong(body) or {
+          self:input:send(save(reader))
+          return Result::Failure(err)
+        }
+      }
+    }
+    if msg is Message::Close(code, reason) {
+      val reply = if code == 1005 then []byte else close_body(code, reason)
+      self:send(Opcode::Close, reply, Status { code: code, reason: reason }) or {
+        self:input:send(save(reader))
+        return Result::Failure(err)
+      }
+    }
+    self:input:send(save(reader))
+    return Result::Success(msg)
+  }
+
+  pub fn recv() Result[Message, WSError] { return self:receive(true) }
+  pub fn recv_raw() Result[Message, WSError] { return self:receive(false) }
+}
