@@ -8,14 +8,12 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Perf Opportunities (Open — Active Native Pino)
 
-- **Ticket `160` / `202d` — `sh_probe` reuse (`k in m` + `m[k]`) & 1.5× map growth with holes** (`self-host/modules/CEmitter/`): tombstones completed in `202d` (`-88.2%` churn allocs); `sh_probe` reuse eliminates duplicate key hash/probe and 1.5× growth trims steady-churn peak RAM.
 - **Ticket `163` / `181` — Workspace parse cache & mtime-aware directory export cache in LSP** (`self-host/modules/{Modules,LSP/imports}.pino`): avoid reparsing shared dependencies and rereading unchanged disk members on repeated LSP completions/edits.
-- **Ticket `164` — Direct payload helper between `Driver.pino` and `MCP.pino`** (`self-host/modules/{Driver,MCP}.pino`): local CLI calls (`check --json`, `explain`) serialize and re-parse the JSON-RPC envelope; a direct payload helper removes 2 round-trips.
-- **Ticket `172` — Parallelize independent native compile checks in `codegen_test.pino`** (`self-host/test/codegen_test.pino`): `codegen_test` accounts for ~60% of the entire FTLC bootstrap run; splitting or parallelizing will cut full bootstrap under ~35 s.
 - **Ticket `199` — Ryū/Dragonbox `pino_format_f64_buf`** (`runtime-re/str/str_format.inc`): replace the 17-iteration `snprintf`/`strtod` loop with Ryū/Dragonbox.
-- **Ticket `202d` — Skip unused `SjEvent` reader emission for flat-only `@@JSON` programs (`self-host/modules/CEmitter/json_serde.pino`)**: further shrinks emitted C & binary size for flat REST microservices.
-- **Ticket `207b` / `209a` — Native checked `[]byte -> string` UTF-8 conversion + `write_frame` prealloc (`stdlib/{Redis,WS}`)**: removes duplicate UTF-8 pass + byte-by-byte `StringBuilder` copy on 1 MiB Redis/WS payloads.
-- **Ticket `201l` — Zero-copy in-place HTTP header parsing (`decode`), contiguous single-check header writes (`format_headers`), `k_http_char` in `authority()`, and conditional lowercase writeback (`runtime-re/http/http_wire.inc`)**: removes the 32 KiB `line[]` `memcpy` on normal buffered requests and cuts branching 4× in `format_headers()`.
+- **Ticket `206b` — Boxed map `sh_compact` equal-size bucket reuse (`CEmitter/runtime.pino`) & zero-extra-copy `sh_tls_text` (`CEmitter/tls.pino`)**: saves 1 alloc/free per boxed-map compaction and 1 buffer copy per full TLS text read.
+- **Ticket `202e` — Separate flat-JSON cursor/error frame in `json_flat.pino` (`self-host/modules/CEmitter/`)**: shrinks flat decoder stack in mixed flat+nested programs.
+- **Ticket `207b` / `209a` — Switch `STD::Redis` & `STD::WS` onto new native `bytes_to_string` + `write_frame` prealloc (`stdlib/{Redis,WS}`)**: now unblocked by `202e`!
+- **Ticket `201o` — SWAR ASCII fast-skip in `read_body()` (`http_wire.inc`), inline buffered chunk-extension & trailing `\r\n` check (`http_client.inc`), and zero-copy `tls_posix_fill()` BIO (`tls_posix.inc`)**: next Runtime Perf Pass (`201p`).
 
 ## Open (Active Native Pino)
 
@@ -28,6 +26,17 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Resolved (recent — 0.6 Sprint)
 
+- **Runtime C99 Perf Pass 25 (SWAR `field_text()` & Chunked Parsing, `tls_posix` Retry + Zero-Copy BIO & Balanced `<= 644` LOC Tests)** → `201o` (`70a3ff06`, `runtime-re/`, `64` files UTF-8/LF, `3,414,410` checks, `allocs=55,267 == frees=55,267`, `0` warnings/leaks).
+- **Normative Spec `D-206` (Opt-In TLS/HTTPS/Chunked), `bytes_to_string`, HTTP Client Conformance & `spec/rules.json`** → `206c` (`c5238b08`, `755` rules, `17/17` `SpecLintTests|HttpClientTests` + native `client.pino` exact match).
+- **`self-host/` Opt-In `TLSStream` & `https://` (`PINO_TLS`), `sh_reindex` Bucket Reuse (`-37.5%` Churn Bytes) & Gate All 14 `STD::` Suites** → `206b` (`e2408b92`, `self-host/`, `282/282` across 34 suites, `0` TLS/thread refs in `stage2.c`, `0` warnings/leaks, Stage 0 promoted).
+- **Runtime C99 Perf Pass 24 (No-`_chkstk` HTTP Hot Path, Static Header Interning, SWAR `scan_eol` & Cached TLS Contexts)** → `201n` (`502a6dbe`, `runtime-re/`, `64` files UTF-8/LF, `3,409,978` checks, `allocs=49,552 == frees=49,552`, `0` warnings/leaks).
+- **`STD::Postgres` — 100% Pure-Pino PostgreSQL v3 Wire Driver (`SCRAM-SHA-256`, `Extended Query`, `LISTEN`/`NOTIFY`, Transactions & Pools)** → `211` (`b41add8e`, `stdlib/Postgres/`, `64–282` LOC/module, `11/11` FTLC/TCC/strict GCC `0` warnings/leaks, `~/.pino/stdlib/Postgres/` synced).
+- **Runtime C99 Client `Transfer-Encoding: chunked` (`https://example.com/` HTTP 200!) & HTTP/TLS Perf Pass 23** → `206a2` (`871f3fa1`, `runtime-re/`, `64` files UTF-8/LF, `3,409,301` checks, live HTTPS 200 on GCC & TCC, `0` warnings/leaks).
+- **`self-host/` Speed & Ergonomics Pass 10 (3-Way Split `codegen_test` `43.9 s` Bootstrap, Native `bytes_to_string`, Flat-Only `@@JSON` C Trim, Map Compaction + Probe Reuse & Direct `Driver`↔`MCP`)** → `202e` (`5809f1cd`, `self-host/`, `254/254` across 27 suites in `43.9 s`, `-14.6%` map churn peak RAM, `0` `SjEvent` on flat REST, Stage 0 promoted).
+- **Native Opt-In TLS Engine (`PINO_TLS`: Win32 Dynamic SChannel + POSIX OpenSSL, StartTLS & `https://` Client)** → `206a` (`df7a4925`, `runtime-re/`, `62` files UTF-8/LF, `62/62` checks, `3,403,636` checks, live SChannel verified on GCC & TCC `0` warnings/leaks).
+- **Pure-Pino Go-Style Stdlib Pack #2 (`STD::CLI`, `STD::Metrics` Amrita & `STD::Webhook`)** → `212b` (`d33d35d9`, `stdlib/{CLI,Metrics,Webhook}/`, max `122` LOC, `9/9` FTLC/TCC/strict GCC `0` warnings/leaks, `Friction: None`, `~/.pino/stdlib/` synced).
+- **Pure-Pino Go-Style Stdlib Pack #1 (`STD::TOML`, `STD::CSV` & `STD::S3` AWS SigV4)** → `212a` (`755a9be`, `stdlib/{TOML,CSV,S3}/`, max `164` LOC, `11/11` FTLC/TCC/strict GCC `0` warnings/leaks, `~/.pino/stdlib/` synced).
+- **Runtime C99 Perf Pass 22 (Zero-Copy In-Place HTTP `decode()`, Contiguous `format_headers()`, `authority()` LUT & Conditional Lowercase)** → `201m` (`1dbb3dd`, `runtime-re/`, `3,403,600` checks, `allocs=49,263 == frees=49,263`, `0` warnings).
 - **Runtime C99 Perf Pass 21 (HTTP 256-Byte Char LUT, Single-Pass ASCII `field_text`, Length-Switched Headers, Bulk Line Scan & `enc_hex` Cleanup)** → `201l` (`b2f8eff`, `runtime-re/`, `3,401,728` checks, `allocs=49,123 == frees=49,123`, `0` warnings).
 - **`self-host/` Perf Pass 9 (Direct-to-Slot Flat `@@JSON` Decode `-78.7%` bytes / `0` `SjEvent`, Unboxed String Queries, Map Tombstones `-88.2%` Churn Allocs & Scalar Snapshot Zero-Skip)** → `202d` (`b44d1ba`, `self-host/`, `246/246` across 24 suites in `67.3 s`, `0` warnings/leaks).
 - **Runtime C99 Perf Pass 20 (Inline SSO HTTP `read_body`, Zero-`snprintf` Responses, Direct `conn_read` & Pair-LUT `pino_uuid_v4`)** → `201k` (`f816e07`, `runtime-re/`, `3,253,290` checks, `allocs=48,949 == frees=48,949`, `0` warnings).
