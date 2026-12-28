@@ -65,7 +65,8 @@ Central routing directory for all agents. Read this first.
   - **ALL-CAPS acronyms** in module filenames, module names, attributes, `struct`, `enum`, `union`, `interface`, and variant names (`AST.pino`, `IR.pino`, `RCPasses.pino`, `MCP.pino`, `LSP.pino`, `ASTArena`, `IRModule`, `LSPServer`, `ABI`, `JSON`, `@@JSON`, `HTTPHeader`, `TCPListener`, `VM`, `EOF`).
   - **`snake_case`** for variables, fields, functions, and methods (`check_expr`, `read_stdin_bytes`, `byte_slice`).
   - **Directory modules (`D-200`):** `modules/<Name>/*.pino` with explicit `module Name` header sharing full private module visibility — **NO `extend` and NO `partial` structs**.
-  - **Compile-time typed JSON (0.7 target, owner-approved Option B):** automatic `json_decode[T]` / `json_encode(v)` for eligible structs (zero boilerplate, zero reflection, streaming directly over `pino_json.c`) with a single optional ALL-CAPS `@@JSON(...)` attribute on fields or struct for overrides (`"custom_name"`, `rename_all`, `skip`, `omit_empty`).
+  - **Compile-time typed JSON (`D-201`, owner-approved Option B):** automatic `json_decode[T]` / `json_encode(v)` for eligible structs (zero boilerplate, zero reflection, streaming directly over `pino_json.c`) with a single optional ALL-CAPS `@@JSON(...)` attribute on fields or struct for overrides (`"custom_name"`, `rename_all`, `skip`, `omit_empty`).
+  - **C FFI deferred (owner, 2026-12-27):** keep C FFI out of scope for now; prioritize stdlib batteries (`URL`, `UUID`, `DateTime`/ISO-8601, concurrent `http_serve`) and a minimalist, high-throughput, concurrent Go-class REST framework designed in pure Pino.
   - **Continuous `self-host/` perf tuning (owner, 2026-12-27):** interleave surgical `self-host/` optimization passes between major feature tickets whenever significant opportunities surface.
 - **C# style (`pino-csharp-re/` — FROZEN as Stage 0 / Playground v0.5 legacy after `144`):**
   - uppercase acronyms (`EOF`, `IR`, `AST`)
