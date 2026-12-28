@@ -52,7 +52,7 @@ function Invoke-BootstrapStep {
 function Invoke-Stage2Suites {
   param([string]$Compiler, [string[]]$NativeFlags)
 
-  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'crypto_chan', 'json_serde', 'http_pool', 'rest', 'bitwise_tcp'
+  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'crypto_chan', 'json_serde', 'http_pool', 'rest', 'mysql', 'bitwise_tcp'
   $heavy = 'codegen', 'bitwise_tcp', 'dirmod', 'checker'
   $queue = $heavy + @($suites | Where-Object { $_ -notin $heavy })
   $limit = [Math]::Min([Math]::Max([Environment]::ProcessorCount, 1), 4)
@@ -69,7 +69,11 @@ function Invoke-Stage2Suites {
         $running[$suite] = $job
         $proc.StartInfo.FileName = $Compiler
         $proc.StartInfo.WorkingDirectory = $root
-        $testPath = if ($suite -eq 'rest') { 'stdlib/REST/rest_test.pino' } else { "self-host/test/$($suite)_test.pino" }
+        $testPath = switch ($suite) {
+          'rest' { 'stdlib/REST/rest_test.pino' }
+          'mysql' { 'stdlib/MySQL/mysql_test.pino' }
+          default { "self-host/test/$($suite)_test.pino" }
+        }
         $proc.StartInfo.Arguments = (@('test', $testPath, '--strict') + $NativeFlags) -join ' '
         $proc.StartInfo.UseShellExecute = $false
         $proc.StartInfo.RedirectStandardInput = $true

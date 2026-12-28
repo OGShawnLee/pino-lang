@@ -1,0 +1,96 @@
+module MySQL
+
+fn isolation(level IsolationLevel) string {
+  return match level {
+    when IsolationLevel::ReadCommitted -> "READ COMMITTED"
+    when IsolationLevel::RepeatableRead -> "REPEATABLE READ"
+    when IsolationLevel::Serializable -> "SERIALIZABLE"
+  }
+}
+
+fn start_tx(conn Conn, level string) Result[Tx, MySQLError] {
+  if conn:in_tx() { return Result::Failure(MySQLError::Protocol("A transaction is already active.")) }
+  if level != "" { conn:query("SET TRANSACTION ISOLATION LEVEL $level")? }
+  conn:query("START TRANSACTION") or {
+    if level != "" { conn:invalidate() }
+    return Result::Failure(err)
+  }
+  val s = conn:snapshot()
+  if not s:in_tx {
+    conn:invalidate()
+    return Result::Failure(MySQLError::Protocol("MySQL did not start a transaction."))
+  }
+  return Result::Success(Tx { conn: conn, epoch: s:epoch })
+}
+
+fn scoped(tx Tx, body fn (Tx) -> Result[void, MySQLError]) Result[void, MySQLError] {
+  body(tx) or {
+    val _ = tx:rollback()
+    return Result::Failure(err)
+  }
+  return tx:commit()
+}
+
+fn identifier(name string) bool {
+  if name == "" { return false }
+  for b in name:bytes() {
+    val c = int(b)
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 { continue }
+    return false
+  }
+  return true
+}
+
+pub struct Tx {
+  conn Conn
+  epoch int
+
+  fn active() Result[void, MySQLError] {
+    val s = self:conn:snapshot()
+    if not s:in_tx or s:epoch != self:epoch or s:lease != self:conn:lease {
+      return Result::Failure(MySQLError::Protocol("This transaction is no longer active."))
+    }
+    return Result::Success
+  }
+
+  pub fn query(sql string) Result[QueryResult, MySQLError] {
+    self:active()?
+    return self:conn:query(sql)
+  }
+
+  pub fn query_params(sql string, params []Param) Result[QueryResult, MySQLError] {
+    self:active()?
+    return self:conn:query_params(sql, params)
+  }
+
+  pub fn exec(sql string, params []Param) Result[QueryResult, MySQLError] {
+    self:active()?
+    return self:conn:exec(sql, params)
+  }
+
+  fn finish(sql string) Result[void, MySQLError] {
+    self:active()?
+    self:conn:query(sql) or {
+      self:conn:invalidate()
+      return Result::Failure(err)
+    }
+    if self:conn:in_tx() {
+      self:conn:invalidate()
+      return Result::Failure(MySQLError::Protocol("MySQL did not finish the transaction."))
+    }
+    return Result::Success
+  }
+
+  pub fn commit() Result[void, MySQLError] { return self:finish("COMMIT") }
+  pub fn rollback() Result[void, MySQLError] { return self:finish("ROLLBACK") }
+
+  fn checkpoint(op string, name string) Result[void, MySQLError] {
+    if not identifier(name) { return Result::Failure(MySQLError::Protocol("Invalid savepoint identifier.")) }
+    self:query("$op `$name`")?
+    return Result::Success
+  }
+
+  pub fn savepoint(name string) Result[void, MySQLError] { return self:checkpoint("SAVEPOINT", name) }
+  pub fn rollback_to(name string) Result[void, MySQLError] { return self:checkpoint("ROLLBACK TO SAVEPOINT", name) }
+  pub fn release_savepoint(name string) Result[void, MySQLError] { return self:checkpoint("RELEASE SAVEPOINT", name) }
+}

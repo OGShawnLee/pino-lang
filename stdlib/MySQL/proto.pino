@@ -1,0 +1,258 @@
+module MySQL
+
+struct Reply {
+  status Status
+  result QueryResult
+}
+
+struct Prepared {
+  id int
+  count int
+}
+
+fn command(stream TCPStream, code int, payload []byte) Result[Wire, MySQLError] {
+  var wire = Wire { stream: stream }
+  var packet = [byte(code)]
+  packet:reserve(payload:len + 1)
+  append_bytes(mut packet, payload)
+  wire:send(packet)?
+  return Result::Success(wire)
+}
+
+fn stmt_close(stream TCPStream, id int) Result[void, MySQLError] {
+  var data = []byte
+  put_le(mut data, id, 4)
+  command(stream, 0x19, data)?
+  return Result::Success
+}
+
+fn column(data []byte) Result[ColumnDef, MySQLError] {
+  var p = Packet { data: data }
+  for 4 {
+    val size = p:lenenc_int()
+    p:skip(size)
+  }
+  val name = p:lenenc_str()
+  val original = p:lenenc_int()
+  p:skip(original)
+  val size = p:lenenc_int()
+  val charset = p:le(2)
+  p:skip(4)
+  val kind = p:le(1)
+  val flags = p:le(2)
+  p:skip(3)
+  if size != 12 or not p:done() {
+    return Result::Failure(MySQLError::Protocol("Malformed MySQL column definition."))
+  }
+  return Result::Success(ColumnDef { name: name, kind: kind, flags: flags, charset: charset })
+}
+
+fn metadata(mut wire Wire, n int, modern bool) Result[[]ColumnDef, MySQLError] {
+  var cols = []ColumnDef
+  for n { cols:push(column(wire:response()?)?) }
+  if n > 0 and not modern { parse_eof(wire:response()?)? }
+  return Result::Success(cols)
+}
+
+fn prepare_stmt(stream TCPStream, sql string, modern bool) Result[Prepared, MySQLError] {
+  var wire = command(stream, 0x16, sql:bytes())?
+  var p = Packet { data: wire:response()? }
+  val tag = p:le(1)
+  val id = p:le(4)
+  val cols = p:le(2)
+  val count = p:le(2)
+  p:skip(3)
+  if tag != 0 or not p:done() {
+    return Result::Failure(MySQLError::Protocol("Malformed MySQL prepare response."))
+  }
+  metadata(mut wire, count, modern)?
+  metadata(mut wire, cols, modern)?
+  return Result::Success(Prepared { id: id, count: count })
+}
+
+# Construct IEEE 754 binary64 without pointer casts. Scaling by powers of
+# two is exact, including subnormals at exponent -1022.
+fn double_bits(x float) Result[int, MySQLError] {
+  if x == 0.0 { return Result::Success(0) }
+  var f = if x < 0.0 then -x else x
+  var exponent = 1023
+  for f >= 2.0 and exponent < 2047 {
+    f *= 0.5
+    exponent += 1
+  }
+  if exponent == 2047 or f != f {
+    return Result::Failure(MySQLError::TypeMismatch("Expected a finite floating point parameter."))
+  }
+  for f < 1.0 and exponent > 1 {
+    f *= 2.0
+    exponent -= 1
+  }
+  if f < 1.0 { exponent = 0 } else { f -= 1.0 }
+  val sign = if x < 0.0 then 0x8000000000000000 else 0
+  return Result::Success(sign | (exponent << 52) | int(f * 4503599627370496.0))
+}
+
+fn decode_float(bits int, width int) Result[Value, MySQLError] {
+  val mantissa = if width == 4 then 23 else 52
+  val mask = if width == 4 then 255 else 2047
+  val exponent = (bits >> mantissa) & mask
+  if exponent == mask { return Result::Failure(MySQLError::Protocol("Non-finite MySQL float.")) }
+  val scale = 1 << mantissa
+  var f = (bits & (scale - 1)) / scale
+  if exponent != 0 { f += 1.0 }
+  if (bits >> (width * 8 - 1)) != 0 { f = -f }
+  return Result::Success(Value::Float(f * pow(2.0, float(max(1, exponent) - (mask >> 1)))))
+}
+
+fn execute_data(id int, params []Param) Result[[]byte, MySQLError] {
+  var data = []byte
+  put_le(mut data, id, 4)
+  data:push(byte(0))
+  put_le(mut data, 1, 4)
+  if params:len == 0 { return Result::Success(data) }
+  for ((params:len + 7) // 8) { data:push(byte(0)) }
+  data:push(byte(1))
+  var values = []byte
+  for i, arg in params {
+    var kind = 6
+    match arg {
+      when Param::Null { data[9 + (i // 8)] |= byte(1 << (i % 8)) }
+      when Param::Int(x) {
+        kind = 8
+        put_le(mut values, x, 8)
+      }
+      when Param::Float(x) {
+        kind = 5
+        put_le(mut values, double_bits(x)?, 8)
+      }
+      when Param::Bool(x) {
+        kind = 1
+        values:push(if x then byte(1) else byte(0))
+      }
+      when Param::Text(x) {
+        kind = 253
+        put_bytes(mut values, x:bytes())
+      }
+      when Param::Bytes(x) {
+        kind = 252
+        put_bytes(mut values, x)
+      }
+    }
+    put_le(mut data, kind, 2)
+  }
+  append_bytes(mut data, values)
+  return Result::Success(data)
+}
+
+fn integer_width(kind int) int {
+  return match kind {
+    when 1 -> 1
+    when 2, 13 -> 2
+    when 3, 9 -> 4
+    when 8 -> 8
+    else -> 0
+  }
+}
+
+fn variable_value(col ColumnDef, data []byte) Value {
+  # DECIMAL is a lossless base-10 string in both protocols.
+  if col:kind == 0 or col:kind == 246 { return Value::Text(as_text(data)) }
+  if col:charset == 63 and (col:kind == 16 or col:kind == 15 or col:kind >= 249) {
+    return Value::Bytes(data)
+  }
+  return Value::Text(as_text(data))
+}
+
+fn text_value(col ColumnDef, mut p Packet) Result[Value, MySQLError] {
+  if p:remaining() > 0 and p:data[p:pos] == byte(251) {
+    p:skip(1)
+    return Result::Success(Value::Null)
+  }
+  val raw = p:lenenc_bytes()
+  if integer_width(col:kind) != 0 {
+    val n = int(as_text(raw)) or { return Result::Failure(MySQLError::Protocol("Invalid or overflowing MySQL integer.")) }
+    return Result::Success(Value::Int(n))
+  }
+  if col:kind == 4 or col:kind == 5 {
+    val x = float(as_text(raw)) or { return Result::Failure(MySQLError::Protocol("Invalid MySQL float.")) }
+    return Result::Success(Value::Float(x))
+  }
+  return Result::Success(variable_value(col, raw))
+}
+
+fn binary_value(col ColumnDef, mut p Packet) Result[Value, MySQLError] {
+  val width = integer_width(col:kind)
+  if width > 0 {
+    val n = p:le(width)
+    if (col:flags & 32) != 0 {
+      if n < 0 { return Result::Failure(MySQLError::Protocol("Unsigned BIGINT exceeds Pino int.")) }
+      return Result::Success(Value::Int(n))
+    }
+    val shift = 64 - width * 8
+    return Result::Success(Value::Int((n << shift) >> shift))
+  }
+  match col:kind {
+    when 4 { return decode_float(p:le(4), 4) }
+    when 5 { return decode_float(p:le(8), 8) }
+    when 6 { return Result::Success(Value::Null) }
+    when 0, 15, 16, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255 {
+      return Result::Success(variable_value(col, p:lenenc_bytes()))
+    }
+    else { return Result::Failure(MySQLError::Protocol("Unsupported binary column type $(col:kind).")) }
+  }
+}
+
+fn decode_row(data []byte, cols []ColumnDef, binary bool) Result[Row, MySQLError] {
+  var p = Packet { data: data }
+  var values = []Value
+  if binary {
+    if p:le(1) != 0 or not p:skip((cols:len + 9) // 8) {
+      return Result::Failure(MySQLError::Protocol("Invalid binary row header."))
+    }
+    for i, col in cols {
+      val bit = i + 2
+      if (int(data[1 + (bit // 8)]) & (1 << (bit % 8))) != 0 {
+        values:push(Value::Null)
+      } else {
+        values:push(binary_value(col, mut p)?)
+      }
+    }
+  } else {
+    for col in cols { values:push(text_value(col, mut p)?) }
+  }
+  if not p:done() { return Result::Failure(MySQLError::Protocol("Malformed MySQL row.")) }
+  return Result::Success(Row { columns: cols, values: values })
+}
+
+fn read_result(mut wire Wire, binary bool, modern bool) Result[Reply, MySQLError] {
+  val data = wire:response()?
+  if data[0] == byte(0) {
+    val status = parse_ok(data)?
+    val result = QueryResult { affected_rows: status:affected, last_insert_id: status:insert_id }
+    return Result::Success(Reply { status: status, result: result })
+  }
+  var p = Packet { data: data }
+  val n = p:lenenc_int()
+  if not p:done() or n < 1 or n > 65535 {
+    return Result::Failure(MySQLError::Protocol("Invalid MySQL column count."))
+  }
+  val cols = metadata(mut wire, n, modern)?
+  var rows = []Row
+  for {
+    val row = wire:response()?
+    if row[0] == byte(254) and row:len < 0xffffff {
+      val end = if modern then parse_ok(row)? else parse_eof(row)?
+      return Result::Success(Reply { status: end, result: QueryResult { columns: cols, rows: rows } })
+    }
+    rows:push(decode_row(row, cols, binary)?)
+  }
+}
+
+fn run_command(stream TCPStream, code int, data []byte, modern bool) Result[Reply, MySQLError] {
+  var wire = command(stream, code, data)?
+  if code == 0x0e {
+    val status = parse_ok(wire:response()?)?
+    return Result::Success(Reply { status: status, result: QueryResult {} })
+  }
+  return read_result(mut wire, code == 0x17, modern)
+}

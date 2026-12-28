@@ -1,0 +1,131 @@
+module MySQL
+
+pub struct Config {
+  pub addr string = "127.0.0.1:3306"
+  pub user string
+  pub password string = ""
+  pub database string = ""
+}
+
+pub struct PoolConfig {
+  pub config Config
+  pub max_open int = 4
+  pub max_idle int = 4
+  pub acquire_timeout_ms int = 5000
+  pub ping_on_borrow bool = true
+}
+
+pub union MySQLError {
+  IO(string)
+  Protocol(string)
+  Auth(string)
+  Server(int, string, string)
+  PoolTimeout(string)
+  PoolClosed(string)
+  TypeMismatch(string)
+}
+
+pub enum IsolationLevel { ReadCommitted RepeatableRead Serializable }
+
+pub union Param {
+  Null
+  Int(int)
+  Float(float)
+  Bool(bool)
+  Text(string)
+  Bytes([]byte)
+}
+
+pub union Value {
+  Null
+  Int(int)
+  Float(float)
+  Text(string)
+  Bytes([]byte)
+}
+
+pub struct ColumnDef {
+  pub name string
+  pub kind int
+  pub charset int
+  pub flags int
+}
+
+pub struct QueryResult {
+  pub columns []ColumnDef = []ColumnDef
+  pub rows []Row = []Row
+  pub affected_rows int = 0
+  pub last_insert_id int = 0
+}
+
+pub struct Row {
+  pub columns []ColumnDef
+  pub values []Value
+
+  pub fn index(name string) Result[int, MySQLError] {
+    for i, col in self:columns {
+      if col:name == name { return Result::Success(i) }
+    }
+    return Result::Failure(MySQLError::TypeMismatch("Unknown column '$name'."))
+  }
+
+  fn at(i int) Result[Value, MySQLError] {
+    if i < 0 or i >= self:values:len {
+      return Result::Failure(MySQLError::TypeMismatch("Column index $i is out of bounds."))
+    }
+    return Result::Success(self:values[i])
+  }
+
+  pub fn is_null(i int) Result[bool, MySQLError] {
+    val v = self:at(i)?
+    return Result::Success(v is Value::Null)
+  }
+
+  pub fn get_int(i int) Result[int, MySQLError] {
+    match self:at(i)? {
+      when Value::Int(x) { return Result::Success(x) }
+      else { return Result::Failure(MySQLError::TypeMismatch("Expected Int at column $i.")) }
+    }
+  }
+
+  pub fn get_float(i int) Result[float, MySQLError] {
+    match self:at(i)? {
+      when Value::Float(x) { return Result::Success(x) }
+      else { return Result::Failure(MySQLError::TypeMismatch("Expected Float at column $i.")) }
+    }
+  }
+
+  pub fn get_string(i int) Result[string, MySQLError] {
+    match self:at(i)? {
+      when Value::Text(x) { return Result::Success(x) }
+      else { return Result::Failure(MySQLError::TypeMismatch("Expected Text at column $i.")) }
+    }
+  }
+
+  pub fn get_bytes(i int) Result[[]byte, MySQLError] {
+    match self:at(i)? {
+      when Value::Bytes(x) { return Result::Success(x) }
+      else { return Result::Failure(MySQLError::TypeMismatch("Expected Bytes at column $i.")) }
+    }
+  }
+
+  pub fn get_int_by_name(name string) Result[int, MySQLError] {
+    return self:get_int(self:index(name)?)
+  }
+
+  pub fn get_float_by_name(name string) Result[float, MySQLError] {
+    return self:get_float(self:index(name)?)
+  }
+
+  pub fn get_string_by_name(name string) Result[string, MySQLError] {
+    return self:get_string(self:index(name)?)
+  }
+
+  pub fn get_bytes_by_name(name string) Result[[]byte, MySQLError] {
+    return self:get_bytes(self:index(name)?)
+  }
+
+  pub fn is_null_by_name(name string) Result[bool, MySQLError] {
+    return self:is_null(self:index(name)?)
+  }
+}

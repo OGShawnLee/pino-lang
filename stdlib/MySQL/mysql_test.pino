@@ -1,0 +1,521 @@
+from STD::MySQL import Config, MySQLError, sha1, scramble, Packet, Wire, put_lenenc, put_bytes, put_le, connect, from_stream, Param, Tx, IsolationLevel, PoolConfig, LocalPool, SharedPool, Statement
+
+fn nonce() []byte { return "12345678901234567890":bytes() }
+fn native_token() string { return "0f8b9033e0897c0a8338ebe3dea9010dda47ab56" }
+fn fast_token() string { return "51ecd6dedbd34d5445c0a190d4f51acf0d23b94db66c91f3f789faa9193751cd" }
+
+test "SHA-1 vectors and independent MySQL challenge responses" {
+  assert hex_encode(sha1([]byte)) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+  assert hex_encode(sha1("abc":bytes())) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+  assert hex_encode(sha1("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq":bytes())) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+  assert hex_encode(scramble("mysql_native_password", nonce(), "secret"):unwrap()) == native_token()
+  assert hex_encode(scramble("caching_sha2_password", nonce(), "secret"):unwrap()) == fast_token()
+  assert scramble("caching_sha2_password", nonce(), ""):unwrap():len == 0
+  assert scramble("mysql_clear_password", nonce(), "secret") is Result::Failure
+}
+
+test "length encodings and truncated packets" {
+  var data = []byte
+  val sizes = [0, 250, 251, 65535, 65536, 16777215, 16777216]
+  for n in sizes { put_lenenc(mut data, n) }
+  assert hex_encode(data) == "00fafcfb00fcfffffd000001fdfffffffe0000000100000000"
+  put_bytes(mut data, "Pino":bytes())
+  var p = Packet { data: data }
+  for n in sizes { assert p:lenenc_int() == n }
+  assert p:lenenc_str() == "Pino" and p:done()
+  p:le(1)
+  assert not p:valid()
+  var bad = Packet { data: [byte(252), byte(0)] }
+  bad:lenenc_bytes()
+  assert not bad:valid()
+}
+
+fn add(mut data []byte, extra []byte) {
+  for b in extra { data:push(b) }
+}
+
+fn nul(mut data []byte, text string) {
+  add(mut data, text:bytes())
+  data:push(byte(0))
+}
+
+fn config(addr string) Config {
+  return Config { addr: addr, user: "tester", password: "secret", database: "db" }
+}
+
+fn ok(mut w Wire, active bool) {
+  w:send([byte(0), byte(0), byte(0), byte(if active then 3 else 2), byte(0), byte(0), byte(0)]):unwrap()
+}
+
+fn server_err(mut w Wire) {
+  var data = [byte(255)]
+  put_le(mut data, 1045, 2)
+  add(mut data, "#28000Access denied":bytes())
+  w:send(data):unwrap()
+}
+
+fn login(stream TCPStream, mode string) Wire {
+  var w = Wire { stream: stream }
+  var hello = [byte(10)]
+  nul(mut hello, "8.0.36")
+  put_le(mut hello, 100, 4)
+  nul(mut hello, "12345678")
+  put_le(mut hello, 0xffff, 2)
+  hello:push(byte(45))
+  put_le(mut hello, 2, 2)
+  put_le(mut hello, if mode == "switch" then 8 else 264, 2)
+  hello:push(byte(21))
+  for 10 { hello:push(byte(0)) }
+  nul(mut hello, "901234567890")
+  nul(mut hello, "caching_sha2_password")
+  w:send(hello):unwrap()
+  var response = Packet { data: w:receive():unwrap() }
+  val flags = response:le(4)
+  assert flags == (if mode == "switch" then 0x8a20d else 0x108a20d)
+  assert response:le(4) > 0 and response:le(1) == 45
+  response:take(23)
+  assert response:take(6) == "tester":bytes() and response:le(1) == 0
+  val token = hex_encode(response:lenenc_bytes())
+  assert response:take(2) == "db":bytes() and response:le(1) == 0
+  assert response:take(21) == "caching_sha2_password":bytes() and response:le(1) == 0 and response:done()
+  if mode == "bad" {
+    assert token != fast_token()
+    server_err(mut w)
+    return w
+  }
+  assert token == fast_token()
+  if mode == "full" {
+    w:send([byte(1), byte(4)]):unwrap()
+    return w
+  }
+  if mode == "switch" {
+    var req = [byte(254)]
+    nul(mut req, "mysql_native_password")
+    add(mut req, nonce())
+    req:push(byte(0))
+    w:send(req):unwrap()
+    assert hex_encode(w:receive():unwrap()) == native_token()
+  } else {
+    w:send([byte(1), byte(3)]):unwrap()
+  }
+  ok(mut w, false)
+  return w
+}
+
+fn expect(mut w Wire, code int, payload []byte) {
+  w:reset()
+  var expected = [byte(code)]
+  add(mut expected, payload)
+  val actual = w:receive() or { panic(str(err)) }
+  if expected != actual { panic("Expected $(hex_encode(expected)), received $(hex_encode(actual)).") }
+}
+
+fn quit(mut w Wire) {
+  expect(mut w, 1, []byte)
+  assert w:stream:read_bytes(1):unwrap():len == 0
+  w:stream:close()
+}
+
+test "bad credentials and full auth rejection close the stream" {
+  for mode in ["bad", "full"] {
+    val listener = tcp_listen("127.0.0.1:0"):unwrap()
+    val addr = listener:local_addr():unwrap()
+    val server = spawn fn {
+      val w = login(tcp_connect(addr):unwrap(), mode)
+      assert w:stream:read_bytes(1):unwrap():len == 0
+      w:stream:close()
+      return true
+    }
+    val cfg = if mode == "bad" then Config { user: "tester", password: "wrong", database: "db" } else config(addr)
+    match from_stream(listener:accept():unwrap(), cfg) {
+      when Result::Failure(e) {
+        if mode == "bad" { assert e == MySQLError::Server(1045, "28000", "Access denied") }
+        else { assert e is MySQLError::Auth }
+      }
+      else { panic("Authentication succeeded unexpectedly.") }
+    }
+    listener:close()
+    assert server:join()
+  }
+}
+
+fn sql_ok(mut w Wire, sql string, active bool) {
+  expect(mut w, 3, sql:bytes())
+  ok(mut w, active)
+}
+
+fn tx_success(tx Tx) Result[void, MySQLError] {
+  for name in ["", "a b", "bad;ROLLBACK", "a`", "a-b"] {
+    assert tx:savepoint(name) is Result::Failure
+  }
+  tx:savepoint("a_1")?
+  tx:rollback_to("a_1")?
+  tx:release_savepoint("a_1")?
+  return Result::Success
+}
+
+fn tx_error(tx Tx) Result[void, MySQLError] {
+  tx:query("FAIL")?
+  return Result::Success
+}
+
+test "scoped transactions, savepoints, isolation and rollback" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val server = spawn fn {
+    var w = login(tcp_connect(addr):unwrap(), "fast")
+    sql_ok(mut w, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", false)
+    sql_ok(mut w, "START TRANSACTION", true)
+    sql_ok(mut w, "SAVEPOINT `a_1`", true)
+    sql_ok(mut w, "ROLLBACK TO SAVEPOINT `a_1`", true)
+    sql_ok(mut w, "RELEASE SAVEPOINT `a_1`", true)
+    sql_ok(mut w, "COMMIT", false)
+    sql_ok(mut w, "START TRANSACTION", true)
+    expect(mut w, 3, "FAIL":bytes())
+    server_err(mut w)
+    sql_ok(mut w, "ROLLBACK", false)
+    quit(mut w)
+    return true
+  }
+  val c = from_stream(listener:accept():unwrap(), config(addr)) or { panic(str(err)) }
+  listener:close()
+  c:transaction_with(IsolationLevel::Serializable, tx_success) or { panic(str(err)) }
+  assert not c:in_tx()
+  assert c:transaction(tx_error) is Result::Failure
+  assert not c:in_tx() and not c:broken()
+  c:close()
+  assert server:join()
+}
+
+fn field(mut w Wire, name string, kind int) {
+  var data = []byte
+  for text in ["def", "db", "t", "t", name, name] { put_bytes(mut data, text:bytes()) }
+  data:push(byte(12))
+  put_le(mut data, if kind == 252 then 63 else 45, 2)
+  put_le(mut data, 100, 4)
+  data:push(byte(kind))
+  put_le(mut data, 0, 5)
+  w:send(data):unwrap()
+}
+
+fn eof(mut w Wire) {
+  w:send([byte(254), byte(0), byte(0), byte(2), byte(0)]):unwrap()
+}
+
+test "native auth switch, ping, legacy EOF, text rows, OK and ERR" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val client = spawn fn {
+    val c = connect(config(addr)) or { panic(str(err)) }
+    c:ping():unwrap()
+    val r = c:query("SELECT id, name FROM t"):unwrap()
+    assert r:columns:len == 2 and r:rows:len == 2
+    assert r:rows[0]:get_int(0):unwrap() == 7
+    assert r:rows[0]:get_string_by_name("name"):unwrap() == "Pino"
+    assert r:rows[1]:is_null_by_name("name"):unwrap()
+    assert r:rows[1]:get_int_by_name("id"):unwrap() == -2
+    assert r:rows[0]:get_int(1) is Result::Failure
+    assert r:rows[0]:get_float(-1) is Result::Failure
+    assert r:rows[0]:get_string_by_name("missing") is Result::Failure
+    val info = c:exec("INSERT", []Param):unwrap()
+    assert info:affected_rows == 3 and info:last_insert_id == 300
+    assert c:query("FAIL") == Result::Failure(MySQLError::Server(1045, "28000", "Access denied"))
+    assert not c:broken()
+    c:close()
+    return true
+  }
+  var w = login(listener:accept():unwrap(), "switch")
+  listener:close()
+  expect(mut w, 14, []byte)
+  ok(mut w, false)
+  expect(mut w, 3, "SELECT id, name FROM t":bytes())
+  w:send([byte(2)]):unwrap()
+  field(mut w, "id", 3)
+  field(mut w, "name", 253)
+  eof(mut w)
+  var row = []byte
+  put_bytes(mut row, "7":bytes())
+  put_bytes(mut row, "Pino":bytes())
+  w:send(row):unwrap()
+  w:send([byte(2), byte('-'), byte('2'), byte(251)]):unwrap()
+  eof(mut w)
+  expect(mut w, 3, "INSERT":bytes())
+  w:send(hex_decode("0003fc2c0102000000"):unwrap()):unwrap()
+  expect(mut w, 3, "FAIL":bytes())
+  server_err(mut w)
+  quit(mut w)
+  assert client:join()
+}
+
+fn prepare_ok(mut w Wire, count int, kinds []int) {
+  var data = [byte(0)]
+  put_le(mut data, 42, 4)
+  put_le(mut data, kinds:len, 2)
+  put_le(mut data, count, 2)
+  put_le(mut data, 0, 3)
+  w:send(data):unwrap()
+  for count { field(mut w, "?", 253) }
+  for i, k in kinds { field(mut w, "col$i", k) }
+}
+
+test "binary statements bind all values separately and decode the result bitmap" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val sql = "SELECT ?, ?, ?, ?, ?, ?"
+  val injection = "'; DROP TABLE users; --"
+  val blob = [byte(0), byte(255)]
+  val client = spawn fn {
+    val c = connect(config(addr)):unwrap()
+    val stmt = c:prepare(sql):unwrap()
+    assert stmt:exec([]Param) is Result::Failure
+    val args = [Param::Null, Param::Int(-9), Param::Float(1.5), Param::Bool(true), Param::Text(injection), Param::Bytes(blob)]
+    val r = stmt:query(args) or { panic(str(err)) }
+    assert r:rows:len == 1
+    val row = r:rows[0]
+    assert row:get_int(0):unwrap() == -1 and row:get_int(1):unwrap() == -2
+    assert row:get_int(2):unwrap() == 100000 and row:get_int(3):unwrap() == -9
+    assert row:get_float_by_name("col4"):unwrap() == -2.5 and row:get_float(5):unwrap() == 1.5
+    assert row:is_null(6):unwrap()
+    assert row:get_string(7):unwrap() == injection
+    assert row:get_string(8):unwrap() == "fixed"
+    assert row:get_bytes_by_name("col9"):unwrap() == blob
+    assert row:get_string(10):unwrap() == "12.340" and row:get_string(11):unwrap() == "-5.6"
+    assert row:get_string(12):unwrap() == "varchar"
+    stmt:close():unwrap()
+    stmt:close():unwrap()
+    assert stmt:query(args) is Result::Failure
+    c:close()
+    return true
+  }
+  binary_server(listener, sql, injection, blob)
+  assert client:join()
+}
+
+fn binary_server(listener TCPListener, sql string, injection string, blob []byte) {
+  var w = login(listener:accept():unwrap(), "fast")
+  listener:close()
+  expect(mut w, 0x16, sql:bytes())
+  val kinds = [1, 2, 3, 8, 4, 5, 15, 253, 254, 252, 0, 246, 15]
+  prepare_ok(mut w, 6, kinds)
+  var data = hex_decode("2a000000000100000001010600080005000100fd00fc00f7ffffffffffffff000000000000f83f01"):unwrap()
+  put_bytes(mut data, injection:bytes())
+  put_bytes(mut data, blob)
+  expect(mut w, 0x17, data)
+  w:send([byte(kinds:len)]):unwrap()
+  for i, k in kinds { field(mut w, "col$i", k) }
+  var row = hex_decode("000001fffeffa0860100f7ffffffffffffff000020c0000000000000f83f"):unwrap()
+  put_bytes(mut row, injection:bytes())
+  put_bytes(mut row, "fixed":bytes())
+  put_bytes(mut row, blob)
+  for text in ["12.340", "-5.6", "varchar"] { put_bytes(mut row, text:bytes()) }
+  w:send(row):unwrap()
+  w:send(hex_decode("fe000002000000"):unwrap()):unwrap()
+  expect(mut w, 0x19, hex_decode("2a000000"):unwrap())
+  quit(mut w)
+}
+
+test "LocalPool reuse, limits, unreturned transaction, eviction and close" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val client = spawn fn {
+    var pool = LocalPool::new(PoolConfig { config: config(addr), max_open: 1, max_idle: 1 })
+    val a = pool:acquire():unwrap()
+    match pool:acquire() {
+      when Result::Failure(e) { assert e is MySQLError::PoolTimeout }
+      else { panic("Exceeded max_open.") }
+    }
+    a:begin():unwrap()
+    pool:release(a)
+    assert not a:in_tx() and pool:stats():idle == 1
+    val b = pool:acquire():unwrap()
+    assert a:query("stale") is Result::Failure
+    pool:release(a)
+    assert pool:stats():idle == 0
+    pool:release(b)
+    pool:query("reconnected"):unwrap()
+    assert pool:stats():open == 1
+    pool:close()
+    assert pool:stats():idle == 0 and pool:stats():open == 0
+    assert pool:acquire() is Result::Failure
+    var no_idle = LocalPool::new(PoolConfig { config: config(addr), max_open: 1, max_idle: 0 })
+    no_idle:exec("one-shot", []Param):unwrap()
+    assert no_idle:stats():open == 0
+    no_idle:close()
+    return true
+  }
+  var a = login(listener:accept():unwrap(), "fast")
+  sql_ok(mut a, "START TRANSACTION", true)
+  sql_ok(mut a, "ROLLBACK", false)
+  expect(mut a, 14, []byte)
+  ok(mut a, false)
+  expect(mut a, 14, []byte)
+  a:stream:close()
+  var b = login(listener:accept():unwrap(), "fast")
+  sql_ok(mut b, "reconnected", false)
+  quit(mut b)
+  var c = login(listener:accept():unwrap(), "fast")
+  sql_ok(mut c, "one-shot", false)
+  quit(mut c)
+  listener:close()
+  assert client:join()
+}
+
+fn busy_clients(pool SharedPool, listener TCPListener) {
+  val permits = pool:permits
+  val requests = pool:requests
+  val replies = pool:replies
+  val a = spawn fn {
+    val p = SharedPool { permits: permits, requests: requests, replies: replies, timeout_ms: 5000 }
+    return p:query("first"):unwrap():affected_rows
+  }
+  var first = login(listener:accept():unwrap(), "fast")
+  expect(mut first, 3, "first":bytes())
+  val b = spawn fn {
+    val p = SharedPool { permits: permits, requests: requests, replies: replies, timeout_ms: 5000 }
+    return p:exec("second", []Param):unwrap():affected_rows
+  }
+  var second = login(listener:accept():unwrap(), "fast")
+  listener:close()
+  expect(mut second, 3, "second":bytes())
+  match pool:query("must never be submitted") {
+    when Result::Failure(e) { assert e is MySQLError::PoolTimeout }
+    else { panic("Expected timeout while both workers are busy.") }
+  }
+  second:send(hex_decode("00020002000000"):unwrap()):unwrap()
+  first:send(hex_decode("00010002000000"):unwrap()):unwrap()
+  # Close with both results outstanding. Accepted work must still drain.
+  pool:shutdown()
+  assert a:join() == 1
+  assert b:join() == 2
+  quit(mut first)
+  quit(mut second)
+  match pool:query("closed") {
+    when Result::Failure(e) { assert e is MySQLError::PoolClosed }
+    else { panic("Accepted work after shutdown.") }
+  }
+}
+
+test "SharedPool routes concurrent replies and times out before enqueue" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val cfg = PoolConfig { config: config(listener:local_addr():unwrap()), max_open: 2, acquire_timeout_ms: 10 }
+  SharedPool::run(cfg, fn (pool SharedPool) { busy_clients(pool, listener) }):unwrap()
+}
+
+fn atomic_client(pool SharedPool, listener TCPListener) {
+  val permits = pool:permits
+  val requests = pool:requests
+  val replies = pool:replies
+  val client = spawn fn {
+    val p = SharedPool { permits: permits, requests: requests, replies: replies, timeout_ms: 5000 }
+    val a = Statement { sql: "A" }
+    val b = Statement { sql: "B" }
+    p:exec_tx([a, b]):unwrap()
+    assert p:exec_tx([a, Statement { sql: "FAIL" }, b]) is Result::Failure
+    val r = p:query_params("SELECT ?", [Param::Int(7)]):unwrap()
+    return r:affected_rows
+  }
+  var w = login(listener:accept():unwrap(), "fast")
+  listener:close()
+  sql_ok(mut w, "START TRANSACTION", true)
+  sql_ok(mut w, "A", true)
+  sql_ok(mut w, "B", true)
+  sql_ok(mut w, "COMMIT", false)
+  sql_ok(mut w, "START TRANSACTION", true)
+  sql_ok(mut w, "A", true)
+  expect(mut w, 3, "FAIL":bytes())
+  server_err(mut w)
+  sql_ok(mut w, "ROLLBACK", false)
+  expect(mut w, 0x16, "SELECT ?":bytes())
+  prepare_ok(mut w, 1, []int)
+  expect(mut w, 0x17, hex_decode("2a0000000001000000000108000700000000000000"):unwrap())
+  ok(mut w, false)
+  expect(mut w, 0x19, hex_decode("2a000000"):unwrap())
+  assert client:join() == 0
+  pool:shutdown()
+  quit(mut w)
+}
+
+test "SharedPool pins a batch through commit or rollback and reuses its connection" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val cfg = PoolConfig { config: config(listener:local_addr():unwrap()), max_open: 1, ping_on_borrow: false }
+  SharedPool::run(cfg, fn (pool SharedPool) { atomic_client(pool, listener) }):unwrap()
+}
+
+fn split_packet(stream TCPStream) {
+  for b in [3, 0, 0, 0, 0, 255, 127] {
+    stream:write_bytes([byte(b)]):unwrap()
+    sleep_ms(2)
+  }
+  stream:write_bytes([byte(1), byte(0), byte(0), byte(5), byte(1)]):unwrap()
+  stream:close()
+}
+
+test "partial headers and bodies, sequence checks and unexpected EOF" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val sender = spawn fn {
+    split_packet(tcp_connect(addr):unwrap())
+    return true
+  }
+  var wire = Wire { stream: listener:accept():unwrap() }
+  listener:close()
+  assert wire:receive():unwrap() == [byte(0), byte(255), byte(127)]
+  match wire:receive() {
+    when Result::Failure(e) { assert e is MySQLError::Protocol }
+    else { panic("Accepted the wrong sequence ID.") }
+  }
+  assert wire:receive() is Result::Failure
+  wire:stream:close()
+  assert sender:join()
+}
+
+test "full-size frame has an empty terminator and a 16 MiB payload is reassembled" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val sender = spawn fn {
+    var w = Wire { stream: tcp_connect(addr):unwrap() }
+    var big = []byte { len: 0xffffff, init: byte(17) }
+    w:send(big):unwrap()
+    big:push(byte(123))
+    w:send(big):unwrap()
+    w:stream:close()
+    return true
+  }
+  var w = Wire { stream: listener:accept():unwrap() }
+  listener:close()
+  assert w:receive():unwrap():len == 0xffffff
+  val received = w:receive():unwrap()
+  assert received:len == 0x1000000 and received[0] == byte(17) and received[0xffffff] == byte(123)
+  w:stream:close()
+  assert sender:join()
+}
+
+fn live_config(url string) Config {
+  assert url:starts_with("mysql://")
+  val parts = url:byte_slice(8, url:byte_len):split("@")
+  assert parts:len == 2
+  val login_parts = parts[0]:split(":")
+  val host = parts[1]:split("/")
+  assert login_parts:len == 2 and host:len == 2 and host[0]:contains(":")
+  return Config {
+    addr: host[0],
+    user: url_decode(login_parts[0]):unwrap(),
+    password: url_decode(login_parts[1]):unwrap(),
+    database: url_decode(host[1]):unwrap()
+  }
+}
+
+test "live MySQL only with PINO_MYSQL_URL" {
+  match env("PINO_MYSQL_URL") {
+    when Option::Some(url) {
+      if url != "" {
+        val c = connect(live_config(url)) or { panic(str(err)) }
+        assert c:query("SELECT 1 + 1"):unwrap():rows[0]:get_int(0):unwrap() == 2
+        val result = c:query_params("SELECT CAST(? AS SIGNED)", [Param::Int(42)]):unwrap()
+        assert result:rows[0]:get_int(0):unwrap() == 42
+        c:close()
+      }
+    }
+    else {}
+  }
+}

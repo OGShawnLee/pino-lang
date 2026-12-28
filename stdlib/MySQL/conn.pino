@@ -1,0 +1,168 @@
+module MySQL
+
+# Pino copies structs by value. The single state token follows the socket
+# across aliases, including statements, transactions and local pool leases.
+struct State {
+  mut broken bool = false
+  mut closed bool = false
+  mut in_tx bool = false
+  mut epoch int = 0
+  mut lease int = 0
+  mut statements int = 0
+}
+
+pub fn connect(cfg Config) Result[Conn, MySQLError] {
+  val stream = tcp_connect(cfg:addr) or { return Result::Failure(MySQLError::IO(str(err))) }
+  return from_stream(stream, cfg)
+}
+
+pub fn from_stream(stream TCPStream, cfg Config) Result[Conn, MySQLError] {
+  val modern = authenticate(stream, cfg) or {
+    stream:close()
+    return Result::Failure(err)
+  }
+  val state = channel[State](1)
+  state:send(State {})
+  return Result::Success(Conn { stream: stream, modern: modern, state: state })
+}
+
+pub struct Conn {
+  stream TCPStream
+  modern bool
+  state Channel[State]
+  mut lease int = 0
+  mut owner string = ""
+  mut slot int = -1
+
+  fn snapshot() State {
+    val s = self:state:recv():unwrap()
+    self:state:send(s)
+    return s
+  }
+
+  pub fn in_tx() bool { return self:snapshot():in_tx }
+  pub fn broken() bool { return self:snapshot():broken }
+
+  fn ready() Result[void, MySQLError] {
+    val s = self:snapshot()
+    if s:closed or s:broken or s:lease != self:lease {
+      return Result::Failure(MySQLError::IO("This MySQL connection is closed, broken or returned."))
+    }
+    return Result::Success
+  }
+
+  fn invalidate() {
+    var s = self:state:recv():unwrap()
+    s:broken = true
+    s:in_tx = false
+    self:state:send(s)
+    self:stream:close()
+  }
+
+  fn fault(e MySQLError) MySQLError {
+    if e is MySQLError::IO or e is MySQLError::Protocol { self:invalidate() }
+    return e
+  }
+
+  fn run(code int, data []byte) Result[QueryResult, MySQLError] {
+    self:ready()?
+    val reply = run_command(self:stream, code, data, self:modern) or { return Result::Failure(self:fault(err)) }
+    if (reply:status:flags & 8) != 0 {
+      self:invalidate()
+      return Result::Failure(MySQLError::Protocol("Multiple MySQL results are unsupported."))
+    }
+    var s = self:state:recv():unwrap()
+    val active = (reply:status:flags & 1) != 0
+    if active != s:in_tx { s:epoch += 1 }
+    s:in_tx = active
+    self:state:send(s)
+    return Result::Success(reply:result)
+  }
+
+  pub fn ping() Result[void, MySQLError] {
+    self:run(0x0e, []byte)?
+    return Result::Success
+  }
+
+  pub fn query(sql string) Result[QueryResult, MySQLError] {
+    return self:run(3, sql:bytes())
+  }
+
+  pub fn prepare(sql string) Result[Stmt, MySQLError] {
+    self:ready()?
+    val info = prepare_stmt(self:stream, sql, self:modern) or { return Result::Failure(self:fault(err)) }
+    var s = self:state:recv():unwrap()
+    s:statements += 1
+    self:state:send(s)
+    val open = channel[bool](1)
+    open:send(true)
+    return Result::Success(Stmt { conn: self, info: info, open: open })
+  }
+
+  pub fn query_params(sql string, params []Param) Result[QueryResult, MySQLError] {
+    val stmt = self:prepare(sql)?
+    val result = stmt:query(params)
+    val closed = stmt:close()
+    if result is Result::Success { closed? }
+    return result
+  }
+
+  pub fn exec(sql string, params []Param) Result[QueryResult, MySQLError] {
+    if params:len == 0 { return self:query(sql) }
+    return self:query_params(sql, params)
+  }
+
+  pub fn close() {
+    var s = self:state:recv():unwrap()
+    if s:closed or self:lease != s:lease {
+      self:state:send(s)
+      return
+    }
+    if not s:broken { val _ = command(self:stream, 1, []byte) }
+    self:stream:close()
+    s:closed = true
+    s:in_tx = false
+    self:state:send(s)
+  }
+
+  pub fn begin() Result[Tx, MySQLError] { return start_tx(self, "") }
+
+  pub fn begin_with(level IsolationLevel) Result[Tx, MySQLError] {
+    return start_tx(self, isolation(level))
+  }
+
+  pub fn transaction(body fn (Tx) -> Result[void, MySQLError]) Result[void, MySQLError] {
+    return scoped(self:begin()?, body)
+  }
+
+  pub fn transaction_with(level IsolationLevel, body fn (Tx) -> Result[void, MySQLError]) Result[void, MySQLError] {
+    return scoped(self:begin_with(level)?, body)
+  }
+}
+
+pub struct Stmt {
+  conn Conn
+  info Prepared
+  open Channel[bool]
+
+  pub fn query(params []Param) Result[QueryResult, MySQLError] {
+    val active = self:open:try_recv() or { return Result::Failure(MySQLError::Protocol("Statement is closed.")) }
+    self:open:send(active)
+    if params:len != self:info:count {
+      return Result::Failure(MySQLError::TypeMismatch("Expected $(self:info:count) parameters, received $(params:len)."))
+    }
+    return self:conn:run(0x17, execute_data(self:info:id, params)?)
+  }
+
+  pub fn exec(params []Param) Result[QueryResult, MySQLError] { return self:query(params) }
+
+  pub fn close() Result[void, MySQLError] {
+    self:open:try_recv() or { return Result::Success }
+    self:conn:ready()?
+    stmt_close(self:conn:stream, self:info:id) or { return Result::Failure(self:conn:fault(err)) }
+    var s = self:conn:state:recv():unwrap()
+    s:statements -= 1
+    self:conn:state:send(s)
+    return Result::Success
+  }
+}

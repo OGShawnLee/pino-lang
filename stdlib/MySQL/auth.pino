@@ -1,0 +1,161 @@
+module MySQL
+
+fn rol32(x int, shift int) int {
+  return ((x << shift) | (x >> (32 - shift))) & 0xffffffff
+}
+
+# FIPS 180-4. SHA-1 is needed only for mysql_native_password.
+pub fn sha1(input []byte) []byte {
+  var data = input
+  data:push(byte(128))
+  for data:len % 64 != 56 { data:push(byte(0)) }
+  for i in 8 { data:push(byte((input:len * 8) >> (56 - 8 * i))) }
+  var h = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
+  var w = []int { len: 80, init: 0 }
+  for block in (data:len // 64) {
+    for i in 16 {
+      var word = 0
+      for j in 4 { word = (word << 8) | int(data[block * 64 + i * 4 + j]) }
+      w[i] = word
+    }
+    for i in 16 .. 80 { w[i] = rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1) }
+    var a = h[0]
+    var b = h[1]
+    var c = h[2]
+    var d = h[3]
+    var e = h[4]
+    for i in 80 {
+      var f = b ^ c ^ d
+      var k = 0xca62c1d6
+      if i < 20 {
+        f = (b & c) | (~b & d)
+        k = 0x5a827999
+      } else if i < 40 {
+        k = 0x6ed9eba1
+      } else if i < 60 {
+        f = (b & c) | (b & d) | (c & d)
+        k = 0x8f1bbcdc
+      }
+      val t = (rol32(a, 5) + f + e + k + w[i]) & 0xffffffff
+      e = d
+      d = c
+      c = rol32(b, 30)
+      b = a
+      a = t
+    }
+    for i, v in [a, b, c, d, e] { h[i] = (h[i] + v) & 0xffffffff }
+  }
+  var out = []byte
+  for word in h { for i in 4 { out:push(byte(word >> (24 - 8 * i))) } }
+  return out
+}
+
+fn digest(data []byte) []byte {
+  return hex_decode(sha256(data)):unwrap()
+}
+
+pub fn scramble(plugin string, nonce []byte, password string) Result[[]byte, MySQLError] {
+  if plugin != "mysql_native_password" and plugin != "caching_sha2_password" {
+    return Result::Failure(MySQLError::Auth("Unsupported MySQL authentication plugin."))
+  }
+  if nonce:len != 20 { return Result::Failure(MySQLError::Auth("Expected a 20-byte MySQL challenge.")) }
+  if password == "" { return Result::Success([]byte) }
+  var first = []byte
+  var mask = []byte
+  if plugin == "mysql_native_password" {
+    first = sha1(password:bytes())
+    var seed = nonce
+    append_bytes(mut seed, sha1(first))
+    mask = sha1(seed)
+  } else {
+    first = digest(password:bytes())
+    var seed = digest(first)
+    append_bytes(mut seed, nonce)
+    mask = digest(seed)
+  }
+  for i in first:len { first[i] ^= mask[i] }
+  return Result::Success(first)
+}
+
+struct Greeting {
+  flags int
+  plugin string
+  nonce []byte
+}
+
+fn greeting(data []byte, database string) Result[Greeting, MySQLError] {
+  var p = Packet { data: data }
+  val version = p:le(1)
+  p:nul_str()
+  p:skip(4)
+  var nonce = p:take(8)
+  p:skip(1)
+  val low = p:le(2)
+  p:skip(3)
+  val caps = low | (p:le(2) << 16)
+  val size = p:le(1)
+  p:skip(10)
+  append_bytes(mut nonce, p:take(12))
+  if version != 10 or size != 21 or p:le(1) != 0 or not p:valid() {
+    return Result::Failure(MySQLError::Protocol("Invalid MySQL HandshakeV10."))
+  }
+  val plugin = p:nul_str()
+  # PROTOCOL_41, SECURE_CONNECTION, PLUGIN_AUTH and optionally CONNECT_WITH_DB.
+  val required = 0x88200 | (if database == "" then 0 else 8)
+  if not p:valid() or (caps & required) != required {
+    return Result::Failure(MySQLError::Protocol("Missing MySQL 4.1 authentication capabilities."))
+  }
+  # Also negotiate LONG_PASSWORD, LONG_FLAG, TRANSACTIONS and DEPRECATE_EOF.
+  return Result::Success(Greeting { flags: required | (caps & 0x1002005), plugin: plugin, nonce: nonce })
+}
+
+fn put_nul(mut data []byte, text string) {
+  append_bytes(mut data, text:bytes())
+  data:push(byte(0))
+}
+
+fn handshake_response(cfg Config, hello Greeting) Result[[]byte, MySQLError] {
+  val nul = str(rune(0))
+  if cfg:user:contains(nul) or cfg:database:contains(nul) {
+    return Result::Failure(MySQLError::Auth("MySQL user and database cannot contain NUL."))
+  }
+  val token = scramble(hello:plugin, hello:nonce, cfg:password)?
+  var data = []byte
+  put_le(mut data, hello:flags, 4)
+  put_le(mut data, 1073741824, 4)
+  data:push(byte(45))
+  for 23 { data:push(byte(0)) }
+  put_nul(mut data, cfg:user)
+  put_bytes(mut data, token)
+  if cfg:database != "" { put_nul(mut data, cfg:database) }
+  put_nul(mut data, hello:plugin)
+  return Result::Success(data)
+}
+
+fn authenticate(stream TCPStream, cfg Config) Result[bool, MySQLError] {
+  var wire = Wire { stream: stream }
+  val hello = greeting(wire:response()?, cfg:database)?
+  wire:send(handshake_response(cfg, hello)?)?
+  var plugin = hello:plugin
+  var data = wire:response()?
+  if data[0] == byte(254) {
+    var p = Packet { data: data, pos: 1 }
+    plugin = p:nul_str()
+    val nonce = p:take(20)
+    if p:remaining() == 1 and p:le(1) != 0 {
+      return Result::Failure(MySQLError::Protocol("Invalid auth switch terminator."))
+    }
+    if not p:done() { return Result::Failure(MySQLError::Protocol("Invalid auth switch challenge.")) }
+    wire:send(scramble(plugin, nonce, cfg:password)?)?
+    data = wire:response()?
+  }
+  if plugin == "caching_sha2_password" and data:len == 2 and data[0] == byte(1) {
+    if data[1] == byte(4) {
+      return Result::Failure(MySQLError::Auth("Full caching_sha2_password authentication requires TLS."))
+    }
+    if data[1] == byte(3) { data = wire:response()? }
+  }
+  if data[0] != byte(0) { return Result::Failure(MySQLError::Auth("Unexpected MySQL authentication response.")) }
+  parse_ok(data)?
+  return Result::Success((hello:flags & 0x1000000) != 0)
+}

@@ -1,0 +1,203 @@
+module MySQL
+
+fn append_bytes(mut dst []byte, src []byte) {
+  for b in src { dst:push(b) }
+}
+
+pub fn put_le(mut out []byte, n int, width int) {
+  for i in width { out:push(byte(n >> (8 * i))) }
+}
+
+pub fn put_lenenc(mut out []byte, n int) {
+  if n < 251 { out:push(byte(n)) }
+  else if n <= 65535 { out:push(byte(252)) put_le(mut out, n, 2) }
+  else if n <= 0xffffff { out:push(byte(253)) put_le(mut out, n, 3) }
+  else { out:push(byte(254)) put_le(mut out, n, 8) }
+}
+
+pub fn put_bytes(mut out []byte, data []byte) {
+  put_lenenc(mut out, data:len)
+  append_bytes(mut out, data)
+}
+
+fn as_text(data []byte) string {
+  val sb = string_builder(data:len)
+  for b in data { sb:write_byte(b) }
+  return sb:to_string()
+}
+
+# A malformed field poisons the cursor. Never allocate or loop over a
+# peer-supplied length until it has been checked against the packet.
+pub struct Packet {
+  pub data []byte
+  mut pos int = 0
+  mut failed bool = false
+
+  pub fn valid() bool { return not self:failed }
+  pub fn remaining() int { return self:data:len - self:pos }
+  pub fn done() bool { return self:valid() and self:remaining() == 0 }
+
+  mut fn skip(n int) bool {
+    if self:failed or n < 0 or n > self:remaining() {
+      self:failed = true
+      return false
+    }
+    self:pos += n
+    return true
+  }
+
+  pub mut fn take(n int) []byte {
+    val start = self:pos
+    if not self:skip(n) { return []byte }
+    var out = []byte
+    out:reserve(n)
+    for i in n { out:push(self:data[start + i]) }
+    return out
+  }
+
+  pub mut fn le(width int) int {
+    val start = self:pos
+    if width > 8 { self:failed = true }
+    if not self:skip(width) { return 0 }
+    var n = 0
+    for i in width { n |= int(self:data[start + i]) << (8 * i) }
+    return n
+  }
+
+  pub mut fn lenenc_int() int {
+    val tag = self:le(1)
+    if tag < 251 { return tag }
+    if tag == 252 { return self:le(2) }
+    if tag == 253 { return self:le(3) }
+    if tag == 254 {
+      val n = self:le(8)
+      if n >= 0 { return n }
+    }
+    self:failed = true
+    return 0
+  }
+
+  pub mut fn lenenc_bytes() []byte {
+    val n = self:lenenc_int()
+    return self:take(n)
+  }
+
+  pub mut fn lenenc_str() string { return as_text(self:lenenc_bytes()) }
+
+  mut fn nul_str() string {
+    var n = 0
+    for n < self:remaining() and self:data[self:pos + n] != byte(0) { n += 1 }
+    val text = as_text(self:take(n))
+    self:skip(1)
+    return text
+  }
+}
+
+pub fn read_exact(stream TCPStream, n int) Result[[]byte, MySQLError] {
+  if n < 0 or n > 1073741824 { return Result::Failure(MySQLError::Protocol("Invalid MySQL read size.")) }
+  var data = []byte
+  for data:len < n {
+    val chunk = stream:read_bytes(min(n - data:len, 1048576)) or { return Result::Failure(MySQLError::IO(str(err))) }
+    if chunk:len == 0 { return Result::Failure(MySQLError::IO("Unexpected end of MySQL stream.")) }
+    if chunk:len == n { return Result::Success(chunk) }
+    if data:len == 0 { data:reserve(n) }
+    append_bytes(mut data, chunk)
+  }
+  return Result::Success(data)
+}
+
+fn send_bytes(stream TCPStream, data []byte) Result[void, MySQLError] {
+  stream:write_bytes(data) or { return Result::Failure(MySQLError::IO(str(err))) }
+  return Result::Success
+}
+
+# Sequence IDs run in both directions, restarting at each command.
+pub struct Wire {
+  pub stream TCPStream
+  mut seq int = 0
+
+  pub mut fn reset() { self:seq = 0 }
+
+  pub mut fn send(data []byte) Result[void, MySQLError] {
+    var start = 0
+    for {
+      val n = min(0xffffff, data:len - start)
+      var frame = []byte
+      frame:reserve(n + 4)
+      put_le(mut frame, n, 3)
+      frame:push(byte(self:seq))
+      for i in n { frame:push(data[start + i]) }
+      send_bytes(self:stream, frame)?
+      self:seq = (self:seq + 1) & 255
+      start += n
+      if n < 0xffffff { break }
+    }
+    return Result::Success
+  }
+
+  pub mut fn receive() Result[[]byte, MySQLError] {
+    var data = []byte
+    for {
+      var header = Packet { data: read_exact(self:stream, 4)? }
+      val n = header:le(3)
+      if header:le(1) != self:seq {
+        return Result::Failure(MySQLError::Protocol("Unexpected MySQL packet sequence."))
+      }
+      self:seq = (self:seq + 1) & 255
+      if n > 1073741824 - data:len {
+        return Result::Failure(MySQLError::Protocol("MySQL packet exceeds 1 GiB."))
+      }
+      val chunk = read_exact(self:stream, n)?
+      if data:len == 0 and n < 0xffffff { return Result::Success(chunk) }
+      if data:len == 0 { data = chunk } else { append_bytes(mut data, chunk) }
+      if n < 0xffffff { break }
+    }
+    return Result::Success(data)
+  }
+
+  mut fn response() Result[[]byte, MySQLError] {
+    val data = self:receive()?
+    if data:len == 0 { return Result::Failure(MySQLError::Protocol("Empty MySQL response.")) }
+    if data[0] == byte(255) { return Result::Failure(parse_err(data)) }
+    return Result::Success(data)
+  }
+}
+
+fn parse_err(data []byte) MySQLError {
+  var p = Packet { data: data, pos: 1 }
+  val code = p:le(2)
+  var state = "HY000"
+  if p:remaining() > 0 and data[p:pos] == byte('#') {
+    p:skip(1)
+    state = as_text(p:take(5))
+  }
+  if not p:valid() { return MySQLError::Protocol("Truncated MySQL error.") }
+  return MySQLError::Server(code, state, as_text(p:take(p:remaining())))
+}
+
+struct Status {
+  flags int
+  affected int = 0
+  insert_id int = 0
+}
+
+fn parse_ok(data []byte) Result[Status, MySQLError] {
+  var p = Packet { data: data }
+  val tag = p:le(1)
+  val affected = p:lenenc_int()
+  val id = p:lenenc_int()
+  val flags = p:le(2)
+  p:skip(2)
+  if not p:valid() or (tag != 0 and tag != 254) {
+    return Result::Failure(MySQLError::Protocol("Invalid MySQL OK packet."))
+  }
+  return Result::Success(Status { flags: flags, affected: affected, insert_id: id })
+}
+
+fn parse_eof(data []byte) Result[Status, MySQLError] {
+  if data:len != 5 or data[0] != byte(254) {
+    return Result::Failure(MySQLError::Protocol("Invalid MySQL EOF packet."))
+  }
+  var p = Packet { data: data, pos: 3 }
+  return Result::Success(Status { flags: p:le(2) })
+}
