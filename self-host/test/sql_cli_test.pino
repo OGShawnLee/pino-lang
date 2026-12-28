@@ -1,0 +1,377 @@
+import SQL
+from Driver import cli
+from STD::MySQL import Wire, Packet, put_le, put_bytes, scramble
+
+fn project() string {
+  # Keep the fixture below the checkout for normal STD module resolution.
+  val root = "self-host/sql_fixture_$(now_unix_ms())_$(rand(10000000))"
+  for path in [root, "$root/db", "$root/db/schema", "$root/db/queries"] {
+    make_dir(path) or { panic(str(err)) }
+  }
+  return root
+}
+
+fn cleanup(dir string) {
+  val os = env("OS") or { yield "" }
+  if os == "Windows_NT" {
+    assert dir:starts_with("self-host/sql_fixture_") and dir:split("/"):len == 2
+    val r = exec_process("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Remove-Item", "-Recurse", "-LiteralPath", dir]):unwrap()
+    assert r:exit_code == 0 and not is_dir(dir)
+    return
+  }
+  for name in list_dir(dir):unwrap() {
+    val path = "$dir/$name"
+    if is_dir(path) { cleanup(path) }
+    else { remove_file(path) or { panic(str(err)) } }
+  }
+  assert exec_process("rmdir", [dir]):unwrap():exit_code == 0
+}
+
+fn save(path string, value string) {
+  write_file(path, value) or { panic(str(err)) }
+}
+
+fn fixture(root string) {
+  save("$root/db/schema/b.sql", "CREATE TABLE IF NOT EXISTS users (id BIGINT AUTO_INCREMENT, name VARCHAR(80) NOT NULL UNIQUE, bio TEXT, photo BLOB, active BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, role ENUM('owner','staff'), PRIMARY KEY(id));")
+  save("$root/db/schema/a.sql", "CREATE TABLE receipts (id INT PRIMARY KEY, total DECIMAL(12, 2) NOT NULL DEFAULT 0.00, payload JSON);")
+  save("$root/db/queries/receipts.sql", """-- name: GetReceipt :one
+-- param: 1 receipt_id int
+SELECT id, total FROM receipts WHERE id = ?;
+-- name: RemoveReceipt :exec
+DELETE FROM receipts WHERE id = ?;
+""")
+  save("$root/db/queries/users.sql", """-- name: ListUsers :many
+SELECT * FROM users WHERE name = '?' AND id >= ? ORDER BY id LIMIT ?;
+-- name: CreateUser :execresult
+INSERT INTO users (name, photo, bio, active) VALUES (?, ?, ?, ?);
+-- name: UpdateUser :exec
+UPDATE users SET name = ?, bio = ? WHERE id = ?;
+""")
+}
+
+fn reject(args []string, detail string) {
+  match SQL::run(args) {
+    when Result::Failure(message) { if not message:contains(detail) { panic(message) } }
+    else { panic("Expected a diagnostic containing '$detail'.") }
+  }
+}
+
+test "Mode A generation, checker, formatter, prepared parameters and exact drift" {
+  val root = project()
+  fixture(root)
+  val dir = "$root/modules/DB"
+  val gen = ["sql", "gen", "--dir", root]
+  val check = ["sql", "check", "--dir", root]
+  assert cli(gen) == 0
+  assert cli(check) == 0
+  assert list_dir(dir):unwrap():len == 3
+  assert cli(["fmt", "--check", dir]) == 0
+  for name in ["types", "users", "receipts"] {
+    assert cli(["check", "$dir/$name.pino"]) == 0
+  }
+  val types = read_file("$dir/types.pino"):unwrap()
+  assert types:contains("@@JSON") and types:contains("pub photo Option[[]byte]")
+  assert types:contains("pub id int") and types:contains("pub enum UsersRole")
+  assert types:index_of("struct Receipts") < types:index_of("struct Users")
+  val receipts = read_file("$dir/receipts.pino"):unwrap()
+  assert receipts:contains("receipt_id int") and receipts:contains("Param::Int(receipt_id)")
+  assert receipts:contains("Option[GetReceiptRow]") and receipts:contains("db_row:get_float(1)?")
+  val users = read_file("$dir/users.pino"):unwrap()
+  assert users:contains("Param::Null") and users:contains("Param::Text(name)") and users:contains("Param::Bytes(")
+  assert users:contains("VALUES (?, ?, ?, ?)") and users:contains("Result[MySQL::QueryResult, MySQLError]")
+  assert users:contains("db_row:get_int(0)?") and users:contains("db_row:get_int(4)? != 0")
+  save("$dir/users.pino", users + "\n")
+  assert cli(check) != 0
+  assert read_file("$dir/users.pino"):unwrap() == users + "\n"
+  assert cli(gen) == 0 and read_file("$dir/users.pino"):unwrap() == users
+  save("$dir/extra.pino", "module DB\n")
+  reject(check, "Unexpected")
+  remove_file("$dir/extra.pino"):unwrap()
+  remove_file("$dir/types.pino"):unwrap()
+  assert cli(check) != 0
+  cleanup(root)
+}
+
+test "malformed CLI and URLs fail before opening a connection" {
+  for uri in ["sqlite://db", "mysql://", "mysql://@host/db", "mysql://user@host:99999/db", "mysql://%zz@host/db"] {
+    assert SQL::run(["sql", "pull", uri]) is Result::Failure
+  }
+  assert cli(["sql", "check", "--dir"]) != 0
+  assert cli(["sql", "migrate", "create", "../"]) != 0
+  assert cli(["sql", "gen", "--dir", ".", "--dir", "."]) != 0
+}
+
+test "SQL errors include positions and reject invalid bindings and keys" {
+  val root = project()
+  fixture(root)
+  val path = "$root/db/queries/users.sql"
+  val check = ["sql", "check", "--dir", root]
+  save(path, "-- name: Bad :one\nSELECT id, missing FROM users;")
+  assert cli(check) != 0
+  reject(check, "users.sql:2:12: Unknown column 'missing'")
+  save(path, "-- name: Bad :many\nSELECT * FROM missing;")
+  reject(check, "Unknown table")
+  save(path, "-- name: Bad :one\n-- param: 1 id string\nSELECT id FROM users WHERE id = ?;")
+  reject(check, "requires int")
+  save(path, "-- name: Bad :exec\nINSERT INTO users (name, bio) VALUES (?);")
+  reject(check, "Expected ','")
+  save(path, "-- name: Bad :exec\nUPDATE users SET unknown = ?;")
+  reject(check, "Unknown column")
+  save(path, "-- name: Bad :one\nSELECT ? FROM users;")
+  reject(check, "identifier")
+  save(path, "-- name: Bad :one\n-- param: 2 x int\nSELECT id FROM users WHERE id = ?;")
+  reject(check, "No placeholder")
+  save(path, "-- name: GetReceipt :one\nSELECT id FROM users;")
+  reject(check, "Duplicate query")
+  val ddl = "$root/db/schema/c.sql"
+  save(ddl, "CREATE TABLE t (id INT,\n id TEXT);")
+  reject(check, "c.sql:2:2: Duplicate column")
+  save(ddl, "CREATE TABLE users (id INT);")
+  reject(check, "Duplicate table")
+  save(ddl, "CREATE TABLE t (id INT, PRIMARY KEY (missing));")
+  reject(check, "Unknown key column")
+  save(ddl, "CREATE TABLE t (bad VARCHAR(20);")
+  reject(check, "c.sql:1:")
+  cleanup(root)
+}
+
+fn up_sql() string {
+  return """INSERT INTO t VALUES ('a;b');
+-- +pino StatementBegin
+CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END;
+-- +pino StatementEnd"""
+}
+
+fn source() string { return "-- +pino Up\n$(up_sql())\n-- +pino Down\nDROP PROCEDURE p;\n" }
+
+test "Goose template, section validation and offline checksum drift" {
+  val root = project()
+  fixture(root)
+  val path = SQL::run(["sql", "migrate", "create", "Add / USER Profiles!", "--dir", root]):unwrap()
+  assert path:ends_with("_add_user_profiles.sql")
+  assert read_file(path):unwrap() == "-- +pino Up\n\n-- +pino Down\n\n"
+  val check = ["sql", "check", "--dir", root]
+  save(path, source())
+  assert cli(["sql", "gen", "--dir", root]) == 0 and cli(check) == 0
+  save(path, source() + "SELECT 1;")
+  assert cli(check) != 0
+  save(path, "-- +pino Up\n-- +pino StatementBegin\nSELECT 1;\n-- +pino Down\n")
+  reject(check, "StatementEnd")
+  save(path, "-- +pino Up\nSELECT 1;")
+  reject(check, "+pino Down")
+  save(path, source())
+  save("$root/db/migrations/invalid.sql", source())
+  reject(check, "filename")
+  cleanup(root)
+}
+
+fn append(mut out []byte, text string) {
+  for b in text:bytes() { out:push(b) }
+}
+
+fn nul(mut out []byte, text string) {
+  append(mut out, text)
+  out:push(byte(0))
+}
+
+fn ok(mut w Wire) {
+  w:send([byte(0), byte(0), byte(0), byte(2), byte(0), byte(0), byte(0)]):unwrap()
+}
+
+fn login(listener TCPListener, modern bool) Wire {
+  var w = Wire { stream: listener:accept():unwrap() }
+  var hello = [byte(10)]
+  nul(mut hello, "8.0.36")
+  put_le(mut hello, 1, 4)
+  nul(mut hello, "12345678")
+  put_le(mut hello, 0xffff, 2)
+  hello:push(byte(45))
+  put_le(mut hello, 2, 2)
+  put_le(mut hello, if modern then 264 else 8, 2)
+  hello:push(byte(21))
+  for 10 { hello:push(byte(0)) }
+  nul(mut hello, "901234567890")
+  val plugin = if modern then "caching_sha2_password" else "mysql_native_password"
+  nul(mut hello, plugin)
+  w:send(hello):unwrap()
+  var p = Packet { data: w:receive():unwrap() }
+  assert p:le(4) == (if modern then 0x108a20d else 0x8a20d)
+  p:take(28)
+  assert p:take(4) == "user":bytes() and p:le(1) == 0
+  assert p:lenenc_bytes() == scramble(plugin, "12345678901234567890":bytes(), "p@ss"):unwrap()
+  assert p:take(2) == "db":bytes() and p:le(1) == 0
+  assert p:take(plugin:len) == plugin:bytes() and p:le(1) == 0 and p:done()
+  if modern { w:send([byte(1), byte(3)]):unwrap() }
+  ok(mut w)
+  return w
+}
+
+fn command(mut w Wire) string {
+  w:reset()
+  val data = w:receive():unwrap()
+  assert data[0] == byte(3)
+  val sb = string_builder(data:len)
+  for i in 1 .. data:len { sb:write_byte(data[i]) }
+  return sb:to_string()
+}
+
+fn expect(mut w Wire, sql string) {
+  assert command(mut w) == sql
+  ok(mut w)
+}
+
+fn quit(mut w Wire) {
+  w:reset()
+  assert w:receive():unwrap() == [byte(1)]
+  assert w:stream:read_bytes(1):unwrap():len == 0
+  w:stream:close()
+}
+
+fn rows(mut w Wire, modern bool, n int, values [][]string) {
+  w:send([byte(n)]):unwrap()
+  for i in n {
+    var col = []byte
+    for label in ["def", "db", "t", "t", "c$i", "c$i"] { put_bytes(mut col, label:bytes()) }
+    col:push(byte(12))
+    put_le(mut col, 45, 2)
+    put_le(mut col, 255, 4)
+    col:push(byte(253))
+    put_le(mut col, 0, 5)
+    w:send(col):unwrap()
+  }
+  val eof = [byte(254), byte(0), byte(0), byte(2), byte(0)]
+  if not modern { w:send(eof):unwrap() }
+  for fields in values {
+    assert fields:len == n
+    var row = []byte
+    for value in fields { put_bytes(mut row, value:bytes()) }
+    w:send(row):unwrap()
+  }
+  if modern { w:send([byte(254), byte(0), byte(0), byte(2), byte(0), byte(0), byte(0)]):unwrap() }
+  else { w:send(eof):unwrap() }
+}
+
+fn url(listener TCPListener) string {
+  return "mysql://user:p%40ss@$(listener:local_addr():unwrap())/db"
+}
+
+test "pull authenticates and writes canonical ordered DDL with composite keys and escaped defaults" {
+  val root = project()
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val args = ["sql", "pull", url(listener), "--dir", root]
+  val client_plan = SQL::prepare(args):unwrap()
+  val client = spawn fn { return client_plan:exchange() }
+  var w = login(listener, true)
+  assert command(mut w):contains("information_schema.tables")
+  rows(mut w, true, 1, [["users"], ["accounts"]])
+  val columns = command(mut w)
+  assert columns:contains("information_schema.columns") and columns:contains("ordinal_position")
+  rows(mut w, true, 9, [
+    ["accounts", "z", "int", "int", "NO", "PRI", "0", "", ""],
+    ["accounts", "a", "int", "int", "NO", "PRI", "0", "", ""],
+    ["users", "id", "bigint", "bigint", "NO", "PRI", "0", "", "auto_increment"],
+    ["users", "name", "varchar", "varchar(80)", "YES", "UNI", "1", "O'Brien", ""]
+  ])
+  assert command(mut w):contains("information_schema.key_column_usage")
+  rows(mut w, true, 2, [["accounts", "a"], ["accounts", "z"], ["users", "id"]])
+  quit(mut w)
+  listener:close()
+  val path = client_plan:finish(client:join():unwrap()):unwrap()
+  assert path == "$root/db/schema/schema.sql"
+  assert read_file(path):unwrap() == """CREATE TABLE `accounts` (
+  `z` INT NOT NULL,
+  `a` INT NOT NULL,
+  PRIMARY KEY (`a`, `z`)
+);
+
+CREATE TABLE `users` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `name` VARCHAR(80) UNIQUE DEFAULT 'O''Brien',
+  PRIMARY KEY (`id`)
+);
+"""
+  assert cli(["sql", "gen", "--dir", root]) == 0
+  cleanup(root)
+}
+
+fn ledger(listener TCPListener, entries [][]string) Wire {
+  var w = login(listener, false)
+  val ddl = command(mut w)
+  assert ddl:starts_with("CREATE TABLE IF NOT EXISTS _pino_migrations") and ddl:contains("checksum CHAR(64)")
+  ok(mut w)
+  assert command(mut w):starts_with("SELECT version, name, checksum FROM _pino_migrations")
+  rows(mut w, false, 3, entries)
+  return w
+}
+
+test "migration ledger, grouped statements, pending status, drift and transactional down" {
+  val root = project()
+  make_dir("$root/db/migrations"):unwrap()
+  save("$root/db/migrations/1_init.sql", source())
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val uri = url(listener)
+  val digest = sha256_str(up_sql())
+  val applied = [["1", "init", digest]]
+  val up_plan = SQL::prepare(["sql", "migrate", "up", uri, "--dir", root]):unwrap()
+  val up = spawn fn { return up_plan:exchange() }
+  var w = ledger(listener, [][]string)
+  expect(mut w, "START TRANSACTION")
+  expect(mut w, "INSERT INTO t VALUES ('a;b')")
+  expect(mut w, "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END;")
+  val insert = command(mut w)
+  assert insert:starts_with("INSERT INTO _pino_migrations") and insert:contains("'1', 'init', '$digest'")
+  ok(mut w)
+  expect(mut w, "COMMIT")
+  quit(mut w)
+  assert up:join():unwrap() == "1_init applied"
+  save("$root/db/migrations/2_next.sql", source())
+  val status_plan = SQL::prepare(["sql", "migrate", "status", uri, "--dir", root]):unwrap()
+  val status = spawn fn { return status_plan:exchange() }
+  var s = ledger(listener, applied)
+  quit(mut s)
+  assert status:join():unwrap() == "1_init applied\n2_next pending"
+  val drift_plan = SQL::prepare(["sql", "migrate", "up", uri, "--dir", root]):unwrap()
+  val drift = spawn fn { return drift_plan:exchange() }
+  var d = ledger(listener, [["1", "init", sha256_str("changed")]])
+  quit(mut d)
+  match drift:join() {
+    when Result::Failure(message) { assert message:contains("Checksum drift") }
+    else { panic("Accepted migration drift.") }
+  }
+  val down_plan = SQL::prepare(["sql", "migrate", "down", uri, "--dir", root]):unwrap()
+  val down = spawn fn { return down_plan:exchange() }
+  var r = ledger(listener, applied)
+  expect(mut r, "START TRANSACTION")
+  expect(mut r, "DROP PROCEDURE p")
+  expect(mut r, "DELETE FROM _pino_migrations WHERE version = '1'")
+  expect(mut r, "COMMIT")
+  quit(mut r)
+  assert down:join():unwrap() == "1_init reverted"
+  listener:close()
+  cleanup(root)
+}
+
+test "migration server error rolls back before recording success" {
+  val root = project()
+  make_dir("$root/db/migrations"):unwrap()
+  save("$root/db/migrations/1_init.sql", source())
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val uri = url(listener)
+  val client_plan = SQL::prepare(["sql", "migrate", "up", uri, "--dir", root]):unwrap()
+  val client = spawn fn { return client_plan:exchange() }
+  var w = ledger(listener, [][]string)
+  expect(mut w, "START TRANSACTION")
+  assert command(mut w) == "INSERT INTO t VALUES ('a;b')"
+  var data = [byte(255)]
+  put_le(mut data, 1064, 2)
+  append(mut data, "#42000Bad SQL")
+  w:send(data):unwrap()
+  expect(mut w, "ROLLBACK")
+  quit(mut w)
+  listener:close()
+  match client:join() {
+    when Result::Failure(message) { assert message:contains("Bad SQL") }
+    else { panic("Expected migration failure.") }
+  }
+  cleanup(root)
+}

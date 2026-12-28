@@ -10,6 +10,7 @@ from CEmitter import thread_flag, emit_c, features, runtime_files, Features
 import Formatter
 import MCP
 import LSP
+import SQL
 
 pub struct Options {
   pub mut cc string
@@ -423,6 +424,10 @@ fn help_text() string {
   build <file> [-o path] [--emit-c path]
   run <file> [-- args...]
   test <path> [--strict] [--filter text]
+  sql gen|check [--dir root]     Generate or check typed database queries
+  sql pull <url> [--dir root]    Read a MySQL schema
+  sql migrate create <name> [--dir root]
+  sql migrate up|down|status <url> [--dir root]
   version                        Print the compiler version
   help, --help                   Show this help
 
@@ -440,6 +445,11 @@ pub fn cli(argv []string) int {
   if action == "version" and argv:len == 1 { println("pino 0.5.0 (self-host)") return 0 }
   if (action == "help" or action == "--help") and argv:len == 1 { println(help_text()) return 0 }
   if action == "fmt" { return format_paths(argv) }
+  if action == "sql" {
+    val message = SQL::run(argv) or { eprintln(err) return 1 }
+    println(message)
+    return 0
+  }
   if action == "mcp" and argv:len == 1 { MCP::serve_stdio() return 0 }
   if action == "lsp" and argv:len == 1 { return LSP::serve_stdio() }
   if action == "explain" and argv:len == 2 { return report(tool("pino_explain", "code", argv[1])) }

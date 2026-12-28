@@ -1,0 +1,164 @@
+module SQL
+
+# Adapted from STD::MySQL for the standalone, single-threaded compiler.
+
+fn append_bytes(mut dst []byte, src []byte) {
+  for b in src { dst:push(b) }
+}
+
+fn put_le(mut out []byte, n int, width int) {
+  for i in width { out:push(byte(n >> (8 * i))) }
+}
+
+fn as_text(data []byte) string {
+  val sb = string_builder(data:len)
+  for b in data { sb:write_byte(b) }
+  return sb:to_string()
+}
+
+# A malformed field poisons the cursor. Never allocate or loop over a
+# peer-supplied length until it has been checked against the packet.
+struct Packet {
+  data []byte
+  mut pos int = 0
+  mut failed bool = false
+
+  fn valid() bool { return not self:failed }
+  fn remaining() int { return self:data:len - self:pos }
+  fn done() bool { return self:valid() and self:remaining() == 0 }
+
+  mut fn skip(n int) bool {
+    if self:failed or n < 0 or n > self:remaining() {
+      self:failed = true
+      return false
+    }
+    self:pos += n
+    return true
+  }
+
+  mut fn take(n int) []byte {
+    val start = self:pos
+    if not self:skip(n) { return []byte }
+    var out = []byte
+    out:reserve(n)
+    for i in n { out:push(self:data[start + i]) }
+    return out
+  }
+
+  mut fn le(width int) int {
+    val start = self:pos
+    if width > 8 { self:failed = true }
+    if not self:skip(width) { return 0 }
+    var n = 0
+    for i in width { n |= int(self:data[start + i]) << (8 * i) }
+    return n
+  }
+
+  mut fn lenenc_int() int {
+    val tag = self:le(1)
+    if tag < 251 { return tag }
+    if tag == 252 { return self:le(2) }
+    if tag == 253 { return self:le(3) }
+    if tag == 254 {
+      val n = self:le(8)
+      if n >= 0 { return n }
+    }
+    self:failed = true
+    return 0
+  }
+
+  mut fn lenenc_bytes() []byte {
+    val n = self:lenenc_int()
+    return self:take(n)
+  }
+
+  mut fn lenenc_str() string { return as_text(self:lenenc_bytes()) }
+
+  mut fn nul_str() string {
+    var n = 0
+    for n < self:remaining() and self:data[self:pos + n] != byte(0) { n += 1 }
+    val text = as_text(self:take(n))
+    self:skip(1)
+    return text
+  }
+}
+
+fn read_exact(stream TCPStream, n int) Result[[]byte, string] {
+  if n < 0 or n > 1073741824 { return Result::Failure("Invalid MySQL read size.") }
+  var data = []byte
+  for data:len < n {
+    val chunk = stream:read_bytes(min(n - data:len, 1048576)) or { return Result::Failure(str(err)) }
+    if chunk:len == 0 { return Result::Failure("Unexpected end of MySQL stream.") }
+    if chunk:len == n { return Result::Success(chunk) }
+    if data:len == 0 { data:reserve(n) }
+    append_bytes(mut data, chunk)
+  }
+  return Result::Success(data)
+}
+
+fn send_bytes(stream TCPStream, data []byte) Result[void, string] {
+  stream:write_bytes(data) or { return Result::Failure(str(err)) }
+  return Result::Success
+}
+
+# Sequence IDs run in both directions, restarting at each command.
+struct Wire {
+  stream TCPStream
+  mut seq int = 0
+
+  mut fn send(data []byte) Result[void, string] {
+    var start = 0
+    for {
+      val n = min(0xffffff, data:len - start)
+      var frame = []byte
+      frame:reserve(n + 4)
+      put_le(mut frame, n, 3)
+      frame:push(byte(self:seq))
+      for i in n { frame:push(data[start + i]) }
+      send_bytes(self:stream, frame)?
+      self:seq = (self:seq + 1) & 255
+      start += n
+      if n < 0xffffff { break }
+    }
+    return Result::Success
+  }
+
+  mut fn receive() Result[[]byte, string] {
+    var data = []byte
+    for {
+      var header = Packet { data: read_exact(self:stream, 4)? }
+      val n = header:le(3)
+      if header:le(1) != self:seq {
+        return Result::Failure("Unexpected MySQL packet sequence.")
+      }
+      self:seq = (self:seq + 1) & 255
+      if n > 1073741824 - data:len {
+        return Result::Failure("MySQL packet exceeds 1 GiB.")
+      }
+      val chunk = read_exact(self:stream, n)?
+      if data:len == 0 and n < 0xffffff { return Result::Success(chunk) }
+      if data:len == 0 { data = chunk } else { append_bytes(mut data, chunk) }
+      if n < 0xffffff { break }
+    }
+    return Result::Success(data)
+  }
+
+  mut fn response() Result[[]byte, string] {
+    val data = self:receive()?
+    if data:len == 0 { return Result::Failure("Empty MySQL response.") }
+    if data[0] == byte(255) { return Result::Failure(parse_err(data)) }
+    return Result::Success(data)
+  }
+}
+
+fn parse_err(data []byte) string {
+  var p = Packet { data: data, pos: 1 }
+  val code = p:le(2)
+  var state = "HY000"
+  if p:remaining() > 0 and data[p:pos] == byte('#') {
+    p:skip(1)
+    state = as_text(p:take(5))
+  }
+  if not p:valid() { return "Truncated MySQL error." }
+  return "MySQL $code ($state): $(as_text(p:take(p:remaining())))"
+}

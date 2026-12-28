@@ -1,0 +1,111 @@
+module SQL
+
+struct Config {
+  addr string
+  user string
+  password string
+  database string
+}
+
+fn decode_url(value string) Result[string, string] {
+  val decoded = url_decode(value) or { return Result::Failure("Invalid escape in the MySQL URL.") }
+  if decoded:contains(str(rune(0))) { return Result::Failure("Unexpected NUL in the MySQL URL.") }
+  return Result::Success(decoded)
+}
+
+fn config(url string) Result[Config, string] {
+  val usage = "Expected mysql://user[:password]@host[:port]/database."
+  if not url:starts_with("mysql://") or url:contains("?") or url:contains("#") { return Result::Failure(usage) }
+  val parts = url:byte_slice(8, url:byte_len):split("/")
+  if parts:len != 2 or parts[1] == "" { return Result::Failure(usage) }
+  val host = parts[0]:split("@")
+  if host:len != 2 or host[0] == "" or host[1] == "" or host[1]:contains(str(rune(0))) { return Result::Failure(usage) }
+  val login = host[0]:split(":")
+  if login:len == 0 or login[0] == "" { return Result::Failure(usage) }
+  var password = ""
+  if login:len > 1 { password = decode_url(host[0]:byte_slice(login[0]:byte_len + 1, host[0]:byte_len))? }
+  var addr = host[1]
+  if not addr:contains(":") or addr:ends_with("]") { addr += ":3306" }
+  val colon = addr:last_index_of(":")
+  val port = int(addr:substring(colon + 1, addr:len - colon - 1)) or { yield 0 }
+  if colon < 1 or port < 1 or port > 65535 { return Result::Failure(usage) }
+  return Result::Success(Config { addr: addr, user: decode_url(login[0])?, password: password, database: decode_url(parts[1])? })
+}
+
+fn check_ok(data []byte) Result[void, string] {
+  var p = Packet { data: data }
+  val tag = p:le(1)
+  p:lenenc_int()
+  p:lenenc_int()
+  p:skip(4)
+  if not p:valid() or tag not in [0, 254] { return Result::Failure("Invalid MySQL OK packet.") }
+  return Result::Success
+}
+
+# Only COM_QUERY text results are needed here. Pull queries explicitly
+# coalesce nullable metadata and return a separate default-presence flag.
+struct Connection {
+  stream TCPStream
+  modern bool
+
+  fn close() {
+    var wire = Wire { stream: self:stream }
+    match wire:send([byte(1)]) { else {} }
+    self:stream:close()
+  }
+
+  fn query(sql string, width int) Result[[][]string, string] {
+    var wire = Wire { stream: self:stream }
+    var data = [byte(3)]
+    append_bytes(mut data, sql:bytes())
+    wire:send(data)?
+    val first = wire:response()?
+    var rows = [][]string
+    if first[0] == byte(0) {
+      check_ok(first)?
+      if width != 0 { return Result::Failure("Expected rows from MySQL.") }
+      return Result::Success(rows)
+    }
+    var p = Packet { data: first }
+    val n = p:lenenc_int()
+    if not p:done() or n < 1 or n > 65535 or (width != 0 and n != width) {
+      return Result::Failure("Unexpected MySQL column count.")
+    }
+    for n { wire:response()? }
+    if not self:modern {
+      val eof = wire:response()?
+      if eof:len != 5 or eof[0] != byte(254) { return Result::Failure("Expected EOF after MySQL columns.") }
+    }
+    for {
+      val row = wire:response()?
+      if row[0] == byte(254) and row:len < 0xffffff {
+        if self:modern { check_ok(row)? }
+        else if row:len != 5 { return Result::Failure("Expected EOF after MySQL rows.") }
+        break
+      }
+      var fields = []string
+      var cursor = Packet { data: row }
+      for n {
+        if cursor:remaining() > 0 and row[cursor:pos] == byte(251) {
+          cursor:skip(1)
+          fields:push("")
+        } else { fields:push(cursor:lenenc_str()) }
+      }
+      if not cursor:done() { return Result::Failure("Malformed MySQL text row.") }
+      if width > 0 { rows:push(fields) }
+    }
+    return Result::Success(rows)
+  }
+
+  fn execute(sql string) Result[void, string] {
+    self:query(sql, 0)?
+    return Result::Success
+  }
+}
+
+fn connect(url string) Result[Connection, string] {
+  val cfg = config(url)?
+  val stream = tcp_connect(cfg:addr) or { return Result::Failure("Cannot connect to MySQL. $(str(err))") }
+  val modern = authenticate(stream, cfg) or { stream:close() return Result::Failure(err) }
+  return Result::Success(Connection { stream: stream, modern: modern })
+}

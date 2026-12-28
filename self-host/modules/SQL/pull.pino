@@ -1,0 +1,67 @@
+module SQL
+
+fn ddl_default(kind string, value string, extra string) string {
+  if kind in ["DATETIME", "TIMESTAMP"] and value:upper():starts_with("CURRENT_TIMESTAMP") { return value:upper() }
+  if extra:contains("DEFAULT_GENERATED") { return "($value)" }
+  if pino_type(kind) in ["int", "float", "bool"] { return value }
+  return "'" + value:replace("\\", "\\\\"):replace("'", "''") + "'"
+}
+
+fn ddl_column(row []string) Result[string, string] {
+  val name = row[1]
+  if not identifier(name) { return Result::Failure("Unsupported column name '$name'.") }
+  val kind = row[2]:upper()
+  if pino_type(kind) == "" { return Result::Failure("Unsupported MySQL column type '$kind'.") }
+  val suffix = row[3]:byte_slice(row[2]:byte_len, row[3]:byte_len)
+  var line = "  `$name` $kind$suffix"
+  if row[4] == "NO" { line += " NOT NULL" }
+  if row[5] == "UNI" { line += " UNIQUE" }
+  val extra = row[8]:upper()
+  if row[6] == "1" { line += " DEFAULT " + ddl_default(kind, row[7], extra) }
+  if extra:contains("AUTO_INCREMENT") { line += " AUTO_INCREMENT" }
+  val update = extra:index_of("ON UPDATE ")
+  if update >= 0 { line += " " + extra:substring(update, extra:len - update) }
+  return Result::Success(line)
+}
+
+fn introspect(conn Connection) Result[string, string] {
+  val tables = conn:query("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' AND table_name <> '_pino_migrations' ORDER BY BINARY table_name", 1)?
+  val columns = conn:query("SELECT table_name, column_name, data_type, column_type, is_nullable, column_key, column_default IS NOT NULL, COALESCE(column_default, ''), extra FROM information_schema.columns WHERE table_schema = DATABASE() ORDER BY BINARY table_name, ordinal_position", 9)?
+  val keys = conn:query("SELECT table_name, column_name FROM information_schema.key_column_usage WHERE table_schema = DATABASE() AND constraint_name = 'PRIMARY' ORDER BY BINARY table_name, ordinal_position", 2)?
+  var fields = map[string, []string]
+  var primary = map[string, []string]
+  for row in tables {
+    if not identifier(row[0]) { return Result::Failure("Unsupported MySQL table name '$(row[0])'.") }
+    fields[row[0]] = []string
+    primary[row[0]] = []string
+  }
+  for row in columns {
+    if row[0] not in fields { continue }
+    if not row[3]:lower():starts_with(row[2]:lower()) { return Result::Failure("Invalid column type for '$(row[1])'.") }
+    fields[row[0]]:push(ddl_column(row)?)
+  }
+  for row in keys {
+    if row[0] not in primary { continue }
+    if not identifier(row[1]) { return Result::Failure("Unsupported key column '$(row[1])'.") }
+    primary[row[0]]:push("`$(row[1])`")
+  }
+  var ddl = []string
+  for name in sorted(fields:keys()) {
+    var lines = fields[name]
+    if lines:len == 0 { return Result::Failure("No columns for table '$name'.") }
+    if primary[name]:len > 0 { lines:push("  PRIMARY KEY ($(primary[name]:join(", ")))") }
+    ddl:push("CREATE TABLE `$name` (\n$(lines:join(",\n"))\n);\n")
+  }
+  return Result::Success(ddl:join("\n"))
+}
+
+fn save_schema(root string, ddl string) Result[string, string] {
+  val path = "$root/db/schema/schema.sql"
+  # Ensure the offline parser can consume the snapshot before replacing it.
+  var p = scan(path, ddl, "schema")?
+  for p:text() != "" { table(mut p)? }
+  ensure("$root/db")?
+  ensure("$root/db/schema")?
+  write(path, ddl)?
+  return Result::Success(path)
+}

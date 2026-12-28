@@ -1,0 +1,58 @@
+module SQL
+
+# Keep filesystem access on either side of the connection. The wire operation
+# owns its entire session and always closes it, including on server errors.
+pub struct Plan {
+  root string
+  action string
+  argument string = ""
+  items []Migration = []Migration
+
+  pub fn exchange() Result[string, string] {
+    if self:action in ["gen", "check", "create"] { return Result::Success("") }
+    val conn = connect(self:argument)?
+    val result = if self:action == "pull" then introspect(conn) else run_migrations(conn, self:action, self:items)
+    conn:close()
+    return result
+  }
+
+  pub fn finish(reply string) Result[string, string] {
+    if self:action == "pull" { return save_schema(self:root, reply) }
+    if self:action == "create" { return create(self:root, self:argument) }
+    if self:action in ["gen", "check"] { return offline(self:root, self:action == "check") }
+    return Result::Success(reply)
+  }
+}
+
+pub fn run(argv []string) Result[string, string] {
+  val plan = prepare(argv)?
+  return plan:finish(plan:exchange()?)
+}
+
+pub fn prepare(argv []string) Result[Plan, string] {
+  val usage = "Expected 'pino sql gen|check|pull <url>|migrate create <name>|migrate up|down|status <url> [--dir <root>]'."
+  var root = "."
+  var specified = false
+  var parts = []string
+  var i = 1
+  for i < argv:len {
+    val arg = argv[i]
+    i += 1
+    if arg == "--dir" {
+      if specified or i == argv:len or argv[i] == "" or argv[i]:starts_with("-") { return Result::Failure(usage) }
+      specified = true
+      root = argv[i]
+      i += 1
+    } else if arg:starts_with("-") or arg == "" { return Result::Failure(usage) }
+    else { parts:push(arg) }
+  }
+  if parts:len == 1 and parts[0] in ["gen", "check"] { return Result::Success(Plan { root: root, action: parts[0] }) }
+  if parts:len == 2 and parts[0] == "pull" { return Result::Success(Plan { root: root, action: "pull", argument: parts[1] }) }
+  if parts:len == 3 and parts[0] == "migrate" {
+    if parts[1] == "create" { return Result::Success(Plan { root: root, action: "create", argument: parts[2] }) }
+    if parts[1] in ["up", "down", "status"] {
+      return Result::Success(Plan { root: root, action: parts[1], argument: parts[2], items: migrations(root)? })
+    }
+  }
+  return Result::Failure(usage)
+}

@@ -1,0 +1,195 @@
+module SQL
+
+struct Query {
+  name string
+  mode string
+  table Table
+  mut sql string = ""
+  mut fields []Column = []Column
+  mut params []Column = []Column
+}
+
+fn words(line string) []string {
+  var out = []string
+  for word in line:replace("\t", " "):split(" ") {
+    if word != "" { out:push(word) }
+  }
+  return out
+}
+
+fn field(mut p Cursor, t Table) Result[Column, string] {
+  val pos = p:pos
+  val name = p:name()?
+  val i = t:lookup(name)
+  if i < 0 {
+    p:pos = pos
+    return Result::Failure(p:message("Unknown column '$name' in table '$(t:name)'."))
+  }
+  return Result::Success(t:columns[i])
+}
+
+fn fields(mut p Cursor, t Table) Result[[]Column, string] {
+  var out = []Column
+  var seen = set[string]
+  for {
+    val col = field(mut p, t)?
+    if col:name in seen { return Result::Failure(p:message("Repeated column '$(col:name)'.")) }
+    seen:add(col:name)
+    out:push(col)
+    if not p:eat(",") { break }
+  }
+  return Result::Success(out)
+}
+
+fn value(mut p Cursor, mut q Query, col Column) Result[void, string] {
+  if p:eat("?") {
+    q:params:push(col)
+  } else if p:eat("NULL") {
+    if not col:nullable { return Result::Failure(p:message("Column '$(col:name)' cannot be NULL.")) }
+  } else if quoted(p:text()) or p:word() in ["TRUE", "FALSE"] or p:text() == "-" or number(p:text()) {
+    default_value(mut p)?
+  } else { return Result::Failure(p:message("Expected a value or '?' for '$(col:name)'.")) }
+  return Result::Success
+}
+
+fn insert_values(mut p Cursor, mut q Query) Result[void, string] {
+  p:need("(")?
+  val cols = fields(mut p, q:table)?
+  p:need(")")?
+  p:need("VALUES")?
+  for {
+    p:need("(")?
+    for i, col in cols {
+      if i > 0 { p:need(",")? }
+      value(mut p, mut q, col)?
+    }
+    p:need(")")?
+    if not p:eat(",") { break }
+  }
+  return Result::Success
+}
+
+fn conditions(mut p Cursor, mut q Query) Result[void, string] {
+  if p:eat("WHERE") {
+    for {
+      val col = field(mut p, q:table)?
+      if p:eat("IS") { p:eat("NOT") p:need("NULL")? }
+      else if p:word() in ["=", "<", ">", "<=", ">=", "!=", "<>", "LIKE"] {
+        p:next()
+        value(mut p, mut q, col)?
+      } else if p:eat("IN") {
+        p:need("(")?
+        for {
+          value(mut p, mut q, col)?
+          if not p:eat(",") { break }
+        }
+        p:need(")")?
+      } else { return Result::Failure(p:message("Expected a comparison after '$(col:name)'.")) }
+      if not p:eat("AND") and not p:eat("OR") { break }
+    }
+  }
+  if p:eat("ORDER") {
+    p:need("BY")?
+    for {
+      field(mut p, q:table)?
+      if p:word() in ["ASC", "DESC"] { p:next() }
+      if not p:eat(",") { break }
+    }
+  }
+  for clause in ["LIMIT", "OFFSET"] {
+    if p:eat(clause) {
+      if p:eat("?") { q:params:push(Column { name: clause:lower(), kind: "int" }) }
+      else if number(p:text()) { p:next() }
+      else { return Result::Failure(p:message("Expected an integer or '?' after $clause.")) }
+    }
+  }
+  return Result::Success
+}
+
+# The binary driver does not expose temporal fields, and DECIMAL arrives
+# as text. Convert these in the projection and bind the rest by ordinal.
+fn projection(cols []Column) string {
+  var parts = []string
+  for col in cols {
+    val name = "`$(col:name)`"
+    if col:sql_type in ["DATETIME", "TIMESTAMP", "DATE", "TIME"] { parts:push("CAST($name AS CHAR) AS $name") }
+    else if col:sql_type in ["DECIMAL", "NUMERIC"] { parts:push("($name + 0e0) AS $name") }
+    else { parts:push(name) }
+  }
+  return parts:join(", ")
+}
+
+fn query(mut p Cursor, tables map[string, Table]) Result[Query, string] {
+  val header = words(p:text())
+  if header:len != 3 or header[0] != "name:" or not identifier(header[1]) or header[2] not in [":one", ":many", ":exec", ":execresult"] {
+    return Result::Failure(p:message("Expected '-- name: <name> :one|:many|:exec|:execresult'."))
+  }
+  p:next()
+  var hints = map[int, []string]
+  for p:text():starts_with("param:") {
+    val hint = words(p:text())
+    if hint:len != 4 or not identifier(hint[2]) { return Result::Failure(p:message("Expected '-- param: <index> <name> <type>'.")) }
+    val index = int(hint[1]) or { yield 0 }
+    if index < 1 or index in hints { return Result::Failure(p:message("Expected a unique parameter number starting at 1.")) }
+    hints[index] = hint
+    p:next()
+  }
+  val start = p:token():start
+  val verb = p:word()
+  if verb not in ["SELECT", "INSERT", "UPDATE", "DELETE"] { return Result::Failure(p:message("Expected SELECT, INSERT, UPDATE or DELETE.")) }
+  if (verb == "SELECT") != (header[2] in [":one", ":many"]) {
+    return Result::Failure(p:message("Use :one or :many for SELECT and :exec or :execresult for writes."))
+  }
+  p:next()
+  val first = p:pos
+  if verb == "SELECT" {
+    for p:word() not in ["FROM", ";", ""] and not p:text():starts_with("name:") { p:next() }
+  }
+  val from_pos = p:pos
+  if verb == "SELECT" or verb == "DELETE" { p:need("FROM")? }
+  if verb == "INSERT" { p:need("INTO")? }
+  val table_pos = p:pos
+  val name = p:name()?
+  if name:lower() not in tables {
+    p:pos = table_pos
+    return Result::Failure(p:message("Unknown table '$name'."))
+  }
+  val t = tables[name:lower()]
+  var q = Query { name: header[1], mode: header[2], table: t }
+  if verb == "SELECT" {
+    val resume = p:pos
+    p:pos = first
+    if p:eat("*") { q:fields = t:columns }
+    else { q:fields = fields(mut p, t)? }
+    if p:pos != from_pos { return Result::Failure(p:message("Expected ',' or FROM after the selected columns.")) }
+    p:pos = resume
+  }
+  if verb == "INSERT" { insert_values(mut p, mut q)? }
+  else {
+    if verb == "UPDATE" {
+      p:need("SET")?
+      for {
+        val col = field(mut p, t)?
+        p:need("=")?
+        value(mut p, mut q, col)?
+        if not p:eat(",") { break }
+      }
+    }
+    conditions(mut p, mut q)?
+  }
+  for idx in hints:keys() {
+    if idx > q:params:len { return Result::Failure(p:message("No placeholder for parameter $idx in '$(q:name)'.")) }
+    val hint = hints[idx]
+    val col = q:params[idx - 1]
+    if hint[3] != col:type_name() and hint[3] != col:kind {
+      return Result::Failure(p:message("Parameter $idx for '$(col:name)' requires $(col:type_name()), found $(hint[3])."))
+    }
+    q:params[idx - 1] = Column { name: hint[2], kind: col:kind, nullable: hint[3] != col:kind }
+  }
+  val end = p:tokens[p:pos - 1]:end
+  if not p:eat(";") and p:text() != "" { return Result::Failure(p:message("Unexpected '$(p:text())' in '$(q:name)'. Expected ';'.")) }
+  if verb == "SELECT" {
+    q:sql = "SELECT $(projection(q:fields)) " + p:source:byte_slice(p:tokens[from_pos]:start, end)
+  } else { q:sql = p:source:byte_slice(start, end) }
+  return Result::Success(q)
+}

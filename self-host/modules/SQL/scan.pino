@@ -1,0 +1,169 @@
+module SQL
+
+fn digit(b int) bool { return b >= 48 and b <= 57 }
+fn upper(b int) bool { return b >= 65 and b <= 90 }
+fn initial(b int) bool { return b == 95 or upper(b) or (b >= 97 and b <= 122) }
+
+fn identifier(s string) bool {
+  if s == "" or not initial(int(s:byte_at(0))) { return false }
+  for i in s:byte_len {
+    val b = int(s:byte_at(i))
+    if not initial(b) and not digit(b) { return false }
+  }
+  return true
+}
+
+fn less(a string, b string) bool {
+  for i in min(a:byte_len, b:byte_len) {
+    val x = int(a:byte_at(i))
+    val y = int(b:byte_at(i))
+    if x != y { return x < y }
+  }
+  return a:byte_len < b:byte_len
+}
+
+fn sorted(items []string) []string {
+  var out = items
+  for i, name in items {
+    var j = i
+    for j > 0 and less(name, out[j - 1]) {
+      out[j] = out[j - 1]
+      j -= 1
+    }
+    out[j] = name
+  }
+  return out
+}
+
+fn files(dir string, ext string) Result[[]string, string] {
+  var out = []string
+  val entries = list_dir(dir) or { return Result::Failure("Cannot list '$dir'. $(str(err))") }
+  for entry in entries {
+    if entry:ends_with(ext) and not is_dir("$dir/$entry") { out:push(entry) }
+  }
+  return Result::Success(sorted(out))
+}
+
+fn read(path string) Result[string, string] {
+  val text = read_file(path) or { return Result::Failure("Cannot read '$path'. $(str(err))") }
+  return Result::Success(text)
+}
+
+fn ensure(dir string) Result[void, string] {
+  if not is_dir(dir) { make_dir(dir) or { return Result::Failure("Cannot create '$dir'. $(str(err))") } }
+  return Result::Success
+}
+
+fn write(path string, contents string) Result[void, string] {
+  write_file(path, contents) or { return Result::Failure("Cannot write '$path'. $(str(err))") }
+  return Result::Success
+}
+
+# Offsets let us bind the original SQL verbatim and split migrations without
+# interpreting punctuation or directives inside strings and comments.
+struct Token {
+  text string
+  start int
+  end int
+}
+
+fn at(s string, i int) int {
+  return if i < s:byte_len then int(s:byte_at(i)) else -1
+}
+
+fn location(path string, source string, pos int) string {
+  var line = 1
+  var start = 0
+  for i in pos {
+    if at(source, i) == 10 { line += 1 start = i + 1 }
+  }
+  return "$path:$line:$(source:byte_slice(start, pos):len + 1)"
+}
+
+fn scan(path string, source string, mode string) Result[Cursor, string] {
+  var tokens = []Token
+  var i = 0
+  val n = source:byte_len
+  for i < n {
+    val start = i
+    val b = at(source, i)
+    i += 1
+    if b in [9, 10, 13, 32] { continue }
+    if b == 35 or (b == 45 and at(source, i) == 45 and at(source, i + 1) <= 32) {
+      for i < n and at(source, i) != 10 { i += 1 }
+      val line = source:byte_slice(start, i):trim()
+      if not line:starts_with("--") { continue }
+      val body = line:byte_slice(2, line:byte_len):trim()
+      if mode == "query" and (body:starts_with("name:") or body:starts_with("param:")) {
+        tokens:push(Token { text: body, start: start, end: i })
+      } else if mode == "migration" and body:starts_with("+pino") {
+        tokens:push(Token { text: body, start: start, end: i })
+      }
+      continue
+    }
+    if b == 47 and at(source, i) == 42 {
+      i += 1
+      for i < n and not (at(source, i) == 42 and at(source, i + 1) == 47) { i += 1 }
+      if i == n { return Result::Failure("$(location(path, source, start)): Unclosed SQL comment.") }
+      i += 2
+      continue
+    }
+    if b in [34, 39, 96] {
+      var closed = false
+      for i < n {
+        val ch = at(source, i)
+        i += 1
+        if ch == 92 and b != 96 and i < n { i += 1 }
+        else if ch == b {
+          if at(source, i) != b { closed = true break }
+          i += 1
+        }
+      }
+      if not closed { return Result::Failure("$(location(path, source, start)): Unclosed SQL quote.") }
+    } else if initial(b) or digit(b) {
+      for initial(at(source, i)) or digit(at(source, i)) { i += 1 }
+    } else if b in [33, 60, 62] and (at(source, i) == 61 or (b == 60 and at(source, i) == 62)) {
+      i += 1
+    } else if b >= 128 {
+      for at(source, i) >= 128 and at(source, i) < 192 { i += 1 }
+    }
+    tokens:push(Token { text: source:byte_slice(start, i), start: start, end: i })
+  }
+  tokens:push(Token { text: "", start: n, end: n })
+  return Result::Success(Cursor { path: path, source: source, tokens: tokens })
+}
+
+struct Cursor {
+  path string
+  source string
+  tokens []Token
+  mut pos int = 0
+
+  fn token() Token { return self:tokens[self:pos] }
+  fn text() string { return self:token():text }
+  fn word() string { return self:text():upper() }
+  fn message(detail string) string {
+    return "$(location(self:path, self:source, self:token():start)): $detail"
+  }
+  mut fn next() string {
+    val value = self:text()
+    if value != "" { self:pos += 1 }
+    return value
+  }
+  mut fn eat(value string) bool {
+    if self:word() != value { return false }
+    self:next()
+    return true
+  }
+  mut fn need(value string) Result[void, string] {
+    if not self:eat(value) { return Result::Failure(self:message("Expected '$value', found '$(self:text())'.")) }
+    return Result::Success
+  }
+  mut fn name() Result[string, string] {
+    var s = self:text()
+    if s:starts_with("`") { s = s:byte_slice(1, s:byte_len - 1) }
+    if not identifier(s) { return Result::Failure(self:message("Expected a SQL identifier, found '$s'.")) }
+    self:next()
+    return Result::Success(s)
+  }
+}
