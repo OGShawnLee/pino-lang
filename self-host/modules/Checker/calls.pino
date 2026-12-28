@@ -15,7 +15,7 @@ fn check_identifier(mut c State, id int) int {
   }
   c:resolved[id] = sym
   val s = c:symbols[sym]
-  if s:kind == Binding::Builtin and (name == "json_decode" or name == "json_encode") { c:error(token, "PN3110", "Call '$name' directly.") }
+  if s:kind == Binding::Builtin and (name == "json_decode" or name == "json_encode" or name == "http_serve_pool" or name == "http_serve_pool_with") { c:error(token, "PN3110", "Call '$name' directly.") }
   if s:kind == Binding::Builtin and name == "channel" { c:error(token, "PN3110", "Call channel with an explicit element type.") }
   if s:kind == Binding::Variable and not s:ready { c:error(token, "PN3001", "'$name' has not been initialized yet.") }
   if s:kind == Binding::Argument and s:mods:mutable and c:ctx:boundary > s:scope {
@@ -163,6 +163,7 @@ fn check_call(mut c State, e Expr, hint int) int {
   var sig = unknown
   var builtin = ""
   var codec = ""
+  var pool = ""
   var mapping = false
   if target:kind == ExprKind::Member or target:kind == ExprKind::StaticMember {
     var arity = 1
@@ -188,6 +189,32 @@ fn check_call(mut c State, e Expr, hint int) int {
           val ret = result_type(mut c, item, text_type)
           sig = builtin_signature(mut c, [text_type], ret)
         } else { sig = builtin_signature(mut c, [item], text_type) }
+      } else if name == "http_serve_pool_with" {
+        pool = name
+        if explicit:len > 1 {
+          c:error(e:first, "PN3110", "Specify one channel element type.")
+          return unknown
+        }
+        val io = builtin_type(c, "IOError")
+        val opts = builtin_type(c, "HTTPServerOptions")
+        val ret = result_type(mut c, unit_type, io)
+        if explicit:len == 1 {
+          val item = explicit[0]
+          transfer(mut c, item, e:first)
+          val ch = c:types:intern(TypeTag::Resource, "Channel", -1, [item], []string)
+          val handler = builtin_signature(mut c, [builtin_type(c, "HTTPRequest")], builtin_type(c, "HTTPResponse"))
+          val make_sig = builtin_signature(mut c, [ch], result_type(mut c, handler, io))
+          sig = builtin_signature(mut c, [text_type, opts, ch, make_sig], ret)
+        } else {
+          sig = builtin_signature(mut c, [text_type, opts, unknown, unknown], ret)
+        }
+      } else if name == "http_serve_pool" {
+        if explicit:len > 0 {
+          c:error(e:first, "PN3110", "http_serve_pool does not accept type arguments.")
+          return unknown
+        }
+        pool = name
+        sig = check_builtin(mut c, name, count, unknown, unknown)
       } else if name == "channel" {
         if explicit:len != 1 { c:error(e:first, "PN3110", "Specify one channel element type.") return unknown }
         transfer(mut c, explicit[0], e:first)
@@ -253,6 +280,30 @@ fn check_call(mut c State, e Expr, hint int) int {
     if codec == "json_encode" { sig = builtin_signature(mut c, [item], text_type) }
     if not codec_bound(c, item) { c:error(e:first, "PN3110", "Specify the JSON type arguments.") }
     c:codecs:push(CodecUse { typ: item, operation: codec, file: c:file, span: c:a:span(e:first, e:end) })
+  }
+  if pool != "" {
+    val make_idx = if pool == "http_serve_pool_with" then 3 else 2
+    if count == make_idx + 1 {
+      val make_arg = c:a:args[e:items:start + make_idx]:value
+      if pool == "http_serve_pool_with" {
+        val ch_arg = c:a:args[e:items:start + 2]:value
+        val ch_typ = c:expr_types[ch_arg]
+        val ch_info = c:types:types[ch_typ]
+        if ch_info:kind != TypeTag::Resource or ch_info:name != "Channel" {
+          if ch_typ != unknown { c:error(c:a:exprs[ch_arg]:first, "PN3102", "Expected Channel, found $(type_name(c:types, ch_typ)).") }
+        } else {
+          val item = c:types:arg(ch_typ, 0)
+          transfer(mut c, item, e:first)
+          if explicit:len == 0 {
+            val io = builtin_type(c, "IOError")
+            val handler = builtin_signature(mut c, [builtin_type(c, "HTTPRequest")], builtin_type(c, "HTTPResponse"))
+            val make_sig = builtin_signature(mut c, [ch_typ], result_type(mut c, handler, io))
+            expect(mut c, c:a:exprs[make_arg]:first, make_sig, c:expr_types[make_arg], "PN3102")
+          }
+        }
+      }
+      c:http_pools:push(HttpPoolUse { file: c:file, token: e:first, make: make_arg, with_chan: pool == "http_serve_pool_with" })
+    }
   }
   if builtin != "" {
     sig = check_builtin(mut c, builtin, count, first, second)

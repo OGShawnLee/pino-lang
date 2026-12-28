@@ -7,7 +7,7 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
   val options = features(m)
   val types = abi(m)
   var w = Writer {
-    m: m, types: types, lines: []string, plan: empty_layout(), after: []string, serial: 0,
+    m: m, types: types, threads: options:threads, lines: []string, plan: empty_layout(), after: []string, serial: 0,
     loops: empty_loops(), parses: set[int], map_pos: map[int, string], map_hits: map[int, string], map_misses: map[int, string],
     compound_reads: map[int, int], cached_places: map[int, Place]
   }
@@ -51,11 +51,14 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
   if options:http { w:add(http_helpers()) }
   if options:threads { w:add(snapshot_helpers()) }
   w:add(operations(options:threads))
-  w:add(natives())
+  w:add(natives(options:threads))
   for i, g in m:globals { w:add("$(types:names[g:typ]) g$i;") }
   var indirect = set[int]
   var dispatched = set[string]
   if m:entry >= 0 { indirect:add(m:entry) }
+  if options:http_pool {
+    for id in m:http_factories { indirect:add(id) }
+  }
   for i, f in m:funcs {
     w:add(signature(i, f, types) + ";")
     for x in f:insts {
@@ -70,6 +73,7 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
   w:add("SV sh_call(int id,SV **args){ (void)args;switch(id){")
   for id in indirect { w:adapter(id, m:funcs[id]) }
   w:add("default: pino_panic_cstr_at(\"Missing function.\",PINO_HERE); return SH_ZERO; }}")
+  if options:http_pool { w:add(http_pool_helpers(m)) }
   # Compact each body before starting the next. Only the current body
   # needs individual lines and their backing allocations.
   var chunks = []string

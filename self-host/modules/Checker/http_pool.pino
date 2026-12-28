@@ -1,0 +1,510 @@
+module Checker
+
+from AST import ExprKind, StmtKind, DeclKind, Expr, ASTArena
+from Modules import CompiledUnit
+from Types import TypeTag, string_builder_type, unify, substitute_type_params
+
+struct HttpPoolUse {
+  file int
+  token int
+  make int
+  with_chan bool
+}
+
+fn http_worker_builtin(name string) bool {
+  if name == "channel" { return false }
+  if worker_builtin(name) { return true }
+  return name in [
+    "json_decode", "json_encode", "url_encode", "url_decode", "uuid_v4",
+    "now_unix_ms", "monotonic_ms", "format_iso8601", "parse_iso8601",
+    "eprint_line_sync"
+  ]
+}
+
+fn is_named_static_factory(c State, sym int) bool {
+  val s = c:symbols[sym]
+  if s:kind != Binding::Function or s:file < 0 or s:decl < 0 { return false }
+  if s:mods:shared { return true }
+  return s:scope == c:files[s:file]:module_scope
+}
+
+# Trace immutable factory origins through vals, parameters, struct fields
+# and function returns. Only named, capture-free module-level or static
+# functions may cross the HTTP pool startup boundary.
+fn trace_factory(c State, unit CompiledUnit, file int, expr_id int, mut out []int, mut visiting set[string]) bool {
+  if expr_id < 0 { return false }
+  val key = "e/$file/$expr_id"
+  if key in visiting { return true }
+  visiting:add(key)
+  val a = unit:files[file]:tree:arena
+  val checked = c:files[file]
+  if expr_id >= a:exprs:len or checked:resolved_syms:len != a:exprs:len { return false }
+  val e = a:exprs[expr_id]
+  match e:kind {
+    when ExprKind::Group, ExprKind::Generic {
+      return trace_factory(c, unit, file, e:left, mut out, mut visiting)
+    }
+    when ExprKind::Lambda { return false }
+    when ExprKind::Name {
+      val sym = checked:resolved_syms[expr_id]
+      if sym < 0 { return false }
+      return trace_factory_sym(c, unit, sym, mut out, mut visiting)
+    }
+    when ExprKind::StaticMember {
+      val sym = checked:resolved_syms[expr_id]
+      if sym < 0 or not is_named_static_factory(c, sym) { return false }
+      if sym not in out { out:push(sym) }
+      return true
+    }
+    when ExprKind::Member {
+      val sym = checked:resolved_syms[expr_id]
+      if sym < 0 or c:symbols[sym]:kind != Binding::Field { return false }
+      return trace_factory_field(c, unit, sym, mut out, mut visiting)
+    }
+    when ExprKind::Call {
+      val callee = checked:resolved_syms[e:left]
+      if callee < 0 { return false }
+      val s = c:symbols[callee]
+      if s:kind != Binding::Function or s:file < 0 or s:decl < 0 { return false }
+      val target_a = unit:files[s:file]:tree:arena
+      val d = target_a:decls[s:decl]
+      if d:body < 0 { return false }
+      var found = false
+      for st in target_a:stmts {
+        if st:kind != StmtKind::Return or st:first < d:first or st:end > d:end or st:value < 0 { continue }
+        found = true
+        if not trace_factory(c, unit, s:file, st:value, mut out, mut visiting) { return false }
+      }
+      return found
+    }
+    else { return false }
+  }
+}
+
+fn trace_factory_sym(c State, unit CompiledUnit, sym int, mut out []int, mut visiting set[string]) bool {
+  val key = "s/$sym"
+  if key in visiting { return true }
+  visiting:add(key)
+  val s = c:symbols[sym]
+  if s:kind == Binding::Function {
+    if not is_named_static_factory(c, sym) { return false }
+    if sym not in out { out:push(sym) }
+    return true
+  }
+  if s:kind == Binding::Variable {
+    if s:assignable or s:mods:mutable or s:file < 0 or s:decl < 0 { return false }
+    val d = unit:files[s:file]:tree:arena:decls[s:decl]
+    return trace_factory(c, unit, s:file, d:value, mut out, mut visiting)
+  }
+  if s:kind == Binding::Field { return trace_factory_field(c, unit, sym, mut out, mut visiting) }
+  if s:kind == Binding::Argument {
+    if s:mods:mutable or s:file < 0 { return false }
+    return trace_factory_param(c, unit, sym, mut out, mut visiting)
+  }
+  return false
+}
+
+fn trace_factory_field(c State, unit CompiledUnit, field_sym int, mut out []int, mut visiting set[string]) bool {
+  val field = c:symbols[field_sym]
+  if field:mods:mutable { return false }
+  val key = "f/$field_sym"
+  if key in visiting { return true }
+  visiting:add(key)
+  var found = false
+  if field:initial >= 0 and field:file >= 0 {
+    found = true
+    if not trace_factory(c, unit, field:file, field:initial, mut out, mut visiting) { return false }
+  }
+  for file, src in unit:files {
+    val a = src:tree:arena
+    val checked = c:files[file]
+    if checked:expr_types:len != a:exprs:len { continue }
+    for i, e in a:exprs {
+      if e:kind != ExprKind::Struct { continue }
+      val typ = checked:expr_types[i]
+      if find_member(c, typ, field:name) != field_sym { continue }
+      for j in e:items:count {
+        val sf = a:struct_fields[e:items:start + j]
+        if a:spelling(sf:name) != field:name { continue }
+        found = true
+        if not trace_factory(c, unit, file, sf:value, mut out, mut visiting) { return false }
+      }
+    }
+  }
+  return found
+}
+
+struct ParamSite {
+  owner int
+  index int
+}
+
+fn enclosing_param_index(c State, unit CompiledUnit, param_sym int) ParamSite {
+  val p = c:symbols[param_sym]
+  for id, s in c:symbols {
+    if s:kind != Binding::Function or s:members != p:scope or s:file < 0 or s:decl < 0 { continue }
+    val a = unit:files[s:file]:tree:arena
+    val d = a:decls[s:decl]
+    for i in d:parameters:count {
+      if a:params[d:parameters:start + i]:name == p:token { return ParamSite { owner: id, index: i } }
+    }
+  }
+  return ParamSite { owner: -1, index: -1 }
+}
+
+fn trace_factory_param(c State, unit CompiledUnit, param_sym int, mut out []int, mut visiting set[string]) bool {
+  val key = "p/$param_sym"
+  if key in visiting { return true }
+  visiting:add(key)
+  val info = enclosing_param_index(c, unit, param_sym)
+  if info:owner < 0 or info:index < 0 { return false }
+  var found = false
+  for file, src in unit:files {
+    val a = src:tree:arena
+    val checked = c:files[file]
+    if checked:resolved_syms:len != a:exprs:len { continue }
+    for e in a:exprs {
+      if e:kind != ExprKind::Call { continue }
+      var callee = e:left
+      if a:exprs[callee]:kind == ExprKind::Generic { callee = a:exprs[callee]:left }
+      if checked:resolved_syms[callee] != info:owner or e:items:count <= info:index { continue }
+      found = true
+      val arg = a:args[e:items:start + info:index]:value
+      if not trace_factory(c, unit, file, arg, mut out, mut visiting) { return false }
+    }
+  }
+  return found
+}
+
+struct CallableTarget {
+  sym int
+  file int
+  first int
+  end int
+  subst map[int, int]
+  bindings map[int, []int]
+}
+
+struct HttpBody {
+  file int
+  first int
+  end int
+  subst map[int, int]
+  bindings map[int, []int]
+}
+
+fn binding_key(b map[int, []int]) string {
+  if b:len == 0 { return "" }
+  var parts = []string
+  for k, ids in b {
+    var nums = []string
+    for id in ids { nums:push(str(id)) }
+    parts:push("$k=" + nums:join(","))
+  }
+  return parts:join(";")
+}
+
+fn add_target(mut targets []CallableTarget, t CallableTarget, mut out []int) {
+  for i, cur in targets {
+    if cur:sym == t:sym and cur:file == t:file and cur:first == t:first and cur:end == t:end and binding_key(cur:bindings) == binding_key(t:bindings) {
+      if i not in out { out:push(i) }
+      return
+    }
+  }
+  val idx = targets:len
+  targets:push(t)
+  out:push(idx)
+}
+
+fn resolve_worker_targets(c State, unit CompiledUnit, body HttpBody, file int, expr_id int, mut targets []CallableTarget, mut out []int, mut visiting set[string]) bool {
+  if expr_id < 0 { return false }
+  val key = "wc/$file/$expr_id"
+  if key in visiting { return true }
+  visiting:add(key)
+  val a = unit:files[file]:tree:arena
+  val checked = c:files[file]
+  if expr_id >= a:exprs:len or checked:resolved_syms:len != a:exprs:len { return false }
+  val e = a:exprs[expr_id]
+  match e:kind {
+    when ExprKind::Group, ExprKind::Generic {
+      return resolve_worker_targets(c, unit, body, file, e:left, mut targets, mut out, mut visiting)
+    }
+    when ExprKind::Lambda {
+      add_target(mut targets, CallableTarget { sym: -1, file: file, first: e:first, end: e:end, subst: body:subst, bindings: body:bindings }, mut out)
+      return true
+    }
+    when ExprKind::Name, ExprKind::StaticMember {
+      val sym = checked:resolved_syms[expr_id]
+      if sym < 0 { return false }
+      if sym in body:bindings {
+        for idx in body:bindings[sym] {
+          if idx not in out { out:push(idx) }
+        }
+        return body:bindings[sym]:len > 0
+      }
+      val s = c:symbols[sym]
+      if s:kind == Binding::Function {
+        if s:file < 0 or s:decl < 0 { return false }
+        val d = unit:files[s:file]:tree:arena:decls[s:decl]
+        if d:body < 0 { return false }
+        add_target(mut targets, CallableTarget { sym: sym, file: s:file, first: d:first, end: d:end, subst: map[int, int], bindings: map[int, []int] }, mut out)
+        return true
+      }
+      if s:kind == Binding::Variable {
+        if s:assignable or s:mods:mutable or s:file < 0 or s:decl < 0 { return false }
+        if s:scope == c:files[s:file]:module_scope { return false }
+        val d = unit:files[s:file]:tree:arena:decls[s:decl]
+        return resolve_worker_targets(c, unit, body, s:file, d:value, mut targets, mut out, mut visiting)
+      }
+      if s:kind == Binding::Argument {
+        if s:mods:mutable or s:file < 0 { return false }
+        val info = enclosing_param_index(c, unit, sym)
+        if info:owner < 0 or info:index < 0 { return false }
+        var found = false
+        for cf, src in unit:files {
+          val ca = src:tree:arena
+          val cc = c:files[cf]
+          if cc:resolved_syms:len != ca:exprs:len { continue }
+          for ce in ca:exprs {
+            if ce:kind != ExprKind::Call { continue }
+            var cal = ce:left
+            if ca:exprs[cal]:kind == ExprKind::Generic { cal = ca:exprs[cal]:left }
+            if cc:resolved_syms[cal] != info:owner or ce:items:count <= info:index { continue }
+            found = true
+            val arg = ca:args[ce:items:start + info:index]:value
+            if not resolve_worker_targets(c, unit, body, cf, arg, mut targets, mut out, mut visiting) { return false }
+          }
+        }
+        return found
+      }
+      return false
+    }
+    when ExprKind::Member {
+      val sym = checked:resolved_syms[expr_id]
+      if sym < 0 { return false }
+      val s = c:symbols[sym]
+      if s:kind == Binding::Function {
+        if s:file < 0 or s:decl < 0 { return false }
+        val d = unit:files[s:file]:tree:arena:decls[s:decl]
+        if d:body < 0 { return false }
+        add_target(mut targets, CallableTarget { sym: sym, file: s:file, first: d:first, end: d:end, subst: map[int, int], bindings: map[int, []int] }, mut out)
+        return true
+      }
+      if s:kind == Binding::Field and not s:mods:mutable {
+        var found = false
+        for cf, src in unit:files {
+          val ca = src:tree:arena
+          val cc = c:files[cf]
+          if cc:expr_types:len != ca:exprs:len { continue }
+          for ci, ce in ca:exprs {
+            if ce:kind != ExprKind::Struct { continue }
+            if find_member(c, cc:expr_types[ci], s:name) != sym { continue }
+            for j in ce:items:count {
+              val sf = ca:struct_fields[ce:items:start + j]
+              if ca:spelling(sf:name) != s:name { continue }
+              found = true
+              if not resolve_worker_targets(c, unit, body, cf, sf:value, mut targets, mut out, mut visiting) { return false }
+            }
+          }
+        }
+        return found
+      }
+      return false
+    }
+    else { return false }
+  }
+}
+
+fn call_bindings(c State, unit CompiledUnit, body HttpBody, call Expr, callee_sym int, mut targets []CallableTarget) map[int, []int] {
+  var result = map[int, []int]
+  if callee_sym < 0 { return result }
+  val s = c:symbols[callee_sym]
+  if s:kind != Binding::Function or s:file < 0 or s:decl < 0 { return result }
+  val a = unit:files[body:file]:tree:arena
+  val ta = unit:files[s:file]:tree:arena
+  val d = ta:decls[s:decl]
+  val count = if call:items:count < d:parameters:count then call:items:count else d:parameters:count
+  for j in count {
+    val p = ta:params[d:parameters:start + j]
+    val p_sym = c:local(s:members, ta:spelling(p:name))
+    if p_sym < 0 { continue }
+    val p_typ = c:symbols[p_sym]:typ
+    if c:types:types[p_typ]:kind != TypeTag::Function { continue }
+    val arg = a:args[call:items:start + j]:value
+    var out = []int
+    var visiting = set[string]
+    if resolve_worker_targets(c, unit, body, body:file, arg, mut targets, mut out, mut visiting) and out:len > 0 {
+      result[p_sym] = out
+    }
+  }
+  return result
+}
+
+fn schedule_http_call(c State, unit CompiledUnit, id int, sig int, base int, bindings map[int, []int], mut pending []HttpBody, mut seen set[string]) bool {
+  val key = "$id/$sig/$base/$(binding_key(bindings))"
+  if key in seen { return true }
+  seen:add(key)
+  val info = c:types:types[base]
+  if info:kind == TypeTag::Parameter {
+    if base not in c:instances { return false }
+    for actual in c:instances[base] {
+      if not schedule_http_call(c, unit, id, sig, actual, bindings, mut pending, mut seen) { return false }
+    }
+    return true
+  }
+  if info:kind == TypeTag::Interface { return false }
+  var target = id
+  if base > 0 { target = find_member(c, base, c:symbols[id]:name) }
+  if target < 0 { return false }
+  val s = c:symbols[target]
+  if s:decl < 0 or s:file < 0 { return false }
+  val d = unit:files[s:file]:tree:arena:decls[s:decl]
+  if d:body < 0 { return false }
+  var sub = substitutions(c, base)
+  unify(c:types, s:typ, sig, mut sub)
+  pending:push(HttpBody { file: s:file, first: d:first, end: d:end, subst: sub, bindings: bindings })
+  return true
+}
+
+fn check_http_worker_body(mut c State, unit CompiledUnit, use HttpPoolUse, factory_sym int) {
+  val fs = c:symbols[factory_sym]
+  val fd = unit:files[fs:file]:tree:arena:decls[fs:decl]
+  var pending = [HttpBody { file: fs:file, first: fd:first, end: fd:end, subst: map[int, int], bindings: map[int, []int] }]
+  var targets = []CallableTarget
+  var fields = set[string]
+  var seen = set[string]
+  for pending:len > 0 {
+    val body = pending[pending:len - 1]
+    pending:pop()
+    val a = unit:files[body:file]:tree:arena
+    val checked = c:files[body:file]
+    if checked:expr_types:len != a:exprs:len { continue }
+    var bound_refs = set[int]
+    for ci, ce in a:exprs {
+      if ce:first < body:first or ce:end > body:end or ce:kind != ExprKind::Call { continue }
+      var cal = ce:left
+      if a:exprs[cal]:kind == ExprKind::Generic { cal = a:exprs[cal]:left }
+      if checked:resolved_syms[cal] >= 0 and c:symbols[checked:resolved_syms[cal]]:kind == Binding::Function {
+        bound_refs:add(ce:left)
+        bound_refs:add(cal)
+        for j in ce:items:count {
+          val arg_id = a:args[ce:items:start + j]:value
+          val arg_e = a:exprs[arg_id]
+          if arg_e:kind == ExprKind::Name or arg_e:kind == ExprKind::Member or arg_e:kind == ExprKind::StaticMember {
+            bound_refs:add(arg_id)
+          }
+        }
+      }
+    }
+    for i, e in a:exprs {
+      if e:first < body:first or e:end > body:end { continue }
+      if e:kind == ExprKind::Spawn {
+        c:error(use:token, "PN3605", "An HTTP worker cannot start a task.")
+        return
+      }
+      if e:kind == ExprKind::Struct {
+        val typ = substitute_type_params(mut c:types, checked:expr_types[i], body:subst)
+        var def_bodies = []WorkerBody
+        worker_defaults(c, unit, a, e, typ, mut def_bodies, mut fields)
+        for db in def_bodies {
+          pending:push(HttpBody { file: db:file, first: db:first, end: db:end, subst: db:subst, bindings: map[int, []int] })
+        }
+      }
+      if e:kind == ExprKind::Call {
+        val target = a:exprs[e:left]
+        val callee = checked:resolved_syms[e:left]
+        var direct = false
+        if callee >= 0 {
+          val kind = c:symbols[callee]:kind
+          direct = kind == Binding::Function or kind == Binding::Builtin or kind == Binding::Variant
+          if kind == Binding::Function {
+            val cb = call_bindings(c, unit, body, e, callee, mut targets)
+            val sig = substitute_type_params(mut c:types, checked:expr_types[e:left], body:subst)
+            var base = 0
+            if target:kind == ExprKind::Member {
+              base = substitute_type_params(mut c:types, checked:expr_types[target:left], body:subst)
+            }
+            if not schedule_http_call(c, unit, callee, sig, base, cb, mut pending, mut seen) {
+              c:error(use:token, "PN3605", "An HTTP worker cannot call an unresolved interface method.")
+              return
+            }
+          }
+        }
+        if target:kind == ExprKind::Member {
+          val base = substitute_type_params(mut c:types, checked:expr_types[target:left], body:subst)
+          val info = c:types:types[base]
+          val mname = a:spelling(target:token)
+          if callee < 0 { direct = true }
+          if info:kind == TypeTag::Interface { direct = false }
+          else if info:kind == TypeTag::Resource {
+            if info:name == "Channel" {
+              if mname != "send" {
+                c:error(use:token, "PN3605", "An HTTP worker can only send on a Channel.")
+                return
+              }
+            } else if base != string_builder_type {
+              c:error(use:token, "PN3605", "An HTTP worker cannot use '$(info:name)'.")
+              return
+            }
+          }
+        }
+        if not direct {
+          var target_ids = []int
+          var visiting = set[string]
+          if not resolve_worker_targets(c, unit, body, body:file, e:left, mut targets, mut target_ids, mut visiting) or target_ids:len == 0 {
+            c:error(use:token, "PN3605", "An HTTP worker cannot make an unresolved indirect call.")
+            return
+          }
+          for tid in target_ids {
+            val tgt = targets[tid]
+            val cb = if tgt:sym >= 0 then call_bindings(c, unit, body, e, tgt:sym, mut targets) else tgt:bindings
+            val key = "ind/$(tgt:sym)/$(tgt:file)/$(tgt:first)/$(tgt:end)/$(binding_key(cb))"
+            if key not in seen {
+              seen:add(key)
+              pending:push(HttpBody { file: tgt:file, first: tgt:first, end: tgt:end, subst: tgt:subst, bindings: cb })
+            }
+          }
+        }
+      }
+      val id = checked:resolved_syms[i]
+      if id < 0 { continue }
+      val s = c:symbols[id]
+      if s:kind == Binding::Builtin and not http_worker_builtin(s:name) {
+        c:error(use:token, "PN3605", "An HTTP worker cannot use '$(s:name)'.")
+        return
+      }
+      if s:kind == Binding::Variable and s:file >= 0 and s:scope == c:files[s:file]:module_scope {
+        c:error(use:token, "PN3605", "An HTTP worker cannot access global '$(s:name)'.")
+        return
+      }
+      if s:kind == Binding::Function and s:file >= 0 and s:decl >= 0 and e:kind != ExprKind::Generic and i not in bound_refs {
+        val sig = substitute_type_params(mut c:types, checked:expr_types[i], body:subst)
+        var base = 0
+        if e:kind == ExprKind::Member {
+          base = substitute_type_params(mut c:types, checked:expr_types[e:left], body:subst)
+        }
+        if not schedule_http_call(c, unit, id, sig, base, map[int, []int], mut pending, mut seen) {
+          c:error(use:token, "PN3605", "An HTTP worker cannot call an unresolved interface method.")
+          return
+        }
+      }
+    }
+  }
+}
+
+fn validate_http_pools(mut c State, unit CompiledUnit) {
+  for use in c:http_pools {
+    c:file = use:file
+    c:a = unit:files[use:file]:tree:arena
+    var factories = []int
+    var visiting = set[string]
+    if not trace_factory(c, unit, use:file, use:make, mut factories, mut visiting) or factories:len == 0 {
+      c:error(use:token, "PN3605", "Use a named HTTP factory without captures.")
+      continue
+    }
+    for fid in factories {
+      if fid not in c:http_factories { c:http_factories:push(fid) }
+      check_http_worker_body(mut c, unit, use, fid)
+    }
+  }
+}

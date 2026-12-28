@@ -12,7 +12,8 @@ fn define_builtins(mut c State) {
     "file_open", "read_stdin_bytes", "write_stdout_raw", "string_builder",
     "path_join", "path_dir", "path_base", "path_ext",
     "base64_encode", "base64_decode", "hex_encode", "hex_decode", "sha256", "sha256_str",
-    "tcp_listen", "tcp_connect", "http_get", "http_request", "http_serve"
+    "tcp_listen", "tcp_connect", "http_get", "http_request", "http_serve",
+    "http_serve_pool", "http_serve_pool_with", "eprint_line_sync"
   ] {
     val sig = check_builtin(mut c, name, 1, unknown, unknown)
     c:define(name, Binding::Builtin, -1, sig)
@@ -110,6 +111,21 @@ fn check_builtin(mut c State, name string, count int, first int, second int) int
       val ret = result_type(mut c, unit_type, io)
       return builtin_signature(mut c, [text_type, handler], ret)
     }
+    when "http_serve_pool" {
+      val opts = builtin_type(c, "HTTPServerOptions")
+      val request = builtin_type(c, "HTTPRequest")
+      val response = builtin_type(c, "HTTPResponse")
+      val handler = builtin_signature(mut c, [request], response)
+      val make = builtin_signature(mut c, []int, result_type(mut c, handler, io))
+      val ret = result_type(mut c, unit_type, io)
+      return builtin_signature(mut c, [text_type, opts, make], ret)
+    }
+    when "http_serve_pool_with" {
+      val opts = builtin_type(c, "HTTPServerOptions")
+      val ret = result_type(mut c, unit_type, io)
+      return builtin_signature(mut c, [text_type, opts, unknown, unknown], ret)
+    }
+    when "eprint_line_sync" { return builtin_signature(mut c, [text_type], unit_type) }
     when "json_decode" { return builtin_signature(mut c, [text_type], unknown) }
     when "json_encode" { return builtin_signature(mut c, [first], text_type) }
     when "uuid_v4" { return builtin_signature(mut c, []int, text_type) }

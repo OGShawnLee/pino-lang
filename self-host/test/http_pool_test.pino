@@ -1,0 +1,320 @@
+from Checker import check
+from Source import SourceFile, Severity
+
+struct PoolReq { name string }
+struct PoolResp { id string created string method string name string }
+struct AccessEvent { method string path string status int }
+
+fn pool_handler(req HTTPRequest) HTTPResponse {
+  if req:method == "OPTIONS" {
+    return HTTPResponse {
+      status: 204,
+      headers: [HTTPHeader { name: "allow", value: "GET, POST, PUT, DELETE, HEAD, OPTIONS" }],
+      body: ""
+    }
+  }
+  val raw = if req:method == "GET" or req:method == "HEAD" then "{\"name\":\"ping\"}" else req:body
+  val parsed = json_decode[PoolReq](raw) or {
+    return HTTPResponse { status: 400, headers: []HTTPHeader, body: err }
+  }
+  val resp = PoolResp {
+    id: uuid_v4(),
+    created: format_iso8601(now_unix_ms()),
+    method: req:method,
+    name: parsed:name
+  }
+  val body = json_encode(resp)
+  eprint_line_sync(body)
+  return HTTPResponse {
+    status: 200,
+    headers: [HTTPHeader { name: "content-type", value: "application/json" }],
+    body: body
+  }
+}
+
+fn make_pool() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  return Result::Success(pool_handler)
+}
+
+fn make_failing() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  return Result::Failure(IOError::Gremlin("Factory failed."))
+}
+
+fn make_not_found() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  return Result::Failure(IOError::NotFound("Missing config."))
+}
+
+fn make_pool_with(events Channel[AccessEvent]) Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  return Result::Success(fn (req HTTPRequest) HTTPResponse {
+    val resp = pool_handler(req)
+    val _ = events:send(AccessEvent { method: req:method, path: req:target, status: resp:status })
+    return resp
+  })
+}
+
+fn rejects(text string, code string, needle string) {
+  val checked = check(SourceFile::new("invalid.pino", text))
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error and d:code == code and d:message:contains(needle) { return }
+  }
+  panic("Expected $code containing '$needle' for:\n$text\nFound: $(str(checked:diagnostics:len)) diagnostics")
+}
+
+fn accepts(text string) {
+  val checked = check(SourceFile::new("valid.pino", text))
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error { panic("Unexpected $(d:code): $(d:message) for:\n$text") }
+  }
+}
+
+test "checker enforces HTTP pool factory and worker boundaries" {
+  rejects("""
+fn main() Result[void, IOError] {
+  val x = 1
+  return http_serve_pool("127.0.0.1:0", HTTPServerOptions {}, fn () Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+    val _ = x
+    return Result::Success(fn (r HTTPRequest) HTTPResponse { return HTTPResponse { status: 200, headers: []HTTPHeader, body: "" } })
+  })
+}
+""", "PN3605", "Use a named HTTP factory without captures.")
+
+  rejects("""
+fn run(f fn () -> Result[fn (HTTPRequest) -> HTTPResponse, IOError]) Result[void, IOError] {
+  return http_serve_pool("127.0.0.1:0", HTTPServerOptions {}, f)
+}
+""", "PN3605", "Use a named HTTP factory without captures.")
+
+  rejects("""
+fn h(r HTTPRequest) HTTPResponse { return HTTPResponse { status: 200, headers: []HTTPHeader, body: "" } }
+fn mk() Result[fn (HTTPRequest) -> HTTPResponse, IOError] { return Result::Success(h) }
+fn main() Result[void, IOError] {
+  var dyn = mk
+  return http_serve_pool("127.0.0.1:0", HTTPServerOptions {}, dyn)
+}
+""", "PN3605", "Use a named HTTP factory without captures.")
+
+  rejects("""
+var hits = 0
+fn h(r HTTPRequest) HTTPResponse {
+  hits += 1
+  return HTTPResponse { status: 200, headers: []HTTPHeader, body: str(hits) }
+}
+fn mk() Result[fn (HTTPRequest) -> HTTPResponse, IOError] { return Result::Success(h) }
+fn main() Result[void, IOError] { return http_serve_pool("127.0.0.1:0", HTTPServerOptions {}, mk) }
+""", "PN3605", "global 'hits'")
+
+  rejects("""
+fn h(r HTTPRequest) HTTPResponse {
+  val t = spawn fn { return 1 }
+  val _ = t:join()
+  return HTTPResponse { status: 200, headers: []HTTPHeader, body: "" }
+}
+fn mk() Result[fn (HTTPRequest) -> HTTPResponse, IOError] { return Result::Success(h) }
+fn main() Result[void, IOError] { return http_serve_pool("127.0.0.1:0", HTTPServerOptions {}, mk) }
+""", "PN3605", "cannot start a task")
+
+  rejects("""
+fn h(r HTTPRequest) HTTPResponse {
+  val _ = file_open("x", "r")
+  return HTTPResponse { status: 200, headers: []HTTPHeader, body: "" }
+}
+fn mk() Result[fn (HTTPRequest) -> HTTPResponse, IOError] { return Result::Success(h) }
+fn main() Result[void, IOError] { return http_serve_pool("127.0.0.1:0", HTTPServerOptions {}, mk) }
+""", "PN3605", "file_open")
+
+  rejects("""
+fn h(r HTTPRequest) HTTPResponse {
+  eprintln("nope")
+  return HTTPResponse { status: 200, headers: []HTTPHeader, body: "" }
+}
+fn mk() Result[fn (HTTPRequest) -> HTTPResponse, IOError] { return Result::Success(h) }
+fn main() Result[void, IOError] { return http_serve_pool("127.0.0.1:0", HTTPServerOptions {}, mk) }
+""", "PN3605", "eprintln")
+
+  rejects("""
+fn mk(ch Channel[int]) Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  return Result::Success(fn (r HTTPRequest) HTTPResponse {
+    val _ = ch:recv()
+    return HTTPResponse { status: 200, headers: []HTTPHeader, body: "" }
+  })
+}
+fn main() Result[void, IOError] {
+  val ch = channel[int](4)
+  return http_serve_pool_with("127.0.0.1:0", HTTPServerOptions {}, ch, mk)
+}
+""", "PN3605", "only send")
+
+  rejects("""
+fn mk(ch Channel[File]) Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  return Result::Success(fn (r HTTPRequest) HTTPResponse { return HTTPResponse { status: 200, headers: []HTTPHeader, body: "" } })
+}
+fn main() Result[void, IOError] {
+  val ch = channel[File](1)
+  return http_serve_pool_with("127.0.0.1:0", HTTPServerOptions {}, ch, mk)
+}
+""", "PN3606", "Cannot transfer")
+
+  accepts("""
+struct Msg { text string }
+struct App {
+  prefix string
+  fn handle(r HTTPRequest) HTTPResponse {
+    val enc = url_encode(self:prefix + ":" + sha256_str(r:target))
+    val dec = url_decode(enc) or { yield "" }
+    val id = uuid_v4()
+    val ts = format_iso8601(now_unix_ms())
+    val _ = parse_iso8601(ts)
+    val _ = monotonic_ms()
+    val body = json_encode(Msg { text: dec + id })
+    val _ = json_decode[Msg](body)
+    val sb = string_builder(16)
+    sb:write_str(body)
+    eprint_line_sync(sb:to_string())
+    return HTTPResponse { status: 200, headers: []HTTPHeader, body: sb:to_string() }
+  }
+}
+fn layer(r HTTPRequest, next fn (HTTPRequest) -> HTTPResponse) HTTPResponse { return next(r) }
+fn wrap(mw fn (HTTPRequest, fn (HTTPRequest) -> HTTPResponse) -> HTTPResponse, next fn (HTTPRequest) -> HTTPResponse) fn (HTTPRequest) -> HTTPResponse {
+  return fn (r HTTPRequest) HTTPResponse { return mw(r, next) }
+}
+fn routes() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  val app = App { prefix: "ok" }
+  return Result::Success(wrap(layer, app:handle))
+}
+struct Server {
+  factory fn () -> Result[fn (HTTPRequest) -> HTTPResponse, IOError]
+  static fn new(f fn () -> Result[fn (HTTPRequest) -> HTTPResponse, IOError]) Server {
+    return Server { factory: f }
+  }
+  fn listen(addr string) Result[void, IOError] {
+    return http_serve_pool(addr, HTTPServerOptions { workers: 2 }, self:factory)
+  }
+}
+fn main() Result[void, IOError] {
+  val s = Server::new(routes)
+  return s:listen("127.0.0.1:0")
+}
+""")
+
+  accepts("""
+fn main() Result[void, IOError] {
+  val greeting = "hello"
+  return http_serve("127.0.0.1:0", fn (req HTTPRequest) HTTPResponse {
+    return HTTPResponse { status: 200, headers: []HTTPHeader, body: greeting + req:target }
+  })
+}
+""")
+}
+
+test "HTTPServerOptions defaults and factory error propagation" {
+  val opts = HTTPServerOptions { workers: 2 }
+  assert opts:workers == 2
+  assert opts:queue_capacity == 64
+  assert opts:max_keepalive_requests == 100
+  assert opts:idle_timeout_ms == 5000
+  assert opts:read_timeout_ms == 30000
+  assert opts:write_timeout_ms == 30000
+  assert opts:drain_timeout_ms == 30000
+  val failed = http_serve_pool("127.0.0.1:0", opts, make_failing)
+  assert failed == Result::Failure(IOError::Gremlin("Factory failed."))
+  val not_found = http_serve_pool("127.0.0.1:0", opts, make_not_found)
+  assert not_found == Result::Failure(IOError::Gremlin("Missing config."))
+  eprint_line_sync("sync check ok")
+}
+
+struct HttpReply {
+  next_buf string
+  status int
+  body string
+}
+
+fn read_response(conn TCPStream, mut buf string, head_or_empty bool) HttpReply {
+  var data = buf
+  for data:index_of("\r\n\r\n") < 0 {
+    val chunk = conn:read(4096):unwrap()
+    if chunk:len == 0 { panic("Unexpected EOF reading HTTP headers") }
+    val sb = string_builder(chunk:len)
+    for b in chunk { sb:write_byte(b) }
+    data += sb:to_string()
+  }
+  val split = data:index_of("\r\n\r\n")
+  val head = data:substring(0, split)
+  var rest = data:substring(split + 4, data:len - split - 4)
+  val lines = head:split("\r\n")
+  val status = int(lines[0]:split(" ")[1]):unwrap()
+  var length = 0
+  for line in lines {
+    val low = line:lower()
+    if low:starts_with("content-length:") {
+      length = int(low:byte_slice(15, low:byte_len):trim()):unwrap()
+    }
+  }
+  if head_or_empty { return HttpReply { next_buf: rest, status: status, body: "" } }
+  for rest:byte_len < length {
+    val chunk = conn:read(4096):unwrap()
+    if chunk:len == 0 { panic("Unexpected EOF reading HTTP body") }
+    val sb = string_builder(chunk:len)
+    for b in chunk { sb:write_byte(b) }
+    rest += sb:to_string()
+  }
+  val body = rest:byte_slice(0, length)
+  val tail = rest:byte_slice(length, rest:byte_len)
+  return HttpReply { next_buf: tail, status: status, body: body }
+}
+
+fn run_client(addr string) {
+  val conn = tcp_connect(addr):unwrap()
+  val methods = ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"]
+  var buf = ""
+  for i, method in methods {
+    val body = if method == "POST" or method == "PUT" or method == "DELETE" then json_encode(PoolReq { name: "ok-$i" }) else ""
+    val conn_hdr = if i + 1 == methods:len then "close" else "keep-alive"
+    val len_hdr = if body:byte_len > 0 then "Content-Length: $(body:byte_len)\r\n" else ""
+    val raw = "$method /items/$i HTTP/1.1\r\nHost: $addr\r\nConnection: $conn_hdr\r\n$len_hdr\r\n$body"
+    conn:write(raw:bytes()):unwrap()
+    val reply = read_response(conn, mut buf, method == "HEAD" or method == "OPTIONS")
+    buf = reply:next_buf
+    if method == "OPTIONS" {
+      assert reply:status == 204 and reply:body == ""
+    } else if method == "HEAD" {
+      assert reply:status == 200 and reply:body == ""
+    } else {
+      assert reply:status == 200
+      val decoded = json_decode[PoolResp](reply:body):unwrap()
+      assert decoded:method == method
+      assert decoded:id:len == 36
+      assert parse_iso8601(decoded:created):is_success()
+    }
+  }
+  conn:close()
+  println("Client passed")
+}
+
+fn main {
+  val mode = args()[0]
+  val addr = args()[1]
+  val opts = HTTPServerOptions { workers: 4, queue_capacity: 64, max_keepalive_requests: 16 }
+  if mode == "pool" {
+    http_serve_pool(addr, opts, make_pool) or { panic(str(err)) }
+    println("Pool drained")
+  } else if mode == "pool_with" {
+    val events = channel[AccessEvent](64)
+    val consumer = spawn fn {
+      var total = 0
+      for {
+        val ev = events:recv() or { break }
+        if ev:status >= 200 { total += 1 }
+      }
+      return total
+    }
+    val served = http_serve_pool_with(addr, opts, events, make_pool_with)
+    events:close()
+    val total = consumer:join()
+    served or { panic(str(err)) }
+    println("Drained $total events")
+  } else if mode == "client" {
+    run_client(addr)
+  } else {
+    panic("Unknown mode: $mode")
+  }
+}

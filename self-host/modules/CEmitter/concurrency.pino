@@ -171,5 +171,15 @@ SV sh_recv(SV ch,int t) {
   if (!pino_chan_recv(ch.u.ptr,&p)) return sh_new(t,1,0);
   return sh_wrap(t,0,sh_restore(p));
 }
+static volatile int32_t sh_stderr_next;
+static volatile int32_t sh_stderr_now;
+void sh_eprint_line_sync(PinoString line) {
+  int32_t ticket=pino_atomic_add_fetch(&sh_stderr_next,1)-1;
+  while (pino_atomic_add_fetch(&sh_stderr_now,0)!=ticket) pino_sleep_ms(0);
+  fwrite(pino_str_data(&line),1,(size_t)pino_str_len(&line),stderr);
+  fputc('\\n',stderr);
+  fflush(stderr);
+  pino_atomic_add_fetch(&sh_stderr_now,1);
+}
 """
 }

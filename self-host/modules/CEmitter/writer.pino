@@ -88,6 +88,7 @@ fn key_slot_of(f IRFunc, id int) int {
 struct Writer {
   m IRModule
   types ABI
+  threads bool
   mut plan Layout
   mut lines []string
   mut after []string

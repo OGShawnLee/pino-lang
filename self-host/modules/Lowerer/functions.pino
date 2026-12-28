@@ -304,7 +304,7 @@ fn lower_function(mut b Builder, j Job) {
 pub fn lower(unit CompiledUnit, checked CheckResult) IRModule {
   val module_ir = IRModule {
     types: checked:types, defs: []IRTypeDef, paths: []string, globals: []IRSlot,
-    funcs: []IRFunc, initializers: []int, shutdown: []int, entry: -1, tests: []int, rc: false
+    funcs: []IRFunc, initializers: []int, shutdown: []int, http_factories: []int, entry: -1, tests: []int, rc: false
   }
   var builder = Builder {
     unit: unit, checked: checked, files: []FileInfo, owners: map[int, int], globals: map[int, int],
@@ -320,5 +320,8 @@ pub fn lower(unit CompiledUnit, checked CheckResult) IRModule {
     cursor += 1
   }
   lower_descriptors(mut builder)
+  for id, f in builder:m:funcs {
+    if f:symbol >= 0 and f:symbol in checked:http_factories { builder:m:http_factories:push(id) }
+  }
   return builder:m
 }

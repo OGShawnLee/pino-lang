@@ -52,7 +52,7 @@ function Invoke-BootstrapStep {
 function Invoke-Stage2Suites {
   param([string]$Compiler, [string[]]$NativeFlags)
 
-  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'json_serde'
+  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'json_serde', 'http_pool'
   $heavy = 'codegen', 'dirmod', 'checker'
   $queue = $heavy + @($suites | Where-Object { $_ -notin $heavy })
   $limit = [Math]::Min([Math]::Max([Environment]::ProcessorCount, 1), 4)
@@ -263,6 +263,93 @@ function Invoke-JsonRestSmoke {
   }
 }
 
+function Invoke-HttpPoolSmoke {
+  param([string]$Compiler, [string[]]$NativeFlags, [string]$WorkDir)
+  $probe = Join-Path $WorkDir 'http_pool_probe.exe'
+  Invoke-BootstrapStep 'Stage 2 HTTP pool build' $Compiler (@('build', 'self-host/test/http_pool_test.pino', '-o', $probe) + $NativeFlags) $probe
+
+  foreach ($case in @(
+    @{ Mode = 'pool'; Expected = "Pool drained`n" },
+    @{ Mode = 'pool_with'; Expected = "Drained 24 events`n" }
+  )) {
+    $picker = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+    $picker.Start()
+    $port = ([Net.IPEndPoint]$picker.LocalEndpoint).Port
+    $picker.Stop()
+    $addr = "127.0.0.1:$port"
+    $stopFile = Join-Path $WorkDir "stop-$($case.Mode)-$port.flag"
+    if (Test-Path -LiteralPath $stopFile) { Remove-Item -LiteralPath $stopFile -Force }
+    $server = New-Object Diagnostics.Process
+    $prevStop = $env:PINO_TEST_HTTP_STOP_FILE
+    $clients = @()
+    try {
+      $env:PINO_TEST_HTTP_STOP_FILE = $stopFile
+      $server.StartInfo.FileName = $probe
+      $server.StartInfo.WorkingDirectory = $root
+      $server.StartInfo.Arguments = "$($case.Mode) $addr"
+      $server.StartInfo.UseShellExecute = $false
+      $server.StartInfo.RedirectStandardInput = $true
+      $server.StartInfo.RedirectStandardOutput = $true
+      $server.StartInfo.RedirectStandardError = $true
+      [void]$server.Start()
+      $server.StandardInput.Close()
+      $stdoutTask = $server.StandardOutput.ReadToEndAsync()
+      $stderrTask = $server.StandardError.ReadToEndAsync()
+      for ($attempt = 0; $attempt -lt 60; $attempt++) {
+        $probeTcp = New-Object Net.Sockets.TcpClient
+        try {
+          $probeTcp.Connect('127.0.0.1', $port)
+          break
+        } catch {
+          if ($server.HasExited) { throw "HTTP pool $($case.Mode) exited early ($($server.ExitCode)): $($stderrTask.GetAwaiter().GetResult())" }
+          if ($attempt -eq 59) { throw "HTTP pool $($case.Mode) did not start." }
+          Start-Sleep -Milliseconds 25
+        } finally { $probeTcp.Dispose() }
+      }
+      $timer = [Diagnostics.Stopwatch]::StartNew()
+      for ($c = 0; $c -lt 4; $c++) {
+        $cp = New-Object Diagnostics.Process
+        $cp.StartInfo.FileName = $probe
+        $cp.StartInfo.WorkingDirectory = $root
+        $cp.StartInfo.Arguments = "client $addr"
+        $cp.StartInfo.UseShellExecute = $false
+        $cp.StartInfo.RedirectStandardInput = $true
+        $cp.StartInfo.RedirectStandardOutput = $true
+        $cp.StartInfo.RedirectStandardError = $true
+        [void]$cp.Start()
+        $cp.StandardInput.Close()
+        $clients += @{ Proc = $cp; Out = $cp.StandardOutput.ReadToEndAsync(); Err = $cp.StandardError.ReadToEndAsync() }
+      }
+      foreach ($entry in $clients) {
+        $entry.Proc.WaitForExit()
+        $cOut = $entry.Out.GetAwaiter().GetResult().Replace("`r`n", "`n")
+        $cErr = $entry.Err.GetAwaiter().GetResult()
+        if ($entry.Proc.ExitCode -ne 0 -or $cOut -cne "Client passed`n") {
+          throw "HTTP pool client failed ($($entry.Proc.ExitCode)): $cOut $cErr"
+        }
+      }
+      [IO.File]::WriteAllText($stopFile, 'stop')
+      if (-not $server.WaitForExit(10000)) { throw "HTTP pool $($case.Mode) did not stop cleanly." }
+      $sOut = $stdoutTask.GetAwaiter().GetResult().Replace("`r`n", "`n")
+      $sErr = $stderrTask.GetAwaiter().GetResult()
+      if ($server.ExitCode -ne 0 -or $sOut -cne $case.Expected) {
+        throw "HTTP pool $($case.Mode) failed ($($server.ExitCode)): out='$sOut' err='$sErr'"
+      }
+      Write-Host "==> Stage 2 HTTP pool $($case.Mode) smoke"
+      [void]$rows.Add([pscustomobject]@{ Step = "Stage 2 HTTP pool $($case.Mode) smoke"; Milliseconds = $timer.ElapsedMilliseconds; Bytes = '-' })
+    } finally {
+      $env:PINO_TEST_HTTP_STOP_FILE = $prevStop
+      foreach ($entry in $clients) {
+        if (-not $entry.Proc.HasExited) { $entry.Proc.Kill(); $entry.Proc.WaitForExit() }
+        $entry.Proc.Dispose()
+      }
+      if (-not $server.HasExited) { $server.Kill(); $server.WaitForExit() }
+      $server.Dispose()
+      if (Test-Path -LiteralPath $stopFile) { Remove-Item -LiteralPath $stopFile -Force }
+    }
+  }
+}
+
 function Invoke-HttpServeSmoke {
   param([string]$Compiler, [string[]]$NativeFlags, [string]$WorkDir)
   Write-Host '==> Stage 2 HTTP loopback smoke'
@@ -402,6 +489,7 @@ try {
   Invoke-LspStdioSmoke -Binary $two -Arguments @('lsp')
   Invoke-HttpServeSmoke -Compiler $two -NativeFlags $native -WorkDir $work
   Invoke-JsonRestSmoke -Compiler $two -NativeFlags $native -WorkDir $work
+  Invoke-HttpPoolSmoke -Compiler $two -NativeFlags $native -WorkDir $work
   if ($RunConformance -and -not $SmokeOnly) {
     $runner = Join-Path $work 'conformance.exe'
     Invoke-BootstrapStep 'Stage 2 runner build' $two (@('build', 'self-host/test/conformance_runner.pino', '-o', $runner) + $native) $runner

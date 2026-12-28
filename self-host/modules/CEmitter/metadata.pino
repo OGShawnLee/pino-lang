@@ -79,12 +79,13 @@ pub struct Features {
   pub mut json bool
   pub mut net bool
   pub mut http bool
+  pub mut http_pool bool
   pub mut encoding bool
   pub mut threads bool
 }
 
 pub fn features(m IRModule) Features {
-  var result = Features { json: false, net: false, http: false, encoding: false, threads: false }
+  var result = Features { json: false, net: false, http: false, http_pool: false, encoding: false, threads: false }
   for info in m:types:types {
     if info:kind == TypeTag::Resource and info:count > 0 { result:threads = true break }
   }
@@ -96,6 +97,12 @@ pub fn features(m IRModule) Features {
       if x:text == "http_get" or x:text == "http_request" or x:text == "http_serve" {
         result:http = true
         result:net = true
+      }
+      if x:text == "http_serve_pool" or x:text == "http_serve_pool_with" {
+        result:http = true
+        result:net = true
+        result:threads = true
+        result:http_pool = true
       }
       if x:text == "url_encode" or x:text == "url_decode" or x:text == "uuid_v4" or x:text == "format_iso8601" or x:text == "parse_iso8601" { result:encoding = true }
       if x:text == "base64_encode" or x:text == "base64_decode" or x:text == "hex_encode" or x:text == "hex_decode" or x:text == "sha256" or x:text == "sha256_str" {

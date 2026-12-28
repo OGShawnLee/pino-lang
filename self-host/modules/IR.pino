@@ -117,6 +117,7 @@ pub struct IRModule {
   pub mut funcs []IRFunc
   pub mut initializers []int
   pub mut shutdown []int
+  pub mut http_factories []int
   pub mut entry int
   pub mut tests []int
   pub mut rc bool

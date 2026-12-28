@@ -1,0 +1,161 @@
+module CEmitter
+
+from IR import IRModule, Role
+
+fn http_pool_helpers(m IRModule) string {
+  var opt_t = -1
+  for id, info in m:types:types {
+    if info:name == "HTTPServerOptions" { opt_t = id break }
+  }
+  val f_workers = if opt_t >= 0 then offset(m, opt_t, "workers") else 0
+  val f_queue = if opt_t >= 0 then offset(m, opt_t, "queue_capacity") else 1
+  val f_keepalive = if opt_t >= 0 then offset(m, opt_t, "max_keepalive_requests") else 2
+  val f_idle = if opt_t >= 0 then offset(m, opt_t, "idle_timeout_ms") else 3
+  val f_read = if opt_t >= 0 then offset(m, opt_t, "read_timeout_ms") else 4
+  val f_write = if opt_t >= 0 then offset(m, opt_t, "write_timeout_ms") else 5
+  val f_drain = if opt_t >= 0 then offset(m, opt_t, "drain_timeout_ms") else 6
+  var cases = []string
+  for fid in m:http_factories {
+    var params = 0
+    for s in m:funcs[fid]:slots {
+      if s:role == Role::Param or s:role == Role::Inout { params += 1 }
+    }
+    if params == 0 {
+      cases:push("    case $fid: if (sh_pool_events) return (PinoNetResult){3,SH_S(\"Use a named HTTP factory without captures.\")}; res=sh_call($fid,NULL); break;")
+    } else if params == 1 {
+      cases:push("    case $fid: { if (!sh_pool_events) return (PinoNetResult){3,SH_S(\"Use a named HTTP factory without captures.\")}; pino_chan_retain(sh_pool_events); SV ch=SH_ZERO; ch.t=sh_pool_chan_t; ch.u.ptr=sh_pool_events; SV *argv[1]={&ch}; res=sh_call($fid,argv); sh_drop(ch); break; }")
+    }
+  }
+  val dispatch = cases:join("\n")
+  return """
+typedef struct {
+  SV handler;
+  SV pending_resp;
+  PinoHttpHeader out_headers[PINO_HTTP_MAX_HEADERS];
+  int64_t header_count;
+  int req_t;
+  int res_t;
+} ShPoolCtx;
+static PinoChannel *sh_pool_events;
+static int sh_pool_chan_t;
+static PinoNetResult sh_pool_make(int64_t fid,void **out_ctx) {
+  SV res=SH_ZERO;
+  switch ((int)fid) {
+$dispatch
+    default: return (PinoNetResult){3,SH_S("Use a named HTTP factory without captures.")};
+  }
+  if (sh_tag(res)!=0) {
+    SV err=res.u.o->a[0];
+    int tag=sh_tag(err);
+    if (tag==0) tag=PINO_IOERR_GREMLIN;
+    PinoString msg=pino_str_retain(err.u.o->a[0].u.s);
+    sh_drop(res);
+    return (PinoNetResult){tag,msg};
+  }
+  SV handler=sh_copy(res.u.o->a[0]);
+  sh_drop(res);
+  ShPoolCtx *ctx=SH_ALLOC(sizeof *ctx);
+  memset(ctx,0,sizeof *ctx);
+  ctx->handler=handler;
+  ctx->req_t=sh_types[handler.t].first;
+  ctx->res_t=sh_types[handler.t].second;
+  *out_ctx=ctx;
+  return (PinoNetResult){0,PINO_STR_EMPTY};
+}
+static void sh_pool_handle(void *vctx,const PinoHttpMessage *req,PinoHttpResponse *response) {
+  ShPoolCtx *ctx=vctx;
+  SV headers=sh_new(SH_HTTP_HEADERS,0,req->count);
+  for (int i=0;i<req->count;i++) {
+    SV h=sh_new(sh_types[SH_HTTP_HEADERS].first,0,2);
+    sh_push(h.u.o,sh_str(pino_str_retain(req->headers[i].name)));
+    sh_push(h.u.o,sh_str(pino_str_retain(req->headers[i].value)));
+    sh_push(headers.u.o,h);
+  }
+  SV r=sh_new(ctx->req_t,0,4);
+  sh_push(r.u.o,sh_str(pino_str_retain(req->method)));
+  sh_push(r.u.o,sh_str(pino_str_retain(req->target)));
+  sh_push(r.u.o,headers);
+  sh_push(r.u.o,sh_str(pino_str_retain(req->body)));
+  SV *argv[1]={&r};
+  SV resp=sh_invoke(ctx->handler,ctx->res_t,1,argv,PINO_HERE);
+  sh_drop(r);
+  SV *rf=resp.u.o->a;
+  ShObj *rh=rf[1].u.o;
+  int64_t hcount=rh->len;
+  int64_t copy=hcount<PINO_HTTP_MAX_HEADERS ? hcount : PINO_HTTP_MAX_HEADERS;
+  for (int64_t i=0;i<copy;i++) {
+    SV h=sh_get(rh,i);
+    SV *hf=h.u.o->a;
+    ctx->out_headers[i].name=pino_str_retain(hf[0].u.s);
+    ctx->out_headers[i].value=pino_str_retain(hf[1].u.s);
+    sh_drop(h);
+  }
+  ctx->header_count=copy;
+  ctx->pending_resp=resp;
+  response->status=rf[0].u.i;
+  response->headers=copy ? ctx->out_headers : NULL;
+  response->count=hcount;
+  response->body=rf[2].u.s;
+}
+static void sh_pool_finish(void *vctx) {
+  ShPoolCtx *ctx=vctx;
+  for (int64_t i=0;i<ctx->header_count;i++) {
+    pino_str_release(ctx->out_headers[i].name);
+    pino_str_release(ctx->out_headers[i].value);
+  }
+  ctx->header_count=0;
+  sh_drop(sh_take(&ctx->pending_resp));
+}
+static void sh_pool_drop(void *vctx) {
+  if (!vctx) return;
+  ShPoolCtx *ctx=vctx;
+  sh_pool_finish(ctx);
+  sh_drop(sh_take(&ctx->handler));
+  SH_FREE(ctx,sizeof *ctx);
+}
+typedef struct {
+  const char *path;
+  int32_t stop;
+  int32_t done;
+} ShPoolStop;
+static void sh_pool_watch(void *arg,void *out,PinoString *panic) {
+  (void)out; (void)panic;
+  ShPoolStop *s=arg;
+  while (!pino_atomic_add_fetch(&s->done,0)) {
+    FILE *f=fopen(s->path,"rb");
+    if (f) { fclose(f); pino_atomic_add_fetch(&s->stop,1); break; }
+    pino_sleep_ms(10);
+  }
+}
+static SV sh_run_http_pool(int t,PinoString addr,SV opt,SV events,SV make,bool with_chan) {
+  if (!make.u.o || make.u.o->len!=0) return sh_error(t,3,SH_S("Use a named HTTP factory without captures."));
+  int64_t fid=(int64_t)make.u.o->tag;
+  SV *of=opt.u.o->a;
+  PinoHttpPoolOptions opts={
+    of[$f_workers].u.i, of[$f_queue].u.i, of[$f_keepalive].u.i,
+    of[$f_idle].u.i, of[$f_read].u.i, of[$f_write].u.i, of[$f_drain].u.i
+  };
+  const PinoHttpPoolCallbacks cb={sh_pool_make,sh_pool_handle,sh_pool_finish,sh_pool_drop,NULL};
+  sh_pool_events=with_chan ? events.u.ptr : NULL;
+  sh_pool_chan_t=with_chan ? events.t : 0;
+  const char *stop_path=getenv("PINO_TEST_HTTP_STOP_FILE");
+  ShPoolStop state={stop_path,0,0};
+  PinoTask *watcher=(stop_path && *stop_path) ? pino_task_try_spawn(sh_pool_watch,&state,0,NULL) : NULL;
+  PinoNetResult r=pino_http_serve_pool(addr,&opts,&cb,fid,watcher ? (const volatile int *)&state.stop : NULL);
+  if (watcher) {
+    pino_atomic_add_fetch(&state.done,1);
+    pino_task_join(watcher,NULL,NULL);
+    pino_task_release(watcher);
+  }
+  sh_pool_events=NULL;
+  sh_pool_chan_t=0;
+  return r.err_kind ? sh_error(t,r.err_kind,r.err_msg) : sh_wrap(t,0,SH_ZERO);
+}
+SV sh_http_serve_pool(int t,PinoString addr,SV opt,SV make) {
+  return sh_run_http_pool(t,addr,opt,SH_ZERO,make,false);
+}
+SV sh_http_serve_pool_with(int t,PinoString addr,SV opt,SV events,SV make) {
+  return sh_run_http_pool(t,addr,opt,events,make,true);
+}
+"""
+}

@@ -49,6 +49,7 @@ pub struct CheckResult {
   pub files []CheckedFile
   pub expr_types []int
   pub resolved_syms []int
+  pub http_factories []int
   pub diagnostics []Diagnostic
   pub diagnostic_files []int
 }
@@ -64,6 +65,15 @@ pub struct ProcessResult { pub exit_code int pub stdout string pub stderr string
 pub struct HTTPHeader { pub name string pub value string }
 pub struct HTTPRequest { pub method string pub target string pub headers []HTTPHeader pub body string }
 pub struct HTTPResponse { pub status int pub headers []HTTPHeader pub body string }
+pub struct HTTPServerOptions {
+  pub workers int = 4
+  pub queue_capacity int = 64
+  pub max_keepalive_requests int = 100
+  pub idle_timeout_ms int = 5000
+  pub read_timeout_ms int = 30000
+  pub write_timeout_ms int = 30000
+  pub drain_timeout_ms int = 30000
+}
 pub union JSON { Null Bool(bool) Number(float) String(string) Array([]JSON) Object(map[string, JSON]) }
 """))
 }
@@ -120,7 +130,7 @@ fn make_seed() State {
     words: []string, constants: []int, expr_types: []int, resolved: []int, declarations: []int,
     diagnostics: []Diagnostic, diagnostic_files: []int,
     ctx: frame(), level: 0, hidden_scope: -1,
-    codecs: []CodecUse, callbacks: []WorkerBody, transfers: []Transfer, comparisons: []Comparison, instances: map[int, []int]
+    codecs: []CodecUse, callbacks: []WorkerBody, transfers: []Transfer, http_pools: []HttpPoolUse, http_factories: []int, comparisons: []Comparison, instances: map[int, []int]
   }
   c:open(-1)
   for id in (c:types:types:len - 1) {
@@ -150,10 +160,12 @@ pub fn check_unit(unit CompiledUnit) CheckResult {
   }
   validate_comparisons(mut c)
   validate_codecs(mut c)
+  validate_http_pools(mut c, unit)
   validate_concurrency(mut c, unit)
   return CheckResult {
     types: c:types, scopes: c:scopes, symbols: c:symbols, files: c:files,
     expr_types: c:files[0]:expr_types, resolved_syms: c:files[0]:resolved_syms,
+    http_factories: c:http_factories,
     diagnostics: c:diagnostics, diagnostic_files: c:diagnostic_files
   }
 }
@@ -242,6 +254,8 @@ struct State {
   mut hidden_scope int
   mut callbacks []WorkerBody
   mut transfers []Transfer
+  mut http_pools []HttpPoolUse
+  mut http_factories []int
   mut codecs []CodecUse
   mut comparisons []Comparison
   mut instances map[int, []int]

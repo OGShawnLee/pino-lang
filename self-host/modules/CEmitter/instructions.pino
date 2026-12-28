@@ -51,7 +51,7 @@ fn emit_instruction(mut w Writer, f IRFunc, id int) {
     return
   }
   if op == Op::Method and emit_method(mut w, f, x, dst, left, right, a, b) { return }
-  if op == Op::Intrinsic and emit_intrinsic(mut w, x, dst, left, a, b) { return }
+  if op == Op::Intrinsic and emit_intrinsic(mut w, f, x, dst, left, right, a, b) { return }
   var rhs = ""
   var dynamic = ""
   match op {

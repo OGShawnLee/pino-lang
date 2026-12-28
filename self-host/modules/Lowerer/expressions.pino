@@ -160,7 +160,18 @@ fn lower_access(mut b Builder, id int, e Expr, typ int) int {
 
 fn lower_defaults(mut b Builder, typ int, mut args []int, mut labels []string) {
   val owner = b:checked:symbols[b:m:types:types[typ]:owner]
-  if owner:file < 0 { return }
+  if owner:file < 0 {
+    if owner:name == "HTTPServerOptions" {
+      val names = ["workers", "queue_capacity", "max_keepalive_requests", "idle_timeout_ms", "read_timeout_ms", "write_timeout_ms", "drain_timeout_ms"]
+      val values = ["4", "64", "100", "5000", "30000", "30000", "30000"]
+      for i, name in names {
+        if name in labels { continue }
+        args:push(b:emit(Op::Literal, integer, values[i], 0, []int))
+        labels:push(name)
+      }
+    }
+    return
+  }
   val saved = b:file
   val sub = b:subst
   b:file = owner:file

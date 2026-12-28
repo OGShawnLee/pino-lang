@@ -86,10 +86,30 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
   return false
 }
 
-fn emit_intrinsic(mut w Writer, x IRInst, dst string, left int, a string, b string) bool {
+fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int, a string, b string) bool {
   val n = x:args:len
   val t = x:typ
   match x:text {
+    when "eprint_line_sync" {
+      if w:threads { w:add("sh_eprint_line_sync($a);") }
+      else { w:add("{PinoString sh_el=$a;pino_eprintln(&sh_el,1);}") }
+      return true
+    }
+    when "http_serve_pool" {
+      val opt = w:boxed(right, b)
+      val make = w:plan:values[x:args[2]]
+      w:add("$dst=sh_http_serve_pool($t,$a,$opt,$make);")
+      w:finish()
+      return true
+    }
+    when "http_serve_pool_with" {
+      val opt = w:boxed(right, b)
+      val events = w:plan:values[x:args[2]]
+      val make = w:plan:values[x:args[3]]
+      w:add("$dst=sh_http_serve_pool_with($t,$a,$opt,$events,$make);")
+      w:finish()
+      return true
+    }
     when "url_encode", "format_iso8601" { w:add("$dst=pino_$(x:text)($a);") return true }
     when "uuid_v4" { w:add("$dst=pino_uuid_v4();") return true }
     when "url_decode" { w:add("$dst=sh_url_result($t,pino_url_decode($a));") return true }
