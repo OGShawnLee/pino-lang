@@ -35,6 +35,7 @@ Decisions live in [`decisions/`](decisions/README.md) and are made only by the p
 | Sets | `features/sets.md` | `SET` | 014 | migrated |
 | Pools and handles | `features/pools.md` | `POOL` | 054 | migrated |
 | Modules and imports | `features/modules.md` | `MOD` | 007 | migrated |
+| [Pino workspaces](features/workspaces.md) ([D-207](decisions/D-207-pino-workspaces.md)) | `features/workspaces.md` | `WS` | 214 | migrated |
 | Structs and embedding | `features/structs.md` | `STRUCT` | 008 | migrated |
 | Interfaces | `features/interfaces.md` | `IFACE` | 008 | migrated |
 | Enums | `features/enums.md` | `ENUM` | 008 | migrated |
