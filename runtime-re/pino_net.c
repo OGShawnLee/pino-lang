@@ -490,7 +490,35 @@ static PinoNetReadResult read_failure(int error, const char* message) {
   return (PinoNetReadResult){e.err_kind, e.err_msg, NULL, 0};
 }
 
-PinoNetReadResult pino_tcp_stream_read_deadline(PinoTcpStream* stream, int64_t max_bytes, int64_t deadline_ms) {
+static PinoNetResult net_receive(PinoTcpStream* stream, uint8_t* data, size_t cap,
+                                 int64_t deadline_ms, int64_t timeout_ms, size_t* count) {
+  *count = 0;
+  if (stream->fd == NET_INVALID) return failure(0, CLOSED_SOCKET);
+  if (!data || !cap || cap > 1048576) return failure(0, "Invalid read buffer.");
+  bool has_deadline = timeout_ms <= 0;
+  if (has_deadline && deadline_ms != INT64_MAX && pino_net_now_ms() >= deadline_ms) {
+    return failure(NET_ERROR(ETIMEDOUT), "Could not read from the connection.");
+  }
+  for (;;) {
+    int n = (int)recv(stream->fd, (char*)data, (int)cap, 0);
+    if (n >= 0) {
+      *count = (size_t)n;
+      return (PinoNetResult){0, PINO_STR_EMPTY};
+    }
+    if (!has_deadline) {
+      deadline_ms = pino_net_now_ms() + timeout_ms;
+      has_deadline = true;
+    }
+    int error = retry_io(stream->fd, false, deadline_ms);
+    if (error) return failure(error, "Could not read from the connection.");
+    if (deadline_ms != INT64_MAX && pino_net_now_ms() >= deadline_ms) {
+      return failure(NET_ERROR(ETIMEDOUT), "Could not read from the connection.");
+    }
+  }
+}
+
+static PinoNetReadResult net_read(PinoTcpStream* stream, int64_t max_bytes,
+                                  int64_t deadline_ms, int64_t timeout_ms) {
   if (stream->fd == NET_INVALID) return read_failure(0, CLOSED_SOCKET);
   if (max_bytes < 1 || max_bytes > 1048576) {
     return read_failure(0, "The read size must be between 1 and 1048576 bytes.");
@@ -498,7 +526,7 @@ PinoNetReadResult pino_tcp_stream_read_deadline(PinoTcpStream* stream, int64_t m
   size_t cap = (size_t)max_bytes;
   uint8_t* data = PINO_ALLOC(pino_cur_alloc, cap, "TCP read buffer");
   size_t count;
-  PinoNetResult r = pino_tcp_stream_receive(stream, data, cap, deadline_ms, &count);
+  PinoNetResult r = net_receive(stream, data, cap, deadline_ms, timeout_ms, &count);
   if (!count) {
     pino_dealloc(pino_cur_alloc, data, cap);
     return (PinoNetReadResult){r.err_kind, r.err_msg, NULL, 0};
@@ -507,25 +535,17 @@ PinoNetReadResult pino_tcp_stream_read_deadline(PinoTcpStream* stream, int64_t m
   return (PinoNetReadResult){0, PINO_STR_EMPTY, data, (int64_t)count};
 }
 
+PinoNetReadResult pino_tcp_stream_read_deadline(PinoTcpStream* stream, int64_t max_bytes, int64_t deadline_ms) {
+  return net_read(stream, max_bytes, deadline_ms, 0);
+}
+
 PinoNetResult pino_tcp_stream_receive(PinoTcpStream* stream, uint8_t* data, size_t cap,
                                       int64_t deadline_ms, size_t* count) {
-  *count = 0;
-  if (stream->fd == NET_INVALID) return failure(0, CLOSED_SOCKET);
-  if (!data || !cap || cap > 1048576) return failure(0, "Invalid read buffer.");
-  for (;;) {
-    if (pino_net_now_ms() >= deadline_ms) return failure(NET_ERROR(ETIMEDOUT), "Could not read from the connection.");
-    int n = (int)recv(stream->fd, (char*)data, (int)cap, 0);
-    if (n >= 0) {
-      *count = (size_t)n;
-      return (PinoNetResult){0, PINO_STR_EMPTY};
-    }
-    int error = retry_io(stream->fd, false, deadline_ms);
-    if (error) return failure(error, "Could not read from the connection.");
-  }
+  return net_receive(stream, data, cap, deadline_ms, 0, count);
 }
 
 PinoNetReadResult pino_tcp_stream_read(PinoTcpStream* stream, int64_t max_bytes) {
-  return pino_tcp_stream_read_deadline(stream, max_bytes, pino_net_now_ms() + PINO_NET_TIMEOUT_MS);
+  return net_read(stream, max_bytes, 0, PINO_NET_TIMEOUT_MS);
 }
 
 PinoReadIntoResult pino_tcp_stream_read_into(PinoTcpStream* stream, uint8_t* dst, int64_t cap) {
@@ -538,54 +558,69 @@ PinoReadIntoResult pino_tcp_stream_read_into(PinoTcpStream* stream, uint8_t* dst
     return (PinoReadIntoResult){false, 0, e.err_kind, e.err_msg};
   }
   size_t count = 0;
-  PinoNetResult r = pino_tcp_stream_receive(stream, dst, (size_t)cap,
-                                            pino_net_now_ms() + PINO_NET_TIMEOUT_MS, &count);
+  PinoNetResult r = net_receive(stream, dst, (size_t)cap, 0, PINO_NET_TIMEOUT_MS, &count);
   if (r.err_kind != 0) {
     return (PinoReadIntoResult){false, 0, r.err_kind, r.err_msg};
   }
   return (PinoReadIntoResult){true, (int64_t)count, 0, PINO_STR_EMPTY};
 }
 
-#ifdef PINO_THREADS
-PinoNetResult pino_net_write_progress(PinoTcpStream* stream, const uint8_t** remaining, int64_t* left,
-                                      int64_t deadline_ms) {
+static PinoNetResult net_write(PinoTcpStream* stream, const uint8_t** remaining, int64_t* left,
+                               int64_t deadline_ms, int64_t timeout_ms) {
   const uint8_t* data = *remaining;
   int64_t len = *left;
-#else
-PinoNetResult pino_tcp_stream_write_deadline(PinoTcpStream* stream, const uint8_t* data, int64_t len,
-                                             int64_t deadline_ms) {
-#endif
   if (stream->fd == NET_INVALID) return failure(0, CLOSED_SOCKET);
   if (len < 0 || (len > 0 && data == NULL)) return failure(0, "Invalid write buffer.");
+  if (len == 0) return (PinoNetResult){0, PINO_STR_EMPTY};
+  bool has_deadline = timeout_ms <= 0;
+  if (has_deadline && deadline_ms != INT64_MAX && pino_net_now_ms() >= deadline_ms) {
+    return failure(NET_ERROR(ETIMEDOUT), WRITE_FAILED);
+  }
   while (len > 0) {
-    if (pino_net_now_ms() >= deadline_ms) return failure(NET_ERROR(ETIMEDOUT), WRITE_FAILED);
     int chunk = len > INT_MAX ? INT_MAX : (int)len;
     int n = (int)send(stream->fd, (const char*)data, chunk, NET_SEND_FLAGS);
     if (n > 0) {
       data += n;
       len -= n;
-#ifdef PINO_THREADS
       *remaining = data;
       *left = len;
-#endif
+      if (len == 0) break;
+      if (!has_deadline) {
+        deadline_ms = pino_net_now_ms() + timeout_ms;
+        has_deadline = true;
+      } else if (deadline_ms != INT64_MAX && pino_net_now_ms() >= deadline_ms) {
+        return failure(NET_ERROR(ETIMEDOUT), WRITE_FAILED);
+      }
       continue;
     }
     if (n == 0) return failure(0, WRITE_FAILED);
+    if (!has_deadline) {
+      deadline_ms = pino_net_now_ms() + timeout_ms;
+      has_deadline = true;
+    }
     int error = retry_io(stream->fd, true, deadline_ms);
     if (error) return failure(error, WRITE_FAILED);
+    if (deadline_ms != INT64_MAX && pino_net_now_ms() >= deadline_ms) {
+      return failure(NET_ERROR(ETIMEDOUT), WRITE_FAILED);
+    }
   }
   return (PinoNetResult){0, PINO_STR_EMPTY};
 }
 
 #ifdef PINO_THREADS
-PinoNetResult pino_tcp_stream_write_deadline(PinoTcpStream* stream, const uint8_t* data, int64_t len,
-                                             int64_t deadline_ms) {
-  return pino_net_write_progress(stream, &data, &len, deadline_ms);
+PinoNetResult pino_net_write_progress(PinoTcpStream* stream, const uint8_t** remaining, int64_t* left,
+                                      int64_t deadline_ms) {
+  return net_write(stream, remaining, left, deadline_ms, 0);
 }
 #endif
 
+PinoNetResult pino_tcp_stream_write_deadline(PinoTcpStream* stream, const uint8_t* data, int64_t len,
+                                             int64_t deadline_ms) {
+  return net_write(stream, &data, &len, deadline_ms, 0);
+}
+
 PinoNetResult pino_tcp_stream_write(PinoTcpStream* stream, const uint8_t* data, int64_t len) {
-  return pino_tcp_stream_write_deadline(stream, data, len, pino_net_now_ms() + PINO_NET_TIMEOUT_MS);
+  return net_write(stream, &data, &len, 0, PINO_NET_TIMEOUT_MS);
 }
 
 #undef close_socket

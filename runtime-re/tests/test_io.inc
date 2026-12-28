@@ -500,7 +500,17 @@ static void test_clocks_paths(void) {
   PinoString exe = pino_executable_path();
   PinoString exe_base = pino_path_base(exe);
   CHECK(pino_str_len(&exe) > 0);
-  CHECK(pino_str_contains(exe_base, LIT("test_runtime")));
+  CHECK(pino_str_len(&exe_base) > 0);
+  if (g_argv0 != NULL && g_argv0[0] != '\0') {
+    PinoString arg0 = PINO_STR_STATIC(g_argv0, (int64_t)strlen(g_argv0));
+    PinoString arg0_base = pino_path_base(arg0);
+    PinoString exe_low = pino_str_lower(exe_base);
+    PinoString arg0_low = pino_str_lower(arg0_base);
+    CHECK(pino_str_starts_with(exe_low, arg0_low));
+    pino_str_release(arg0_low);
+    pino_str_release(exe_low);
+    pino_str_release(arg0_base);
+  }
 #ifdef _WIN32
   CHECK(pino_str_ends_with(exe, LIT(".exe")));
 #endif

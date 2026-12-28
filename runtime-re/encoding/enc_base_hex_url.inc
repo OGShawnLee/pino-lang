@@ -369,7 +369,7 @@ PinoStrResult pino_url_decode(PinoString text) {
   bool escaped = false;
   for (int64_t i = 0; i < n; i++) {
     if (p[i] == '%') {
-      if (i + 2 >= n || enc_nibble(p[i + 1]) < 0 || enc_nibble(p[i + 2]) < 0) {
+      if (i + 2 >= n || (enc_nibble(p[i + 1]) | enc_nibble(p[i + 2])) < 0) {
         return enc_url_invalid();
       }
       escaped = true;

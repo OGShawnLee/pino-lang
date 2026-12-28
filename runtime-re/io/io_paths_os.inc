@@ -214,6 +214,7 @@ static void io_win32_time_init_body(void) {
 
 static void io_win32_time_init(void) {
 #ifdef PINO_THREADS
+  if (g_precise_time_state == 2) return;
   for (;;) {
     long cur = InterlockedCompareExchange(&g_precise_time_state, 0, 0);
     if (cur == 2) return;

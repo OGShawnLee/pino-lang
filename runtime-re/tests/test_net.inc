@@ -98,6 +98,19 @@ static void check_stream_io(PinoTcpStream* client, PinoTcpStream* peer) {
   CHECK(ri_got == sizeof bin_payload && memcmp(dst, bin_payload, sizeof bin_payload) == 0);
   CHECK(pino_stat_alloc_count == ri_allocs && pino_stat_dealloc_count == ri_frees);
 
+  /* Lazy clock & strict deadline checks: expired deadline rejects buffered data; INT64_MAX reads it. */
+  const uint8_t dl_byte = 0x5a;
+  sent = pino_tcp_stream_write(client, &dl_byte, 1);
+  CHECK(sent.err_kind == 0);
+  pino_str_release(sent.err_msg);
+  size_t dl_n = 0;
+  PinoNetResult dl_exp = pino_tcp_stream_receive(peer, dst, 1, deadline - 2000, &dl_n);
+  check_net_error(dl_exp.err_kind, dl_exp.err_msg, "The connection timed out.");
+  CHECK(dl_n == 0);
+  PinoNetResult dl_inf = pino_tcp_stream_receive(peer, dst, 1, INT64_MAX, &dl_n);
+  CHECK(dl_inf.err_kind == 0 && dl_n == 1 && dst[0] == dl_byte);
+  pino_str_release(dl_inf.err_msg);
+
   PinoTcpStream* alias = pino_tcp_stream_retain(client);
   pino_tcp_stream_close(alias);
   pino_tcp_stream_release(alias);
