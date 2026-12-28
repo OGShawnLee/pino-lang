@@ -157,10 +157,22 @@ int32_t pino_utf8_decode(const char* p, const char* end, int* len_out) {
   return r;
 }
 
+/* Count non-continuation bytes (not 10xxxxxx) across 8 bytes using strict-C99 SWAR. */
+static int64_t swar_count_non_cont(uint64_t word) {
+  uint64_t lead = ((~(word >> 1) | word) & 0x4040404040404040ull) >> 6;
+  return (int64_t)((lead * 0x0101010101010101ull) >> 56);
+}
+
 /* Number of runes in bytes [p, p+len): counts every byte that is not a continuation byte. */
 static int64_t count_runes(const char* p, int64_t len) {
   int64_t n = 0;
-  for (int64_t i = 0; i < len; i++) {
+  int64_t i = 0;
+  for (; i + 8 <= len; i += 8) {
+    uint64_t word;
+    memcpy(&word, p + i, 8);
+    n += swar_count_non_cont(word);
+  }
+  for (; i < len; i++) {
     if ((((unsigned char)p[i]) & 0xC0u) != 0x80u) {
       n++;
     }
@@ -177,6 +189,16 @@ static int64_t rune_to_byte_offset(const PinoString* s, int64_t rune_index) {
   int64_t slen = pino_str_len(s);
   int64_t i = 0;
   int64_t seen = 0;
+  while (i + 8 <= slen) {
+    uint64_t word;
+    memcpy(&word, data + i, 8);
+    int64_t chunk = swar_count_non_cont(word);
+    if (seen + chunk > rune_index) {
+      break;
+    }
+    seen += chunk;
+    i += 8;
+  }
   while (i < slen) {
     if ((((unsigned char)data[i]) & 0xC0u) != 0x80u) {
       if (seen == rune_index) {

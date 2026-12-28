@@ -132,6 +132,91 @@ static void outer_fn(void) {
 }
 
 /* Redirect only the child, leaving the harness streams and their modes intact. */
+static int child_readline_stack(void) {
+#ifdef _WIN32
+  int pid = _getpid();
+#else
+  int pid = (int)getpid();
+#endif
+  char input[512];
+  snprintf(input, sizeof input, "pino_rl_%d.in", pid);
+  const char line22[] = "0123456789012345678901";
+  const char line23[] = "01234567890123456789012";
+  char line200[201];
+  for (int i = 0; i < 200; i++) line200[i] = (char)('a' + (i % 26));
+  line200[200] = '\0';
+
+  FILE* f = fopen(input, "wb");
+  if (!f) return 1;
+  fprintf(f, "\r\n");
+  fprintf(f, "a\n");
+  fprintf(f, "hi\rthere\r\n");
+  fprintf(f, "%s\n", line22);
+  fprintf(f, "%s\r\n", line23);
+  fprintf(f, "%s\n", line200);
+  fprintf(f, "short"); /* EOF without newline */
+  fclose(f);
+
+  if (!freopen(input, "rb", stdin)) return 2;
+
+  bool ok = true;
+  PinoString out;
+  uint64_t a0, f0;
+
+  /* 1. Empty CRLF line: 0 allocs, 0 frees */
+  a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
+  ok = ok && pino_readline(PINO_STR_EMPTY, &out) && str_is(out, "") &&
+       pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0;
+  pino_str_release(out);
+
+  /* 2. 1-byte line: 0 allocs, 0 frees, inline */
+  a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
+  ok = ok && pino_readline(PINO_STR_EMPTY, &out) && pino_str_is_inline(&out) && str_is(out, "a") &&
+       pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0;
+  pino_str_release(out);
+
+  /* 3. Embedded CR and CRLF stripped: 0 allocs, 0 frees, inline */
+  a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
+  ok = ok && pino_readline(PINO_STR_EMPTY, &out) && pino_str_is_inline(&out) && str_is(out, "hithere") &&
+       pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0;
+  pino_str_release(out);
+
+  /* 4. Exact 22-byte line: 0 allocs, 0 frees, inline */
+  a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
+  ok = ok && pino_readline(PINO_STR_EMPTY, &out) && pino_str_is_inline(&out) && str_is(out, line22) &&
+       pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0;
+  pino_str_release(out);
+
+  /* 5. Exact 23-byte line: spills to heap, exact content, balanced alloc/free */
+  a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
+  ok = ok && pino_readline(PINO_STR_EMPTY, &out) && !pino_str_is_inline(&out) && str_is(out, line23) &&
+       pino_stat_alloc_count > a0;
+  pino_str_release(out);
+  ok = ok && pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0;
+
+  /* 6. 200-byte line (triggers realloc): exact content, balanced alloc/free */
+  a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
+  ok = ok && pino_readline(PINO_STR_EMPTY, &out) && !pino_str_is_inline(&out) && str_is(out, line200);
+  pino_str_release(out);
+  ok = ok && pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0;
+
+  /* 7. Short line at EOF without newline: 0 allocs, 0 frees, inline */
+  a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
+  ok = ok && pino_readline(PINO_STR_EMPTY, &out) && pino_str_is_inline(&out) && str_is(out, "short") &&
+       pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0;
+  pino_str_release(out);
+
+  /* 8. Immediate EOF: returns false, 0 allocs, 0 frees */
+  a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
+  ok = ok && !pino_readline(PINO_STR_EMPTY, &out) && str_is(out, "There is no more input to read.") &&
+       pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0;
+  pino_str_release(out);
+
+  fclose(stdin);
+  remove(input);
+  return ok ? 0 : 3;
+}
+
 static int child_raw_stdio(void) {
 #ifdef _WIN32
   int pid = _getpid();
@@ -194,6 +279,7 @@ static int child_main(const char* name) {
   PinoLoc loc = PINO_HERE;
   if (!strcmp(name, "builder_limit")) pino_sb_new(INT64_MAX);
   if (!strcmp(name, "raw_stdio")) return child_raw_stdio();
+  if (!strcmp(name, "readline_stack")) return child_readline_stack();
   if (!strcmp(name, "byte_negative")) pino_str_byte_slice(LIT("abc"), -1, 1);
   if (!strcmp(name, "byte_reversed")) pino_str_byte_slice(LIT("abc"), 2, 1);
   if (!strcmp(name, "byte_past")) pino_str_byte_slice(LIT("abc"), 0, INT64_MAX);
@@ -788,6 +874,122 @@ static void test_strings(void) {
 
   pino_str_release(long_hw);
   pino_str_release(hw);
+}
+
+static int64_t ref_count_runes(const char* p, int64_t len) {
+  int64_t n = 0;
+  for (int64_t i = 0; i < len; i++) {
+    if ((((unsigned char)p[i]) & 0xC0u) != 0x80u) n++;
+  }
+  return n;
+}
+
+static int64_t ref_rune_to_byte(const char* p, int64_t len, int64_t rune_index) {
+  int64_t seen = 0;
+  for (int64_t i = 0; i < len; i++) {
+    if ((((unsigned char)p[i]) & 0xC0u) != 0x80u) {
+      if (seen == rune_index) return i;
+      seen++;
+    }
+  }
+  return len;
+}
+
+static void test_utf8_swar_boundaries(void) {
+  uint64_t allocs_before = pino_stat_alloc_count;
+  uint64_t frees_before = pino_stat_dealloc_count;
+
+  const char* glyphs[4] = {
+      "x",                    /* 1-byte */
+      "\xC3\xA9",             /* 2-byte U+00E9 */
+      "\xE2\x82\xAC",         /* 3-byte U+20AC */
+      "\xF0\x9F\x8C\xB2"      /* 4-byte U+1F332 */
+  };
+  const int widths[4] = {1, 2, 3, 4};
+
+  /* 1/2/3/4-byte runes crossing every 8-byte boundary across offsets 0..39. */
+  char buf[160];
+  for (int gi = 0; gi < 4; gi++) {
+    const char* g = glyphs[gi];
+    int w = widths[gi];
+    for (int pad = 0; pad <= 39; pad++) {
+      int pos = 0;
+      for (int i = 0; i < pad; i++) buf[pos++] = (char)('a' + (i % 26));
+      for (int r = 0; r < 6; r++) {
+        memcpy(buf + pos, g, (size_t)w);
+        pos += w;
+      }
+      /* Ensure a non-ASCII byte is present even for gi == 0 to force the SWAR path. */
+      if (gi == 0) {
+        memcpy(buf + pos, "\xC3\xA9", 2);
+        pos += 2;
+      }
+      buf[pos++] = 'Z';
+      buf[pos] = '\0';
+
+      PinoString s = pino_str_from_bytes(buf, pos);
+      int64_t expected_runes = ref_count_runes(buf, pos);
+      CHECK(pino_str_rune_len(s) == expected_runes);
+
+      for (int64_t ri = 0; ri < expected_runes; ri++) {
+        int64_t off = ref_rune_to_byte(buf, pos, ri);
+        int used = 0;
+        int32_t expected_r = pino_utf8_decode(buf + off, buf + pos, &used);
+        CHECK(pino_str_get_rune(s, ri, PINO_HERE) == expected_r);
+      }
+
+      /* Exercise substring across start/end 8-byte boundaries. */
+      int64_t start = pad > 2 ? pad - 2 : 0;
+      int64_t sub_len = expected_runes - start > 5 ? 5 : expected_runes - start;
+      PinoString sub = pino_str_substring(s, start, sub_len, PINO_HERE);
+      int64_t b0 = ref_rune_to_byte(buf, pos, start);
+      int64_t b1 = ref_rune_to_byte(buf, pos, start + sub_len);
+      CHECK(pino_str_len(&sub) == b1 - b0);
+      CHECK(memcmp(pino_str_data(&sub), buf + b0, (size_t)(b1 - b0)) == 0);
+      pino_str_release(sub);
+
+      /* index_of / last_index_of count runes via SWAR count_runes. */
+      CHECK(pino_str_index_of(s, LIT("Z")) == expected_runes - 1);
+      CHECK(pino_str_last_index_of(s, LIT("Z")) == expected_runes - 1);
+      pino_str_release(s);
+    }
+  }
+
+  /* Mixed 1/2/3/4-byte pattern starting at offsets 0..15 with lengths 0..64. */
+  const char mixed[] = "a\xC3\xA9" "b\xE2\x82\xAC" "c\xF0\x9F\x8C\xB2" "d\xC3\xA9\xE2\x82\xAC\xF0\x9F\x8C\xB2"
+                       "0123456789\xF0\x9F\x8C\xB2\xF0\x9F\x8C\xB2\xC3\xA9\xE2\x82\xAC" "xyz\xC3\xA9\xE2\x82\xAC";
+  int mixed_len = (int)sizeof(mixed) - 1;
+  PinoString ms = pino_str_from_bytes(mixed, mixed_len);
+  int64_t mr = ref_count_runes(mixed, mixed_len);
+  CHECK(pino_str_rune_len(ms) == mr);
+  for (int64_t ri = 0; ri < mr; ri++) {
+    int64_t off = ref_rune_to_byte(mixed, mixed_len, ri);
+    int used = 0;
+    CHECK(pino_str_get_rune(ms, ri, PINO_HERE) == pino_utf8_decode(mixed + off, mixed + mixed_len, &used));
+  }
+  pino_str_release(ms);
+
+  /* Continuation-only 8-byte chunk edge case (chunk_runes == 0). */
+  for (int pad = 0; pad <= 9; pad++) {
+    int pos = 0;
+    for (int i = 0; i < pad; i++) buf[pos++] = 'A';
+    for (int i = 0; i < 16; i++) buf[pos++] = (char)(0x80u + (unsigned)i);
+    buf[pos++] = 'B';
+    PinoString cs = pino_str_from_bytes(buf, pos);
+    CHECK(pino_str_rune_len(cs) == pad + 1);
+    CHECK(pino_str_get_rune(cs, pad, PINO_HERE) == 'B');
+    pino_str_release(cs);
+  }
+
+  /* Leading continuation-only chunk before first rune. */
+  memset(buf, 0x80, 16);
+  buf[16] = 'Q';
+  PinoString lead_cont = pino_str_from_bytes(buf, 17);
+  CHECK(pino_str_rune_len(lead_cont) == 1);
+  CHECK(pino_str_get_rune(lead_cont, 0, PINO_HERE) == 'Q');
+  pino_str_release(lead_cont);
+
+  CHECK(pino_stat_alloc_count - allocs_before == pino_stat_dealloc_count - frees_before);
 }
 
 static void test_string_append_owned(void) {
@@ -2216,6 +2418,7 @@ static void test_encoding(void) {
 static void test_byte_helpers(void) {
   char err[4096];
   CHECK(run_child("raw_stdio", err, sizeof err) == 0);
+  CHECK(run_child("readline_stack", err, sizeof err) == 0);
   PinoString text = LIT("\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80");
   CHECK(str_is(pino_str_byte_slice(PINO_STR_EMPTY, 0, 0), ""));
   CHECK(str_is(pino_str_byte_slice(text, 9, 9), ""));
@@ -3525,9 +3728,104 @@ static void test_channel_stress(void) {
   for (int i = 0; i < TOTAL_MESSAGES; i++) CHECK(counts[0].seen[i] + counts[1].seen[i] == 1);
 }
 
+typedef struct {
+  uint64_t v[8];
+} TaskInline64;
+
+typedef struct {
+  uint64_t v[16];
+} TaskLarge128;
+
+static int g_task_slot_drops;
+
+static void count_slot_drop(void* slot) {
+  (void)slot;
+  g_task_slot_drops++;
+}
+
+static void task_ret_i64(void* ctx, void* result, PinoString* panic) {
+  (void)ctx;
+  if (((uintptr_t)result & 7u) != 0u) {
+    *panic = LIT("unaligned inline i64 slot");
+    return;
+  }
+  *(int64_t*)result = 0x123456789ABCDEF0LL;
+}
+
+static void task_ret_64(void* ctx, void* result, PinoString* panic) {
+  (void)ctx;
+  if (((uintptr_t)result & 7u) != 0u) {
+    *panic = LIT("unaligned inline 64B slot");
+    return;
+  }
+  TaskInline64* out = (TaskInline64*)result;
+  for (int i = 0; i < 8; i++) out->v[i] = 0xA000000000000000ull + (uint64_t)i * 17u;
+}
+
+static void task_ret_128(void* ctx, void* result, PinoString* panic) {
+  (void)ctx;
+  (void)panic;
+  TaskLarge128* out = (TaskLarge128*)result;
+  for (int i = 0; i < 16; i++) out->v[i] = 0xB000000000000000ull + (uint64_t)i * 31u;
+}
+
+static void test_task_inline_results(void) {
+  CHECK(sizeof(TaskInline64) == 64u);
+  CHECK(sizeof(TaskLarge128) == 128u);
+  g_task_slot_drops = 0;
+
+  /* 1. Scalar int64_t (8 B): stored inline inside PinoTask (1 alloc, 1 free). */
+  uint64_t a0 = pino_stat_alloc_count, f0 = pino_stat_dealloc_count;
+  PinoTask* t_i64 = pino_task_spawn(task_ret_i64, NULL, sizeof(int64_t), NULL);
+  int64_t got_i64 = 0;
+  PinoString panic = PINO_STR_EMPTY;
+  CHECK(pino_task_join(t_i64, &got_i64, &panic) && pino_str_len(&panic) == 0);
+  CHECK(got_i64 == 0x123456789ABCDEF0LL);
+  pino_str_release(panic);
+  pino_task_release(t_i64);
+  CHECK(pino_stat_alloc_count - a0 == 1u && pino_stat_dealloc_count - f0 == 1u);
+
+  /* 2. Exact 64 B struct: stored inline inside PinoTask (1 alloc, 1 free). */
+  a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
+  PinoTask* t64 = pino_task_spawn(task_ret_64, NULL, sizeof(TaskInline64), count_slot_drop);
+  TaskInline64 got64 = {{0}};
+  CHECK(pino_task_join(t64, &got64, &panic) && pino_str_len(&panic) == 0);
+  for (int i = 0; i < 8; i++) CHECK(got64.v[i] == 0xA000000000000000ull + (uint64_t)i * 17u);
+  pino_str_release(panic);
+  pino_task_release(t64);
+  CHECK(g_task_slot_drops == 0);
+  CHECK(pino_stat_alloc_count - a0 == 1u && pino_stat_dealloc_count - f0 == 1u);
+
+  /* 3. Unclaimed 64 B inline task: drop callback runs once, still 1 alloc / 1 free. */
+  a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
+  PinoTask* t64_drop = pino_task_spawn(task_ret_64, NULL, sizeof(TaskInline64), count_slot_drop);
+  pino_task_release(t64_drop);
+  CHECK(g_task_slot_drops == 1);
+  CHECK(pino_stat_alloc_count - a0 == 1u && pino_stat_dealloc_count - f0 == 1u);
+
+  /* 4. Out-of-line 128 B struct: separate packet alloc/free (2 allocs, 2 frees). */
+  a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
+  PinoTask* t128 = pino_task_spawn(task_ret_128, NULL, sizeof(TaskLarge128), count_slot_drop);
+  TaskLarge128 got128 = {{0}};
+  CHECK(pino_task_join(t128, &got128, &panic) && pino_str_len(&panic) == 0);
+  for (int i = 0; i < 16; i++) CHECK(got128.v[i] == 0xB000000000000000ull + (uint64_t)i * 31u);
+  pino_str_release(panic);
+  pino_task_release(t128);
+  CHECK(g_task_slot_drops == 1);
+  CHECK(pino_stat_alloc_count - a0 == 2u && pino_stat_dealloc_count - f0 == 2u);
+
+  /* 5. Unclaimed 128 B out-of-line task: drop callback runs once, 2 allocs / 2 frees. */
+  a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
+  PinoTask* t128_drop = pino_task_spawn(task_ret_128, NULL, sizeof(TaskLarge128), count_slot_drop);
+  pino_task_release(t128_drop);
+  CHECK(g_task_slot_drops == 2);
+  CHECK(pino_stat_alloc_count - a0 == 2u && pino_stat_dealloc_count - f0 == 2u);
+}
+
 static void test_threads(void) {
   uint64_t allocs = pino_stat_alloc_count, frees = pino_stat_dealloc_count;
   test_task_lifetime();
+  test_task_inline_results();
   const char* cases[] = {"thread_zero", "thread_negative", "thread_overflow"};
   for (int i = 0; i < 3; i++) {
     char err[4096];
@@ -3591,6 +3889,7 @@ int main(int argc, char** argv) {
   test_small_freelist();
   test_freelist_slab_reclaim();
   test_strings();
+  test_utf8_swar_boundaries();
   test_byte_helpers();
   test_string_append_owned();
   test_sso();

@@ -265,28 +265,43 @@ bool pino_readline(PinoString prompt, PinoString* out) {
     fwrite(pino_str_data(&prompt), 1, (size_t)plen, stdout);
     fflush(stdout);
   }
-  size_t cap = 128;
+  char inline_buf[PINO_STR_INLINE_CAP];
+  char* heap_buf = NULL;
+  size_t cap = 0;
   size_t len = 0;
-  char* buf = (char*)PINO_ALLOC(pino_cur_alloc, cap, "line buffer");
   int c;
   while ((c = fgetc(stdin)) != EOF && c != '\n') {
     if (c == '\r') {
       continue;
     }
-    if (len == cap) {
-      buf = (char*)PINO_REALLOC(pino_cur_alloc, buf, cap, cap * 2, "line buffer");
+    if (heap_buf == NULL) {
+      if (len < PINO_STR_INLINE_MAX) {
+        inline_buf[len++] = (char)c;
+        continue;
+      }
+      cap = 128;
+      heap_buf = (char*)PINO_ALLOC(pino_cur_alloc, cap, "line buffer");
+      memcpy(heap_buf, inline_buf, len);
+    } else if (len == cap) {
+      heap_buf = (char*)PINO_REALLOC(pino_cur_alloc, heap_buf, cap, cap * 2, "line buffer");
       cap *= 2;
     }
-    buf[len++] = (char)c;
+    heap_buf[len++] = (char)c;
   }
   bool at_end = (c == EOF && len == 0) || ferror(stdin);
   if (at_end) {
-    pino_dealloc(pino_cur_alloc, buf, cap);
+    if (heap_buf != NULL) {
+      pino_dealloc(pino_cur_alloc, heap_buf, cap);
+    }
     *out = PINO_STR_LIT("There is no more input to read.");
     return false;
   }
-  *out = pino_str_from_bytes(buf, (int64_t)len);
-  pino_dealloc(pino_cur_alloc, buf, cap);
+  if (heap_buf == NULL) {
+    *out = len == 0 ? PINO_STR_EMPTY : pino_str_make_inline(inline_buf, len);
+  } else {
+    *out = pino_str_from_bytes(heap_buf, (int64_t)len);
+    pino_dealloc(pino_cur_alloc, heap_buf, cap);
+  }
   return true;
 }
 

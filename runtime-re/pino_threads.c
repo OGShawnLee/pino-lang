@@ -36,6 +36,8 @@ PinoString pino_unpack_string(PinoStringPacket* packet) {
   return value;
 }
 
+#define PINO_TASK_INLINE_BYTES 64u
+
 /* A live external pin protects the entire worker invocation: the last
  * release waits before freeing anything, even if the worker hasn't started. */
 struct PinoTask {
@@ -52,6 +54,10 @@ struct PinoTask {
   PinoPacketDrop drop;
   PinoStringPacket* panic;
   PinoThreadCounts counts;
+  union {
+    uint64_t align;
+    unsigned char bytes[PINO_TASK_INLINE_BYTES];
+  } inline_result;
 };
 
 static void task_invoke(void* arg) {
@@ -88,8 +94,10 @@ PinoTask* pino_task_spawn(PinoTaskEntry entry, void* ctx, size_t result_size, Pi
     task->size = result_size;
     task->drop = drop_result;
     task->panic = NULL;
-    task->result = result_size ? pino_packet_alloc(result_size) : NULL;
-    if (result_size == 0 || task->result != NULL) {
+    task->result = result_size == 0 ? NULL
+                 : result_size <= sizeof task->inline_result.bytes ? (void*)task->inline_result.bytes
+                 : pino_packet_alloc(result_size);
+    if (result_size <= sizeof task->inline_result.bytes || task->result != NULL) {
 #ifdef _WIN32
       task->thread = CreateThread(NULL, 0, task_start, task, 0, NULL);
       if (task->thread != NULL) return task;
@@ -97,7 +105,9 @@ PinoTask* pino_task_spawn(PinoTaskEntry entry, void* ctx, size_t result_size, Pi
       if (pthread_create(&task->thread, NULL, task_start, task) == 0) return task;
 #endif
     }
-    pino_packet_free(task->result, result_size);
+    if (result_size > sizeof task->inline_result.bytes) {
+      pino_packet_free(task->result, result_size);
+    }
     pino_packet_free(task, sizeof *task);
   }
   pino_panic_cstr_at("Could not start a task.", PINO_HERE);
@@ -136,7 +146,9 @@ bool pino_task_join(PinoTask* task, void* out_result, PinoString* out_panic) {
   } else if (task->drop != NULL) {
     task->drop(task->result);
   }
-  pino_packet_free(task->result, task->size);
+  if (task->size > sizeof task->inline_result.bytes) {
+    pino_packet_free(task->result, task->size);
+  }
   return ok;
 }
 
