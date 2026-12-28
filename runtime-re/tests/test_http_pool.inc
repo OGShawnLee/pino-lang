@@ -386,7 +386,14 @@ static void pool_test_reuse(PinoHttpConn* conn, PinoTcpStream* client) {
     const char start[] = "GET /" POOL_HOST;
     memcpy(in->bytes + in->end, start, sizeof start - 1);
     in->end += sizeof start - 1;
-    for (int j = 1; j < counts[i]; j++) {
+    int j = 1;
+    if (counts[i] == PINO_HTTP_MAX_HEADERS) {
+      const char keep_alive[] = "Connection: Keep-Alive\r\n";
+      memcpy(in->bytes + in->end, keep_alive, sizeof keep_alive - 1);
+      in->end += sizeof keep_alive - 1;
+      j++;
+    }
+    for (; j < counts[i]; j++) {
       const char h[] = "X-Test: value\r\n";
       memcpy(in->bytes + in->end, h, sizeof h - 1);
       in->end += sizeof h - 1;
@@ -406,6 +413,34 @@ static void pool_test_reuse(PinoHttpConn* conn, PinoTcpStream* client) {
   }
   CHECK(in->pos == in->end && pino_net_test_clock_calls() == clocks);
   CHECK(pino_stat_alloc_count == allocs);
+
+  /* Close wins in either field, and only whole tokens count. Parse each
+   * frame independently to check that the result resets between frames. */
+  const char fields[] =
+      "GET /" POOL_HOST "Connection: keep-alive\r\nCoNnEcTiOn: , x ,  cLoSe  ,,\r\n\r\n"
+      "GET /" POOL_HOST "Connection: CLOSE\r\nConnection: Keep-Alive\r\n\r\n"
+      "GET /" POOL_HOST "Connection: xclose, close-x, closed\r\nConnection: keep-alive\r\n\r\n";
+  memcpy(in->bytes, fields, sizeof fields - 1);
+  in->pos = 0;
+  in->end = sizeof fields - 1;
+  for (int i = 0; i < 3; i++) {
+    bool received = pino_http_conn_receive(conn, 1000, 500, 20, NULL, &req, &keep, &status);
+    CHECK(received && !status && keep == (i == 2));
+    if (!received) return;
+    CHECK(req.count == 3 && str_is(req.headers[1].name, "connection") && str_is(req.headers[2].name, "connection"));
+    pino_http_release(&req);
+  }
+  CHECK(in->pos == in->end);
+
+  /* Force the split-line decoder by buffering only half the token. */
+  const char fragment[] = "GET /" POOL_HOST "Connection: keep-alive\r\nConnection: cl";
+  memcpy(in->bytes, fragment, sizeof fragment - 1);
+  in->pos = 0;
+  in->end = sizeof fragment - 1;
+  pool_send(client, "OsE\r\n\r\n");
+  bool closed = pino_http_conn_receive(conn, 1000, 500, 20, NULL, &req, &keep, &status);
+  CHECK(closed && !keep && !status);
+  if (closed) pino_http_release(&req);
 
   /* Public requests must remain independently releasable in reverse order. */
   pool_send(client, "GET /" POOL_HOST "X-Long: abcdefghijklmnopqrstuvwxyz\r\n\r\n" POOL_GET);

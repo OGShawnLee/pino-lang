@@ -313,6 +313,15 @@ PinoVec_string* pino_str_split(PinoString s, PinoString sep) {
     result->len = pieces;
     return result;
   }
+  if (seplen == 0 && pino_str_is_ascii(&s)) {
+    if ((uint64_t)slen > SIZE_MAX / sizeof(PinoString)) pino_panic_cstr_at("The vector is too long.", PINO_HERE);
+    PinoVec_string* result = pino_vec_string_new(slen);
+    for (int64_t i = 0; i < slen; i++) {
+      result->data[i] = pino_str_make_inline_ascii(base + i, 1);
+    }
+    result->len = slen;
+    return result;
+  }
   PinoVec_string* v = pino_vec_string_new(4);
   if (seplen == 0) { /* one slice per rune (1..4 bytes -> always inline SSO) */
     int64_t i = 0;

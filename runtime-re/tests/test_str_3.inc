@@ -35,7 +35,112 @@ static void check_split_join(const char* bytes, size_t n, char delimiter, bool a
   pino_str_release(sep);
 }
 
+static void test_split_ascii_runes(void) {
+  char bytes[50000];
+  for (size_t i = 0; i < sizeof bytes; i++) bytes[i] = (char)(i % 128);
+  PinoString src = pino_str_from_bytes(bytes, sizeof bytes);
+  uint64_t before = pino_stat_alloc_count;
+#ifdef PINO_STATS
+  uint64_t grows = pino_stat_realloc_count;
+#endif
+  PinoVec_string* chars = pino_str_split(src, PINO_STR_EMPTY);
+  CHECK(pino_stat_alloc_count == before + 2);
+#ifdef PINO_STATS
+  CHECK(pino_stat_realloc_count == grows);
+#endif
+  pino_str_release(src);
+  CHECK(chars->len == (int64_t)sizeof bytes && chars->cap == chars->len);
+  for (int64_t i = 0; i < chars->len; i++) {
+    PinoString* c = &chars->data[i];
+    CHECK(pino_str_is_inline(c) && pino_str_is_ascii(c) && pino_str_len(c) == 1 &&
+          pino_str_data(c)[0] == bytes[i] && pino_str_data(c)[1] == '\0');
+  }
+  pino_vec_string_release(chars);
+  chars = pino_str_split(PINO_STR_EMPTY, PINO_STR_EMPTY);
+  CHECK(chars == &pino_vec_string_empty);
+  pino_vec_string_release(chars);
+  src = pino_str_from_bytes("x\xc3\xa9\xf0\x9f\x98\x80", 7);
+  chars = pino_str_split(src, PINO_STR_EMPTY);
+  CHECK(chars->len == 3 && str_is(chars->data[0], "x") && str_is(chars->data[1], "\xc3\xa9") &&
+        str_is(chars->data[2], "\xf0\x9f\x98\x80"));
+  pino_vec_string_release(chars);
+  pino_str_release(src);
+}
+
+static void test_append_owned_n(void) {
+  PinoString base = LIT("abcdefghijklmnopqrstuvwx");
+  PinoString parts[3] = {LIT("a"), PINO_STR_EMPTY, LIT("bc")};
+  PinoString a = pino_str_to_owned(base);
+  PinoStrBuf* owner = a.u.heap.owner;
+  a = pino_str_append_owned_n(a, NULL, 0);
+  a = pino_str_append_owned_n(a, &parts[1], 1);
+  CHECK(a.u.heap.owner == owner && pino_str_eq(a, base));
+  uint64_t before = pino_stat_alloc_count;
+#ifdef PINO_STATS
+  uint64_t grows = pino_stat_realloc_count;
+#endif
+  a = pino_str_append_owned_n(a, parts, 3);
+  CHECK(a.u.heap.owner->cap >= 48);
+#ifdef PINO_DEBUG_RC
+  CHECK(pino_stat_alloc_count == before + 1); /* Debug realloc quarantines the old block. */
+#else
+  CHECK(pino_stat_alloc_count == before);
+#endif
+  CHECK(str_is(a, "abcdefghijklmnopqrstuvwxabc") && pino_str_is_ascii(&a));
+  owner = a.u.heap.owner;
+  PinoString utf8[2] = {pino_str_from_bytes("\xc3\xa9", 2), LIT("!")};
+  a = pino_str_append_owned_n(a, utf8, 2);
+  CHECK(a.u.heap.owner == owner && !pino_str_is_ascii(&a) && owner->used == 30 && !owner->data[30]);
+#ifdef PINO_STATS
+  CHECK(pino_stat_realloc_count == grows + 1);
+#endif
+  check_owned_string(a, "abcdefghijklmnopqrstuvwxabc\xc3\xa9!");
+  a = pino_str_append_owned_n(LIT("x"), utf8, 2);
+  CHECK(pino_str_is_inline(&a) && !pino_str_is_ascii(&a));
+  check_owned_string(a, "x\xc3\xa9!");
+  pino_str_release(utf8[0]);
+
+  a = pino_str_to_owned(base);
+  PinoString shared = pino_str_retain(a);
+  before = pino_stat_alloc_count;
+  a = pino_str_append_owned_n(a, parts, 3);
+  CHECK(pino_stat_alloc_count == before + 1 && pino_str_eq(shared, base) && shared.u.heap.owner->hdr.rc == 1);
+  check_owned_string(a, "abcdefghijklmnopqrstuvwxabc");
+  pino_str_release(shared);
+
+  a = pino_str_to_owned(base);
+  PinoString aliases[3] = {LIT("/"), a, pino_str_make_heap(a.u.heap.owner, pino_str_data(&a) + 1, 23)};
+  before = pino_stat_alloc_count;
+  a = pino_str_append_owned_n(a, aliases, 3);
+  CHECK(pino_stat_alloc_count == before + 1 && pino_str_is_ascii(&a));
+  check_owned_string(a, "abcdefghijklmnopqrstuvwx/abcdefghijklmnopqrstuvwxbcdefghijklmnopqrstuvwx");
+
+  a = pino_str_to_owned(base);
+  PinoString views[2] = {LIT("-"), PINO_STR_STATIC(pino_str_data(&a) + 4, 3)};
+  check_owned_string(pino_str_append_owned_n(a, views, 2), "abcdefghijklmnopqrstuvwx-efg");
+  a = pino_str_to_owned(LIT("\xc3\xa9" "abcdefghijklmnopqrstuvwx!"));
+  PinoString slice = pino_str_slice_from(&a, 2, 24);
+  pino_str_release(a);
+  a = pino_str_append_owned_n(slice, parts, 3);
+  CHECK(pino_str_is_ascii(&a));
+  check_owned_string(a, "abcdefghijklmnopqrstuvwxabc");
+
+  before = pino_stat_alloc_count;
+  a = pino_str_append_owned_n(PINO_STR_EMPTY, parts, 3);
+  CHECK(pino_str_is_inline(&a) && pino_str_is_ascii(&a) && pino_str_eq(a, pino_str_make_inline_ascii("abc", 3)));
+  a = pino_str_append_owned_n(a, &a, 1);
+  CHECK(str_is(a, "abcabc") && pino_stat_alloc_count == before);
+  PinoString tail[2] = {LIT("0123456789"), LIT("123456")};
+  a = pino_str_append_owned_n(a, tail, 2);
+  CHECK(pino_str_is_inline(&a) && pino_str_len(&a) == 22 && pino_stat_alloc_count == before);
+  a = pino_str_append_owned_n(a, parts, 3);
+  CHECK(!pino_str_is_inline(&a) && pino_str_is_ascii(&a) && pino_stat_alloc_count == before + 1);
+  check_owned_string(a, "abcabc0123456789123456abc");
+}
+
 static void test_split_join(void) {
+  test_split_ascii_runes();
+  test_append_owned_n();
   char buf[64] = {0};
   for (size_t n = 0; n <= sizeof buf; n++) {
     memset(buf, ',', n);

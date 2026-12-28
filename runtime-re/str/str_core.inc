@@ -338,6 +338,86 @@ PinoString pino_str_concat(PinoString a, PinoString b) {
   return pino_str_concat_n(parts, 2);
 }
 
+static PinoStrBuf* strbuf_grow(PinoStrBuf* buf, int64_t needed) {
+  if (needed <= buf->cap) return buf;
+  int64_t cap = buf->cap < 8 ? 16 : buf->cap;
+  while (cap < needed) {
+    cap = cap > PINO_STR_MAX_BYTES / 2 ? needed : cap * 2;
+  }
+  buf = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, buf, strbuf_total_size(buf->cap),
+                                  strbuf_total_size(cap), "string buffer");
+  buf->cap = cap;
+  return buf;
+}
+
+/* A negative cached flag is conclusive only for inline or full-owner
+ * strings. Literals have no cache and a slice may omit non-ASCII bytes. */
+static bool str_part_ascii(const PinoString* s, int64_t len) {
+  if (pino_str_is_ascii(s)) return true;
+  if (pino_str_is_inline(s)) return false;
+  PinoStrBuf* owner = s->u.heap.owner;
+  return (!owner || len != owner->used) && bytes_are_ascii(pino_str_data(s), len);
+}
+
+PinoString pino_str_append_owned_n(PinoString a, const PinoString* parts, int64_t count) {
+  if (count <= 0) return a;
+  PinoStrBuf* owner = pino_str_is_inline(&a) ? NULL : a.u.heap.owner;
+  if (owner) PINO_DEBUG_CHECK(&owner->hdr, "pino_str_append_owned_n");
+  bool reuse = owner && owner->hdr.rc == 1;
+  int64_t alen = pino_str_len(&a), total = alen;
+  bool ascii = str_part_ascii(&a, alen);
+  for (int64_t i = 0; i < count; i++) {
+    const PinoString* part = &parts[i];
+    int64_t len = pino_str_len(part);
+    if (len > PINO_STR_MAX_BYTES - total) pino_panic_cstr_at("The string is too long.", PINO_HERE);
+    total += len;
+    if (!pino_str_is_inline(part)) {
+      PinoStrBuf* other = part->u.heap.owner;
+      if (other) PINO_DEBUG_CHECK(&other->hdr, "pino_str_append_owned_n");
+      if (reuse) {
+        /* An ownerless byte view can also point into a's storage. */
+        bool view = !other && (uintptr_t)part->u.heap.ptr - (uintptr_t)owner->data <= (uintptr_t)owner->cap;
+        if (other == owner || view) reuse = false;
+      }
+    }
+    ascii = ascii && str_part_ascii(part, len);
+  }
+  if (total == alen) return a;
+
+  PinoString result = PINO_STR_STATIC_INIT(NULL, 0);
+  PinoStrBuf* buf = NULL;
+  char* dst;
+  if ((uint64_t)total <= PINO_STR_INLINE_MAX) {
+    reuse = false;
+    dst = result.u.inl.buf;
+    result.u.inl.tag = (uint8_t)(PINO_STR_TAG_INLINE | (ascii ? PINO_STR_TAG_ASCII : 0u) | (uint8_t)total);
+  } else {
+    if (reuse) {
+      /* The last reference can be a slice. Reclaim any unused prefix
+       * before growing, while a still points into the original buffer. */
+      if (pino_str_data(&a) != owner->data) memmove(owner->data, pino_str_data(&a), (size_t)alen);
+      buf = strbuf_grow(owner, total);
+    } else {
+      buf = pino_strbuf_alloc(total);
+    }
+    dst = buf->data;
+    buf->used = total;
+    if (ascii) buf->hdr.flags |= PINO_FLAG_ASCII;
+    else buf->hdr.flags &= (uint16_t)~PINO_FLAG_ASCII;
+    result = pino_str_make_heap(buf, dst, total);
+  }
+  if (!reuse && alen) memcpy(dst, pino_str_data(&a), (size_t)alen);
+  dst += alen;
+  for (int64_t i = 0; i < count; i++) {
+    int64_t len = pino_str_len(&parts[i]);
+    if (len) memcpy(dst, pino_str_data(&parts[i]), (size_t)len);
+    dst += len;
+  }
+  *dst = '\0';
+  if (!reuse) pino_str_release(a);
+  return result;
+}
+
 PinoString pino_str_append_owned(PinoString a, PinoString b) {
   bool a_inline = pino_str_is_inline(&a);
   bool b_inline = pino_str_is_inline(&b);
@@ -385,20 +465,7 @@ PinoString pino_str_append_owned(PinoString a, PinoString b) {
     int64_t prefix = adata - buf->data;
     if (prefix >= 0 && prefix + alen == buf->used) {
       int64_t needed = buf->used + blen;
-      if (needed > buf->cap) {
-        int64_t old_cap = buf->cap;
-        int64_t new_cap = old_cap < 8 ? 16 : (old_cap > INT64_MAX / 2 ? needed : old_cap * 2);
-        while (new_cap < needed) {
-          if (new_cap > INT64_MAX / 2) {
-            new_cap = needed;
-            break;
-          }
-          new_cap *= 2;
-        }
-        buf = (PinoStrBuf*)PINO_REALLOC(pino_cur_alloc, buf, strbuf_total_size(old_cap),
-                                        strbuf_total_size(new_cap), "string buffer");
-        buf->cap = new_cap;
-      }
+      buf = strbuf_grow(buf, needed);
       memcpy(buf->data + buf->used, bdata, (size_t)blen);
       buf->used = needed;
       buf->data[needed] = '\0';

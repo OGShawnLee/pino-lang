@@ -39,11 +39,17 @@ static bool named_len(const char* p, size_t n, const char* lower_lit) {
   return true;
 }
 
-#ifdef PINO_THREADS
-static bool named(const char* p, size_t n, const char* name) {
-  return n == strlen(name) && named_len(p, n, name);
+static bool has_close_token(const char* p, const char* end) {
+  while (p < end) {
+    while (p < end && (*p == ' ' || *p == ',')) p++;
+    const char* start = p;
+    while (p < end && *p != ',') p++;
+    const char* last = p;
+    while (last > start && last[-1] == ' ') last--;
+    if (last - start == 5 && named_len(start, 5, "close")) return true;
+  }
+  return false;
 }
-#endif
 
 #define HTTP_CH_TOKEN  1u
 #define HTTP_CH_TARGET 2u
@@ -333,7 +339,7 @@ static bool start_line(PinoHttpMessage* msg, bool request, const char* p, size_t
 typedef enum HttpFrame { HTTP_REQUEST, HTTP_RESPONSE, HTTP_HEAD_RESPONSE } HttpFrame;
 
 static bool header(PinoHttpMessage* msg, char* p, size_t n, HttpFrame frame,
-                   bool* host, int* length, bool* chunked, bool* has_conn, int* rejection) {
+                   bool* host, int* length, bool* chunked, bool* conn_close, int* rejection) {
   /* Single pass: locate ':', validate token bytes, and lowercase A-Z in place. */
   size_t k = 0;
   for (; k < n; k++) {
@@ -363,7 +369,7 @@ static bool header(PinoHttpMessage* msg, char* p, size_t n, HttpFrame frame,
       break;
     case 10:
       if (!memcmp(p, "connection", 10)) {
-        *has_conn = true;
+        if (conn_close && !*conn_close) *conn_close = has_close_token(value, end);
         hname = PINO_STR_LIT("connection");
       } else if (!memcmp(p, "user-agent", 10)) {
         hname = PINO_STR_LIT("user-agent");
@@ -566,7 +572,7 @@ static size_t scan_eol(const uint8_t* start, size_t len, bool* bad_lf) {
 static PinoNetResult read_chunked_body(HttpReader* in, PinoHttpMessage* msg, PinoNetResult invalid);
 
 static PinoNetResult decode_inner(HttpReader* in, HttpFrame frame, PinoHttpMessage* msg,
-                                  int* rejection, bool* has_conn, char** line, size_t* line_cap) {
+                                  int* rejection, bool* conn_close, char** line, size_t* line_cap) {
   bool request = frame == HTTP_REQUEST;
   PinoNetResult invalid = request ? FAIL(INVALID_REQUEST) : FAIL(INVALID_RESPONSE);
   int length = -1;
@@ -598,7 +604,7 @@ static PinoNetResult decode_inner(HttpReader* in, HttpFrame frame, PinoHttpMessa
           else if (msg->count == PINO_HTTP_MAX_HEADERS) {
             *rejection = 431;
             return invalid;
-          } else if (!header(msg, (char*)start, pos, frame, &host, &length, &chunked, has_conn, rejection)) {
+          } else if (!header(msg, (char*)start, pos, frame, &host, &length, &chunked, conn_close, rejection)) {
             return invalid;
           }
           continue;
@@ -640,7 +646,7 @@ static PinoNetResult decode_inner(HttpReader* in, HttpFrame frame, PinoHttpMessa
     else if (msg->count == PINO_HTTP_MAX_HEADERS) {
       *rejection = 431;
       return invalid;
-    } else if (!header(msg, *line, n, frame, &host, &length, &chunked, has_conn, rejection)) {
+    } else if (!header(msg, *line, n, frame, &host, &length, &chunked, conn_close, rejection)) {
       return invalid;
     }
     n = 0;
@@ -653,18 +659,18 @@ static PinoNetResult decode_inner(HttpReader* in, HttpFrame frame, PinoHttpMessa
 }
 
 static PinoNetResult decode(HttpReader* in, HttpFrame frame, PinoHttpMessage* msg,
-                            int* rejection, bool* has_conn) {
+                            int* rejection, bool* conn_close) {
   char* line = NULL;
   size_t line_cap = 0;
-  PinoNetResult r = decode_inner(in, frame, msg, rejection, has_conn, &line, &line_cap);
+  PinoNetResult r = decode_inner(in, frame, msg, rejection, conn_close, &line, &line_cap);
   if (line != NULL) pino_dealloc(pino_cur_alloc, line, line_cap);
   return r;
 }
 
 static PinoNetResult read_frame(HttpReader* in, HttpFrame frame, PinoHttpMessage* msg,
-                                int* rejection, bool* has_conn) {
+                                int* rejection, bool* conn_close) {
   *rejection = 400;
-  *has_conn = false;
+  if (conn_close) *conn_close = false;
   /* Only headers below count are live. Each successful header parse writes
    * both strings, so leave the 100 inline slots alone between frames. */
   msg->method = PINO_STR_EMPTY;
@@ -672,7 +678,7 @@ static PinoNetResult read_frame(HttpReader* in, HttpFrame frame, PinoHttpMessage
   msg->status = 0;
   msg->count = 0;
   msg->body = PINO_STR_EMPTY;
-  PinoNetResult r = decode(in, frame, msg, rejection, has_conn);
+  PinoNetResult r = decode(in, frame, msg, rejection, conn_close);
   if (r.err_kind) {
     pino_http_release(msg);
     if (pino_str_eq(r.err_msg, PINO_STR_LIT("The connection timed out."))) *rejection = 408;
@@ -683,8 +689,7 @@ static PinoNetResult read_frame(HttpReader* in, HttpFrame frame, PinoHttpMessage
 static PinoNetResult decode_frame(PinoHttpRead read, void* context, HttpFrame frame,
                                   PinoHttpMessage* msg, int* rejection) {
   HttpReader in = {read, context, pino_net_now_ms() + PINO_NET_TIMEOUT_MS, {0}, 0, 0};
-  bool ignored = false;
-  return read_frame(&in, frame, msg, rejection, &ignored);
+  return read_frame(&in, frame, msg, rejection, NULL);
 }
 
 PinoNetResult pino_http_decode(PinoHttpRead read, void* context, bool request,

@@ -70,6 +70,8 @@ PinoString pino_str_to_cstring(PinoString s); /* STRLIB-10: ptr[byte_len] == '\0
 
 PinoString pino_str_concat(PinoString a, PinoString b);
 PinoString pino_str_append_owned(PinoString a, PinoString b); /* consumes a, borrows b */
+/* Consumes a and borrows all parts, including any views of a. */
+PinoString pino_str_append_owned_n(PinoString a, const PinoString* parts, int64_t count);
 PinoString pino_str_concat_n(const PinoString* parts, int64_t n);
 /* Borrows the parts and separator. The result is owned. */
 PinoString pino_str_join(const PinoString* parts, int64_t count, PinoString sep);

@@ -85,7 +85,14 @@ typedef struct ReDfa {
   uint32_t hash_cap; /* power of two */
 } ReDfa;
 
+typedef struct ReAsciiRun {
+  uint8_t first_lut[256];
+  uint8_t cont_lut[256];
+  bool need_cont;
+} ReAsciiRun;
+
 struct PinoReProg {
+  ReAsciiRun* ascii_run;
   ReInst* insts;
   size_t inst_len;
   size_t inst_cap;

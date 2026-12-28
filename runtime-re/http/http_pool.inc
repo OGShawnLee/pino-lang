@@ -78,25 +78,6 @@ void pino_http_conn_init(PinoHttpConn* conn, PinoTcpStream* stream, int64_t acce
   conn->first = true;
 }
 
-static bool connection_close(const PinoHttpMessage* req) {
-  for (int i = 0; i < req->count; i++) {
-    const PinoHttpHeader* h = &req->headers[i];
-    if (!pino_str_eq(h->name, PINO_STR_LIT("connection"))) continue;
-    const char* p = pino_str_data(&h->value);
-    size_t n = (size_t)pino_str_len(&h->value), start = 0;
-    while (start < n) {
-      size_t end = start;
-      while (end < n && p[end] != ',') end++;
-      size_t next = end + 1;
-      while (start < end && p[start] == ' ') start++;
-      while (end > start && p[end - 1] == ' ') end--;
-      if (named(p + start, end - start, "close")) return true;
-      start = next;
-    }
-  }
-  return false;
-}
-
 bool pino_http_conn_receive(PinoHttpConn* conn, int64_t idle_ms, int64_t read_ms, int64_t stop_poll_ms,
                             const volatile int* stop_flag, PinoHttpMessage* req, bool* keep_alive, int* status) {
   HttpReader* in = &conn->reader;
@@ -133,8 +114,8 @@ bool pino_http_conn_receive(PinoHttpConn* conn, int64_t idle_ms, int64_t read_ms
   }
   conn->first = false;
   int rejection;
-  bool has_conn = false;
-  PinoNetResult r = read_frame(in, HTTP_REQUEST, req, &rejection, &has_conn);
+  bool conn_close;
+  PinoNetResult r = read_frame(in, HTTP_REQUEST, req, &rejection, &conn_close);
   if (r.err_kind) {
     if (!http_stopped(stop_flag)) *status = rejection;
     pino_str_release(r.err_msg);
@@ -144,7 +125,7 @@ bool pino_http_conn_receive(PinoHttpConn* conn, int64_t idle_ms, int64_t read_ms
     pino_http_release(req);
     return false;
   }
-  *keep_alive = has_conn ? !connection_close(req) : true;
+  *keep_alive = !conn_close;
   return true;
 }
 

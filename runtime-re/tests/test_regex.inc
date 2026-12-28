@@ -15,7 +15,74 @@ static void check_regex_matches(PinoString pattern, PinoString text, int64_t exp
   pino_regex_release(re);
 }
 
+/* Repeating an empty group twice emits no instructions, but keeps the
+ * simplified AST outside the run shapes. This exercises the ordinary
+ * DFA search and its Pike fallback with the same matching instructions. */
+static void check_ascii_run(PinoString pattern) {
+  PinoString ref_pattern = pino_str_concat(LIT("(?:){2}"), pattern);
+  PinoRegex* fast = pino_regex_compile(pattern, PINO_HERE);
+  PinoRegex* ref = pino_regex_compile(ref_pattern, PINO_HERE);
+  pino_str_release(ref_pattern);
+  PinoString texts[10] = {
+    PINO_STR_EMPTY, LIT("!!!"), LIT("a"), LIT("aa1a23a4a"), LIT("123_abc !A1a_0 99 _ zz"),
+    LIT("a\0b\0\0abc"), LIT("abcdefghijklmnopqrstuvwxyz0123456789_"),
+    LIT("\xc3\xa9" "abc12\xf0\x9f\x98\x80_3\xc3\xa9" "a"),
+    LIT("a\xc3\xa9" "12__a3"), LIT("\xf0\x9f\x98\x80\xc3\xa9")
+  };
+  for (size_t i = 0; i < sizeof texts / sizeof texts[0]; i++) {
+    PinoString text = texts[i];
+    const char* data = pino_str_data(&text);
+    size_t len = (size_t)pino_str_len(&text);
+    for (size_t pos = 0; pos <= len; pos = pino_re_next_rune_pos(data, len, pos)) {
+      size_t a = 0, b = 0, x = 0, y = 0;
+      bool found = pino_re_find_from(fast->prog, data, len, pos, &a, &b);
+      bool expected = pino_re_find_from(ref->prog, data, len, pos, &x, &y);
+      CHECK(found == expected && (!found || (a == x && b == y && a < b)));
+      if (pos == len) break;
+    }
+    CHECK(pino_regex_has_match(fast, text) == pino_regex_has_match(ref, text));
+    PinoString a = pino_regex_find(fast, text);
+    PinoString b = pino_regex_find(ref, text);
+    CHECK(pino_str_eq(a, b));
+    pino_str_release(a);
+    pino_str_release(b);
+    a = pino_regex_match_prefix(fast, text);
+    b = pino_regex_match_prefix(ref, text);
+    CHECK(pino_str_eq(a, b));
+    pino_str_release(a);
+    pino_str_release(b);
+    PinoVec_string* all = pino_regex_find_all(fast, text);
+    PinoVec_string* expected = pino_regex_find_all(ref, text);
+    CHECK(all->len == expected->len && pino_regex_count(fast, text) == all->len &&
+          pino_regex_count(ref, text) == all->len);
+    for (int64_t j = 0; j < all->len && j < expected->len; j++) {
+      CHECK(pino_str_eq(all->data[j], expected->data[j]));
+    }
+    pino_vec_string_release(all);
+    pino_vec_string_release(expected);
+    a = pino_regex_replace(fast, text, LIT("<>"));
+    b = pino_regex_replace(ref, text, LIT("<>"));
+    CHECK(pino_str_eq(a, b));
+    pino_str_release(a);
+    pino_str_release(b);
+  }
+  pino_regex_release(fast);
+  pino_regex_release(ref);
+}
+
 static void test_regex_count(void) {
+  check_ascii_run(LIT("[A-Za-z_][A-Za-z0-9_]*"));
+  check_ascii_run(LIT("\\w+"));
+  check_ascii_run(LIT("\\d+"));
+  check_ascii_run(LIT("[a-z]+"));
+  check_ascii_run(LIT("[ab][0-9]+"));
+  check_ascii_run(LIT("a[ab]*"));
+  check_ascii_run(LIT("[\\x00a]+"));
+  check_ascii_run(LIT("[a-z]{1,}"));
+  check_regex_matches(LIT("[a-z]+?"), LIT("abc"), 3, "a");
+  check_regex_matches(LIT("[a-z]{1,2}"), LIT("abc"), 2, "ab");
+  check_regex_matches(LIT("[a-z][0-9]*$"), LIT("a1 b22"), 1, "b22");
+  check_regex_matches(LIT("[a-z\xc3\xa9]+"), LIT("a\xc3\xa9"), 1, "a\xc3\xa9");
   PinoString email = LIT("\\w+@\\w+\\.com");
   check_regex_matches(email, LIT("a@b@c.com"), 1, "b@c.com");
   check_regex_matches(email, LIT("@@@.com"), 0, NULL);

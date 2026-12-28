@@ -33,6 +33,12 @@ PinoReProg* pino_re_compile(const char* pat, size_t pat_len, char* err_buf, size
   memset(prog, 0, sizeof(*prog));
   prog->inner_byte = -1;
 
+  prog->ascii_run = compile_ascii_run(&ast, root);
+  if (prog->ascii_run) {
+    ast_free(&ast);
+    return prog; /* Immutable tables replace both the NFA and lazy DFA caches. */
+  }
+
   extract_literal_prefix(&ast, root, prog);
   prog->is_anchored_start = ast_is_anchored_start(&ast, root);
   bool unambiguous = ast_is_unambiguous_greedy(&ast, root);
@@ -60,6 +66,9 @@ void pino_re_free(PinoReProg* prog) {
   if (prog == NULL) {
     return;
   }
+  if (prog->ascii_run) {
+    pino_dealloc(pino_cur_alloc, prog->ascii_run, sizeof *prog->ascii_run);
+  }
   dfa_free(prog->unanchored_dfa);
   dfa_free(prog->anchored_dfa);
   if (prog->literal_prefix != NULL) {
@@ -85,6 +94,7 @@ static bool re_find_from_ts(PinoReProg* prog, const char* text, size_t text_len,
 #endif
 
 bool pino_re_has_match(PinoReProg* prog, const char* text, size_t text_len) {
+  if (prog->ascii_run) return find_ascii_run(prog->ascii_run, text, text_len, 0, false, NULL, NULL);
   if (prog->is_exact_literal) {
     size_t pos = 0;
     return find_literal_bytes(text, text_len, 0, prog->literal_prefix, prog->literal_prefix_len, &pos);
@@ -116,6 +126,7 @@ bool pino_re_has_match(PinoReProg* prog, const char* text, size_t text_len) {
 }
 
 bool pino_re_match_prefix(PinoReProg* prog, const char* text, size_t text_len, size_t* end_out) {
+  if (prog->ascii_run) return find_ascii_run(prog->ascii_run, text, text_len, 0, true, NULL, end_out);
   if (prog->is_exact_literal) {
     if (text_len >= prog->literal_prefix_len &&
         memcmp(text, prog->literal_prefix, prog->literal_prefix_len) == 0) {
@@ -158,6 +169,7 @@ static bool re_find_from_ts(PinoReProg* prog, const char* text, size_t text_len,
 #else
 bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size_t from_pos,
                        size_t* start_out, size_t* end_out) {
+  if (prog->ascii_run) return find_ascii_run(prog->ascii_run, text, text_len, from_pos, false, start_out, end_out);
 #endif
   if (prog->is_exact_literal) {
     size_t pos = 0;
@@ -247,6 +259,7 @@ bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size
 #ifdef PINO_THREADS
 bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size_t from_pos,
                        size_t* start_out, size_t* end_out) {
+  if (prog->ascii_run) return find_ascii_run(prog->ascii_run, text, text_len, from_pos, false, start_out, end_out);
   return re_find_from_ts(prog, text, text_len, from_pos, start_out, end_out, pino_thread_state());
 }
 #endif
@@ -369,7 +382,13 @@ static int64_t regex_scan_all(const PinoRegex* r, const PinoString* text, PinoVe
 }
 
 int64_t pino_regex_count(PinoRegex* re, PinoString text) {
-  return regex_scan_all(re, &text, NULL);
+  const ReAsciiRun* run = re->prog->ascii_run;
+  if (!run) return regex_scan_all(re, &text, NULL);
+  const char* data = pino_str_data(&text);
+  size_t len = (size_t)pino_str_len(&text), pos = 0;
+  int64_t count = 0;
+  while (find_ascii_run(run, data, len, pos, false, NULL, &pos)) count++;
+  return count;
 }
 
 PinoVec_string* pino_regex_find_all(const PinoRegex* r, PinoString text) {

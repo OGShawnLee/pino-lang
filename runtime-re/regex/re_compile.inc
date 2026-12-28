@@ -75,6 +75,47 @@ static int32_t ast_simplify(AstPool* a, int32_t id) {
   return id;
 }
 
+static bool ast_ascii_atom(const AstPool* a, const AstNode* atom) {
+  if (atom->kind == AST_LITERAL) return !atom->flag && (unsigned)atom->val < 128;
+  if (atom->kind != AST_CLASS) return false;
+  const ReCharClass* cc = &a->classes[atom->val];
+  return cc->len && cc->ranges[cc->len - 1].hi < 128;
+}
+
+static void fill_ascii_lut(const AstPool* a, const AstNode* atom, uint8_t lut[256]) {
+  memset(lut, 0, 256);
+  if (atom->kind == AST_LITERAL) {
+    lut[atom->val] = 1;
+    return;
+  }
+  const ReCharClass* cc = &a->classes[atom->val];
+  for (size_t i = 0; i < cc->len; i++) {
+    ReRange r = cc->ranges[i];
+    memset(lut + r.lo, 1, (size_t)(r.hi - r.lo + 1));
+  }
+}
+
+/* Match the entire simplified expression: C+, F C* or F C+. A bare
+ * C* can match empty and must keep the normal rune advancement rules. */
+static ReAsciiRun* compile_ascii_run(const AstPool* a, int32_t root) {
+  const AstNode* rep = &a->nodes[root];
+  const AstNode* first = NULL;
+  if (rep->kind == AST_CONCAT && rep->val2 == 2) {
+    first = &a->nodes[a->children[rep->val]];
+    rep = &a->nodes[a->children[rep->val + 1]];
+  }
+  if (rep->kind != AST_REPEAT || !rep->flag || rep->val2 >= 0 || rep->val > 1) return NULL;
+  if (!first && rep->val != 1) return NULL;
+  const AstNode* cont = &a->nodes[rep->child];
+  if (!ast_ascii_atom(a, cont) || (first && !ast_ascii_atom(a, first))) return NULL;
+
+  ReAsciiRun* run = PINO_ALLOC(pino_cur_alloc, sizeof *run, "re ASCII run");
+  run->need_cont = first && rep->val == 1;
+  fill_ascii_lut(a, first ? first : cont, run->first_lut);
+  fill_ascii_lut(a, cont, run->cont_lut);
+  return run;
+}
+
 static bool ast_is_anchored_start(const AstPool* a, int32_t id) {
   const AstNode* n = &a->nodes[id];
   switch (n->kind) {

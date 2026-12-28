@@ -371,6 +371,32 @@ static bool find_inner_start(const PinoReProg* prog, const char* text, size_t le
   return false;
 }
 
+/* All UTF-8 lead and continuation bytes map to zero in both tables.
+ * A failed required continuation can itself start the next candidate. */
+static inline bool find_ascii_run(const ReAsciiRun* run, const char* text, size_t len, size_t pos,
+                                  bool anchored, size_t* start_out, size_t* end_out) {
+  const unsigned char* bytes = (const unsigned char*)text;
+  while (pos < len) {
+    if (!run->first_lut[bytes[pos]]) {
+      if (anchored) return false;
+      pos++;
+      continue;
+    }
+    size_t start = pos++;
+    if (run->need_cont && (pos == len || !run->cont_lut[bytes[pos]])) {
+      if (anchored) return false;
+      continue;
+    }
+    if (start_out) *start_out = start;
+    if (end_out) {
+      while (pos < len && run->cont_lut[bytes[pos]]) pos++;
+      *end_out = pos;
+    }
+    return true;
+  }
+  return false;
+}
+
 /* Lazy transitions can resize the cache and retain allocations. Only the
  * compiling thread may use its local heap for these. Other callers use Pike. */
 #ifdef PINO_THREADS
