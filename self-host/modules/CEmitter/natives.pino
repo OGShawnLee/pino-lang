@@ -1,6 +1,7 @@
 module CEmitter
 
-fn natives(threads bool) string {
+fn natives(threads bool, bytes_to_string bool) string {
+  val decode = if bytes_to_string then "if (SH_IS(\"bytes_to_string\")) return sh_bytes_to_string(t,x.u.o);" else ""
   val eprint_sync = if threads then "pino_eprint_line_sync(x.u.s);" else "pino_eprintln(&x.u.s,1);"
   return """
 SV sh_error(int t,int tag,PinoString msg) {
@@ -122,6 +123,7 @@ SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
     SH_FREE(parts,size); return SH_ZERO;
   }
   if (SH_IS("eprint_line_sync")) { $eprint_sync return SH_ZERO; }
+  $decode
   if (SH_IS("str")) return sh_show(x,false);
   if (SH_IS("type")) {
     const char *s=x.t==9 ? "regex" : sh_types[x.t].name;

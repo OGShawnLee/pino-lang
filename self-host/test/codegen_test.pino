@@ -1,82 +1,5 @@
-from Source import SourceFile
-from Modules import load_with, load
-from IR import IRModule
-from Driver import generate, execute, defaults, Output, cli, file
+from CodegenSupport import lower_source, run, expect
 from CEmitter import emit_c
-from Conformance import normalize_test
-
-fn lower_source(source string) IRModule {
-  val lib = SourceFile::new("project/modules/Maths.pino", """
-module Maths
-pub fn double(n int) int { return n * 2 }
-""")
-  val unit = load_with(SourceFile::new("project/main_test.pino", source), [lib])
-  return generate(unit) or { panic(err) }
-}
-
-fn run(m IRModule, action string, cc string, unity bool, arguments []string) Output {
-  var options = defaults()
-  options:cc = cc
-  options:unity = unity
-  options:memory = true
-  options:arguments = arguments
-  return execute(m, action, options)
-}
-
-fn expect(output Output, expected string) {
-  if output:code != 0 or output:stderr != "" or output:stdout:replace("\r\n", "\n") != expected {
-    println("Exit $(output:code)\nstdout: $(output:stdout)\nstderr: $(output:stderr)\nexpected: $expected")
-  }
-  assert output:code == 0 and output:stderr == ""
-  assert output:stdout:replace("\r\n", "\n") == expected
-}
-
-test "fmt checks multiple paths without writing and preserves broken files" {
-  val path = "$(temp_dir())/pino-fmt-$(int(time()))-$(rand(1000000000)).pino"
-  assert not file_exists(path)
-  write_file(path, "val x=1") or { panic("Cannot create the formatting fixture.") }
-  val dirty = cli(["fmt", "--check", "self-host/main.pino", path])
-  val original = read_file(path) or { panic("Missing formatting fixture.") }
-  val formatted = cli(["fmt", path])
-  val clean = cli(["fmt", path, "--check"])
-  val result = read_file(path) or { panic("Cannot read the formatted file.") }
-  write_file(path, "fn broken(") or { panic("Cannot update the formatting fixture.") }
-  val skipped = cli(["fmt", path])
-  val broken = read_file(path) or { panic("Missing broken fixture.") }
-  remove_file(path) or { panic("Cannot remove the formatting fixture.") }
-  assert dirty == 1 and original == "val x=1"
-  assert formatted == 0 and clean == 0 and result == "val x = 1\n"
-  assert skipped == 1 and broken == "fn broken("
-}
-
-test "ir prints both verified passes and check emits MCP diagnostics JSON" {
-  val path = "conformance/tuples/order-literal.pino"
-  var opts = defaults()
-  for before in [true, false] {
-    opts:pre_rc = before
-    val result = file("ir", path, opts)
-    assert result:code == 0 and result:stdout:starts_with("pir rc=$(not before) ")
-    assert result:stdout:contains("bb0:")
-  }
-  opts:json = true
-  val valid = file("check", path, opts)
-  assert valid:code == 0 and valid:stdout:contains("\"diagnostics\":[]")
-  val invalid = file("check", "conformance/variables/var-type-mismatch-rejected.pino", opts)
-  assert invalid:code == 1 and invalid:stderr == ""
-  assert invalid:stdout:contains("\"code\":\"PN3102\"") and invalid:stdout:contains("\"severity\":\"error\"")
-  assert invalid:stdout:contains("\"errorCount\":1") and invalid:stdout:contains("\"ok\":false")
-  val missing = file("check", "self-host/modules/MissingFile.pino", opts)
-  assert missing:code == 1 and missing:stdout:contains("\"ok\":false")
-  assert missing:stderr == ""
-  assert cli(["ir", path, "--pass", "invalid"]) == 2
-}
-
-test "help, explain and mcp validate their arguments" {
-  assert cli(["help"]) == 0 and cli(["--help"]) == 0
-  assert cli(["explain", "pn3001"]) == 0
-  assert cli(["explain", "PN9999"]) == 1
-  assert cli(["explain"]) == 2 and cli(["mcp", "unexpected"]) == 2
-}
 
 fn sample() string {
   return """
@@ -280,35 +203,6 @@ println(choose(Mode::C), digit(3), letter('🌲'), guarded(1))
   for cc in ["tcc", "gcc"] { expect(run(m, "run", cc, true, []string), "2 30 2 1\n") }
 }
 
-test "test mode runs test bodies and skips main" {
-  val m = lower_source("""
-fn main { panic("not a test") }
-test "arithmetic" { assert 2 + 2 == 4 }
-test "strings" { val xs = ["hello", "world"] assert xs:join(" ") == "hello world" }
-""")
-  val expected = "main_test.pino\n  [PASS] arithmetic\n  [PASS] strings\n\n2 passed (<time>)"
-  for cc in ["tcc", "gcc"] {
-    val result = run(m, "test", cc, cc == "tcc", []string)
-    assert result:code == 0 and result:stderr == ""
-    assert normalize_test(result:stdout) == expected
-  }
-}
-
-test "HTTP clients lower to native calls with checked ownership" {
-  val source = read_file("conformance/stdlib-http/client.pino") or { panic("Cannot read HTTP client.") }
-  val expected = read_file("conformance/stdlib-http/client.out") or { panic("Missing HTTP output.") }
-  val m = lower_source(source)
-  expect(run(m, "run", "tcc", false, []string), expected:replace("\r\n", "\n"))
-  expect(run(m, "run", "gcc", true, []string), expected:replace("\r\n", "\n"))
-  val indirect = lower_source("""
-val get = http_get
-println(get("https://example.invalid"):is_failure())
-""")
-  val code = emit_c(indirect, true, false)
-  assert code:contains("#include \"pino_http.c\"") and code:contains("#include \"pino_net.c\"")
-  expect(run(indirect, "run", "tcc", true, []string), "true\n")
-}
-
 test "deterministic C and optional runtime files" {
   val first = emit_c(lower_source(sample()), true, false)
   assert first == emit_c(lower_source(sample()), true, false)
@@ -318,65 +212,6 @@ test "deterministic C and optional runtime files" {
   assert not emit_c(small, true, false):contains("#include \"pino_http.c\"")
   assert not emit_c(small, false, false):contains("#include \"pino_alloc.c\"")
   assert not first:contains("\r")
-}
-
-test "failures preserve diagnostics, stderr and process status" {
-  val invalid = generate(load(SourceFile::new("bad.pino", "println(missing)")))
-  if invalid is Result::Failure(msg) { assert msg:contains("PN3001") } else { panic("Expected an error") }
-  val m = lower_source("fn main() Result[int,string] { eprintln(\"note\") return Result::Failure(\"bad\") }")
-  val output = run(m, "run", "tcc", true, []string)
-  assert output:code == 1 and output:stdout == ""
-  assert output:stderr:replace("\r\n", "\n") == "note\nError: bad\n"
-  val failed = run(lower_source("test \"bad\" { assert false }"), "test", "tcc", true, []string)
-  assert failed:code != 0 and failed:stdout:contains("`false` was false.") and failed:stderr == ""
-}
-
-test "each test starts with fresh globals and continues after panic" {
-  val m = lower_source("""
-var n = 0
-test "first" { n = 4 panic("caught") }
-test "second" { assert n == 0 }
-""")
-  val result = run(m, "test", "tcc", true, []string)
-  assert result:code == 1 and result:stderr == ""
-  assert normalize_test(result:stdout) == "main_test.pino\n  [FAIL] first  (main_test.pino:3)\n         panicked: caught\n  [PASS] second\n\n1 passed, 1 failed (<time>)"
-}
-
-test "pool generation order, typed iteration and long UTF-8 literals" {
-  var value = ""
-  for 1100 { value += "🌲" }
-  val m = lower_source("""
-var p = Pool[string]
-val a = p:add("x")
-val b = p:add("y")
-p:remove(a)
-p:remove(b)
-println(p:add("z"))
-for h, item in p { println(h, item:upper()) }
-p:clear()
-println(p:add("n"))
-println("$value":len)
-""")
-  val expected = "Handle(1, 1)\nHandle(1, 1) Z\nHandle(0, 1)\n1100\n"
-  for cc in ["gcc", "tcc"] { expect(run(m, "run", cc, true, []string), expected) }
-}
-
-test "tuple labels, runtime vector bounds and a Result entry point" {
-  val m = lower_source("""
-fn coords() @(x int, y int) { return @(y: 20, x: 10) }
-fn main() Result[void, string] {
-  val @(x, y) = coords()
-  var size = 3
-  var cap = 1
-  val xs = []int { len: size, init: it, cap: cap }
-  println(x, y, xs, xs:cap >= size)
-  return Result::Success
-}
-""")
-  val result = run(m, "run", "tcc", true, []string)
-  assert result:code == 0
-  assert result:stdout:trim() == "10 20 [0, 1, 2] true"
-  assert result:stderr:contains("[WARNING]") and not result:stderr:contains("LEAK")
 }
 
 test "string match lowering, compound vector updates, and single-probe map updates" {
@@ -473,163 +308,6 @@ fn main {
   expect(run(m, "run", "tcc", true, []string), "5 2\nx 14\nz 3\ny 4\na key much longer than twenty two bytes 7\nfalse 7 [14, 3, 4, 7]\n15 14\nmap[string, int] { \"a\" -> 42 } 3\n")
 }
 
-test "byte bounds, decimal tokens and field groups preserve checked fallbacks" {
-  val m = lower_source("""
-struct Point { mut x int mut y int }
-union Token { Number(int) End }
-fn sum(s string) int {
-  val n = s:byte_len
-  var total = 0
-  for i in n { total += int(s:byte_at(i)) }
-  return total
-}
-fn change(mut points []Point) {
-  var i = 0
-  for i < points:len {
-    points[i]:x += 1
-    points[i]:y += points[i]:x
-    i += 1
-  }
-}
-fn main {
-  println(sum("ab"), sum("é"), sum(""))
-  var s = "abc"
-  for i in s:byte_len {
-    s = "XYZ"
-    println(int(s:byte_at(i)))
-  }
-  var points = [Point { x: 2, y: 4 }]
-  val old = points
-  change(mut points)
-  println(old[0]:x, points[0]:x, points[0]:y)
-  for text in ["42", " -10 ", "9223372036854775808", "x"] {
-    val n = int(text:substring(0, text:len)) or { yield -1 }
-    println(Token::Number(n))
-  }
-  println("é7":substring(1, 1), "a,,":split(","):len)
-  for input in ["", "a,,", "é,7", "a key much longer than twenty two bytes,after"] {
-    val parts = input:split(",")
-    for piece in parts {
-      println(piece:len)
-      if piece:len > 22 { break }
-    }
-  }
-}
-""")
-  val code = emit_c(m, true, false)
-  assert code:contains("=bytes") and code:contains("=sh_byte(")
-  assert code:contains("=sh_split_next(")
-  assert code:contains("*elem") and code:contains("=sh_parse_digits(")
-  expect(run(m, "run", "tcc", true, []string), "195 364 0\n88\n89\n90\n2 3 7\nToken::Number(42)\nToken::Number(-10)\nToken::Number(-1)\nToken::Number(-1)\n7 3\n1\n0\n0\n1\n1\n39\n")
-}
-
-test "strict GCC -O2 accepts substring on empty-initialized strings and preserves UTF-8 slices" {
-  val m = lower_source("""
-fn parse_len(raw string, flag bool) int {
-  var low = ""
-  if flag { low = raw:lower() }
-  if low:starts_with("content-length:") {
-    return int(low:substring(15, low:len - 15):trim()):unwrap()
-  }
-  return -1
-}
-fn main {
-  val a = parse_len("Content-Length: 42", false)
-  val b = parse_len("Content-Length: 42", true)
-  val long_hdr = "Content-Length:     123456789012"
-  val c = parse_len(long_hdr, true)
-  val empty = ""
-  val d = empty:substring(0, 0)
-  val utf = "café🌲":substring(2, 3)
-  val small = "hello world":substring(6, 5)
-  println(a, b, c, d:len, utf, small)
-}
-""")
-  val code = emit_c(m, true, false)
-  assert code:contains("sh_substring(")
-  var options = defaults()
-  options:cc = "gcc"
-  options:opt = "medium"
-  options:unity = true
-  options:memory = true
-  expect(execute(m, "run", options), "-1 42 123456789012 0 fé🌲 world\n")
-}
-
-test "by_pointer callers elide retains only when non-aliasing and byte_at borrows" {
-  val m = lower_source("""
-struct Big {
-  mut x int
-  mut y int
-  mut z int
-  mut w int
-  mut items []int
-}
-struct Wrapper { mut nested Big }
-struct Outer { mut inner Wrapper }
-fn nested_alias(orig Big, mut s Wrapper) {
-  s:nested:x = 123
-  s:nested:items[0] = 456
-  println(orig:x, orig:items[0], s:nested:x, s:nested:items[0])
-}
-fn check_alias(orig Big, mut cur Big) {
-  cur:x = 77
-  cur:items[0] = 99
-  println(orig:x, orig:items[0], cur:x, cur:items[0])
-}
-fn check_field_alias(orig Big, mut items []int) {
-  items[0] = 55
-  println(orig:items[0], items[0])
-}
-fn read_disjoint(orig Big, mut out []int) {
-  out:push(orig:x + orig:y + orig:z + orig:w + orig:items[0])
-}
-fn find_byte(s string, needle int) int {
-  var i = 0
-  for i < s:byte_len {
-    if int(s:byte_at(i)) == needle { return i }
-    i += 1
-  }
-  return -1
-}
-fn main {
-  var s = Big { x: 1, y: 2, z: 3, w: 4, items: [10, 20] }
-  check_alias(s, mut s)
-  check_field_alias(s, mut s:items)
-  var out = []int
-  read_disjoint(s, mut out)
-  println(out[0], find_byte("hello/world", 47))
-  var box = Outer { inner: Wrapper { nested: s } }
-  read_disjoint(box:inner:nested, mut out)
-  println(out[1])
-  var wrapper = box:inner
-  nested_alias(wrapper:nested, mut wrapper)
-}
-""")
-  val code = emit_c(m, true, false)
-  assert code:contains("sh_byte(p0,")
-  assert not code:contains("pino_str_retain(x")
-  val expected = "1 10 77 99\n99 55\n141 5\n141\n77 55 123 456\n"
-  for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
-}
-
-test "string queries borrow their receiver and needle" {
-  val m = lower_source("""
-fn queries(s string, needle string) {
-  println(s:starts_with(needle), s:ends_with(needle), s:index_of(needle), s:last_index_of(needle), s:contains(needle))
-}
-fn main { queries("abcabc", "ab") }
-""")
-  val code = emit_c(m, true, false)
-  for method in ["starts_with", "ends_with", "index_of", "last_index_of", "contains"] {
-    assert code:contains("=pino_str_$method(")
-    assert not code:contains("sh_method(\"$method\"")
-  }
-  assert not code:contains("pino_str_retain(p")
-  assert not code:contains("pino_str_retain(x")
-  assert not code:contains("pino_str_release(x")
-  expect(run(m, "run", "tcc", true, []string), "true false 0 3 true\n")
-}
-
 test "map holes preserve order, lookup, copies and compaction across both layouts" {
   var native = map[string, int]
   var boxed = map[int, string]
@@ -666,4 +344,30 @@ test "map holes preserve order, lookup, copies and compaction across both layout
   native:clear()
   boxed:clear()
   assert native:len == 0 and boxed:len == 0
+}
+
+test "full maps reclaim holes before appending without changing shared snapshots" {
+  var numbers = map[string, int]
+  var words = map[int, string]
+  for i in 64 {
+    val name = "a heap allocated key or value $i"
+    numbers[name] = i
+    words[i] = name
+  }
+  for i in 8 {
+    val name = words:remove(i * 2):unwrap()
+    assert numbers:remove(name):unwrap() == i * 2
+  }
+  val old_numbers = numbers
+  val old_words = words
+  val next = "a heap allocated key or value 64"
+  if next not in numbers { numbers[next] = 64 }
+  words[64] = next
+  assert old_numbers:len == 56 and old_words:len == 56
+  assert next not in old_numbers and 64 not in old_words
+  assert numbers:keys() == words:values() and words:keys() == numbers:values()
+  assert words:keys()[0] == 1 and words:keys()[56] == 64
+  for i, name in old_words {
+    assert numbers[name] == i and old_numbers[name] == i and words[i] == name
+  }
 }

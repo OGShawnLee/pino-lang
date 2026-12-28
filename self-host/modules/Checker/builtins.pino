@@ -9,7 +9,7 @@ fn define_builtins(mut c State) {
     "min", "max", "abs", "floor", "ceil", "sqrt", "round", "sin", "cos", "pow", "log", "rand", "rand_int", "rand_seed",
     "time", "sleep", "now_unix_ms", "monotonic_ms", "sleep_ms", "clear", "panic", "regex", "json_parse", "json_stringify", "read_file", "write_file", "append_file",
     "file_exists", "make_dir", "remove_file", "is_dir", "args", "env", "exit", "cwd", "temp_dir", "list_dir", "exec_process",
-    "file_open", "read_stdin_bytes", "write_stdout_raw", "string_builder",
+    "file_open", "read_stdin_bytes", "write_stdout_raw", "string_builder", "bytes_to_string",
     "executable_path", "path_join", "path_dir", "path_base", "path_ext",
     "base64_encode", "base64_decode", "hex_encode", "hex_decode", "sha256", "sha256_str",
     "base64url_encode", "base64url_decode", "hmac_sha256", "hmac_sha256_hex", "random_bytes", "constant_time_eq",
@@ -80,6 +80,11 @@ fn check_builtin(mut c State, name string, count int, first int, second int) int
     when "string_builder" { return builtin_signature(mut c, [integer], string_builder_type) }
     when "path_join", "hmac_sha256_hex" { return builtin_signature(mut c, [text_type, text_type], text_type) }
     when "path_dir", "path_base", "path_ext", "sha256_str" { return builtin_signature(mut c, [text_type], text_type) }
+    when "bytes_to_string" {
+      val bytes = c:types:vector(octet)
+      val ret = result_type(mut c, text_type, text_type)
+      return builtin_signature(mut c, [bytes], ret)
+    }
     when "base64_encode", "base64url_encode", "hex_encode", "sha256" {
       val bytes = c:types:vector(octet)
       return builtin_signature(mut c, [bytes], text_type)

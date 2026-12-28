@@ -88,6 +88,11 @@ fn emit_instruction(mut w Writer, f IRFunc, id int) {
         if w:types:records[t] and w:plan:borrowed[id] { w:add("const $(w:types:names[t]) *r$id=&$item;(void)r$id;") }
         else { w:assign(t, dst, item, not w:plan:borrowed[id]) }
       } else if left == text_type { rhs = "pino_str_get_rune($a,$b,loc)" }
+      else if id in w:map_hits {
+        val pos = w:map_hits[id]
+        if string_int_map(w:m, left) { rhs = "sh_entries($a.u.o)[$pos.pos].value" }
+        else { dynamic = "sh_get($a.u.o,$pos+1)" }
+      }
       else if string_int_map(w:m, left) { rhs = "sh_map_read($a.u.o,$b,loc)" }
       else {
         val key = w:boxed(right, b)
@@ -278,7 +283,7 @@ fn emit_write(mut w Writer, f IRFunc, x IRInst, right int, b string) {
     val base = local(f, f:insts[idx:args[0]]:aux, w:types, w:plan:heap)
     val key_id = idx:args[1]
     val key_box = w:boxed(f:insts[key_id]:typ, w:plan:values[key_id])
-    w:add("{ShObj *mo=sh_unique(&$base);int64_t mp=mo->len;SV mk=$key_box;sh_push(mo,sh_copy(mk));sh_push(mo,SH_ZERO);sh_store(&mo->a[mp+1],$(w:types:box(right, b)));")
+    w:add("{ShObj *mo=sh_unique(&$base);sh_map_room(mo);int64_t mp=mo->len;SV mk=$key_box;sh_push(mo,sh_copy(mk));sh_push(mo,SH_ZERO);sh_store(&mo->a[mp+1],$(w:types:box(right, b)));")
     if w:types:records[right] { w:add(w:types:ref(right, b, false)) }
     w:add("}")
   } else {

@@ -87,6 +87,7 @@ pub struct Features {
   pub mut http bool
   pub mut http_pool bool
   pub mut encoding bool
+  pub mut bytes_to_string bool = false
   pub mut threads bool
 }
 
@@ -111,6 +112,7 @@ pub fn features(m IRModule) Features {
         result:threads = true
         result:http_pool = true
       }
+      if x:text == "bytes_to_string" { result:bytes_to_string = true }
       if x:text == "url_encode" or x:text == "url_decode" or x:text == "uuid_v4" or x:text == "format_iso8601" or x:text == "parse_iso8601" { result:encoding = true }
       if x:text == "base64url_encode" or x:text == "base64url_decode" or x:text == "hmac_sha256" or x:text == "hmac_sha256_hex" or x:text == "random_bytes" or x:text == "constant_time_eq" {
         result:encoding = true

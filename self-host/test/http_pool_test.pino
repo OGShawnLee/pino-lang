@@ -22,7 +22,7 @@ fn pool_handler(req HTTPRequest) HTTPResponse {
     id: uuid_v4(),
     created: format_iso8601(now_unix_ms()),
     method: req:method,
-    name: parsed:name
+    name: bytes_to_string(parsed:name:bytes()):unwrap()
   }
   val body = json_encode(resp)
   eprint_line_sync(body)

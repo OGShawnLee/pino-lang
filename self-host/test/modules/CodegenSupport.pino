@@ -1,0 +1,32 @@
+module CodegenSupport
+
+from Source import SourceFile
+from Modules import load_with
+from IR import IRModule
+from Driver import generate, execute, defaults, Output
+
+pub fn lower_source(source string) IRModule {
+  val lib = SourceFile::new("project/modules/Maths.pino", """
+module Maths
+pub fn double(n int) int { return n * 2 }
+""")
+  val unit = load_with(SourceFile::new("project/main_test.pino", source), [lib])
+  return generate(unit) or { panic(err) }
+}
+
+pub fn run(m IRModule, action string, cc string, unity bool, arguments []string) Output {
+  var options = defaults()
+  options:cc = cc
+  options:unity = unity
+  options:memory = true
+  options:arguments = arguments
+  return execute(m, action, options)
+}
+
+pub fn expect(output Output, expected string) {
+  if output:code != 0 or output:stderr != "" or output:stdout:replace("\r\n", "\n") != expected {
+    println("Exit $(output:code)\nstdout: $(output:stdout)\nstderr: $(output:stderr)\nexpected: $expected")
+  }
+  assert output:code == 0 and output:stderr == ""
+  assert output:stdout:replace("\r\n", "\n") == expected
+}

@@ -52,10 +52,15 @@ function Invoke-BootstrapStep {
 function Invoke-Stage2Suites {
   param([string]$Compiler, [string[]]$NativeFlags)
 
-  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'crypto_chan', 'json_serde', 'http_pool', 'rest', 'mysql', 'redis', 'ws', 'jwt', 'env', 'log', 'cache', 'bitwise_tcp', 'sql_cli'
-  $heavy = 'codegen', 'bitwise_tcp', 'dirmod', 'checker'
+  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'codegen_cli', 'codegen_runtime', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'crypto_chan', 'bytes', 'json_serde', 'http_pool', 'rest', 'mysql', 'redis', 'ws', 'jwt', 'env', 'log', 'cache', 'bitwise_tcp', 'sql_cli'
+  $heavy = 'codegen_runtime', 'checker', 'codegen', 'dirmod', 'codegen_cli', 'sql_cli', 'ir', 'bitwise_tcp', 'concurrency', 'mysql'
   $queue = $heavy + @($suites | Where-Object { $_ -notin $heavy })
   $limit = [Math]::Min([Math]::Max([Environment]::ProcessorCount, 1), 4)
+  # Stage 3 and the live probes consume only the finished Stage 2 binary.
+  # On FTLC reserve one slot for them while the longest suites start.
+  # Keep the memory-heavy GCC bootstrap and single-core runs sequential.
+  $overlap = $Cc -eq 'ftlc' -and $limit -gt 1
+  if (-not $overlap) { Invoke-StageChecks }
   $running = @{}
   $results = @{}
   $next = 0
@@ -89,6 +94,10 @@ function Invoke-Stage2Suites {
         $proc.StandardInput.Close()
         $job.Stdout = $proc.StandardOutput.ReadToEndAsync()
         $job.Stderr = $proc.StandardError.ReadToEndAsync()
+        if ($overlap -and $running.Count -eq ($limit - 1)) {
+          $overlap = $false
+          Invoke-StageChecks
+        }
       }
 
       $active = $running.Count
@@ -566,6 +575,40 @@ fn main {
   [void]$rows.Add([pscustomobject]@{ Step = 'Stage 2 HTTP loopback smoke'; Milliseconds = $timer.ElapsedMilliseconds; Bytes = '-' })
 }
 
+function Invoke-StageChecks {
+  Invoke-BootstrapStep "Stage 3 ($Cc)" $two ($build + @('--emit-c', $c3, '-o', $three)) $three
+  $hash2 = (Get-FileHash -LiteralPath $c2 -Algorithm SHA256).Hash
+  $hash3 = (Get-FileHash -LiteralPath $c3 -Algorithm SHA256).Hash
+  Write-Host "stage2.c SHA-256 $hash2"
+  Write-Host "stage3.c SHA-256 $hash3"
+  if ($hash2 -ne $hash3) { throw 'Bootstrap failed. The generated C files differ.' }
+
+  Invoke-BootstrapStep 'Stage 3 version' $three @('version')
+  Invoke-BootstrapStep 'Stage 2 smoke' $two (@('run', 'conformance/tuples/order-literal.pino') + $native) -Expected "10`n20`n"
+  $httpExpected = [IO.File]::ReadAllText((Join-Path $root 'conformance/stdlib-http/client.out')).Replace("`r`n", "`n")
+  Invoke-BootstrapStep 'Stage 2 HTTP client' $two (@('run', 'conformance/stdlib-http/client.pino') + $native) -Expected $httpExpected
+  $httpServerExpected = [IO.File]::ReadAllText((Join-Path $root 'conformance/stdlib-http/server.out')).Replace("`r`n", "`n").TrimEnd("`n") + "`n"
+  Invoke-BootstrapStep 'Stage 2 HTTP server' $two (@('run', 'conformance/stdlib-http/server.pino') + $native) -Expected $httpServerExpected
+  $sample = 'conformance/tuples/order-literal.pino'
+  Invoke-BootstrapStep 'Stage 2 help' $two @('help') -Pattern '(?s)^Usage: pino .*check .*fmt .*ir .*explain .*mcp .*lsp '
+  Invoke-BootstrapStep 'Stage 2 fmt --check' $two @('fmt', '--check', 'self-host', 'stdlib', 'examples', 'benchmarks/rest')
+  Invoke-BootstrapStep 'Stage 2 ir pre-rc' $two @('ir', $sample, '--pass', 'pre-rc') -Pattern '^pir rc=false '
+  Invoke-BootstrapStep 'Stage 2 ir all' $two @('ir', $sample) -Pattern '^pir rc=true '
+  Invoke-BootstrapStep 'Stage 2 explain' $two @('explain', 'PN3001') -Pattern 'undeclared'
+  Invoke-BootstrapStep 'Stage 2 check --json' $two @('check', '--json', $sample) -Pattern '"ok":true'
+  Invoke-BootstrapStep 'Stage 2 mcp ping' $two @('mcp') -InputLine '{"jsonrpc":"2.0","id":"probe","method":"ping"}' -Pattern '"result":\{\}'
+  Invoke-LspStdioSmoke -Binary $two -Arguments @('lsp')
+  Invoke-HttpServeSmoke -Compiler $two -NativeFlags $native -WorkDir $work
+  Invoke-JsonRestSmoke -Compiler $two -NativeFlags $native -WorkDir $work
+  Invoke-HttpPoolSmoke -Compiler $two -NativeFlags $native -WorkDir $work
+  Invoke-StdlibSmoke -Compiler $two -WorkDir $work
+  $receipt = Join-Path $work 'receipt_service.exe'
+  Invoke-BootstrapStep 'Stage 2 receipt service build' $two (@('build', 'examples/rest/receipt_service.pino', '-o', $receipt) + $native) $receipt
+  $bench = Join-Path $work 'bench_rest.exe'
+  Invoke-BootstrapStep 'Stage 2 REST benchmark build' $two (@('build', 'benchmarks/rest/main.pino', '-o', $bench) + $native) $bench
+  Invoke-RestPoolSmoke -Compiler $two -NativeFlags $native -WorkDir $work
+}
+
 $stage0 = (Get-Command pino -CommandType Application).Source
 $pinoBase = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
 $pinoHome = if ($pinoBase) { Join-Path $pinoBase '.pino' } else { '' }
@@ -592,40 +635,11 @@ try {
   Invoke-BootstrapStep 'Stage 0 version' $stage0 @('version')
   Invoke-BootstrapStep 'Stage 1' $stage0 @('build', 'self-host/main.pino', '--opt', 'low', '--check-memory', '-o', $one) $one
   Invoke-BootstrapStep "Stage 2 ($Cc)" $one ($build + @('--emit-c', $c2, '-o', $two)) $two
-  Invoke-BootstrapStep "Stage 3 ($Cc)" $two ($build + @('--emit-c', $c3, '-o', $three)) $three
-  $hash2 = (Get-FileHash -LiteralPath $c2 -Algorithm SHA256).Hash
-  $hash3 = (Get-FileHash -LiteralPath $c3 -Algorithm SHA256).Hash
-  Write-Host "stage2.c SHA-256 $hash2"
-  Write-Host "stage3.c SHA-256 $hash3"
-  if ($hash2 -ne $hash3) { throw 'Bootstrap failed. The generated C files differ.' }
-
-  Invoke-BootstrapStep 'Stage 3 version' $three @('version')
-  Invoke-BootstrapStep 'Stage 2 smoke' $two (@('run', 'conformance/tuples/order-literal.pino') + $native) -Expected "10`n20`n"
-  $httpExpected = [IO.File]::ReadAllText((Join-Path $root 'conformance/stdlib-http/client.out')).Replace("`r`n", "`n")
-  Invoke-BootstrapStep 'Stage 2 HTTP client' $two (@('run', 'conformance/stdlib-http/client.pino') + $native) -Expected $httpExpected
-  $httpServerExpected = [IO.File]::ReadAllText((Join-Path $root 'conformance/stdlib-http/server.out')).Replace("`r`n", "`n").TrimEnd("`n") + "`n"
-  Invoke-BootstrapStep 'Stage 2 HTTP server' $two (@('run', 'conformance/stdlib-http/server.pino') + $native) -Expected $httpServerExpected
-  $sample = 'conformance/tuples/order-literal.pino'
-  Invoke-BootstrapStep 'Stage 2 help' $two @('help') -Pattern '(?s)^Usage: pino .*check .*fmt .*ir .*explain .*mcp .*lsp '
-  Invoke-BootstrapStep 'Stage 2 fmt --check' $two @('fmt', '--check', 'self-host', 'stdlib', 'examples', 'benchmarks/rest')
-  Invoke-BootstrapStep 'Stage 2 ir pre-rc' $two @('ir', $sample, '--pass', 'pre-rc') -Pattern '^pir rc=false '
-  Invoke-BootstrapStep 'Stage 2 ir all' $two @('ir', $sample) -Pattern '^pir rc=true '
-  Invoke-BootstrapStep 'Stage 2 explain' $two @('explain', 'PN3001') -Pattern 'undeclared'
-  Invoke-BootstrapStep 'Stage 2 check --json' $two @('check', '--json', $sample) -Pattern '"ok":true'
-  Invoke-BootstrapStep 'Stage 2 mcp ping' $two @('mcp') -InputLine '{"jsonrpc":"2.0","id":"probe","method":"ping"}' -Pattern '"result":\{\}'
-  if (-not $SmokeOnly) {
+  if ($SmokeOnly) {
+    Invoke-StageChecks
+  } else {
     Invoke-Stage2Suites -Compiler $two -NativeFlags $native
   }
-  Invoke-LspStdioSmoke -Binary $two -Arguments @('lsp')
-  Invoke-HttpServeSmoke -Compiler $two -NativeFlags $native -WorkDir $work
-  Invoke-JsonRestSmoke -Compiler $two -NativeFlags $native -WorkDir $work
-  Invoke-HttpPoolSmoke -Compiler $two -NativeFlags $native -WorkDir $work
-  Invoke-StdlibSmoke -Compiler $two -WorkDir $work
-  $receipt = Join-Path $work 'receipt_service.exe'
-  Invoke-BootstrapStep 'Stage 2 receipt service build' $two (@('build', 'examples/rest/receipt_service.pino', '-o', $receipt) + $native) $receipt
-  $bench = Join-Path $work 'bench_rest.exe'
-  Invoke-BootstrapStep 'Stage 2 REST benchmark build' $two (@('build', 'benchmarks/rest/main.pino', '-o', $bench) + $native) $bench
-  Invoke-RestPoolSmoke -Compiler $two -NativeFlags $native -WorkDir $work
   if ($RunConformance -and -not $SmokeOnly) {
     $runner = Join-Path $work 'conformance.exe'
     Invoke-BootstrapStep 'Stage 2 runner build' $two (@('build', 'self-host/test/conformance_runner.pino', '-o', $runner) + $native) $runner

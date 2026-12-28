@@ -1,0 +1,221 @@
+from CodegenSupport import lower_source, run, expect
+from CEmitter import emit_c
+from Driver import execute, defaults
+
+test "byte bounds, decimal tokens and field groups preserve checked fallbacks" {
+  val m = lower_source("""
+struct Point { mut x int mut y int }
+union Token { Number(int) End }
+fn sum(s string) int {
+  val n = s:byte_len
+  var total = 0
+  for i in n { total += int(s:byte_at(i)) }
+  return total
+}
+fn change(mut points []Point) {
+  var i = 0
+  for i < points:len {
+    points[i]:x += 1
+    points[i]:y += points[i]:x
+    i += 1
+  }
+}
+fn main {
+  println(sum("ab"), sum("é"), sum(""))
+  var s = "abc"
+  for i in s:byte_len {
+    s = "XYZ"
+    println(int(s:byte_at(i)))
+  }
+  var points = [Point { x: 2, y: 4 }]
+  val old = points
+  change(mut points)
+  println(old[0]:x, points[0]:x, points[0]:y)
+  for text in ["42", " -10 ", "9223372036854775808", "x"] {
+    val n = int(text:substring(0, text:len)) or { yield -1 }
+    println(Token::Number(n))
+  }
+  println("é7":substring(1, 1), "a,,":split(","):len)
+  for input in ["", "a,,", "é,7", "a key much longer than twenty two bytes,after"] {
+    val parts = input:split(",")
+    for piece in parts {
+      println(piece:len)
+      if piece:len > 22 { break }
+    }
+  }
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("=bytes") and code:contains("=sh_byte(")
+  assert code:contains("=sh_split_next(")
+  assert code:contains("*elem") and code:contains("=sh_parse_digits(")
+  expect(run(m, "run", "tcc", true, []string), "195 364 0\n88\n89\n90\n2 3 7\nToken::Number(42)\nToken::Number(-10)\nToken::Number(-1)\nToken::Number(-1)\n7 3\n1\n0\n0\n1\n1\n39\n")
+}
+
+test "strict GCC -O2 accepts substring on empty-initialized strings and preserves UTF-8 slices" {
+  val m = lower_source("""
+fn parse_len(raw string, flag bool) int {
+  var low = ""
+  if flag { low = raw:lower() }
+  if low:starts_with("content-length:") {
+    return int(low:substring(15, low:len - 15):trim()):unwrap()
+  }
+  return -1
+}
+fn main {
+  val a = parse_len("Content-Length: 42", false)
+  val b = parse_len("Content-Length: 42", true)
+  val long_hdr = "Content-Length:     123456789012"
+  val c = parse_len(long_hdr, true)
+  val empty = ""
+  val d = empty:substring(0, 0)
+  val utf = "café🌲":substring(2, 3)
+  val small = "hello world":substring(6, 5)
+  println(a, b, c, d:len, utf, small)
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("sh_substring(")
+  var options = defaults()
+  options:cc = "gcc"
+  options:opt = "medium"
+  options:unity = true
+  options:memory = true
+  expect(execute(m, "run", options), "-1 42 123456789012 0 fé🌲 world\n")
+}
+
+test "by_pointer callers elide retains only when non-aliasing and byte_at borrows" {
+  val m = lower_source("""
+struct Big {
+  mut x int
+  mut y int
+  mut z int
+  mut w int
+  mut items []int
+}
+struct Wrapper { mut nested Big }
+struct Outer { mut inner Wrapper }
+fn nested_alias(orig Big, mut s Wrapper) {
+  s:nested:x = 123
+  s:nested:items[0] = 456
+  println(orig:x, orig:items[0], s:nested:x, s:nested:items[0])
+}
+fn check_alias(orig Big, mut cur Big) {
+  cur:x = 77
+  cur:items[0] = 99
+  println(orig:x, orig:items[0], cur:x, cur:items[0])
+}
+fn check_field_alias(orig Big, mut items []int) {
+  items[0] = 55
+  println(orig:items[0], items[0])
+}
+fn read_disjoint(orig Big, mut out []int) {
+  out:push(orig:x + orig:y + orig:z + orig:w + orig:items[0])
+}
+fn find_byte(s string, needle int) int {
+  var i = 0
+  for i < s:byte_len {
+    if int(s:byte_at(i)) == needle { return i }
+    i += 1
+  }
+  return -1
+}
+fn main {
+  var s = Big { x: 1, y: 2, z: 3, w: 4, items: [10, 20] }
+  check_alias(s, mut s)
+  check_field_alias(s, mut s:items)
+  var out = []int
+  read_disjoint(s, mut out)
+  println(out[0], find_byte("hello/world", 47))
+  var box = Outer { inner: Wrapper { nested: s } }
+  read_disjoint(box:inner:nested, mut out)
+  println(out[1])
+  var wrapper = box:inner
+  nested_alias(wrapper:nested, mut wrapper)
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("sh_byte(p0,")
+  assert not code:contains("pino_str_retain(x")
+  val expected = "1 10 77 99\n99 55\n141 5\n141\n77 55 123 456\n"
+  for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+}
+
+test "string queries borrow their receiver and needle" {
+  val m = lower_source("""
+fn queries(s string, needle string) {
+  println(s:starts_with(needle), s:ends_with(needle), s:index_of(needle), s:last_index_of(needle), s:contains(needle))
+}
+fn main { queries("abcabc", "ab") }
+""")
+  val code = emit_c(m, true, false)
+  for method in ["starts_with", "ends_with", "index_of", "last_index_of", "contains"] {
+    assert code:contains("=pino_str_$method(")
+    assert not code:contains("sh_method(\"$method\"")
+  }
+  assert not code:contains("pino_str_retain(p")
+  assert not code:contains("pino_str_retain(x")
+  assert not code:contains("pino_str_release(x")
+  expect(run(m, "run", "tcc", true, []string), "true false 0 3 true\n")
+}
+
+test "flat JSON needs only the cursor and key dispatch, mixed roots retain events" {
+  val source = """
+struct Payment { cents int }
+fn read(text string) Payment { return json_decode[Payment](text):unwrap() }
+"""
+  val flat = emit_c(lower_source(source), true, false)
+  assert flat:contains("sj_flat_parse") and not flat:contains("SjEvent")
+  assert not flat:contains("sj_read") and not flat:contains("sj_decode(")
+  for root in ["[]Payment", "map[string, Payment]", "JSON", "Order"] {
+    val mixed = source + "\nstruct Order { payment Payment }\nfn parse(s string) { println(json_decode[$root](s)) }"
+    val code = emit_c(lower_source(mixed), true, false)
+    assert code:contains("sj_flat_parse") and code:contains("SjEvent") and code:contains("sj_read")
+  }
+}
+
+test "UTF-8 conversion helper is conditional for byte vectors" {
+  val plain = emit_c(lower_source("println(1)"), true, false)
+  assert not plain:contains("sh_bytes_to_string")
+  val code = emit_c(lower_source("println(bytes_to_string([]byte))"), true, false)
+  assert code:contains("=sh_bytes_to_string(") and code:contains("pino_utf8_decode(")
+}
+
+test "map membership reuses direct reads only while the operands stay unchanged" {
+  val reads = lower_source("""
+fn find(table map[string, int], key string) int {
+  if key in table { return table[key] }
+  return -1
+}
+fn label(table map[int, string], key int) string {
+  if key not in table { return "absent" }
+  return table[key]
+}
+fn main {
+  val numbers = map[string, int] { "abc" -> 7 }
+  val words = map[int, string] { 7 -> "a string longer than the inline storage" }
+  println(find(numbers, "abc"), find(numbers, "missing"), label(words, 7), label(words, 8))
+}
+""")
+  val code = emit_c(reads, true, false)
+  assert code:contains("=sh_probe(") and code:contains("=sh_find(")
+  assert code:contains("sh_entries(p0.u.o)[mp") and code:contains("sh_get(p0.u.o,mp")
+  assert not code:contains("=sh_map_read(") and not code:contains("sh_index(p0,")
+  expect(run(reads, "run", "tcc", true, []string), "7 -1 a string longer than the inline storage absent\n")
+  val changed = lower_source("""
+fn replace(mut m map[string, int], k string) {
+  m:clear()
+  m["other"] = 3
+  m[k] = 4
+}
+fn main {
+  var m = map[string, int] { "key" -> 1, "other" -> 2 }
+  val saved = m
+  var k = "key"
+  if k in m { k = "other" println(m[k]) }
+  k = "key"
+  if k in m { replace(mut m, k) println(m[k], saved[k]) }
+}
+""")
+  expect(run(changed, "run", "tcc", true, []string), "2\n4 1\n")
+}

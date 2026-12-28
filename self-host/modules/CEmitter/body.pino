@@ -109,6 +109,29 @@ fn scan_map_branch(f IRFunc, block int, map_slot int, key_slot int, ptr_uses []i
   return used
 }
 
+# A direct index read has no IndexAddr. Require both operands to be
+# freshly read on the hit edge, with no intervening calls or writes.
+# Allow the empty fallthrough block of an early return on a miss.
+fn first_map_read(f IRFunc, hit int, preds []int, map_slot int, key_slot int) int {
+  var block = f:blocks[hit]
+  if block:code:len == 0 and block:exit:kind == End::Jump and preds[block:exit:yes] == 1 {
+    block = f:blocks[block:exit:yes]
+  }
+  var base = -1
+  var key = -1
+  for id in block:code {
+    val x = f:insts[id]
+    if x:op == Op::Index {
+      if x:args[0] == base and x:args[1] == key { return id }
+      break
+    }
+    if x:op != Op::Borrow and x:op != Op::Load and x:op != Op::Move { break }
+    if x:aux == map_slot { base = id }
+    if x:aux == key_slot { key = id }
+  }
+  return -1
+}
+
 fn plan_map_lookups(mut w Writer, f IRFunc, preds []int, ptr_uses []int) {
   for b, block in f:blocks {
     val exit = block:exit
@@ -129,13 +152,16 @@ fn plan_map_lookups(mut w Writer, f IRFunc, preds []int, ptr_uses []int) {
     var safe = false
     for n in block:code {
       if n == cid { safe = true continue }
-      if safe and not safe_map_scan_op(f:insts[n], map_slot) { safe = false break }
+      # Only ownership cleanup may separate membership from the branch.
+      if safe and f:insts[n]:op != Op::Dec and f:insts[n]:op != Op::Keep { safe = false break }
     }
     if not safe { continue }
     val pos = "mp$cid"
+    val read = first_map_read(f, hit, preds, map_slot, key_slot)
+    if read >= 0 { w:map_hits[read] = pos }
     val hit_used = scan_map_branch(f, hit, map_slot, key_slot, ptr_uses, true, pos, mut w:map_hits)
     val miss_used = scan_map_branch(f, miss, map_slot, key_slot, ptr_uses, false, pos, mut w:map_misses)
-    if hit_used or miss_used {
+    if read >= 0 or hit_used or miss_used {
       w:map_pos[cid] = pos
       val typ = if string_int_map(w:m, map_inst:typ) then "ShProbe" else "int64_t"
       w:add("$typ $pos={0};(void)$pos;")

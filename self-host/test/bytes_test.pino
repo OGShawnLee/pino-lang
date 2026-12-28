@@ -1,0 +1,29 @@
+test "checked UTF-8 preserves empty, inline, heap and embedded NUL bytes" {
+  assert bytes_to_string([]byte):unwrap() == ""
+  for text in ["a", "12345678", "0123456789012345678901", "01234567890123456789012", "1234567é€🌲�"] {
+    assert bytes_to_string(text:bytes()):unwrap() == text
+  }
+  val raw = [byte(65), byte(0), byte(66)]
+  val decode = bytes_to_string
+  assert decode(raw):unwrap():bytes() == raw
+  var large = []byte { len: 1048576, init: byte(65) }
+  val copy = bytes_to_string(large):unwrap()
+  large[0] = byte(66)
+  assert copy:byte_len == large:len and copy:byte_at(0) == byte(65)
+}
+
+test "checked UTF-8 rejects malformed sequences and truncated tails" {
+  for hex in ["80", "ff", "c241", "c080", "e08080", "f0808080", "eda080", "edbfbf", "f4908080", "c2", "e282", "f09f8c", "313233343536373880"] {
+    val raw = hex_decode(hex):unwrap()
+    assert bytes_to_string(raw) == Result::Failure("Invalid UTF-8 bytes.")
+  }
+}
+
+test "spawn workers decode valid and invalid bytes" {
+  val text = "UTF-8 from a worker: 🌲�"
+  val raw = text:bytes()
+  val good = spawn fn { return bytes_to_string(raw) }
+  val bad = spawn fn { return bytes_to_string([byte(128)]) }
+  assert good:join() == Result::Success(text)
+  assert bad:join() == Result::Failure("Invalid UTF-8 bytes.")
+}

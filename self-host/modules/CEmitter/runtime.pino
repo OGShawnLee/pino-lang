@@ -259,6 +259,15 @@ static void sh_compact(ShObj *o) {
   o->len=dst; o->tag=0;
   sh_forget(o);
 }
+/* Do not compact a full table on every remove/append pair. Reclaim
+ * substantial holes in place, otherwise leave headroom for amortized
+ * appends. Capacities count individual slots and must stay even. */
+static void sh_map_room(ShObj *o) {
+  if (o->len<o->cap) return;
+  if (o->tag && (int64_t)o->tag*16>=o->len) { sh_compact(o); return; }
+  int64_t extra=o->tag ? ((o->cap/2+1)&~INT64_C(1)) : o->cap;
+  sh_reserve(o,o->cap ? o->cap+extra : (o->elem==SH_STRING_INT ? 8 : 4));
+}
 bool sh_eq(SV a,SV b);
 /* The entries vector owns keys and fixes iteration order. Buckets contain
  * offsets plus one. Appends (including JSON) are indexed on the next lookup.
@@ -368,12 +377,12 @@ static inline int64_t *sh_hit(SV *v,int64_t pos) {
 }
 static int64_t *sh_insert(SV *v,PinoString key,ShProbe p) {
   ShObj *o=sh_unique(v);
+  sh_map_room(o);
   ShIndex *idx=o->extra.index;
   if (!idx || (size_t)o->len/2+1>idx->size*3/4) {
     idx=sh_reindex(o);
     p.bucket=sh_bucket(idx,p.hash);
   }
-  if (o->len==o->cap) sh_reserve(o,o->cap ? 2*o->cap : 8);
   int64_t i=o->len/2;
   idx->slots[p.bucket]=i+1;
   ShEntry *e=&sh_entries(o)[i];
@@ -485,6 +494,7 @@ SV *sh_at(SV *v,SV key,bool write,bool add,const char *collection,PinoLoc loc) {
   if (pos<0) {
     if (k==SH_POOL) pino_panic_stale_handle(collection,loc);
     if (!add) pino_panic_map_key(sh_show(key,true).u.s,loc);
+    sh_map_room(o);
     pos=o->len;
     sh_push(o,sh_copy(key)); sh_push(o,SH_ZERO);
   }
@@ -502,6 +512,29 @@ SV sh_iter(SV v,int64_t i,bool key) {
     if (o->a[j+1].t && i--==0) return sh_copy(o->a[j+!key]);
   }
   pino_panic_cstr_at("Invalid iteration.",PINO_HERE); return SH_ZERO;
+}
+"""
+}
+
+fn bytes_helper() string {
+  return """
+static SV sh_bytes_to_string(int t,const ShObj *b) {
+  const char *data=(const char *)b->a;
+  int64_t len=b->len,i=0;
+  while (i<len) {
+    if (len-i>=8) {
+      uint64_t w;
+      memcpy(&w,data+i,sizeof w);
+      if (!(w&UINT64_C(0x8080808080808080))) { i+=8; continue; }
+    }
+    if ((unsigned char)data[i]<128) { i++; continue; }
+    int used;
+    /* A valid U+FFFD occupies three bytes. Malformed input consumes one. */
+    if (pino_utf8_decode(data+i,data+len,&used)==0xfffd && used==1)
+      return sh_wrap(t,1,sh_str(SH_S("Invalid UTF-8 bytes.")));
+    i+=used;
+  }
+  return sh_wrap(t,0,sh_str(pino_str_from_bytes(data,len)));
 }
 """
 }

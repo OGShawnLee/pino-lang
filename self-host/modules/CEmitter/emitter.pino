@@ -51,7 +51,8 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
   if options:http { w:add(http_helpers(m, types)) }
   if options:threads { w:add(snapshot_helpers()) }
   w:add(operations(options:threads))
-  w:add(natives(options:threads))
+  if options:bytes_to_string { w:add(bytes_helper()) }
+  w:add(natives(options:threads, options:bytes_to_string))
   for i, g in m:globals { w:add("$(types:names[g:typ]) g$i;") }
   var indirect = set[int]
   var dispatched = set[string]

@@ -125,6 +125,7 @@ fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right 
       w:finish()
       return true
     }
+    when "bytes_to_string" { w:add("$dst=sh_bytes_to_string($t,$a);") return true }
     when "url_encode", "format_iso8601" { w:add("$dst=pino_$(x:text)($a);") return true }
     when "uuid_v4" { w:add("$dst=pino_uuid_v4();") return true }
     when "url_decode" { w:add("$dst=sh_url_result($t,pino_url_decode($a));") return true }

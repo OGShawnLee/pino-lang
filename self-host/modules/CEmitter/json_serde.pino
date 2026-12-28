@@ -71,7 +71,7 @@ fn unwrap_json_opt(m IRModule, t int) int {
   return cur
 }
 
-fn emit_schema_tables(mut w Writer, readers set[int]) {
+fn emit_type_modes(mut w Writer, readers set[int]) {
   w:add("static void sj_type_mode(int t,uint8_t *mode,int *child_t){")
   w:add("switch(t){")
   for t in readers {
@@ -90,6 +90,9 @@ fn emit_schema_tables(mut w Writer, readers set[int]) {
     }
   }
   w:add("default:*mode=SJ_MODE_SCALAR;*child_t=SJ_T_SKIP;return;}}")
+}
+
+fn emit_key_types(mut w Writer, readers set[int]) {
   w:add("static int sj_key_type(int t,const char *kd,size_t kl,int *slot){(void)slot;(void)kd;(void)kl;switch(t){")
   for t in readers {
     val info = w:m:types:types[t]
@@ -133,15 +136,21 @@ fn emit_codecs(mut w Writer) {
     for x in f:insts {
       if x:op != Op::Intrinsic { continue }
       if x:text == "json_decode" {
-        collect_codec(w:m, x:aux, mut readers)
         if flat_record(w:m, x:aux) { flat:add(x:aux) }
+        else { collect_codec(w:m, x:aux, mut readers) }
       }
       if x:text == "json_encode" { collect_codec(w:m, x:aux, mut writers) }
     }
   }
-  if readers:len > 0 {
-    w:add(json_events())
-    emit_schema_tables(mut w, readers)
+  if readers:len > 0 or flat:len > 0 {
+    w:add(json_input(readers:len > 0))
+    var schemas = readers
+    for t in flat { schemas:add(t) }
+    emit_key_types(mut w, schemas)
+    if readers:len > 0 {
+      emit_type_modes(mut w, readers)
+      w:add(json_events())
+    }
   }
   if flat:len > 0 { w:add(flat_callbacks()) }
   for t in flat { emit_flat_decoder(mut w, t) }

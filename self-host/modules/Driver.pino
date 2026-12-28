@@ -288,41 +288,11 @@ pub fn execute(m IRModule, action string, options Options) Output {
   return Output { code: run:code, stdout: build:stdout + run:stdout, stderr: build:stderr + run:stderr }
 }
 
-fn field(value JSON, name string) JSON {
-  if value is JSON::Object(fields) {
-    if name in fields { return fields[name] }
-  }
-  return JSON::Null
-}
-
-# Use the in-process MCP tools as the single source of diagnostics JSON and
-# explanations. Only the inner text payload belongs on the command line.
-fn tool(name string, key string, value string) Output {
-  val args = JSON::Object(map[string, JSON] { key -> JSON::String(value) })
-  val params = JSON::Object(map[string, JSON] { "name" -> JSON::String(name), "arguments" -> args })
-  val request = JSON::Object(map[string, JSON] {
-    "jsonrpc" -> JSON::String("2.0"), "id" -> JSON::String("cli"), "method" -> JSON::String("tools/call"), "params" -> params
-  })
-  val invalid = error("Cannot read the result of '$name'.")
-  val line = MCP::handle_line(json_stringify(request)) or { return invalid }
-  val reply = json_parse(line) or { return invalid }
-  if field(field(reply, "result"), "content") is JSON::Array(blocks) {
-    if blocks:len == 0 { return invalid }
-    if field(blocks[0], "text") is JSON::String(text) {
-      val data = json_parse(text) or { return invalid }
-      if name == "pino_explain" {
-        if field(data, "explanation") is JSON::String(message) { return ok(message) }
-        if field(data, "error") is JSON::String(message) { return error(message) }
-      } else if field(data, "ok") is JSON::Bool(success) {
-        return Output { code: if success then 0 else 1, stdout: text, stderr: "" }
-      }
-    }
-  }
-  return invalid
-}
-
 pub fn file(action string, path string, options Options) Output {
-  if action == "check" and options:json { return tool("pino_check", "path", path) }
+  if action == "check" and options:json {
+    val payload = MCP::check_path(path)
+    return Output { code: if payload:ok then 0 else 1, stdout: payload:text, stderr: "" }
+  }
   val source = read_file(path) or { return error("Cannot read '$path'. $(str(err))") }
   val unit = load(SourceFile::new(path, source))
   if action == "check" {
@@ -452,7 +422,10 @@ pub fn cli(argv []string) int {
   }
   if action == "mcp" and argv:len == 1 { MCP::serve_stdio() return 0 }
   if action == "lsp" and argv:len == 1 { return LSP::serve_stdio() }
-  if action == "explain" and argv:len == 2 { return report(tool("pino_explain", "code", argv[1])) }
+  if action == "explain" and argv:len == 2 {
+    val message = MCP::explain(argv[1]) or { return report(error(err)) }
+    return report(ok(message))
+  }
   if action not in ["check", "ir", "emit-c", "compile", "run", "test", "build"] { return usage() }
   var options = defaults()
   var path = ""

@@ -1,15 +1,13 @@
 module CEmitter
 
-# The parser owns syntax, UTF-8 and depth checks. Its callbacks index values
-# in a flat buffer. 'end' skips a whole subtree, including unknown fields.
-# Each object key points to its last value, preserving first insertion order.
-fn json_events() string {
-  return """
+# Flat decoders share the input cursor and diagnostics, but need neither
+# the event array nor the per-depth stack on each decode.
+fn json_input(events bool) string {
+  val types = if events then """
 enum { SJ_NULL, SJ_BOOL, SJ_NUMBER, SJ_STRING, SJ_ARRAY, SJ_OBJECT, SJ_KEY };
-enum { SJ_T_SKIP = -1, SJ_T_DYNAMIC = -2 };
+enum { SJ_T_DYNAMIC = -2 };
 enum { SJ_MODE_SCALAR = 0, SJ_MODE_ARRAY = 1, SJ_MODE_STRUCT = 2, SJ_MODE_MAP = 3, SJ_MODE_DYNAMIC = 4, SJ_MODE_SKIP_CONTAINER = 5 };
 static void sj_type_mode(int t,uint8_t *mode,int *child_t);
-static int sj_key_type(int t,const char *p,size_t n,int *slot);
 typedef struct {
   int kind;
   size_t end, value;
@@ -20,12 +18,19 @@ typedef struct {
   int child_t;
   uint8_t mode;
 } SjFrame;
-typedef struct {
+""" else ""
+  val state = if events then """
   SjEvent *items;
   size_t count,cap,depth;
   SjFrame stack[PINO_JSON_MAX_DEPTH];
   int root_t,next_t,skip_depth;
   bool skip_val;
+""" else ""
+  return """
+enum { SJ_T_SKIP = -1 };
+$types
+typedef struct {
+$state
   const char *base,*cursor,*limit;
   PinoString error;
 } SjInput;
@@ -36,28 +41,6 @@ static inline void sj_cursor_after_str(SjInput *s,const char *p,size_t n) {
     if (end<s->limit && *end=='"') end++;
     if (end>s->cursor) s->cursor=end;
   }
-}
-SjEvent *sj_event(SjInput *s,int kind) {
-  if (s->count==s->cap) {
-    size_t n=s->cap ? s->cap*2 : 16;
-    if (n<s->cap || n>SIZE_MAX/sizeof(SjEvent)) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
-    size_t bytes=n*sizeof(SjEvent);
-    s->items=s->items ? PINO_REALLOC(pino_cur_alloc,s->items,s->cap*sizeof(SjEvent),bytes,"JSON events") : SH_ALLOC(bytes);
-    s->cap=n;
-  }
-  SjEvent *e=&s->items[s->count++];
-  e->kind=kind; e->end=s->count; e->value=0;
-  return e;
-}
-bool sj_null(void *ctx) {
-  SjInput *s=ctx;
-  if (s->skip_val) { if (!s->skip_depth) s->skip_val=false; return true; }
-  sj_event(s,SJ_NULL); return true;
-}
-bool sj_bool(void *ctx,bool b) {
-  SjInput *s=ctx;
-  if (s->skip_val) { if (!s->skip_depth) s->skip_val=false; return true; }
-  sj_event(s,SJ_BOOL)->value=b; return true;
 }
 static bool sj_integer(SjInput *s,int64_t *out) {
   /* The callback reports binary64. Recover the original integer token
@@ -96,6 +79,44 @@ static bool sj_integer(SjInput *s,int64_t *out) {
   bool ok=pino_parse_int(raw,out);
   pino_str_release(raw);
   return ok;
+}
+bool sj_expected(SjInput *s,const char *expected,const PinoString *field) {
+  s->error=SH_S("Expected "); sh_append(&s->error,sh_text(expected));
+  if (field) {
+    sh_append(&s->error,SH_S(" for JSON field '"));
+    sh_append(&s->error,*field); sh_append(&s->error,SH_S("'"));
+  }
+  sh_append(&s->error,SH_S(".")); return false;
+}
+"""
+}
+
+# The parser owns syntax, UTF-8 and depth checks. Its callbacks index values
+# in a flat buffer. 'end' skips a whole subtree, including unknown fields.
+# Each object key points to its last value, preserving first insertion order.
+fn json_events() string {
+  return """
+SjEvent *sj_event(SjInput *s,int kind) {
+  if (s->count==s->cap) {
+    size_t n=s->cap ? s->cap*2 : 16;
+    if (n<s->cap || n>SIZE_MAX/sizeof(SjEvent)) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
+    size_t bytes=n*sizeof(SjEvent);
+    s->items=s->items ? PINO_REALLOC(pino_cur_alloc,s->items,s->cap*sizeof(SjEvent),bytes,"JSON events") : SH_ALLOC(bytes);
+    s->cap=n;
+  }
+  SjEvent *e=&s->items[s->count++];
+  e->kind=kind; e->end=s->count; e->value=0;
+  return e;
+}
+bool sj_null(void *ctx) {
+  SjInput *s=ctx;
+  if (s->skip_val) { if (!s->skip_depth) s->skip_val=false; return true; }
+  sj_event(s,SJ_NULL); return true;
+}
+bool sj_bool(void *ctx,bool b) {
+  SjInput *s=ctx;
+  if (s->skip_val) { if (!s->skip_depth) s->skip_val=false; return true; }
+  sj_event(s,SJ_BOOL)->value=b; return true;
 }
 bool sj_number(void *ctx,double v) {
   SjInput *s=ctx;
@@ -197,14 +218,6 @@ bool sj_end(void *ctx) {
   }
   if (slots!=local) SH_FREE(slots,size*sizeof(size_t));
   return true;
-}
-bool sj_expected(SjInput *s,const char *expected,const PinoString *field) {
-  s->error=SH_S("Expected "); sh_append(&s->error,sh_text(expected));
-  if (field) {
-    sh_append(&s->error,SH_S(" for JSON field '"));
-    sh_append(&s->error,*field); sh_append(&s->error,SH_S("'"));
-  }
-  sh_append(&s->error,SH_S(".")); return false;
 }
 typedef bool (*SjReader)(SjInput *,size_t,SV *,const PinoString *);
 SV sj_decode(int t,int root_t,PinoString text,SjReader read_value) {

@@ -33,21 +33,29 @@ fn error_reply(id JSON, code int, message string) Option[string] {
 
 fn invalid(id JSON) Option[string] { return error_reply(id, -32602, "Invalid params") }
 
-# MCP 2024-11-05 carries the tool's JSON payload inside a text block.
-# A compiler diagnostic is a tool result, not a JSON-RPC error.
-fn content(id JSON, ok bool, fields map[string, JSON]) Option[string] {
+pub struct Payload {
+  pub ok bool
+  pub text string
+}
+
+fn encode_payload(ok bool, fields map[string, JSON]) Payload {
   var payload = fields
   payload["ok"] = JSON::Bool(ok)
+  return Payload { ok, text: json_stringify(JSON::Object(payload)) }
+}
+
+# Only the stdio transport needs the JSON-RPC wrapper.
+fn content(id JSON, payload Payload) Option[string] {
   val block = JSON::Object(map[string, JSON] {
-    "type" -> JSON::String("text"), "text" -> JSON::String(json_stringify(JSON::Object(payload)))
+    "type" -> JSON::String("text"), "text" -> JSON::String(payload:text)
   })
   return reply(id, "result", JSON::Object(map[string, JSON] {
-    "content" -> JSON::Array([block]), "isError" -> JSON::Bool(not ok)
+    "content" -> JSON::Array([block]), "isError" -> JSON::Bool(not payload:ok)
   }))
 }
 
 fn failure(id JSON, message string) Option[string] {
-  return content(id, false, map[string, JSON] { "error" -> JSON::String(message) })
+  return content(id, encode_payload(false, map[string, JSON] { "error" -> JSON::String(message) }))
 }
 
 fn tools() JSON {
@@ -70,7 +78,14 @@ fn tools() JSON {
 """) or { panic("Invalid built-in tool schema.") }
 }
 
-fn compile_source(id JSON, path string, code string, pass string) Option[string] {
+pub fn check_path(path string) Payload {
+  val source = read_file(path) or {
+    return encode_payload(false, map[string, JSON] { "error" -> JSON::String("Pino could not read '$path'.") })
+  }
+  return compile_source(path, source, "")
+}
+
+fn compile_source(path string, code string, pass string) Payload {
   val unit = load(SourceFile::new(path, code))
   val checked = check_unit(unit)
   var diagnostics = []JSON
@@ -92,10 +107,10 @@ fn compile_source(id JSON, path string, code string, pass string) Option[string]
     if pass != "pre-rc" { run_passes(mut m) }
     payload["ir"] = JSON::String(print_module(m))
   }
-  return content(id, errors == 0, payload)
+  return encode_payload(errors == 0, payload)
 }
 
-fn explain(id JSON, code string) Option[string] {
+pub fn explain(code string) Result[string, string] {
   val message = match code:upper() {
     when "PN1001" -> "Remove the unexpected character or put it inside a string."
     when "PN1018" -> "Pino ignores semicolons. You can remove them without changing the program."
@@ -109,10 +124,18 @@ fn explain(id JSON, code string) Option[string] {
     when "PN3552" -> "Changing a copied value leaves the original unchanged. Update the original or write the copy back."
     else -> ""
   }
-  var payload = map[string, JSON] { "code" -> JSON::String(code) }
-  if message == "" { payload["error"] = JSON::String("There's no explanation for '$code' yet.") }
-  else { payload["explanation"] = JSON::String(message) }
-  return content(id, message != "", payload)
+  if message == "" { return Result::Failure("There's no explanation for '$code' yet.") }
+  return Result::Success(message)
+}
+
+fn explain_payload(code string) Payload {
+  var fields = map[string, JSON] { "code" -> JSON::String(code) }
+  val message = explain(code) or {
+    fields["error"] = JSON::String(err)
+    return encode_payload(false, fields)
+  }
+  fields["explanation"] = JSON::String(message)
+  return encode_payload(true, fields)
 }
 
 fn rules_path() string {
@@ -159,9 +182,9 @@ fn lookup(id JSON, query string, exact bool, limit int) Option[string] {
       matches = ordered
     }
   } else { return failure(id, "The spec index has no rules array.") }
-  return content(id, true, map[string, JSON] {
+  return content(id, encode_payload(true, map[string, JSON] {
     "query" -> JSON::String(query), "totalMatches" -> number(total), "rules" -> JSON::Array(matches)
-  })
+  }))
 }
 
 fn call(id JSON, name string, args map[string, JSON]) Option[string] {
@@ -187,8 +210,7 @@ fn call(id JSON, name string, args map[string, JSON]) Option[string] {
     if "path" in args {
       if "code" in args { return invalid(id) }
       if args["path"] is JSON::String(file) {
-        val source = read_file(file) or { return failure(id, "Pino could not read '$file'.") }
-        return compile_source(id, file, source, "")
+        return content(id, check_path(file))
       }
       return invalid(id)
     }
@@ -196,20 +218,20 @@ fn call(id JSON, name string, args map[string, JSON]) Option[string] {
   if "code" in args {
     if args["code"] is JSON::String(code) {
       match name {
-        when "pino_check" { return compile_source(id, path, code, "") }
-        when "pino_explain" { return explain(id, code) }
+        when "pino_check" { return content(id, compile_source(path, code, "")) }
+        when "pino_explain" { return content(id, explain_payload(code)) }
         when "pino_fmt" {
           val result = format_source(path, code)
-          return content(id, not result:skipped, map[string, JSON] {
+          return content(id, encode_payload(not result:skipped, map[string, JSON] {
             "formatted" -> JSON::String(result:formatted), "changed" -> JSON::Bool(result:changed),
             "skipped" -> JSON::Bool(result:skipped)
-          })
+          }))
         }
         when "pino_ir" {
           var pass = "all"
           if "pass" in args { pass = string_field(JSON::Object(args), "pass") }
           if pass != "pre-rc" and pass != "rc" and pass != "all" { return invalid(id) }
-          return compile_source(id, path, code, pass)
+          return content(id, compile_source(path, code, pass))
         }
         else {}
       }

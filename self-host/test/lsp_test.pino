@@ -349,7 +349,7 @@ test "prelude and channel completions include crypto and timed receives" {
   for name in ["Empty", "Timeout", "Closed"] { assert name in variants }
   send(mut server, changed(uri, "println(1)"))
   val names = labels(mut server, 0, 0)
-  for name in ["executable_path", "base64url_encode", "base64url_decode", "hmac_sha256", "hmac_sha256_hex", "random_bytes", "constant_time_eq", "RecvError"] {
+  for name in ["executable_path", "bytes_to_string", "base64url_encode", "base64url_decode", "hmac_sha256", "hmac_sha256_hex", "random_bytes", "constant_time_eq", "RecvError"] {
     assert name in names
   }
 }
