@@ -2976,19 +2976,26 @@ static void re_out_append(ReOutBuf* b, const char* p, int64_t n, bool src_ascii)
   if (src_ascii || (b->or_all & 0x80u) != 0u) {
     memcpy(b->buf->data + b->len, p, (size_t)n);
   } else {
-    unsigned char or_acc = b->or_all;
-    for (int64_t i = 0; i < n; i++) {
-      unsigned char c = (unsigned char)p[i];
-      b->buf->data[b->len + i] = (char)c;
-      or_acc |= c;
-      if ((or_acc & 0x80u) != 0u) {
-        if (i + 1 < n) {
-          memcpy(b->buf->data + b->len + i + 1, p + i + 1, (size_t)(n - i - 1));
-        }
+    memcpy(b->buf->data + b->len, p, (size_t)n);
+    int64_t i = 0;
+    uint64_t hi_acc = 0u;
+    while (i + 8 <= n) {
+      uint64_t word = 0u;
+      memcpy(&word, p + i, 8u);
+      hi_acc |= word & 0x8080808080808080ull;
+      if (hi_acc != 0u) {
+        b->or_all |= 0x80u;
         break;
       }
+      i += 8;
     }
-    b->or_all = or_acc;
+    if (hi_acc == 0u) {
+      unsigned char or_acc = b->or_all;
+      for (; i < n; i++) {
+        or_acc |= (unsigned char)p[i];
+      }
+      b->or_all = or_acc;
+    }
   }
   b->len += n;
 }

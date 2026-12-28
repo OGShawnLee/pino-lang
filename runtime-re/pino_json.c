@@ -465,6 +465,23 @@ static void parser_skip_ws(PinoJsonParser* p) {
 }
 
 /*
+ * Returns true if any byte in `word` is < 0x20, >= 0x80, '"', or '\\'.
+ */
+static inline bool json_word_has_special_or_non_ascii(uint64_t word) {
+  const uint64_t lo = 0x0101010101010101ull;
+  const uint64_t hi = 0x8080808080808080ull;
+  if ((word & hi) != 0u) {
+    return true;
+  }
+  uint64_t ctrl = (word - 0x2020202020202020ull) & hi;
+  uint64_t q = word ^ 0x2222222222222222ull;
+  uint64_t quote = (q - lo) & ~q & hi;
+  uint64_t s = word ^ 0x5C5C5C5C5C5C5C5Cull;
+  uint64_t slash = (s - lo) & ~s & hi;
+  return (ctrl | quote | slash) != 0u;
+}
+
+/*
  * Parses a JSON string starting at p->data[p->pos] == '"'.
  * On success, stores decoded UTF-8 slice in (*out_ptr, *out_len) (borrowing
  * either p->data directly when unescaped or p->scratch when escapes occurred).
@@ -479,6 +496,25 @@ static bool parser_parse_string(PinoJsonParser* p, const char** out_ptr, size_t*
   p->scratch_len = 0u;
 
   while (p->pos < p->len) {
+    if (p->len - p->pos >= 8u) {
+      size_t run_start = p->pos;
+      while (p->pos + 8u <= p->len) {
+        uint64_t word = 0u;
+        memcpy(&word, p->data + p->pos, 8u);
+        if (json_word_has_special_or_non_ascii(word)) {
+          break;
+        }
+        p->pos += 8u;
+      }
+      if (escaped && p->pos > run_start) {
+        if (!parser_scratch_append(p, p->data + run_start, p->pos - run_start)) {
+          return false;
+        }
+      }
+      if (p->pos >= p->len) {
+        break;
+      }
+    }
     unsigned char c = (unsigned char)p->data[p->pos];
     if (c == '"') {
       if (!escaped) {

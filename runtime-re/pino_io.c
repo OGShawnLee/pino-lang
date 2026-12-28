@@ -974,23 +974,28 @@ PinoString pino_executable_path(void) {
 }
 
 PinoFileResult pino_cwd(void) {
-  size_t cap = 256;
+  char stack_buf[512];
+  char* buf = stack_buf;
+  size_t cap = sizeof(stack_buf);
   for (;;) {
-    char* buf = (char*)PINO_ALLOC(pino_cur_alloc, cap, "working directory");
 #ifdef _WIN32
     DWORD len = GetCurrentDirectoryA((DWORD)cap, buf);
     int err = len == 0 ? windows_file_error(GetLastError()) : len >= cap ? ERANGE : 0;
+    size_t out_len = (size_t)len;
 #else
     int err = getcwd(buf, cap) == NULL ? errno : 0;
+    size_t out_len = err == 0 ? strlen(buf) : 0;
 #endif
     if (err == 0) {
-      PinoFileResult result = {true, 0, pino_str_from_bytes(buf, (int64_t)strlen(buf))};
-      pino_dealloc(pino_cur_alloc, buf, cap);
+      PinoFileResult result = {true, 0, pino_str_from_bytes(buf, (int64_t)out_len)};
+      if (buf != stack_buf) pino_dealloc(pino_cur_alloc, buf, cap);
       return result;
     }
-    pino_dealloc(pino_cur_alloc, buf, cap);
+    if (buf != stack_buf) pino_dealloc(pino_cur_alloc, buf, cap);
     if (err != ERANGE) return file_failure(err, PINO_STR_LIT("."));
-    cap *= 2;
+    if (cap > SIZE_MAX / 2u) return file_failure(ENAMETOOLONG, PINO_STR_LIT("."));
+    cap *= 2u;
+    buf = (char*)PINO_ALLOC(pino_cur_alloc, cap, "working directory");
   }
 }
 

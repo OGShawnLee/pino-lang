@@ -22,6 +22,7 @@
 static const char enc_hex[] = "0123456789abcdef";
 static const char enc_hex_upper[] = "0123456789ABCDEF";
 static const char enc_base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static const char enc_base64url[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 static void enc_check(const uint8_t* data, int64_t len, int64_t limit) {
   if (len < 0 || len > limit || (uint64_t)len > SIZE_MAX || (!data && len)) {
@@ -58,6 +59,27 @@ PinoString pino_base64_encode(const uint8_t* data, int64_t len) {
     *out++ = enc_base64[(v >> 12) & 63];
     *out++ = i + 1 < len ? enc_base64[(v >> 6) & 63] : '=';
     *out++ = i + 2 < len ? enc_base64[v & 63] : '=';
+  }
+  return is_small ? pino_str_make_inline_ascii(small, (size_t)n) : pino_strbuf_seal_ascii(buf, n);
+}
+
+PinoString pino_base64url_encode(const uint8_t* data, int64_t len) {
+  enc_check(data, len, PINO_STR_MAX_BYTES / 4 * 3);
+  if (len == 0) return PINO_STR_EMPTY;
+  int64_t rem = len % 3;
+  int64_t n = (len / 3) * 4 + (rem == 0 ? 0 : rem + 1);
+  char small[PINO_STR_INLINE_CAP];
+  bool is_small = (uint64_t)n <= PINO_STR_INLINE_MAX;
+  PinoStrBuf* buf = is_small ? NULL : pino_strbuf_alloc(n);
+  char* out = is_small ? small : buf->data;
+  for (int64_t i = 0; i < len; i += 3) {
+    uint32_t v = (uint32_t)data[i] << 16;
+    if (i + 1 < len) v |= (uint32_t)data[i + 1] << 8;
+    if (i + 2 < len) v |= data[i + 2];
+    *out++ = enc_base64url[v >> 18];
+    *out++ = enc_base64url[(v >> 12) & 63];
+    if (i + 1 < len) *out++ = enc_base64url[(v >> 6) & 63];
+    if (i + 2 < len) *out++ = enc_base64url[v & 63];
   }
   return is_small ? pino_str_make_inline_ascii(small, (size_t)n) : pino_strbuf_seal_ascii(buf, n);
 }
@@ -149,6 +171,70 @@ PinoBytesResult pino_base64_decode(PinoString s) {
   return r;
 }
 
+static int enc_sextet_url(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '-') return 62;
+  if (c == '_') return 63;
+  return -1;
+}
+
+static PinoStrResult enc_base64url_invalid(void) {
+  static const char msg[] = "Invalid Base64url input.";
+  PinoStrResult r = {0};
+  r.err = PINO_STR_STATIC(msg, sizeof(msg) - 1);
+  return r;
+}
+
+PinoStrResult pino_base64url_decode(PinoString input) {
+  PinoStrResult r = {0};
+  const char* p = pino_str_data(&input);
+  int64_t n = pino_str_len(&input);
+  if (n == 0) {
+    r.ok = true;
+    return r;
+  }
+  int64_t rem = n % 4;
+  if (rem == 1) return enc_base64url_invalid();
+  int64_t out_len = (n / 4) * 3 + (rem == 0 ? 0 : rem - 1);
+  char small[PINO_STR_INLINE_CAP];
+  bool is_small = (uint64_t)out_len <= PINO_STR_INLINE_MAX;
+  PinoStrBuf* buf = is_small ? NULL : pino_strbuf_alloc(out_len);
+  char* out = is_small ? small : buf->data;
+  int64_t full = (n / 4) * 4;
+  for (int64_t i = 0; i < full; i += 4) {
+    int a = enc_sextet_url(p[i]), b = enc_sextet_url(p[i + 1]);
+    int c = enc_sextet_url(p[i + 2]), d = enc_sextet_url(p[i + 3]);
+    if (a < 0 || b < 0 || c < 0 || d < 0) {
+      if (buf != NULL) pino_str_release(pino_strbuf_seal_ascii(buf, 0));
+      return enc_base64url_invalid();
+    }
+    *out++ = (char)(uint8_t)((a << 2) | (b >> 4));
+    *out++ = (char)(uint8_t)((b << 4) | (c >> 2));
+    *out++ = (char)(uint8_t)((c << 6) | d);
+  }
+  if (rem == 2) {
+    int a = enc_sextet_url(p[full]), b = enc_sextet_url(p[full + 1]);
+    if (a < 0 || b < 0 || (b & 15)) {
+      if (buf != NULL) pino_str_release(pino_strbuf_seal_ascii(buf, 0));
+      return enc_base64url_invalid();
+    }
+    *out++ = (char)(uint8_t)((a << 2) | (b >> 4));
+  } else if (rem == 3) {
+    int a = enc_sextet_url(p[full]), b = enc_sextet_url(p[full + 1]), c = enc_sextet_url(p[full + 2]);
+    if (a < 0 || b < 0 || c < 0 || (c & 3)) {
+      if (buf != NULL) pino_str_release(pino_strbuf_seal_ascii(buf, 0));
+      return enc_base64url_invalid();
+    }
+    *out++ = (char)(uint8_t)((a << 2) | (b >> 4));
+    *out++ = (char)(uint8_t)((b << 4) | (c >> 2));
+  }
+  r.ok = true;
+  r.value = is_small ? pino_str_make_inline(small, (size_t)out_len) : pino_strbuf_seal(buf, out_len);
+  return r;
+}
+
 static uint32_t enc_rotr(uint32_t x, unsigned n) {
   return (x >> n) | (x << (32 - n));
 }
@@ -201,31 +287,139 @@ static void enc_sha256_block(uint32_t state[8], const uint8_t* block) {
   state[7] += h;
 }
 
-PinoString pino_sha256_bytes(const uint8_t* data, int64_t len) {
-  enc_check(data, len, (int64_t)(UINT64_MAX / 8));
-  uint32_t state[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-                       0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
-  uint64_t bits = (uint64_t)len * 8;
+typedef struct EncSha256Ctx {
+  uint32_t state[8];
+  uint64_t total_bits;
+  uint8_t buf[64];
+  size_t buf_len;
+} EncSha256Ctx;
+
+static void enc_sha256_init(EncSha256Ctx* ctx) {
+  ctx->state[0] = 0x6a09e667u;
+  ctx->state[1] = 0xbb67ae85u;
+  ctx->state[2] = 0x3c6ef372u;
+  ctx->state[3] = 0xa54ff53au;
+  ctx->state[4] = 0x510e527fu;
+  ctx->state[5] = 0x9b05688cu;
+  ctx->state[6] = 0x1f83d9abu;
+  ctx->state[7] = 0x5be0cd19u;
+  ctx->total_bits = 0;
+  ctx->buf_len = 0;
+}
+
+static void enc_sha256_update(EncSha256Ctx* ctx, const uint8_t* data, int64_t len) {
+  if (len <= 0) return;
+  ctx->total_bits += (uint64_t)len * 8u;
+  if (ctx->buf_len > 0) {
+    size_t need = 64u - ctx->buf_len;
+    if ((uint64_t)len < need) {
+      memcpy(ctx->buf + ctx->buf_len, data, (size_t)len);
+      ctx->buf_len += (size_t)len;
+      return;
+    }
+    memcpy(ctx->buf + ctx->buf_len, data, need);
+    enc_sha256_block(ctx->state, ctx->buf);
+    data += need;
+    len -= (int64_t)need;
+    ctx->buf_len = 0;
+  }
   while (len >= 64) {
-    enc_sha256_block(state, data);
+    enc_sha256_block(ctx->state, data);
     data += 64;
     len -= 64;
   }
-  /* Append the one bit and big-endian length in one or two final blocks. */
+  if (len > 0) {
+    memcpy(ctx->buf, data, (size_t)len);
+    ctx->buf_len = (size_t)len;
+  }
+}
+
+static void enc_sha256_final(EncSha256Ctx* ctx, uint8_t out[32]) {
   uint8_t tail[128] = {0};
-  if (len) memcpy(tail, data, (size_t)len);
-  tail[len] = 0x80;
-  int end = len < 56 ? 64 : 128;
-  for (int i = 0; i < 8; i++) tail[end - 1 - i] = (uint8_t)(bits >> (8 * i));
-  enc_sha256_block(state, tail);
-  if (end == 128) enc_sha256_block(state, tail + 64);
+  if (ctx->buf_len > 0) memcpy(tail, ctx->buf, ctx->buf_len);
+  tail[ctx->buf_len] = 0x80;
+  int end = ctx->buf_len < 56u ? 64 : 128;
+  for (int i = 0; i < 8; i++) tail[end - 1 - i] = (uint8_t)(ctx->total_bits >> (8 * i));
+  enc_sha256_block(ctx->state, tail);
+  if (end == 128) enc_sha256_block(ctx->state, tail + 64);
+  for (int i = 0; i < 32; i++) out[i] = (uint8_t)(ctx->state[i / 4] >> (24 - 8 * (i % 4)));
+}
+
+static void enc_sha256_raw(const uint8_t* data, int64_t len, uint8_t out[32]) {
+  EncSha256Ctx ctx;
+  enc_sha256_init(&ctx);
+  enc_sha256_update(&ctx, data, len);
+  enc_sha256_final(&ctx, out);
+}
+
+static void enc_wipe(void* ptr, size_t n) {
+  volatile uint8_t* p = (volatile uint8_t*)ptr;
+  for (size_t i = 0; i < n; i++) p[i] = 0;
+}
+
+PinoString pino_sha256_bytes(const uint8_t* data, int64_t len) {
+  enc_check(data, len, (int64_t)(UINT64_MAX / 8));
   uint8_t digest[32];
-  for (int i = 0; i < 32; i++) digest[i] = (uint8_t)(state[i / 4] >> (24 - 8 * (i % 4)));
+  enc_sha256_raw(data, len, digest);
   return pino_hex_encode(digest, 32);
 }
 
 PinoString pino_sha256_str(PinoString s) {
   return pino_sha256_bytes((const uint8_t*)pino_str_data(&s), pino_str_len(&s));
+}
+
+void pino_hmac_sha256_bytes(const uint8_t* key, int64_t key_len,
+                            const uint8_t* msg, int64_t msg_len,
+                            uint8_t out[32]) {
+  enc_check(key, key_len, (int64_t)(UINT64_MAX / 8));
+  enc_check(msg, msg_len, (int64_t)(UINT64_MAX / 8) - 64);
+  uint8_t k_pad[64] = {0};
+  if (key_len > 64) {
+    enc_sha256_raw(key, key_len, k_pad);
+  } else if (key_len > 0) {
+    memcpy(k_pad, key, (size_t)key_len);
+  }
+  uint8_t ipad[64];
+  uint8_t opad[64];
+  for (int i = 0; i < 64; i++) {
+    ipad[i] = (uint8_t)(k_pad[i] ^ 0x36u);
+    opad[i] = (uint8_t)(k_pad[i] ^ 0x5cu);
+  }
+  uint8_t inner[32];
+  EncSha256Ctx ctx;
+  enc_sha256_init(&ctx);
+  enc_sha256_update(&ctx, ipad, 64);
+  enc_sha256_update(&ctx, msg, msg_len);
+  enc_sha256_final(&ctx, inner);
+  enc_sha256_init(&ctx);
+  enc_sha256_update(&ctx, opad, 64);
+  enc_sha256_update(&ctx, inner, 32);
+  enc_sha256_final(&ctx, out);
+  enc_wipe(k_pad, sizeof k_pad);
+  enc_wipe(ipad, sizeof ipad);
+  enc_wipe(opad, sizeof opad);
+  enc_wipe(inner, sizeof inner);
+}
+
+PinoString pino_hmac_sha256_hex(PinoString key, PinoString msg) {
+  uint8_t digest[32];
+  pino_hmac_sha256_bytes((const uint8_t*)pino_str_data(&key), pino_str_len(&key),
+                         (const uint8_t*)pino_str_data(&msg), pino_str_len(&msg),
+                         digest);
+  return pino_hex_encode(digest, 32);
+}
+
+bool pino_constant_time_eq(const uint8_t* a, int64_t a_len,
+                           const uint8_t* b, int64_t b_len) {
+  if (a_len < 0 || b_len < 0) return false;
+  if ((!a && a_len > 0) || (!b && b_len > 0)) return false;
+  int64_t n = a_len < b_len ? a_len : b_len;
+  uint8_t diff = 0;
+  for (int64_t i = 0; i < n; i++) {
+    diff |= (uint8_t)(a[i] ^ b[i]);
+  }
+  uint64_t len_diff = (uint64_t)a_len ^ (uint64_t)b_len;
+  return ((uint64_t)diff | len_diff) == 0u;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -372,7 +566,15 @@ static PinoRtlGenRandomFn enc_get_rtl_gen_random(void) {
 static bool enc_csprng_fill(uint8_t* out, size_t n) {
   PinoRtlGenRandomFn fn = enc_get_rtl_gen_random();
   if (fn == NULL) return false;
-  return fn(out, (ULONG)n) != 0;
+  const size_t max_chunk = 0x40000000u;
+  size_t off = 0;
+  while (off < n) {
+    size_t chunk = n - off;
+    if (chunk > max_chunk) chunk = max_chunk;
+    if (fn(out + off, (ULONG)chunk) == 0) return false;
+    off += chunk;
+  }
+  return true;
 }
 #else
 static bool enc_csprng_fill(uint8_t* out, size_t n) {
@@ -396,6 +598,13 @@ static bool enc_csprng_fill(uint8_t* out, size_t n) {
   return true;
 }
 #endif
+
+bool pino_random_bytes(uint8_t* out, int64_t len) {
+  if (len < 0) return false;
+  if (len == 0) return true;
+  if (!out || (uint64_t)len > SIZE_MAX) return false;
+  return enc_csprng_fill(out, (size_t)len);
+}
 
 PinoString pino_uuid_v4(void) {
   uint8_t b[16];

@@ -2122,6 +2122,57 @@ static void test_regex(void) {
     CHECK(pino_regex_has_match(rx_rehash, PINO_STR_STATIC(rehash_in, (int64_t)rpos)));
     pino_regex_release(rx_rehash);
     CHECK(pino_stat_alloc_count - dfa_a0 == pino_stat_dealloc_count - dfa_f0);
+
+    /* re_out_append SWAR high-bit scan parity on heap buffers (offsets 0..39). */
+    PinoRegex* rx_swar = pino_regex_compile(LIT("Z"), PINO_HERE);
+    PinoString repl_empty = PINO_STR_EMPTY;
+    for (size_t pos = 0; pos < 40u; pos++) {
+      /* Pure ASCII prefix/suffix around 'Z' (non-ASCII flag cleared -> stays ASCII). */
+      char ascii_in[42];
+      memset(ascii_in, 'a', 41u);
+      ascii_in[40u] = 'Z';
+      ascii_in[41u] = '\0';
+      PinoString ascii_src = PINO_STR_STATIC(ascii_in, 41);
+      PinoString ascii_out = pino_regex_replace(rx_swar, ascii_src, repl_empty);
+      CHECK(!pino_str_is_inline(&ascii_out) && pino_str_is_ascii(&ascii_out));
+      CHECK(pino_str_len(&ascii_out) == 40 && memcmp(pino_str_data(&ascii_out), ascii_in, 40u) == 0);
+      pino_str_release(ascii_out);
+
+      /* Non-ASCII 2-byte UTF-8 ("é") placed at every offset 0..39 before 'Z'. */
+      char utf8_in[43];
+      memset(utf8_in, 'a', 41u);
+      utf8_in[pos] = (char)0xC3u;
+      utf8_in[pos + 1u] = (char)0xA9u;
+      utf8_in[41u] = 'Z';
+      utf8_in[42u] = '\0';
+      PinoString utf8_src = PINO_STR_STATIC(utf8_in, 42);
+      PinoString utf8_out = pino_regex_replace(rx_swar, utf8_src, repl_empty);
+      CHECK(!pino_str_is_inline(&utf8_out) && !pino_str_is_ascii(&utf8_out));
+      CHECK(pino_str_len(&utf8_out) == 41 && memcmp(pino_str_data(&utf8_out), utf8_in, 41u) == 0);
+      pino_str_release(utf8_out);
+
+      /* Replacement carrying non-ASCII byte after a heap ASCII prefix. */
+      if (pos == 0u) {
+        PinoString utf8_repl = pino_regex_replace(rx_swar, ascii_src, LIT("x\xC3\xA9y"));
+        CHECK(!pino_str_is_inline(&utf8_repl) && !pino_str_is_ascii(&utf8_repl));
+        CHECK(pino_str_len(&utf8_repl) == 44 && memcmp(pino_str_data(&utf8_repl), ascii_in, 40u) == 0 &&
+              memcmp(pino_str_data(&utf8_repl) + 40u, "x\xC3\xA9y", 4u) == 0);
+        pino_str_release(utf8_repl);
+      }
+    }
+    /* Force !src_ascii on a pure-ASCII replacement slice to exercise the SWAR loop directly. */
+    {
+      PinoString pure_ascii_src = LIT("0123456789012345678901234567890123456789Z");
+      PinoString non_ascii_repl = pino_str_from_bytes("012345678901234567890123456789\xC3\xA9", 32);
+      CHECK(!pino_str_is_ascii(&non_ascii_repl));
+      PinoString out_mixed = pino_regex_replace(rx_swar, pure_ascii_src, non_ascii_repl);
+      CHECK(!pino_str_is_inline(&out_mixed) && !pino_str_is_ascii(&out_mixed));
+      CHECK(pino_str_len(&out_mixed) == 72 &&
+            memcmp(pino_str_data(&out_mixed) + 40, "012345678901234567890123456789\xC3\xA9", 32u) == 0);
+      pino_str_release(out_mixed);
+      pino_str_release(non_ascii_repl);
+    }
+    pino_regex_release(rx_swar);
   }
 }
 
@@ -2205,9 +2256,17 @@ static void test_os(void) {
   CHECK(run_child("exit", err, sizeof err) == 42);
   CHECK(strcmp(err, "before exit") == 0);
 
+  uint64_t cwd_a0 = pino_stat_alloc_count, cwd_f0 = pino_stat_dealloc_count;
   PinoFileResult cwd = pino_cwd();
-  CHECK(cwd.ok && pino_is_dir(cwd.value));
+  uint64_t cwd_allocs = pino_stat_alloc_count - cwd_a0;
+  CHECK(cwd.ok && pino_str_len(&cwd.value) > 0);
+  if (pino_str_len(&cwd.value) < 512) {
+    uint64_t max_expected = (uint64_t)pino_str_len(&cwd.value) <= PINO_STR_INLINE_MAX ? 0u : 1u;
+    CHECK(cwd_allocs <= max_expected);
+  }
+  CHECK(pino_is_dir(cwd.value));
   pino_str_release(cwd.value);
+  CHECK(pino_stat_alloc_count - cwd_a0 == pino_stat_dealloc_count - cwd_f0);
 }
 
 static void test_process_and_temp(void) {
@@ -3051,6 +3110,151 @@ static void test_encoding(void) {
       CHECK(!br.ok && str_is(br.err, "Invalid ISO-8601 timestamp."));
       pino_str_release(br.err);
     }
+  }
+
+  /* RFC 4648 §5 unpadded Base64url */
+  {
+    const char* b64u[] = {"", "Zg", "Zm8", "Zm9v", "Zm9vYg", "Zm9vYmE", "Zm9vYmFy"};
+    for (int i = 0; i <= 6; i++) {
+      check_owned_string(pino_base64url_encode(i ? sample : NULL, i), b64u[i]);
+      PinoStrResult dr = pino_base64url_decode(PINO_STR_STATIC(b64u[i], strlen(b64u[i])));
+      CHECK(dr.ok && pino_str_len(&dr.value) == i &&
+            (i == 0 || memcmp(pino_str_data(&dr.value), sample, (size_t)i) == 0));
+      pino_str_release(dr.value);
+      pino_str_release(dr.err);
+    }
+    const uint8_t url_diff[3] = {0xFBu, 0xFFu, 0xFEu};
+    check_owned_string(pino_base64url_encode(url_diff, 3), "-__-");
+    PinoStrResult dr_diff = pino_base64url_decode(LIT("-__-"));
+    CHECK(dr_diff.ok && pino_str_len(&dr_diff.value) == 3 &&
+          memcmp(pino_str_data(&dr_diff.value), url_diff, 3) == 0);
+    pino_str_release(dr_diff.value);
+    pino_str_release(dr_diff.err);
+
+    for (int i = 0; i <= 256; i++) {
+      PinoString enc = pino_base64url_encode(bytes, i);
+      CHECK(pino_str_is_ascii(&enc));
+      if ((uint64_t)pino_str_len(&enc) > PINO_STR_INLINE_MAX) {
+        CHECK(!pino_str_is_inline(&enc) && (enc.u.heap.owner->hdr.flags & PINO_FLAG_ASCII) != 0);
+      }
+      PinoStrResult dec = pino_base64url_decode(enc);
+      CHECK(dec.ok && pino_str_len(&dec.value) == i &&
+            (i == 0 || memcmp(pino_str_data(&dec.value), bytes, (size_t)i) == 0));
+      pino_str_release(dec.value);
+      pino_str_release(dec.err);
+      pino_str_release(enc);
+    }
+    const char* bad_b64u[] = {"A", "Zg==", "Zg=", "+/8=", "Zm+v", "Zm/v", "Zm9v\n", " Zh",
+                              "Zh", "Zm9", "AAAAA", "Zm9v!"};
+    for (size_t i = 0; i < sizeof bad_b64u / sizeof bad_b64u[0]; i++) {
+      PinoStrResult br = pino_base64url_decode(PINO_STR_STATIC(bad_b64u[i], strlen(bad_b64u[i])));
+      CHECK(!br.ok && str_is(br.err, "Invalid Base64url input."));
+      pino_str_release(br.value);
+      pino_str_release(br.err);
+    }
+    PinoStrResult br_nul = pino_base64url_decode(LIT("Zm\0v"));
+    CHECK(!br_nul.ok && str_is(br_nul.err, "Invalid Base64url input."));
+    pino_str_release(br_nul.value);
+    pino_str_release(br_nul.err);
+  }
+
+  /* RFC 4231 HMAC-SHA256 test vectors (cases 1, 2, 3, 4, 6, 7) */
+  {
+    uint8_t k20_0b[20], k20_aa[20], k25_seq[25], k131_aa[131];
+    uint8_t d50_dd[50], d50_cd[50];
+    memset(k20_0b, 0x0bu, sizeof k20_0b);
+    memset(k20_aa, 0xaau, sizeof k20_aa);
+    memset(k131_aa, 0xaau, sizeof k131_aa);
+    memset(d50_dd, 0xddu, sizeof d50_dd);
+    memset(d50_cd, 0xcdu, sizeof d50_cd);
+    for (int i = 0; i < 25; i++) k25_seq[i] = (uint8_t)(i + 1);
+
+    const char* msg1 = "Hi There";
+    const char* msg2 = "what do ya want for nothing?";
+    const char* msg6 = "Test Using Larger Than Block-Size Key - Hash Key First";
+    const char* msg7 =
+        "This is a test using a larger than block-size key and a larger than block-size data. "
+        "The key needs to be hashed before being used by the HMAC algorithm.";
+    const struct {
+      const uint8_t* key;
+      int64_t key_len;
+      const uint8_t* msg;
+      int64_t msg_len;
+      const char* hex;
+    } hmac_cases[] = {
+        {k20_0b, 20, (const uint8_t*)msg1, (int64_t)strlen(msg1),
+         "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"},
+        {(const uint8_t*)"Jefe", 4, (const uint8_t*)msg2, (int64_t)strlen(msg2),
+         "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"},
+        {k20_aa, 20, d50_dd, 50,
+         "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"},
+        {k25_seq, 25, d50_cd, 50,
+         "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"},
+        {k131_aa, 131, (const uint8_t*)msg6, (int64_t)strlen(msg6),
+         "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"},
+        {k131_aa, 131, (const uint8_t*)msg7, (int64_t)strlen(msg7),
+         "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"},
+    };
+    for (size_t i = 0; i < sizeof hmac_cases / sizeof hmac_cases[0]; i++) {
+      uint8_t digest[32];
+      pino_hmac_sha256_bytes(hmac_cases[i].key, hmac_cases[i].key_len,
+                             hmac_cases[i].msg, hmac_cases[i].msg_len, digest);
+      check_owned_string(pino_hex_encode(digest, 32), hmac_cases[i].hex);
+      PinoString hk = PINO_STR_STATIC((const char*)hmac_cases[i].key, hmac_cases[i].key_len);
+      PinoString hm = PINO_STR_STATIC((const char*)hmac_cases[i].msg, hmac_cases[i].msg_len);
+      PinoString hhex = pino_hmac_sha256_hex(hk, hm);
+      CHECK(pino_str_is_ascii(&hhex) && !pino_str_is_inline(&hhex));
+      CHECK((hhex.u.heap.owner->hdr.flags & PINO_FLAG_ASCII) != 0);
+      CHECK(str_is(hhex, hmac_cases[i].hex));
+      pino_str_release(hhex);
+    }
+    /* Empty key and empty message. */
+    uint8_t empty_mac[32];
+    pino_hmac_sha256_bytes(NULL, 0, NULL, 0, empty_mac);
+    check_owned_string(pino_hex_encode(empty_mac, 32),
+                       "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad");
+  }
+
+  /* pino_random_bytes */
+  {
+    CHECK(!pino_random_bytes(NULL, -1));
+    CHECK(pino_random_bytes(NULL, 0));
+    CHECK(!pino_random_bytes(NULL, 1));
+    const int64_t lens[] = {16, 32, 64};
+    for (size_t i = 0; i < sizeof lens / sizeof lens[0]; i++) {
+      uint8_t a[64] = {0}, b[64] = {0};
+      CHECK(pino_random_bytes(a, lens[i]));
+      CHECK(pino_random_bytes(b, lens[i]));
+      int nz_a = 0, diff = 0;
+      for (int64_t k = 0; k < lens[i]; k++) {
+        if (a[k] != 0) nz_a++;
+        if (a[k] != b[k]) diff++;
+      }
+      CHECK(nz_a > 0 && diff > 0);
+    }
+  }
+
+  /* pino_constant_time_eq */
+  {
+    const uint8_t x[17] = "0123456789abcdef";
+    uint8_t y[17];
+    memcpy(y, x, sizeof x);
+    CHECK(pino_constant_time_eq(NULL, 0, NULL, 0));
+    CHECK(pino_constant_time_eq(x, 0, y, 0));
+    CHECK(pino_constant_time_eq(x, 16, y, 16));
+    CHECK(!pino_constant_time_eq(x, -1, y, -1));
+    CHECK(!pino_constant_time_eq(x, 15, y, 16));
+    CHECK(!pino_constant_time_eq(x, 16, y, 15));
+    CHECK(!pino_constant_time_eq(NULL, 1, y, 1));
+    CHECK(!pino_constant_time_eq(x, 1, NULL, 1));
+    y[0] ^= 0x01u;
+    CHECK(!pino_constant_time_eq(x, 16, y, 16));
+    y[0] ^= 0x01u;
+    y[7] ^= 0x80u;
+    CHECK(!pino_constant_time_eq(x, 16, y, 16));
+    y[7] ^= 0x80u;
+    y[15] ^= 0x01u;
+    CHECK(!pino_constant_time_eq(x, 16, y, 16));
   }
   CHECK(pino_stat_alloc_count - allocs == pino_stat_dealloc_count - frees);
 }
@@ -3899,6 +4103,65 @@ static void test_json(void) {
     PinoString mixed_utf8 = pino_json_writer_finish(&w);
     CHECK(str_is(mixed_utf8, "\"\xC3\xA9\\n\xF0\x9F\x9A\x80\\\"\""));
     pino_str_release(mixed_utf8);
+
+    /* SWAR parser_parse_string boundaries at offsets 0..39 (escapes, UTF-8, control chars, bad UTF-8). */
+    for (size_t pos = 0; pos < 40u; pos++) {
+      /* Unescaped plain ASCII (exact length 40..40). */
+      char plain[44];
+      plain[0] = '"';
+      memset(plain + 1, 'b', 40u);
+      plain[41u] = '"';
+      plain[42u] = '\0';
+      CHECK(json_roundtrip_eq(plain, 42u, plain));
+
+      /* Escape sequence '\\n' placed at offset pos (both before and after SWAR skip). */
+      char esc_in[45];
+      esc_in[0] = '"';
+      memset(esc_in + 1, 'a', 41u);
+      esc_in[1u + pos] = '\\';
+      esc_in[2u + pos] = 'n';
+      esc_in[42u] = '"';
+      esc_in[43u] = '\0';
+      CHECK(json_roundtrip_eq(esc_in, 43u, esc_in));
+
+      /* Multibyte UTF-8 ("é") at offset pos. */
+      char utf_in[45];
+      utf_in[0] = '"';
+      memset(utf_in + 1, 'c', 40u);
+      utf_in[1u + pos] = (char)0xC3u;
+      utf_in[2u + pos] = (char)0xA9u;
+      utf_in[42u] = '"';
+      utf_in[43u] = '\0';
+      CHECK(json_roundtrip_eq(utf_in, 43u, utf_in));
+
+      /* Unescaped control character 0x1F at offset pos must be rejected. */
+      char ctrl_in[43];
+      ctrl_in[0] = '"';
+      memset(ctrl_in + 1, 'd', 40u);
+      ctrl_in[1u + pos] = (char)0x1Fu;
+      ctrl_in[41u] = '"';
+      ctrl_in[42u] = '\0';
+      JsonTestSink bad_sink;
+      json_sink_init(&bad_sink, 0);
+      CHECK(!pino_json_parse_bytes(ctrl_in, 42u, &k_json_sink_cbs, &bad_sink));
+      json_sink_free(&bad_sink);
+
+      /* Invalid UTF-8 lead byte 0xFF at offset pos must be rejected. */
+      char bad_utf[43];
+      bad_utf[0] = '"';
+      memset(bad_utf + 1, 'e', 40u);
+      bad_utf[1u + pos] = (char)0xFFu;
+      bad_utf[41u] = '"';
+      bad_utf[42u] = '\0';
+      json_sink_init(&bad_sink, 0);
+      CHECK(!pino_json_parse_bytes(bad_utf, 42u, &k_json_sink_cbs, &bad_sink));
+      json_sink_free(&bad_sink);
+    }
+    /* Escaped prefix followed by >16 plain ASCII bytes and another escape. */
+    {
+      const char* mixed_esc = "\"\\t0123456789abcdef0123456789abcdef\\\"end\"";
+      CHECK(json_roundtrip_eq(mixed_esc, strlen(mixed_esc), mixed_esc));
+    }
   }
 
   /* 10. Zero leaks across every single JSON parser & writer test above. */
@@ -5133,10 +5396,88 @@ static void match_shared_regex(void* ctx, void* result, PinoString* panic) {
   *(bool*)result = ok;
 }
 
+typedef struct DelayedChanOp {
+  PinoChannel* ch;
+  int64_t delay_ms;
+  int64_t value;
+  bool close_only;
+} DelayedChanOp;
+
+static void delayed_chan_worker(void* ctx, void* result, PinoString* panic) {
+  (void)result;
+  (void)panic;
+  DelayedChanOp* op = (DelayedChanOp*)ctx;
+  pino_sleep_ms(op->delay_ms);
+  if (op->close_only) {
+    pino_chan_close(op->ch);
+  } else {
+    (void)pino_chan_send(op->ch, &op->value);
+  }
+  pino_chan_release(op->ch);
+}
+
+static void test_channel_try_and_timeout(void) {
+  uint64_t a0 = pino_stat_alloc_count, f0 = pino_stat_dealloc_count;
+  PinoChannel* ch = pino_chan_new(2, sizeof(int64_t), NULL);
+  int64_t got = 0;
+
+  /* Empty open channel: try_recv and <= 0 timeout return 0 immediately. */
+  CHECK(pino_chan_try_recv(ch, &got) == 0);
+  CHECK(pino_chan_recv_timeout(ch, &got, 0) == 0);
+  CHECK(pino_chan_recv_timeout(ch, &got, -10) == 0);
+
+  /* Send one item: try_recv returns 1 and empties channel. */
+  int64_t sent = 12345;
+  CHECK(pino_chan_send(ch, &sent));
+  CHECK(pino_chan_try_recv(ch, &got) == 1 && got == 12345);
+  CHECK(pino_chan_try_recv(ch, &got) == 0);
+
+  /* Timeout on empty open channel returns 0 after deadline. */
+  int64_t t0 = pino_monotonic_ms();
+  CHECK(pino_chan_recv_timeout(ch, &got, 35) == 0);
+  CHECK(pino_monotonic_ms() - t0 >= 15);
+
+  /* Producer wakes timed waiter with item -> returns 1. */
+  DelayedChanOp send_op = {ch, 25, 987654, false};
+  pino_chan_retain(ch);
+  PinoTask* sender = pino_task_spawn(delayed_chan_worker, &send_op, 0, NULL);
+  got = 0;
+  CHECK(pino_chan_recv_timeout(ch, &got, 2000) == 1 && got == 987654);
+  CHECK(pino_task_join(sender, NULL, NULL));
+  pino_task_release(sender);
+
+  /* Producer closes empty channel while waiter sleeps -> returns -1. */
+  DelayedChanOp close_op = {ch, 25, 0, true};
+  pino_chan_retain(ch);
+  PinoTask* closer = pino_task_spawn(delayed_chan_worker, &close_op, 0, NULL);
+  CHECK(pino_chan_recv_timeout(ch, &got, 2000) == -1);
+  CHECK(pino_task_join(closer, NULL, NULL));
+  pino_task_release(closer);
+
+  /* Already-closed channel returns -1 immediately even with positive timeout. */
+  CHECK(pino_chan_try_recv(ch, &got) == -1);
+  CHECK(pino_chan_recv_timeout(ch, &got, 500) == -1);
+  pino_chan_release(ch);
+
+  /* Closing with buffered item drains item (1) before returning -1. */
+  PinoChannel* ch2 = pino_chan_new(2, sizeof(int64_t), NULL);
+  sent = 77;
+  CHECK(pino_chan_send(ch2, &sent));
+  pino_chan_close(ch2);
+  got = 0;
+  CHECK(pino_chan_try_recv(ch2, &got) == 1 && got == 77);
+  CHECK(pino_chan_try_recv(ch2, &got) == -1);
+  CHECK(pino_chan_recv_timeout(ch2, &got, 200) == -1);
+  pino_chan_release(ch2);
+
+  CHECK(pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0);
+}
+
 static void test_threads(void) {
   uint64_t allocs = pino_stat_alloc_count, frees = pino_stat_dealloc_count;
   test_task_lifetime();
   test_task_inline_results();
+  test_channel_try_and_timeout();
   const char* cases[] = {"thread_zero", "thread_negative", "thread_overflow"};
   for (int i = 0; i < 3; i++) {
     char err[4096];

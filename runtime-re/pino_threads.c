@@ -19,6 +19,7 @@ static void pino_stderr_mutex_init(void) {
   }
 }
 #else
+#include <errno.h>
 #include <pthread.h>
 #include <time.h>
 static pthread_mutex_t pino_stderr_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -224,6 +225,7 @@ struct PinoChannel {
  * mirror the two predicates under the lock. No wake can be lost between
  * unlocking and waiting: only a competing operation can undo readiness. */
 static bool chan_init(PinoChannel* ch) {
+  (void)pino_monotonic_ms();
   ch->not_empty = CreateEventA(NULL, TRUE, FALSE, NULL);
   if (!ch->not_empty) return false;
   ch->not_full = CreateEventA(NULL, TRUE, TRUE, NULL);
@@ -277,7 +279,7 @@ static bool init_space_condition(pthread_cond_t* cond) {
 
 static bool chan_init(PinoChannel* ch) {
   if (pthread_mutex_init(&ch->lock, NULL) != 0) return false;
-  if (pthread_cond_init(&ch->not_empty, NULL) == 0) {
+  if (init_space_condition(&ch->not_empty)) {
     if (init_space_condition(&ch->not_full)) return true;
     pthread_cond_destroy(&ch->not_empty);
   }
@@ -432,6 +434,90 @@ bool pino_chan_recv(PinoChannel* ch, void* out_elem) {
   }
   chan_unlock(ch);
   return received;
+}
+
+int32_t pino_chan_try_recv(PinoChannel* ch, void* out) {
+  chan_lock(ch);
+  int32_t status = 0;
+  if (ch->count != 0) {
+    memcpy(out, ch->slots + ch->head * ch->size, ch->size);
+    if (++ch->head == ch->capacity) ch->head = 0;
+    ch->count--;
+    chan_changed(ch, false);
+    status = 1;
+  } else if (ch->closed) {
+    status = -1;
+  }
+  chan_unlock(ch);
+  return status;
+}
+
+int32_t pino_chan_recv_timeout(PinoChannel* ch, void* out, int64_t timeout_ms) {
+  if (timeout_ms <= 0) return pino_chan_try_recv(ch, out);
+  chan_lock(ch);
+  if (!ch->closed && ch->count == 0) {
+#ifdef _WIN32
+    int64_t now = pino_monotonic_ms();
+    int64_t max_add = INT64_MAX - now;
+    int64_t deadline = timeout_ms >= max_add ? INT64_MAX : now + timeout_ms;
+    while (!ch->closed && ch->count == 0) {
+      int64_t rem = deadline - now;
+      if (rem <= 0) break;
+      DWORD wait_ms = rem > (int64_t)0x7FFFFFFEu ? (DWORD)0x7FFFFFFEu : (DWORD)rem;
+#ifdef PINO_TEST_THREADS
+      ch->waiters++;
+#endif
+      chan_unlock(ch);
+      DWORD res = WaitForSingleObject(ch->not_empty, wait_ms);
+      if (res != WAIT_OBJECT_0 && res != WAIT_TIMEOUT) abort();
+      chan_lock(ch);
+#ifdef PINO_TEST_THREADS
+      ch->waiters--;
+#endif
+      if (!ch->closed && ch->count == 0) {
+        now = pino_monotonic_ms();
+      }
+    }
+#else
+    struct timespec until;
+#ifdef __linux__
+    clock_gettime(CLOCK_MONOTONIC, &until);
+#else
+    clock_gettime(CLOCK_REALTIME, &until);
+#endif
+    /* Cap to ~10 years to avoid time_t overflow on extreme timeout values. */
+    int64_t clamped = timeout_ms > 315360000000LL ? 315360000000LL : timeout_ms;
+    until.tv_sec += (time_t)(clamped / 1000);
+    until.tv_nsec += (long)((clamped % 1000) * 1000000LL);
+    if (until.tv_nsec >= 1000000000L) {
+      until.tv_sec++;
+      until.tv_nsec -= 1000000000L;
+    }
+    while (!ch->closed && ch->count == 0) {
+#ifdef PINO_TEST_THREADS
+      ch->waiters++;
+#endif
+      int rc = pthread_cond_timedwait(&ch->not_empty, &ch->lock, &until);
+#ifdef PINO_TEST_THREADS
+      ch->waiters--;
+#endif
+      if (rc == ETIMEDOUT) break;
+      if (rc != 0) abort();
+    }
+#endif
+  }
+  int32_t status = 0;
+  if (ch->count != 0) {
+    memcpy(out, ch->slots + ch->head * ch->size, ch->size);
+    if (++ch->head == ch->capacity) ch->head = 0;
+    ch->count--;
+    chan_changed(ch, false);
+    status = 1;
+  } else if (ch->closed) {
+    status = -1;
+  }
+  chan_unlock(ch);
+  return status;
 }
 
 void pino_chan_close(PinoChannel* ch) {

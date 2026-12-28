@@ -34,6 +34,10 @@ bool pino_chan_send(PinoChannel* ch, const void* elem);
 /* Internal enqueue snapshot. A rejected send reports false. */
 bool pino_chan_send_ex(PinoChannel* ch, const void* elem, bool* now_full);
 bool pino_chan_recv(PinoChannel* ch, void* out_elem);
+/* Non-blocking and timed receives: return 1 (received), 0 (empty/timed out,
+ * still open), or -1 (empty & closed). timeout_ms <= 0 never blocks. */
+int32_t pino_chan_try_recv(PinoChannel* ch, void* out);
+int32_t pino_chan_recv_timeout(PinoChannel* ch, void* out, int64_t timeout_ms);
 void pino_chan_close(PinoChannel* ch);
 #ifdef PINO_TEST_THREADS
 size_t pino_chan_waiter_count(PinoChannel* ch);

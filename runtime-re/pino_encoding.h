@@ -28,10 +28,19 @@ typedef struct PinoIntResult {
  * diagnostic. See PinoBytesResult for release and empty-input conventions. */
 PinoString pino_base64_encode(const uint8_t* data, int64_t len);
 PinoBytesResult pino_base64_decode(PinoString s);
+PinoString pino_base64url_encode(const uint8_t* data, int64_t len);
+PinoStrResult pino_base64url_decode(PinoString input);
 PinoString pino_hex_encode(const uint8_t* data, int64_t len);
 PinoBytesResult pino_hex_decode(PinoString s);
 PinoString pino_sha256_bytes(const uint8_t* data, int64_t len);
 PinoString pino_sha256_str(PinoString s);
+void pino_hmac_sha256_bytes(const uint8_t* key, int64_t key_len,
+                            const uint8_t* msg, int64_t msg_len,
+                            uint8_t out[32]);
+PinoString pino_hmac_sha256_hex(PinoString key, PinoString msg);
+bool pino_random_bytes(uint8_t* out, int64_t len);
+bool pino_constant_time_eq(const uint8_t* a, int64_t a_len,
+                           const uint8_t* b, int64_t b_len);
 
 /* RFC 3986 percent-encoding (unreserved: A-Z a-z 0-9 - _ . ~; uppercase %XX).
  * Decode is case-insensitive and leaves '+' literal. */
