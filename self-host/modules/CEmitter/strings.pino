@@ -1,0 +1,258 @@
+module CEmitter
+
+from IR import IRFunc, IRInst, Op, Role
+from Types import text_type
+
+struct StringPlan {
+  mut append_bins set[int]
+  mut append_lhs set[int]
+  mut append_writes set[int]
+  mut append_ptrs set[int]
+  mut skip_insts set[int]
+  mut concat_parts map[int, []int]
+  mut concat_drops map[int, []int]
+}
+
+fn empty_strings() StringPlan {
+  return StringPlan {
+    append_bins: set[int],
+    append_lhs: set[int],
+    append_writes: set[int],
+    append_ptrs: set[int],
+    skip_insts: set[int],
+    concat_parts: map[int, []int],
+    concat_drops: map[int, []int]
+  }
+}
+
+fn is_str_concat(f IRFunc, id int) bool {
+  val x = f:insts[id]
+  return x:op == Op::Binary and x:text == "+" and x:typ == text_type and
+    x:args:len == 2 and f:insts[x:args[0]]:typ == text_type and f:insts[x:args[1]]:typ == text_type
+}
+
+fn is_owned_str_producer(op Op) bool {
+  return match op {
+    when Op::Binary, Op::Interpolate, Op::Call, Op::Invoke, Op::Dispatch, Op::Method, Op::Intrinsic, Op::Move -> true
+    else -> false
+  }
+}
+
+fn addr_root_slot(f IRFunc, id int) int {
+  var cur = id
+  for f:insts[cur]:op == Op::FieldAddr or f:insts[cur]:op == Op::IndexAddr {
+    cur = f:insts[cur]:args[0]
+  }
+  val root = f:insts[cur]
+  return if root:op == Op::Addr then root:aux else -1
+}
+
+fn safe_str_overwrite_gap(f IRFunc, code []int, start_i int, end_i int, slot int, is_inout bool) bool {
+  var i = start_i + 1
+  for i < end_i {
+    val x = f:insts[code[i]]
+    match x:op {
+      when Op::Store, Op::Move, Op::DropSlot {
+        if x:aux == slot { return false }
+      }
+      when Op::Write {
+        if is_inout or addr_root_slot(f, x:args[0]) == slot { return false }
+      }
+      when Op::SetGlobal {
+        if is_inout { return false }
+      }
+      when Op::Call, Op::Invoke, Op::Dispatch, Op::Method, Op::Closure, Op::Spawn {
+        if is_inout { return false }
+        for arg in x:args {
+          if f:insts[arg]:op == Op::Addr and f:insts[arg]:aux == slot { return false }
+          if (f:insts[arg]:op == Op::FieldAddr or f:insts[arg]:op == Op::IndexAddr) and addr_root_slot(f, arg) == slot {
+            return false
+          }
+        }
+      }
+      else {}
+    }
+    i += 1
+  }
+  return true
+}
+
+fn dec_only_gap(f IRFunc, code []int, start_i int, end_i int) bool {
+  var i = start_i + 1
+  for i < end_i {
+    val op = f:insts[code[i]]:op
+    if op != Op::Dec and op != Op::Keep { return false }
+    i += 1
+  }
+  return true
+}
+
+fn dec_after_pos(f IRFunc, code []int, ci int, target int) int {
+  var k = ci + 1
+  for k < code:len {
+    val next = f:insts[code[k]]
+    if next:op != Op::Dec { return -1 }
+    if next:args[0] == target { return code[k] }
+    k += 1
+  }
+  return -1
+}
+
+# Lower self-overwriting string appends (`s = s + rhs`, `s += rhs`),
+# chained 3+ way string concatenations (`"a" + b + "c"` -> `pino_str_concat_n`),
+# and owned-temporary left-associated appends (`tmp + rhs` -> `pino_str_append_owned`).
+# `pino_str_append_owned` checks `a_owner != b_owner && rc == 1`, preserving
+# full CoW and `s = s + s` aliasing safety.
+fn plan_strings(mut w Writer, f IRFunc, ptr_uses []int) {
+  w:strings = empty_strings()
+  var pos_of = map[int, int]
+  for block in f:blocks {
+    val code = block:code
+    pos_of:clear()
+    for ci, id in code { pos_of[id] = ci }
+    # Pass 1: self-overwriting `s = s + rhs` and `s += rhs` on non-cell slots.
+    for ci, id in code {
+      val x = f:insts[id]
+      if x:op != Op::Write and x:op != Op::Store { continue }
+      val bin_id = if x:op == Op::Write then x:args[1] else x:args[0]
+      if bin_id not in pos_of or not is_str_concat(f, bin_id) { continue }
+      if ptr_uses[bin_id] != 1 { continue }
+      var slot = -1
+      var ptr_id = -1
+      if x:op == Op::Write {
+        ptr_id = x:args[0]
+        val ptr = f:insts[ptr_id]
+        if ptr:op != Op::Addr { continue }
+        slot = ptr:aux
+      } else {
+        slot = x:aux
+      }
+      val s = f:slots[slot]
+      if s:cell or s:typ != text_type { continue }
+      val bi = pos_of[bin_id]
+      if not dec_only_gap(f, code, bi, ci) { continue }
+      val bin = f:insts[bin_id]
+      val lhs_id = bin:args[0]
+      val rhs_id = bin:args[1]
+      if lhs_id == rhs_id or lhs_id not in pos_of { continue }
+      val li = pos_of[lhs_id]
+      val lhs = f:insts[lhs_id]
+      var is_slot_read = false
+      var expect_uses = 2
+      if (lhs:op == Op::Load or lhs:op == Op::Borrow) and lhs:aux == slot {
+        is_slot_read = true
+        expect_uses = if lhs:op == Op::Borrow then 1 else 2
+      } else if lhs:op == Op::Read {
+        val rptr = f:insts[lhs:args[0]]
+        if rptr:op == Op::Addr and rptr:aux == slot {
+          is_slot_read = true
+          expect_uses = 2
+        }
+      }
+      if not is_slot_read or ptr_uses[lhs_id] != expect_uses { continue }
+      var dec_id = -1
+      if expect_uses == 2 {
+        dec_id = dec_after_pos(f, code, bi, lhs_id)
+        if dec_id < 0 { continue }
+      }
+      val is_inout = s:role == Role::Inout
+      if not safe_str_overwrite_gap(f, code, li, bi, slot, is_inout) { continue }
+      w:strings:append_bins:add(bin_id)
+      w:strings:append_lhs:add(lhs_id)
+      w:strings:append_writes:add(id)
+      if lhs:op == Op::Read { w:strings:append_ptrs:add(lhs:args[0]) }
+      if dec_id >= 0 { w:strings:skip_insts:add(dec_id) }
+    }
+    # Pass 2: 3+ way chained concat where intervening ops are only Dec or short literals.
+    for ci, id in code {
+      if not is_str_concat(f, id) or id in w:strings:append_bins { continue }
+      val x = f:insts[id]
+      val inner_id = x:args[0]
+      if inner_id not in pos_of or not is_str_concat(f, inner_id) { continue }
+      if inner_id in w:strings:append_bins or inner_id in w:strings:skip_insts { continue }
+      if inner_id == x:args[1] or ptr_uses[inner_id] != 2 { continue }
+      val inner_dec = dec_after_pos(f, code, ci, inner_id)
+      if inner_dec < 0 { continue }
+      val ii = pos_of[inner_id]
+      var can_flatten = true
+      var deferred = []int
+      var k = ii + 1
+      for k < ci {
+        val mid_id = code[k]
+        val mid = f:insts[mid_id]
+        if mid:op == Op::Dec {
+          val target = mid:args[0]
+          val inner = f:insts[inner_id]
+          var in_parts = target == inner:args[0] or target == inner:args[1]
+          if inner_id in w:strings:concat_parts {
+            in_parts = false
+            for p in w:strings:concat_parts[inner_id] { if p == target { in_parts = true break } }
+          }
+          if not in_parts { can_flatten = false break }
+          deferred:push(mid_id)
+        } else if mid:op != Op::Literal or not w:plan:borrowed[mid_id] {
+          can_flatten = false
+          break
+        }
+        k += 1
+      }
+      if can_flatten {
+        var parts = []int
+        var drops = deferred
+        if inner_id in w:strings:concat_parts {
+          for p in w:strings:concat_parts[inner_id] { parts:push(p) }
+          for d in w:strings:concat_drops[inner_id] { drops:push(d) }
+          w:strings:concat_parts:remove(inner_id)
+          w:strings:concat_drops:remove(inner_id)
+        } else {
+          val inner = f:insts[inner_id]
+          parts:push(inner:args[0])
+          parts:push(inner:args[1])
+        }
+        parts:push(x:args[1])
+        w:strings:skip_insts:add(inner_id)
+        w:strings:skip_insts:add(inner_dec)
+        for d in deferred { w:strings:skip_insts:add(d) }
+        w:strings:concat_parts[id] = parts
+        w:strings:concat_drops[id] = drops
+        continue
+      }
+      # Fallback: left operand is an owned fresh temporary dropped right after this `+`.
+      if inner_id not in w:strings:skip_insts and is_owned_str_producer(f:insts[inner_id]:op) {
+        w:strings:append_bins:add(id)
+        w:strings:skip_insts:add(inner_dec)
+      }
+    }
+    # Pass 3: any other `tmp + rhs` where `tmp` is an owned fresh producer dropped right after.
+    for ci, id in code {
+      if not is_str_concat(f, id) or id in w:strings:append_bins or id in w:strings:concat_parts { continue }
+      val x = f:insts[id]
+      val lhs_id = x:args[0]
+      if lhs_id == x:args[1] or lhs_id not in pos_of or lhs_id in w:strings:skip_insts { continue }
+      if not is_owned_str_producer(f:insts[lhs_id]:op) or ptr_uses[lhs_id] != 2 { continue }
+      val dec_id = dec_after_pos(f, code, ci, lhs_id)
+      if dec_id < 0 { continue }
+      w:strings:append_bins:add(id)
+      w:strings:skip_insts:add(dec_id)
+    }
+  }
+}
+
+fn emit_concat_n(mut w Writer, f IRFunc, id int, dst string) {
+  val parts = w:strings:concat_parts[id]
+  var items = []string
+  for p in parts { items:push(w:plan:values[p]) }
+  val n = items:len
+  w:add("{PinoString sh_cp[$n]={$(items:join(","))};$dst=pino_str_concat_n(sh_cp,$n);")
+  if id in w:strings:concat_drops {
+    for d in w:strings:concat_drops[id] {
+      val v = f:insts[d]:args[0]
+      if w:plan:borrowed[v] { continue }
+      var found = -1
+      for pi, p in parts { if p == v { found = pi break } }
+      if found >= 0 { w:add(w:types:ref(text_type, "sh_cp[$found]", false)) }
+      else { w:add(w:types:ref(text_type, w:plan:values[v], false)) }
+    }
+  }
+  w:add("}")
+}

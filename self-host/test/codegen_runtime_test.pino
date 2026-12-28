@@ -219,3 +219,178 @@ fn main {
 """)
   expect(run(changed, "run", "tcc", true, []string), "2\n4 1\n")
 }
+
+test "in-place string append and concat_n preserve self-aliasing and CoW safety" {
+  val m = lower_source("""
+fn bump_and_get(mut s string) string {
+  s = "ZZZ"
+  return "!"
+}
+fn grow_inout(mut s string, part string) {
+  s = s + part
+  s += "!"
+}
+fn main {
+  var a = "abc"
+  a = a + a
+  a += a
+  var b = "01234567890123456789012"
+  b = b + b
+  val b_snap = b
+  b += "END"
+  var c = "abcdefghijklmnopqrstuvwxyz"
+  c = c + c:substring(2, 24)
+  var d = "start"
+  val d_snap = d
+  d = d + bump_and_get(mut d)
+  var e = "seed"
+  val e_res = (e += "!")
+  var g = "01234567890123456789012"
+  grow_inout(mut g, "XYZ")
+  val piece = "w" + str(42) + ","
+  var h = ""
+  for i in 64 {
+    val chunk = "w" + str(i % 10) + ","
+    h = h + chunk
+  }
+  var s_heap = "012345678901234567890123456"
+  s_heap += s_heap
+  val s_mid = "a" + piece + "b" + "c"
+  println(a, b_snap:len, b:len, c:len, d, d_snap, e, e_res, g, h:len, s_heap:len, s_mid)
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("pino_str_append_owned(") and code:contains("pino_str_concat_n(") and code:contains("pino_i64_to_str(")
+  val expected = "abcabcabcabc 46 49 50 start! start seed! seed! 01234567890123456789012XYZ! 192 54 aw42,bc\n"
+  for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+}
+
+test "unboxed recursive unions preserve equality, str, hashing, CoW, and iterative drops" {
+  val m = lower_source("""
+struct Holder { t Tree }
+union Tree {
+  Leaf
+  Node(Tree, Tree)
+}
+union Expr {
+  Empty
+  Num(int)
+  Text(string)
+  Add(Expr, Expr)
+}
+union List2 {
+  Nil
+  Stop
+  Cons(int, List2)
+}
+fn make_tree(d int) Tree {
+  if d <= 0 { return Tree::Leaf }
+  return Tree::Node(make_tree(d - 1), make_tree(d - 1))
+}
+fn check_tree(t Tree) int {
+  return match t {
+    when Tree::Leaf -> 1
+    when Tree::Node(l, r) -> 1 + check_tree(l) + check_tree(r)
+  }
+}
+fn eval_expr(e Expr) int {
+  return match e {
+    when Expr::Empty -> 0
+    when Expr::Num(n) -> n
+    when Expr::Text(s) -> s:len
+    when Expr::Add(a, b) -> eval_expr(a) + eval_expr(b)
+  }
+}
+fn build_list(n int) List2 {
+  var cur = List2::Nil
+  for i in n { cur = List2::Cons(i, cur) }
+  return cur
+}
+fn sum_list(xs List2) int {
+  var total = 0
+  var cur = xs
+  for {
+    match cur {
+      when List2::Nil { break }
+      when List2::Stop { total += 100 break }
+      when List2::Cons(v, next) { total += v cur = next }
+    }
+  }
+  return total
+}
+fn main {
+  val t1 = make_tree(2)
+  val t2 = make_tree(2)
+  val shared = Tree::Node(Tree::Leaf, Tree::Leaf)
+  val dag = Tree::Node(shared, shared)
+  val holder = Holder { t: t1 }
+  var trees = [Tree::Leaf, t1]
+  var seen = set[Tree] { Tree::Leaf, t1 }
+  var lookup = map[Tree, int] { Tree::Leaf -> 10, t1 -> 20 }
+  val opt = Option::Some(dag)
+  println(check_tree(t1), t1 == t2, t1 != Tree::Leaf, shared == Tree::Leaf, type(Tree::Leaf), type(t1))
+  println(str(Tree::Leaf), str(shared), holder:t == t2, trees:len, t2 in seen, lookup[t2], opt:is_some())
+  val e = Expr::Add(Expr::Empty, Expr::Add(Expr::Num(7), Expr::Text("hello world beyond twenty two bytes")))
+  println(eval_expr(e), e == e, e != Expr::Empty, str(Expr::Num(3)))
+  val list = build_list(2000)
+  val stopped = List2::Cons(5, List2::Stop)
+  println(sum_list(list), sum_list(stopped), List2::Nil == List2::Stop, str(stopped))
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("typedef struct ShU") and code:contains("sh_dec_u") and code:contains("sh_eq_u")
+  val expected = "7 true true false union union\nTree::Leaf Tree::Node(Tree::Leaf, Tree::Leaf) true 2 true 20 true\n42 true true Expr::Num(3)\n1999000 105 false List2::Cons(5, List2::Stop)\n"
+  for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+}
+
+test "loop-hoisted PINO_RESTRICT mut struct vectors preserve CoW, empty cases, and bounds safety" {
+  val m = lower_source("""
+struct Pair {
+  mut a float
+  mut b float
+}
+fn step(mut xs []Pair, dt float) {
+  val n = xs:len
+  var i = 0
+  for i < n {
+    var j = i + 1
+    for j < n {
+      val d = xs[j]:a - xs[i]:a
+      xs[i]:b += d * dt
+      xs[j]:b -= d * dt
+      j += 1
+    }
+    i += 1
+  }
+  var k = 0
+  for k < n {
+    xs[k]:a += xs[k]:b
+    k += 1
+  }
+}
+fn grow_in_loop(mut xs []Pair) {
+  val n = xs:len
+  var i = 0
+  for i < n {
+    xs:push(Pair { a: xs[i]:a + 1.0, b: 0.0 })
+    i += 1
+  }
+}
+fn main {
+  var empty = []Pair
+  step(mut empty, 0.5)
+  var single = [Pair { a: 3.0, b: 1.0 }]
+  val single_saved = single
+  step(mut single, 0.5)
+  var xs = [Pair { a: 1.0, b: 0.0 }, Pair { a: 3.0, b: 0.0 }, Pair { a: 6.0, b: 0.0 }]
+  val saved = xs
+  step(mut xs, 0.5)
+  grow_in_loop(mut xs)
+  println(empty:len, single_saved[0]:a, single[0]:a, saved[0]:a, saved[0]:b, xs[0]:a, xs[0]:b, xs:len)
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("PINO_RESTRICT vec_")
+  val expected = "0 3.0 4.0 1.0 0.0 4.5 3.5 6\n"
+  for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+}

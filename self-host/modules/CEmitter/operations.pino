@@ -1,7 +1,8 @@
 module CEmitter
 
-fn operations(threads bool) string {
+fn operations(threads bool, has_unions bool) string {
   val handles = if threads then "  if (k==SH_CHANNEL || k==SH_TASK) return sh_str(sh_text(sh_types[v.t].display));\n" else ""
+  val u_show = if has_unions then "  if (k==SH_REC_UNION) { PinoString s=PINO_STR_EMPTY; sh_u_show(&s,v.t,v.u.ptr); return sh_str(s); }\n" else ""
   return """
 void sh_append(PinoString *s,PinoString part) { *s=pino_str_append_owned(*s,part); }
 void sh_render(PinoString *s,SV v,bool nested) {
@@ -9,7 +10,7 @@ void sh_render(PinoString *s,SV v,bool nested) {
 }
 SV sh_show(SV v,bool nested) {
   int k=sh_kind(v.t);
-""" + handles + """
+""" + handles + u_show + """
   if (v.t==8) {
     if (!nested) return sh_copy(v);
     PinoString s=SH_S("\\"");

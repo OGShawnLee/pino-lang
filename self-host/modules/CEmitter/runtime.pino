@@ -5,7 +5,7 @@ from Types import tls_stream
 # Direct calls and storage use the PIR type. SV is the interchange format
 # for dynamic operations, closures, interfaces and heterogeneous containers.
 
-fn prelude(threads bool, uses_tls bool) string {
+fn prelude(threads bool, uses_tls bool, has_unions bool) string {
   val keep_tls = if uses_tls then "  else if (v.t==$tls_stream) $(tls_prefix())stream_retain(v.u.ptr);" else ""
   val drop_tls = if uses_tls then "  else if (v.t==$tls_stream) $(tls_prefix())stream_release(v.u.ptr);" else ""
   val retain = if threads then """
@@ -16,6 +16,13 @@ fn prelude(threads bool, uses_tls bool) string {
   else if (sh_kind(v.t)==SH_CHANNEL) $(chan_prefix())release(v.u.ptr);
   else if (sh_kind(v.t)==SH_TASK) $(task_prefix())release(v.u.ptr);
 """ else ""
+  val u_proto = if has_unions then "void sh_u_inc(int t,void *p);void sh_u_dec(int t,void *p);int sh_u_tag(int t,const void *p);bool sh_u_eq(int t,const void *a,const void *b);uint64_t sh_u_hash(int t,const void *p);void sh_u_show(PinoString *s,int t,const void *p);\n" else ""
+  val u_thread_proto = if has_unions and threads then "int64_t sh_u_count(int t,const void *p);SV sh_u_field(int t,const void *p,int64_t i);SV sh_u_make(int t,int tag,SV *a,int64_t n);\n" else ""
+  val u_copy = if has_unions then "  else if (sh_kind(v.t)==SH_REC_UNION) sh_u_inc(v.t,v.u.ptr);\n" else ""
+  val u_drop = if has_unions then "  else if (sh_kind(v.t)==SH_REC_UNION) sh_u_dec(v.t,v.u.ptr);\n" else ""
+  val u_tag = if has_unions then "if (sh_kind(v.t)==SH_REC_UNION) return sh_u_tag(v.t,v.u.ptr); " else ""
+  val u_hash = if has_unions then "  if (k==SH_REC_UNION) return sh_u_hash(v.t,v.u.ptr);\n" else ""
+  val u_eq = if has_unions then "  if (k==SH_REC_UNION) return sh_u_eq(a.t,a.u.ptr,b.u.ptr);\n" else ""
   return """
 #include "pino_rt.h"
 #include "pino_regex.h"
@@ -23,6 +30,11 @@ fn prelude(threads bool, uses_tls bool) string {
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L && !defined(__TINYC__)
+#define PINO_RESTRICT restrict
+#else
+#define PINO_RESTRICT
+#endif
 #ifdef SH_NET
 #include "pino_net.h"
 #endif
@@ -33,7 +45,7 @@ fn prelude(threads bool, uses_tls bool) string {
 #include "pino_encoding.h"
 #endif
 enum { SH_SCALAR, SH_ENUM, SH_HANDLE, SH_VECTOR, SH_MAP, SH_SET, SH_POOL,
-       SH_STRUCT, SH_TUPLE, SH_UNION, SH_FUNCTION, SH_INTERFACE, SH_CELL };
+       SH_STRUCT, SH_TUPLE, SH_UNION, SH_FUNCTION, SH_INTERFACE, SH_CELL, SH_REC_UNION };
 typedef struct ShObj ShObj;
 typedef struct {
   int t;
@@ -79,6 +91,7 @@ SV sh_method(const char *name, int t, int n, SV **args, PinoLoc loc);
 #define SH_FREE(p,n) pino_dealloc(pino_cur_alloc,(p),(n))
 #define SH_IS(x) (strcmp(name,(x))==0)
 #define SH_ZERO ((SV){0})
+""" + u_proto + u_thread_proto + """
 int sh_kind(int t) { return t < 0 ? SH_CELL : sh_types[t].kind; }
 SV sh_int(int t, int64_t i) { SV v = {0}; v.t=t; v.u.i=i; return v; }
 SV sh_float(double d) { SV v = {0}; v.t=4; v.u.d=d; return v; }
@@ -126,7 +139,7 @@ $keep_tls
 #endif
   else if (v.t==12) pino_file_retain(v.u.ptr);
   else if (v.t==13) pino_sb_retain(v.u.ptr);
-""" + retain + """
+""" + retain + u_copy + """
   else if (sh_kind(v.t)>=SH_VECTOR) pino_rc_inc(&v.u.o->hdr);
   return v;
 }
@@ -141,7 +154,7 @@ $drop_tls
 #endif
   else if (v.t==12) pino_file_release(v.u.ptr);
   else if (v.t==13) pino_sb_release(v.u.ptr);
-""" + release + """
+""" + release + u_drop + """
   else if (sh_kind(v.t)>=SH_VECTOR && pino_rc_dec(&v.u.o->hdr)) {
     ShObj *o=v.u.o;
     sh_items(o,0,false);
@@ -216,7 +229,7 @@ ShVariant sh_variant(SV v,bool take) {
   if (take) sh_drop(v);
   return x;
 }
-int sh_tag(SV v) { return sh_kind(v.t)==SH_ENUM ? (int)v.u.i : v.u.o->tag; }
+int sh_tag(SV v) { """ + u_tag + """return sh_kind(v.t)==SH_ENUM ? (int)v.u.i : v.u.o->tag; }
 int sh_field_id(int t,const char *name) {
   for (int i=0;i<sh_types[t].count;i++) if (SH_IS(sh_types[t].fields[i])) return i;
   pino_panic_cstr_at("Missing field.",PINO_HERE); return 0;
@@ -301,6 +314,7 @@ uint64_t sh_hash(SV v) {
     return sh_mix(bits);
   }
   int k=sh_kind(v.t);
+""" + u_hash + """
   if (k==SH_HANDLE) return sh_mix(((uint64_t)v.u.h.gen<<32)|v.u.h.index);
   if (k<SH_VECTOR) return sh_mix((uint64_t)v.u.i);
   if (k==SH_FUNCTION) return sh_mix((uintptr_t)v.u.o);
@@ -472,6 +486,7 @@ bool sh_eq(SV a,SV b) {
   if (a.t==9) return pino_str_eq(a.u.re->pattern,b.u.re->pattern);
   if (a.t==4) return a.u.d==b.u.d;
   int k=sh_kind(a.t);
+""" + u_eq + """
   if (k==SH_HANDLE) return a.u.h.index==b.u.h.index && a.u.h.gen==b.u.h.gen;
   if (k<SH_VECTOR) return a.u.i==b.u.i;
   ShObj *x=a.u.o,*y=b.u.o;

@@ -176,6 +176,7 @@ fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right 
       return true
     }
     if x:text == "sqrt" { w:add("$dst=sqrt($a);") return true }
+    if x:text == "str" and left == integer { w:add("$dst=pino_i64_to_str($a);") return true }
   }
   return false
 }

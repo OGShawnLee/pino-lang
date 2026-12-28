@@ -94,6 +94,8 @@ struct Writer {
   mut after []string
   mut serial int
   mut loops LoopPlan
+  mut strings StringPlan
+  mut unions UnionPlan
   mut parses set[int]
   mut map_pos map[int, string]
   mut map_hits map[int, string]
@@ -165,9 +167,11 @@ struct Writer {
     val index = plan:values[key]
     if types:vector(t) {
       if loops:active >= 0 { return Place { value: "(*elem$(loops:active))", boxed: false } }
+      if id in loops:row_elems { return Place { value: loops:row_elems[id], boxed: false } }
       if id in loops:views {
         val view = loops:views[id]
-        return Place { value: "$(view)d[sh_bound($(view)n,$index,loc)]", boxed: false }
+        val bound = if id in loops:unchecked_views then index else "sh_bound($(view)n,$index,loc)"
+        return Place { value: "$(view)d[$bound]", boxed: false }
       }
       val seq = if parent:boxed then "$base.u.o" else base
       val item = types:names[x:typ]

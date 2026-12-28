@@ -1,0 +1,437 @@
+module CEmitter
+
+from IR import IRModule, IRFunc, IRInst, Op, Role, MemberKind
+from Types import TypeTag, integer, character, text_type
+
+struct UnionInfo {
+  id int
+  null_tag int
+  only_payload int
+  no_tag_field bool
+  unit_tags []int
+  payload_tags []int
+  variant_names []string
+  variant_fields [][]int
+}
+
+struct UnionPlan {
+  mut borrowed_slots set[int]
+  mut borrowed_vals set[int]
+  mut moved_args set[int]
+}
+
+fn empty_union_plan() UnionPlan {
+  return UnionPlan {
+    borrowed_slots: set[int],
+    borrowed_vals: set[int],
+    moved_args: set[int]
+  }
+}
+
+fn rec_union_field_ok(m IRModule, owner int, ft int) bool {
+  if ft == owner { return true }
+  if ft >= integer and ft <= character { return true }
+  if ft == text_type { return true }
+  return m:types:types[ft]:kind == TypeTag::Enum
+}
+
+fn is_rec_union(m IRModule, t int, used set[int]) bool {
+  val info = m:types:types[t]
+  if info:kind != TypeTag::Union or t not in used or small_union(m, t) { return false }
+  if info:name == "Option" or info:name == "Result" or info:name == "JSON" { return false }
+  if info:count != 0 { return false }
+  var has_self = false
+  var variants = 0
+  for member in m:defs[t]:members {
+    if member:kind != MemberKind::Variant { continue }
+    variants += 1
+    val fn_type = m:types:types[member:typ]
+    if fn_type:kind != TypeTag::Function { return false }
+    for i in fn_type:count - 1 {
+      val ft = m:types:arg(member:typ, i)
+      if not rec_union_field_ok(m, t, ft) { return false }
+      if ft == t { has_self = true }
+    }
+  }
+  return has_self and variants >= 1
+}
+
+fn describe_union(m IRModule, t int) UnionInfo {
+  var unit_tags = []int
+  var payload_tags = []int
+  var names = []string
+  var fields = [][]int
+  var tag = 0
+  for member in m:defs[t]:members {
+    if member:kind != MemberKind::Variant { continue }
+    names:push(member:name)
+    val fn_type = m:types:types[member:typ]
+    var ftypes = []int
+    for i in fn_type:count - 1 { ftypes:push(m:types:arg(member:typ, i)) }
+    fields:push(ftypes)
+    if ftypes:len == 0 { unit_tags:push(tag) }
+    else { payload_tags:push(tag) }
+    tag += 1
+  }
+  val null_tag = if unit_tags:len == 1 and payload_tags:len >= 1 then unit_tags[0] else -1
+  val no_tag = unit_tags:len == 1 and payload_tags:len == 1
+  val only_payload = if no_tag then payload_tags[0] else -1
+  return UnionInfo {
+    id: t,
+    null_tag: null_tag,
+    only_payload: only_payload,
+    no_tag_field: no_tag,
+    unit_tags: unit_tags,
+    payload_tags: payload_tags,
+    variant_names: names,
+    variant_fields: fields
+  }
+}
+
+fn union_field_path(u UnionInfo, tag int, pos int, expr string) string {
+  return if u:no_tag_field then "$expr->f$pos" else "$expr->u.v$tag.f$pos"
+}
+
+fn union_tag_expr(m IRModule, a ABI, t int, variant string, expr string) string {
+  val u = describe_union(m, t)
+  val tag = offset(m, t, variant)
+  if u:no_tag_field {
+    return if tag == u:null_tag then "($expr==NULL)" else "($expr!=NULL)"
+  }
+  if u:null_tag >= 0 {
+    return if tag == u:null_tag then "($expr==NULL)" else "($expr!=NULL && $expr->tag==$tag)"
+  }
+  return "($expr->tag==$tag)"
+}
+
+fn union_payload_expr(m IRModule, a ABI, t int, variant string, pos int, expr string) string {
+  val u = describe_union(m, t)
+  val tag = offset(m, t, variant)
+  return union_field_path(u, tag, pos, expr)
+}
+
+fn emit_union_typedef(m IRModule, a ABI, u UnionInfo, mut lines []string) {
+  val t = u:id
+  lines:push("typedef struct ShU$t ShU$t;")
+  if u:no_tag_field {
+    val pt = u:only_payload
+    var fdecls = ["PinoRcHeader hdr;"]
+    for i, ft in u:variant_fields[pt] { fdecls:push("$(a:names[ft]) f$i;") }
+    lines:push("struct ShU$t { $(fdecls:join(" ")) };")
+  } else {
+    var body = ["PinoRcHeader hdr; int32_t tag;"]
+    if u:payload_tags:len > 0 {
+      var arms = []string
+      for pt in u:payload_tags {
+        var fdecls = []string
+        for i, ft in u:variant_fields[pt] { fdecls:push("$(a:names[ft]) f$i;") }
+        arms:push("struct { $(fdecls:join(" ")) } v$pt;")
+      }
+      body:push("union { $(arms:join(" ")) } u;")
+    }
+    lines:push("struct ShU$t { $(body:join(" ")) };")
+  }
+  if u:null_tag < 0 {
+    for ut in u:unit_tags {
+      lines:push("static ShU$t sh_u$(t)_s$ut={.hdr=PINO_RC_IMMORTAL_HDR,.tag=$ut};")
+    }
+  }
+}
+
+fn emit_union_helpers(m IRModule, a ABI, u UnionInfo, threads bool, mut lines []string) {
+  val t = u:id
+  val label = quote(m:types:types[t]:display)
+  lines:push("static inline void sh_inc_u$t(ShU$t *p){if(p)pino_rc_inc(&p->hdr);}")
+  # Iterative tail loop on the last self-recursive field prevents stack overflow
+  # when dropping deep linear lists or skewed trees.
+  lines:push("static void sh_dec_u$t(ShU$t *p){")
+  lines:push("while(p && pino_rc_dec(&p->hdr)){ShU$t *next=NULL;")
+  for pt in u:payload_tags {
+    val ftypes = u:variant_fields[pt]
+    var last_self = -1
+    for i, ft in ftypes { if ft == t { last_self = i } }
+    if not u:no_tag_field { lines:push("if(p->tag==$pt){") }
+    for i, ft in ftypes {
+      val path = union_field_path(u, pt, i, "p")
+      if ft == t and i == last_self { lines:push("next=$path;") }
+      else if a:managed[ft] { lines:push(a:ref(ft, path, false)) }
+    }
+    if not u:no_tag_field { lines:push("}") }
+  }
+  lines:push("SH_FREE(p,sizeof *p);p=next;}}")
+  val tag_body = if u:no_tag_field then "return p ? $(u:only_payload) : $(u:null_tag);"
+    else if u:null_tag >= 0 then "return p ? p->tag : $(u:null_tag);"
+    else "return p->tag;"
+  lines:push("static inline int sh_tag_u$t(const ShU$t *p){$tag_body}")
+  lines:push("static inline SV sh_box_u$t(ShU$t *p){SV v={0};v.t=$t;v.u.ptr=p;return v;}")
+  # Equality matches ShObj sh_eq: pointer identity short-circuits.
+  lines:push("static bool sh_eq_u$t(const ShU$t *a,const ShU$t *b){")
+  lines:push("if(a==b)return true;")
+  if u:null_tag >= 0 { lines:push("if(!a || !b)return false;") }
+  if not u:no_tag_field { lines:push("if(a->tag!=b->tag)return false;") }
+  for pt in u:payload_tags {
+    if not u:no_tag_field { lines:push("if(a->tag==$pt){") }
+    var checks = []string
+    for i, ft in u:variant_fields[pt] {
+      val fa = union_field_path(u, pt, i, "a")
+      val fb = union_field_path(u, pt, i, "b")
+      if ft == t { checks:push("sh_eq_u$t($fa,$fb)") }
+      else if ft == text_type { checks:push("pino_str_eq($fa,$fb)") }
+      else { checks:push("($fa==$fb)") }
+    }
+    lines:push("return $(checks:join(" && "));")
+    if not u:no_tag_field { lines:push("}") }
+  }
+  lines:push("return true;}")
+  # Hash matches operations.pino sh_hash byte-for-byte.
+  lines:push("static uint64_t sh_hash_u$t(const ShU$t *p){")
+  lines:push("int tg=sh_tag_u$t(p);uint64_t h=(uint64_t)tg;")
+  for pt in u:payload_tags {
+    lines:push("if(tg==$pt){")
+    for i, ft in u:variant_fields[pt] {
+      val fp = union_field_path(u, pt, i, "p")
+      val fh = if ft == t then "sh_hash_u$t($fp)" else "sh_hash($(a:box(ft, fp)))"
+      lines:push("h=sh_mix(h+$fh);")
+    }
+    lines:push("}")
+  }
+  lines:push("return h;}")
+  # Show matches operations.pino sh_show byte-for-byte.
+  lines:push("static void sh_show_u$t(PinoString *s,const ShU$t *p){")
+  lines:push("int tg=sh_tag_u$t(p);sh_append(s,sh_text(sh_types[$t].name));sh_append(s,SH_S(\"::\"));")
+  lines:push("sh_append(s,sh_text(sh_types[$t].fields[tg]));")
+  for pt in u:payload_tags {
+    lines:push("if(tg==$pt){")
+    lines:push("sh_append(s,SH_S(\"(\"));")
+    for i, ft in u:variant_fields[pt] {
+      if i > 0 { lines:push("sh_append(s,SH_S(\", \"));") }
+      val fp = union_field_path(u, pt, i, "p")
+      if ft == t { lines:push("sh_show_u$t(s,$fp);") }
+      else { lines:push("sh_render(s,$(a:box(ft, fp)),true);") }
+    }
+    lines:push("sh_append(s,SH_S(\")\"));")
+    lines:push("}")
+  }
+  lines:push("}")
+  # Constructors for payload variants.
+  for pt in u:payload_tags {
+    val ftypes = u:variant_fields[pt]
+    var params = []string
+    var assigns = []string
+    for i, ft in ftypes {
+      params:push("$(a:names[ft]) f$i")
+      assigns:push("$(union_field_path(u, pt, i, "p"))=f$i;")
+    }
+    val set_tag = if u:no_tag_field then "" else "p->tag=$pt;"
+    lines:push("static inline ShU$t *sh_new_u$(t)_$pt($(params:join(","))){ShU$t *p=PINO_RC_ALLOC(pino_cur_alloc,sizeof *p,0,0,$label);$set_tag$(assigns:join(""))return p;}")
+  }
+  if threads {
+    lines:push("static int64_t sh_count_u$t(const ShU$t *p){switch(sh_tag_u$t(p)){")
+    for pt in u:payload_tags { lines:push("case $pt:return $(u:variant_fields[pt]:len);") }
+    lines:push("default:return 0;}}")
+    lines:push("static SV sh_field_u$t(const ShU$t *p,int64_t i){(void)i;switch(sh_tag_u$t(p)){")
+    for pt in u:payload_tags {
+      lines:push("case $pt:switch(i){")
+      for i, ft in u:variant_fields[pt] {
+        val fp = union_field_path(u, pt, i, "p")
+        var bx = a:box(ft, fp)
+        if a:managed[ft] { bx = "sh_copy($bx)" }
+        lines:push("case $i:return $bx;")
+      }
+      lines:push("default:break;}break;")
+    }
+    lines:push("default:break;}return SH_ZERO;}")
+    lines:push("static ShU$t *sh_make_u$t(int tag,SV *a,int64_t n){(void)a;(void)n;switch(tag){")
+    if u:null_tag >= 0 { lines:push("case $(u:null_tag):return NULL;") }
+    else {
+      for ut in u:unit_tags { lines:push("case $ut:return &sh_u$(t)_s$ut;") }
+    }
+    for pt in u:payload_tags {
+      var args = []string
+      for i, ft in u:variant_fields[pt] {
+        var un = a:unbox(ft, "a[$i]", false)
+        if a:managed[ft] {
+          if ft == t { args:push("(sh_inc_u$t($un),$un)") }
+          else if ft == text_type { args:push("pino_str_retain($un)") }
+          else { args:push("$un") }
+        } else { args:push(un) }
+      }
+      lines:push("case $pt:return sh_new_u$(t)_$pt($(args:join(",")));")
+    }
+    lines:push("default:return NULL;}}")
+  }
+}
+
+fn emit_union_dispatch(m IRModule, a ABI, threads bool) string {
+  if a:union_order:len == 0 { return "" }
+  var lines = ["void sh_append(PinoString *s,PinoString part);void sh_render(PinoString *s,SV v,bool nested);"]
+  var infos = []UnionInfo
+  for t in a:union_order {
+    val u = describe_union(m, t)
+    infos:push(u)
+    emit_union_typedef(m, a, u, mut lines)
+  }
+  for u in infos { emit_union_helpers(m, a, u, threads, mut lines) }
+  var inc = ["void sh_u_inc(int t,void *p){switch(t){"]
+  var dec = ["void sh_u_dec(int t,void *p){switch(t){"]
+  var tag = ["int sh_u_tag(int t,const void *p){switch(t){"]
+  var eq = ["bool sh_u_eq(int t,const void *a,const void *b){switch(t){"]
+  var hash = ["uint64_t sh_u_hash(int t,const void *p){switch(t){"]
+  var show = ["void sh_u_show(PinoString *s,int t,const void *p){switch(t){"]
+  for u in infos {
+    val t = u:id
+    inc:push("case $t:sh_inc_u$t(p);return;")
+    dec:push("case $t:sh_dec_u$t(p);return;")
+    tag:push("case $t:return sh_tag_u$t(p);")
+    eq:push("case $t:return sh_eq_u$t(a,b);")
+    hash:push("case $t:return sh_hash_u$t(p);")
+    show:push("case $t:sh_show_u$t(s,p);return;")
+  }
+  inc:push("default:return;}}")
+  dec:push("default:return;}}")
+  tag:push("default:return 0;}}")
+  eq:push("default:return false;}}")
+  hash:push("default:return 0;}}")
+  show:push("default:return;}}")
+  for grp in [inc, dec, tag, eq, hash, show] { lines:push(grp:join("")) }
+  if threads {
+    var cnt = ["int64_t sh_u_count(int t,const void *p){switch(t){"]
+    var fld = ["SV sh_u_field(int t,const void *p,int64_t i){switch(t){"]
+    var mk = ["SV sh_u_make(int t,int tag,SV *a,int64_t n){switch(t){"]
+    for u in infos {
+      val t = u:id
+      cnt:push("case $t:return sh_count_u$t(p);")
+      fld:push("case $t:return sh_field_u$t(p,i);")
+      mk:push("case $t:return sh_box_u$t(sh_make_u$t(tag,a,n));")
+    }
+    cnt:push("default:return 0;}}")
+    fld:push("default:return SH_ZERO;}}")
+    mk:push("default:return SH_ZERO;}}")
+    for grp in [cnt, fld, mk] { lines:push(grp:join("")) }
+  }
+  return lines:join("\n")
+}
+
+# Non-escaping read-only match traversals on immutable unboxed recursive union
+# parameters (e.g. `check_tree(t)`) borrow payloads with zero rc_inc / rc_dec.
+fn plan_borrowed_unions(mut w Writer, f IRFunc) {
+  w:unions = empty_union_plan()
+  if w:types:union_order:len == 0 { return }
+  var pinned = set[int]
+  var store_count = []int { len: f:slots:len, init: 0 }
+  var store_src = []int { len: f:slots:len, init: -1 }
+  for x in f:insts {
+    if x:op == Op::Addr { pinned:add(x:aux) }
+    else if x:op == Op::Store {
+      store_count[x:aux] += 1
+      store_src[x:aux] = x:args[0]
+    }
+  }
+  var slots = set[int]
+  for i, s in f:slots {
+    if not w:types:unboxed_union(s:typ) or s:cell or i in pinned { continue }
+    if s:role == Role::Param and s:borrowed { slots:add(i) }
+    else if s:role == Role::Local and store_count[i] == 1 {
+      val src = f:insts[store_src[i]]
+      if src:op == Op::Payload { slots:add(i) }
+    }
+  }
+  if slots:len == 0 { return }
+  # Fixed-point shrink: keep a slot borrowed only while its single source (for
+  # locals) stays borrowed and no value derived from it has a consuming or
+  # escaping use. Pino calls always borrow arguments from the caller.
+  var changed = true
+  for changed {
+    changed = false
+    var vals = set[int]
+    for i, x in f:insts {
+      if (x:op == Op::Load or x:op == Op::Borrow or x:op == Op::Move) and x:aux in slots {
+        vals:add(i)
+      }
+    }
+    var val_changed = true
+    for val_changed {
+      val_changed = false
+      for i, x in f:insts {
+        if i in vals { continue }
+        if x:op == Op::Payload and w:types:unboxed_union(x:typ) and x:args[0] in vals {
+          vals:add(i)
+          val_changed = true
+        }
+      }
+    }
+    var bad_vals = set[int]
+    for block in f:blocks {
+      val ev = block:exit:value
+      if ev >= 0 and ev in vals { bad_vals:add(ev) }
+      for id in block:code {
+        val x = f:insts[id]
+        for ai, arg in x:args {
+          if arg not in vals { continue }
+          val ok = match x:op {
+            when Op::Tag, Op::Payload, Op::Call, Op::Dec, Op::Keep -> true
+            when Op::Binary -> x:text == "==" or x:text == "!="
+            when Op::Store -> ai == 0 and x:aux in slots
+            else -> false
+          }
+          if not ok { bad_vals:add(arg) }
+        }
+      }
+    }
+    for s in slots {
+      var bad = false
+      if f:slots[s]:role == Role::Local {
+        if store_src[s] not in vals { bad = true }
+      }
+      if not bad {
+        for bv in bad_vals {
+          val bx = f:insts[bv]
+          if (bx:op == Op::Load or bx:op == Op::Borrow or bx:op == Op::Move) and bx:aux == s {
+            bad = true
+            break
+          }
+          if bx:op == Op::Payload and bx:args[0] in vals {
+            var root = bx:args[0]
+            for f:insts[root]:op == Op::Payload { root = f:insts[root]:args[0] }
+            if f:insts[root]:aux == s { bad = true break }
+          }
+        }
+      }
+      if bad {
+        slots:remove(s)
+        changed = true
+      }
+    }
+    if not changed {
+      w:unions:borrowed_slots = slots
+      w:unions:borrowed_vals = vals
+    }
+  }
+}
+
+fn emit_union_variant(mut w Writer, f IRFunc, code []int, ci int, id int, x IRInst, dst string) {
+  val t = x:typ
+  val u = describe_union(w:m, t)
+  val tag = offset(w:m, t, x:text)
+  if x:args:len == 0 {
+    if u:null_tag == tag { w:add("$dst=NULL;") }
+    else { w:add("$dst=&sh_u$(t)_s$tag;") }
+    return
+  }
+  var arg_vals = []string
+  for i, arg_id in x:args {
+    val ft = f:insts[arg_id]:typ
+    val aval = w:plan:values[arg_id]
+    if w:types:managed[ft] {
+      var count = 0
+      for other in x:args { if other == arg_id { count += 1 } }
+      if count == 1 and not w:plan:borrowed[arg_id] and arg_id not in w:unions:borrowed_vals and arg_id not in w:unions:moved_args and immediate_dec_after(code, ci, arg_id, f) {
+        w:unions:moved_args:add(arg_id)
+      } else {
+        w:add(w:types:ref(ft, aval, true))
+      }
+    }
+    arg_vals:push(aval)
+  }
+  w:add("$dst=sh_new_u$(t)_$tag($(arg_vals:join(",")));")
+}

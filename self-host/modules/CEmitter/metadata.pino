@@ -163,7 +163,7 @@ fn offset(m IRModule, typ int, name string) int {
   panic("No field '$name' in $(m:types:types[typ]:display)")
 }
 
-fn metadata(m IRModule, options Features) string {
+fn metadata(m IRModule, a ABI, options Features) string {
   var lines = []string
   var descriptors = ["const ShType sh_types[]={"]
   var methods = ["int sh_method_id(int t,const char *name){", "(void)name; switch(t){"]
@@ -209,6 +209,7 @@ fn metadata(m IRModule, options Features) string {
     val first = m:types:arg(id, 0)
     val second = if info:kind == TypeTag::Function then m:types:result(id) else m:types:arg(id, 1)
     var tag = kind(info:kind)
+    if a:unboxed_union(id) { tag = "SH_REC_UNION" }
     if info:kind == TypeTag::Resource and info:count > 0 {
       tag = if info:name == "Task" then "SH_TASK" else "SH_CHANNEL"
     }

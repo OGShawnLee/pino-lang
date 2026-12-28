@@ -133,7 +133,7 @@ SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
       case SH_VECTOR: s="vector"; break;
       case SH_ENUM: s="enum"; break;
       case SH_STRUCT: s="struct"; break;
-      case SH_UNION: s="union"; break;
+      case SH_UNION: case SH_REC_UNION: s="union"; break;
       case SH_FUNCTION: s="function"; break;
       case SH_TUPLE: s="tuple"; break;
       default: break;

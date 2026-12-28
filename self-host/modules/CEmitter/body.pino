@@ -25,6 +25,8 @@ fn emit_body(mut w Writer, id int, f IRFunc) {
   plan_loops(mut w, f, ptr_uses)
   plan_elements(mut w, f)
   plan_parses(mut w, f)
+  plan_borrowed_unions(mut w, f)
+  plan_strings(mut w, f, ptr_uses)
   plan_map_lookups(mut w, f, preds, ptr_uses)
   plan_compound_reads(mut w, f, ptr_uses)
   val switches = plan_switches(w:m, f, preds, w:plan)
@@ -177,7 +179,7 @@ fn plan_compound_reads(mut w Writer, f IRFunc, ptr_uses []int) {
       val x = f:insts[n]
       if x:op != Op::Read { continue }
       val ptr_id = x:args[0]
-      if ptr_uses[ptr_id] != 2 or ptr_id in declared_rp { continue }
+      if ptr_uses[ptr_id] != 2 or ptr_id in declared_rp or ptr_id in w:strings:append_ptrs { continue }
       val root = place_root(w:m, f, ptr_id, w:types, true)
       if not root:ok { continue }
       var wi = ri + 1
@@ -254,6 +256,9 @@ fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan]) {
       dispatch = switches[i]:code
     }
     var line = -1
+    if i in w:loops:hoisted { w:add(w:loops:hoisted[i]) }
+    if i in w:loops:row_decls { w:add(w:loops:row_decls[i]) }
+    if i in w:loops:row_store { w:add(w:loops:row_store[i]) }
     for j in limit {
       val n = block:code[j]
       val next = f:insts[n]:line
@@ -262,11 +267,12 @@ fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan]) {
         line = next
       }
       if n in w:loops:elements { begin_element(mut w, f, n) }
-      emit_instruction(mut w, f, n)
+      emit_instruction(mut w, f, block:code, j, n)
       w:loops:active = -1
       w:finish()
     }
     if i in w:loops:before { w:add(w:loops:before[i]) }
+    if i in w:loops:row_load { w:add(w:loops:row_load[i]) }
     if dispatch != "" { w:add(dispatch) continue }
     match exit:kind {
       when End::Return {

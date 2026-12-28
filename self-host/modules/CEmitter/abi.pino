@@ -10,6 +10,8 @@ struct ABI {
   mut vectors []bool
   effects []bool
   mut records []bool
+  mut unions []bool
+  mut union_order []int
   mut managed []bool
   mut order []int
   mut sizes []int
@@ -18,6 +20,8 @@ struct ABI {
   fn native(t int) bool { return names[t] != "SV" }
 
   fn inline_union(t int) bool { return names[t] == "ShVariant" }
+
+  fn unboxed_union(t int) bool { return unions[t] }
 
   fn scalar(t int) bool { return (t >= integer and t <= character) or names[t] == "int32_t" }
 
@@ -28,6 +32,7 @@ struct ABI {
     if t == decimal { return "sh_float($v)" }
     if t == text_type { return "sh_str($v)" }
     if self:inline_union(t) { return "sh_box_variant($t,$v)" }
+    if self:unboxed_union(t) { return "sh_box_u$t($v)" }
     if records[t] { return "sh_pack$t($v)" }
     if self:vector(t) { return "sh_obj($t,$v)" }
     return "sh_int($t,$v)"
@@ -36,6 +41,7 @@ struct ABI {
   fn unbox(t int, v string, take bool) string {
     if not self:native(t) { return v }
     if self:inline_union(t) { return "sh_variant($v,$take)" }
+    if self:unboxed_union(t) { return "((ShU$t *)($v).u.ptr)" }
     if records[t] { return if take then "sh_unpack$t($v)" else "sh_view$t($v)" }
     if t == decimal { return "($v).u.d" }
     if t == text_type { return "($v).u.s" }
@@ -46,6 +52,7 @@ struct ABI {
   fn ref(t int, v string, retain bool) string {
     if not managed[t] { return "" }
     if records[t] { return if retain then "sh_inc$t(&$v);" else "sh_dec$t(&$v);" }
+    if self:unboxed_union(t) { return if retain then "sh_inc_u$t($v);" else "sh_dec_u$t($v);" }
     if t == text_type { return if retain then "pino_str_retain($v);" else "pino_str_release($v);" }
     if self:vector(t) { return if retain then "sh_retain_vec($v);" else "sh_release_vec($t,$v);" }
     return if retain then "sh_copy($v);" else "sh_drop($v);"
@@ -162,10 +169,11 @@ fn small_union(m IRModule, t int) bool {
 
 fn abi(m IRModule) ABI {
   val used = reachable_types(m)
-  var a = ABI { names: []string, vectors: []bool, effects: effects(m), records: []bool, managed: []bool, order: []int, sizes: []int, used: used }
+  var a = ABI { names: []string, vectors: []bool, effects: effects(m), records: []bool, unions: []bool, union_order: []int, managed: []bool, order: []int, sizes: []int, used: used }
   for t, info in m:types:types {
     var name = "SV"
     var size = 32
+    var rec_u = false
     if t >= integer and t <= character {
       name = scalar_type(t)
       size = 8
@@ -173,9 +181,11 @@ fn abi(m IRModule) ABI {
     else if info:kind == TypeTag::Vector { name = "PinoVec$t*" size = 8 }
     else if info:kind == TypeTag::Enum { name = "int32_t" size = 4 }
     else if small_union(m, t) { name = "ShVariant" size = 16 }
+    else if is_rec_union(m, t, used) { name = "ShU$t*" size = 8 rec_u = true a:union_order:push(t) }
     a:names:push(name)
     a:vectors:push(info:kind == TypeTag::Vector)
     a:records:push(false)
+    a:unions:push(rec_u)
     a:managed:push(m:defs[t]:managed and name != "ShVariant")
     a:sizes:push(size)
   }
@@ -190,8 +200,10 @@ fn string_int_map(m IRModule, t int) bool {
   return m:types:types[t]:kind == TypeTag::Map and m:types:arg(t, 0) == text_type and m:types:arg(t, 1) == integer
 }
 
-fn layouts(m IRModule, a ABI) string {
+fn layouts(m IRModule, a ABI, threads bool) string {
   var lines = []string
+  val union_code = emit_union_dispatch(m, a, threads)
+  if union_code != "" { lines:push(union_code) }
   var elems = set[int]
   var element = ["int sh_element(int t){switch(t){"]
   for t, info in m:types:types {

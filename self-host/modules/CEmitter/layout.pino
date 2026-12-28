@@ -279,6 +279,10 @@ fn binary(op string, t int, left int, right int, a string, b string, types ABI) 
     if op == "!=" { return "!pino_str_eq($a,$b)" }
     if op == "+" { return "pino_str_concat($a,$b)" }
   }
+  if left == right and types:unboxed_union(left) {
+    if op == "==" { return "sh_eq_u$left($a,$b)" }
+    if op == "!=" { return "!sh_eq_u$left($a,$b)" }
+  }
   if left == right and types:names[left] == "int32_t" { return "$a$op$b" }
   return ""
 }

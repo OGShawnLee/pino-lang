@@ -309,3 +309,43 @@ test "invalid capacities and worker panics are fatal" {
   expect_panic("val q = channel[int](0)", "Channel capacity must be positive and fit in memory.")
   expect_panic("fn main { val t = spawn fn { if true { panic(\"worker failure\") } return 1 } t:join() }", "worker failure")
 }
+
+union ChanTree {
+  Leaf
+  Node(ChanTree, ChanTree)
+}
+
+union ChanExpr {
+  Nil
+  Stop
+  Word(string, ChanExpr)
+}
+
+fn chan_tree_size(t ChanTree) int {
+  return match t {
+    when ChanTree::Leaf -> 1
+    when ChanTree::Node(l, r) -> 1 + chan_tree_size(l) + chan_tree_size(r)
+  }
+}
+
+test "unboxed recursive unions cross channels and spawn without leaks" {
+  val leaf = ChanTree::Leaf
+  val pair = ChanTree::Node(leaf, leaf)
+  val dag = ChanTree::Node(pair, pair)
+  val ch = channel[ChanTree](2)
+  assert ch:send(leaf)
+  assert ch:send(dag)
+  val got_leaf = ch:recv() or { panic("missing leaf") }
+  val got_dag = ch:recv() or { panic("missing dag") }
+  assert got_leaf == ChanTree::Leaf and got_dag == dag and chan_tree_size(got_dag) == 7
+  val expr = ChanExpr::Word("a heap allocated recursive union payload string", ChanExpr::Stop)
+  val worker = spawn fn {
+    return match expr {
+      when ChanExpr::Word(s, ChanExpr::Stop) -> ChanExpr::Word(s + "!", ChanExpr::Nil)
+      else -> ChanExpr::Nil
+    }
+  }
+  val result = worker:join()
+  assert str(result) == "ChanExpr::Word(\"a heap allocated recursive union payload string!\", ChanExpr::Nil)"
+  ch:close()
+}
