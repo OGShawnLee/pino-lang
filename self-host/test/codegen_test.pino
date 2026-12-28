@@ -554,3 +554,48 @@ fn main {
   options:memory = true
   expect(execute(m, "run", options), "-1 42 123456789012 0 fé🌲 world\n")
 }
+
+test "by_pointer callers elide retains only when non-aliasing and byte_at borrows" {
+  val m = lower_source("""
+struct Big {
+  mut x int
+  mut y int
+  mut z int
+  mut w int
+  mut items []int
+}
+fn check_alias(orig Big, mut cur Big) {
+  cur:x = 77
+  cur:items[0] = 99
+  println(orig:x, orig:items[0], cur:x, cur:items[0])
+}
+fn check_field_alias(orig Big, mut items []int) {
+  items[0] = 55
+  println(orig:items[0], items[0])
+}
+fn read_disjoint(orig Big, mut out []int) {
+  out:push(orig:x + orig:y + orig:z + orig:w + orig:items[0])
+}
+fn find_byte(s string, needle int) int {
+  var i = 0
+  for i < s:byte_len {
+    if int(s:byte_at(i)) == needle { return i }
+    i += 1
+  }
+  return -1
+}
+fn main {
+  var s = Big { x: 1, y: 2, z: 3, w: 4, items: [10, 20] }
+  check_alias(s, mut s)
+  check_field_alias(s, mut s:items)
+  var out = []int
+  read_disjoint(s, mut out)
+  println(out[0], find_byte("hello/world", 47))
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("sh_byte(p0,")
+  assert not code:contains("pino_str_retain(x")
+  val expected = "1 10 77 99\n99 55\n141 5\n"
+  for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+}

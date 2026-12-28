@@ -253,6 +253,38 @@ test "opaque resources and non-transferable representations are rejected" {
   rejected_body("val xs = map[Channel[int], int]", "PN3102")
 }
 
+struct FlatRecord {
+  id int
+  label string
+  tags []int
+}
+
+test "bulk 256 KiB byte vectors and flat records cross channels without leaks" {
+  var payload = []byte
+  val size = 262144
+  payload:reserve(size)
+  for i in size { payload:push(byte(i % 251)) }
+  val empty_bytes = []byte
+  val ch = channel[[]byte](2)
+  assert ch:send(empty_bytes)
+  assert ch:send(payload)
+  val e = ch:recv() or { panic("missing empty") }
+  val got = ch:recv() or { panic("missing payload") }
+  assert e:len == 0 and got:len == size
+  assert got[0] == byte(0) and got[250] == byte(250) and got[251] == byte(0) and got[size - 1] == byte((size - 1) % 251)
+  val q = channel[FlatRecord](2)
+  val rec = FlatRecord { id: 99, label: "a flat record label longer than inline SSO", tags: [1, 2, 3] }
+  val worker = spawn fn {
+    assert q:send(rec)
+    val echo = q:recv() or { panic("missing echo") }
+    return echo:id + echo:tags:len
+  }
+  assert worker:join() == 102
+  # Verify discard path on queued 256 KiB raw byte packet.
+  assert ch:send(payload)
+  ch:close()
+}
+
 test "invalid capacities and worker panics are fatal" {
   expect_panic("val q = channel[int](0)", "Channel capacity must be positive and fit in memory.")
   expect_panic("fn main { val t = spawn fn { if true { panic(\"worker failure\") } return 1 } t:join() }", "worker failure")

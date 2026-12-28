@@ -223,14 +223,21 @@ fn network_helpers() string {
   return """
 /* Result[[]byte, IOError] always uses a native uint8_t vector. */
 SV sh_tcp_read(int t,PinoTcpStream *stream,int64_t limit) {
-  PinoNetReadResult r=pino_tcp_stream_read(stream,limit);
-  if (r.err_kind) return sh_error(t,r.err_kind,r.err_msg);
-  SV bytes=sh_new(sh_types[t].first,0,r.len);
-  if (r.len>0) {
-    memcpy(bytes.u.o->a,r.data,(size_t)r.len);
-    bytes.u.o->len=r.len;
-    SH_FREE(r.data,(size_t)r.len);
+  if (limit<1 || limit>1048576) {
+    PinoReadIntoResult r=pino_tcp_stream_read_into(stream,NULL,limit);
+    return sh_error(t,r.err_tag,r.err_msg);
   }
+  SV bytes=sh_new(sh_types[t].first,0,limit);
+  PinoReadIntoResult r=pino_tcp_stream_read_into(stream,(uint8_t *)bytes.u.o->a,limit);
+  if (!r.ok) {
+    sh_drop(bytes);
+    return sh_error(t,r.err_tag,r.err_msg);
+  }
+  if (r.n==0) {
+    sh_drop(bytes);
+    return sh_wrap(t,0,sh_new(sh_types[t].first,0,0));
+  }
+  bytes.u.o->len=r.n;
   return sh_wrap(t,0,bytes);
 }
 SV sh_tcp_write(int t,PinoTcpStream *stream,ShObj *bytes) {

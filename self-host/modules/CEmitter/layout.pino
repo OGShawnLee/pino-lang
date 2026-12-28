@@ -30,6 +30,46 @@ fn uses(f IRFunc, x IRInst) []int {
   return args
 }
 
+fn has_addr_arg(f IRFunc, x IRInst) bool {
+  for arg in x:args {
+    if address(f:insts[arg]:op) { return true }
+  }
+  return false
+}
+
+fn safe_by_ptr_arg(f IRFunc, x IRInst, i int, arg_id int, has_effects bool) bool {
+  val arg = f:insts[arg_id]
+  if (arg:op != Op::Load and arg:op != Op::Borrow) or f:slots[arg:aux]:cell { return false }
+  val slot = arg:aux
+  val is_inout_slot = f:slots[slot]:role == Role::Inout
+  if is_inout_slot and has_effects { return false }
+  for j, other_id in x:args {
+    if j == i { continue }
+    if not address(f:insts[other_id]:op) { continue }
+    var cur = other_id
+    for f:insts[cur]:op == Op::FieldAddr or f:insts[cur]:op == Op::IndexAddr {
+      cur = f:insts[cur]:args[0]
+    }
+    val root = f:insts[cur]
+    if root:op == Op::Addr {
+      if root:aux == slot { return false }
+      if is_inout_slot and f:slots[root:aux]:role == Role::Inout { return false }
+    } else if is_inout_slot { return false }
+  }
+  return true
+}
+
+fn immediate_dec_after(code []int, ci int, arg_id int, f IRFunc) bool {
+  var k = ci + 1
+  for k < code:len {
+    val next = f:insts[code[k]]
+    if next:op != Op::Dec { return false }
+    if next:args[0] == arg_id { return true }
+    k += 1
+  }
+  return false
+}
+
 fn layout(m IRModule, f IRFunc, a ABI) Layout {
   val n = f:insts:len
   var plan = empty_layout()
@@ -44,7 +84,7 @@ fn layout(m IRModule, f IRFunc, a ABI) Layout {
   var last = []int { len: n, init: -1 }
   for b, block in f:blocks {
     epoch += 1
-    for id in block:code {
+    for ci, id in block:code {
       val x = f:insts[id]
       match x:op {
         when Op::Load, Op::Borrow {
@@ -63,13 +103,29 @@ fn layout(m IRModule, f IRFunc, a ABI) Layout {
           if roots[v] == epoch { plan:borrowed[v] = true }
         }
         when Op::Call {
-          if a:effects[x:aux] { epoch += 1 }
-          else {
-            for arg in x:args { if address(f:insts[arg]:op) { epoch += 1 break } }
+          val callee = m:funcs[x:aux]
+          val bumps = a:effects[x:aux] or has_addr_arg(f, x)
+          if bumps {
+            for ai, arg_id in x:args {
+              if ai < callee:slots:len and by_pointer(callee, ai, a) and roots[arg_id] == epoch and
+                safe_by_ptr_arg(f, x, ai, arg_id, a:effects[x:aux]) and
+                immediate_dec_after(block:code, ci, arg_id, f) {
+                  plan:borrowed[arg_id] = true
+                }
+            }
+            epoch += 1
           }
         }
-        when Op::Store, Op::Move, Op::Write, Op::Read, Op::SetGlobal, Op::DropSlot,
-        Op::Dispatch, Op::Invoke, Op::Method, Op::VectorInit { epoch += 1 }
+        when Op::Move {
+          if a:managed[x:typ] or f:slots[x:aux]:cell { epoch += 1 }
+        }
+        when Op::Method {
+          if not (x:text == "byte_at" and x:args:len == 2 and f:insts[x:args[0]]:typ == text_type) {
+            epoch += 1
+          }
+        }
+        when Op::Store, Op::Write, Op::Read, Op::SetGlobal, Op::DropSlot,
+        Op::Dispatch, Op::Invoke, Op::VectorInit { epoch += 1 }
         else {}
       }
       if x:args:len > plan:width { plan:width = x:args:len }

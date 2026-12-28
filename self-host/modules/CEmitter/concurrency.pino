@@ -15,18 +15,26 @@ fn snapshot_helpers() string {
 /* A packet owns process allocations only. An edge is a scalar, a visible
  * string packet, a channel pin or an integer node index. Local objects
  * stay pinned while packing and are cleared before publication. */
+#define SH_INLINE_NODES 8
+#define SH_INLINE_MEMO 16
 typedef struct {
-  int t,tag;
+  int t,tag,elem;
   int64_t len,cap;
   SV *edges;
+  uint8_t *raw;
   SV local;
 } ShNode;
 typedef struct {
   SV root;
   size_t count,cap;
   ShNode *nodes;
+  ShNode inline_nodes[SH_INLINE_NODES];
 } ShPacket;
-typedef struct { ShPacket *packet; size_t *slots; } ShPacker;
+typedef struct {
+  ShPacket *packet;
+  size_t *slots;
+  size_t inline_slots[SH_INLINE_MEMO];
+} ShPacker;
 
 static void *sh_packet_array(size_t n,size_t width) {
   if (!n) return NULL;
@@ -48,12 +56,12 @@ static void sh_packet_grow(ShPacker *w) {
   ShPacket *p=w->packet;
   size_t old=p->cap;
   if (old>SIZE_MAX/4) pino_panic_cstr_at("Too many snapshot objects.",PINO_HERE);
-  p->cap=old ? old*2 : 8;
+  p->cap=old ? old*2 : SH_INLINE_NODES;
   ShNode *nodes=sh_packet_array(p->cap,sizeof *nodes);
   if (old) memcpy(nodes,p->nodes,old*sizeof *nodes);
-  pino_packet_free(p->nodes,old*sizeof *nodes);
+  if (p->nodes!=p->inline_nodes) pino_packet_free(p->nodes,old*sizeof *nodes);
   p->nodes=nodes;
-  pino_packet_free(w->slots,2*old*sizeof *w->slots);
+  if (w->slots!=w->inline_slots) pino_packet_free(w->slots,2*old*sizeof *w->slots);
   w->slots=sh_packet_array(2*p->cap,sizeof *w->slots);
   memset(w->slots,0,2*p->cap*sizeof *w->slots);
   for (size_t i=0;i<p->count;i++) w->slots[sh_memo_slot(w,nodes[i].local)]=i+1;
@@ -74,26 +82,35 @@ static SV sh_pack_edge(ShPacker *w,SV v) {
   if (!w->slots[k]) {
     ShObj *o=v.u.o;
     ShNode *node=&p->nodes[p->count++];
-    node->t=v.t; node->tag=o->tag; node->len=o->len; node->cap=o->cap;
+    node->t=v.t; node->tag=o->tag; node->elem=o->elem; node->len=o->len; node->cap=o->cap;
     node->local=v;
-    node->edges=sh_packet_array((size_t)o->len,sizeof(SV));
+    if (o->elem==6) {
+      node->edges=NULL;
+      node->raw=sh_packet_array((size_t)o->len,1);
+      if (o->len>0) memcpy(node->raw,o->a,(size_t)o->len);
+    } else {
+      node->raw=NULL;
+      node->edges=sh_packet_array((size_t)o->len,sizeof(SV));
+    }
     w->slots[k]=p->count;
   } else sh_drop(v);
   return sh_int(v.t,(int64_t)(w->slots[k]-1));
 }
 static ShPacket *sh_snapshot(SV value) {
   ShPacket *p=sh_packet_array(1,sizeof *p);
-  *p=(ShPacket){0};
-  ShPacker w={p,NULL};
+  p->root=SH_ZERO; p->count=0; p->cap=SH_INLINE_NODES; p->nodes=p->inline_nodes;
+  ShPacker w; w.packet=p; w.slots=w.inline_slots;
+  memset(w.inline_slots,0,sizeof w.inline_slots);
   p->root=sh_pack_edge(&w,sh_copy(value));
   for (size_t i=0;i<p->count;i++) {
     /* Appending nodes can relocate the table, but never the edges. */
     ShObj *o=p->nodes[i].local.u.o;
+    if (p->nodes[i].elem==6) continue;
     SV *edges=p->nodes[i].edges;
     for (int64_t j=0;j<o->len;j++) edges[j]=sh_pack_edge(&w,sh_get(o,j));
   }
   for (size_t i=0;i<p->count;i++) sh_drop(sh_take(&p->nodes[i].local));
-  pino_packet_free(w.slots,2*p->cap*sizeof *w.slots);
+  if (w.slots!=w.inline_slots) pino_packet_free(w.slots,2*p->cap*sizeof *w.slots);
   return p;
 }
 static void sh_drop_edge(SV v) {
@@ -107,10 +124,14 @@ static void sh_packet_drop(void *slot) {
   sh_drop_edge(p->root);
   for (size_t i=0;i<p->count;i++) {
     ShNode *node=&p->nodes[i];
-    for (int64_t j=0;j<node->len;j++) sh_drop_edge(node->edges[j]);
-    pino_packet_free(node->edges,(size_t)node->len*sizeof(SV));
+    if (node->elem==6) {
+      pino_packet_free(node->raw,(size_t)node->len);
+    } else {
+      for (int64_t j=0;j<node->len;j++) sh_drop_edge(node->edges[j]);
+      pino_packet_free(node->edges,(size_t)node->len*sizeof(SV));
+    }
   }
-  pino_packet_free(p->nodes,p->cap*sizeof(ShNode));
+  if (p->nodes!=p->inline_nodes) pino_packet_free(p->nodes,p->cap*sizeof(ShNode));
   pino_packet_free(p,sizeof *p);
 }
 static SV sh_unpack_edge(ShPacket *p,SV *edge) {
@@ -130,7 +151,15 @@ static SV sh_restore(ShPacket *p) {
   for (size_t i=p->count;i>0;i--) {
     ShNode *n=&p->nodes[i-1];
     ShObj *o=n->local.u.o;
-    for (int64_t j=0;j<n->len;j++) sh_push(o,sh_unpack_edge(p,&n->edges[j]));
+    if (n->elem==6) {
+      if (n->len>0) {
+        sh_reserve(o,n->len);
+        memcpy(o->a,n->raw,(size_t)n->len);
+        o->len=n->len;
+      }
+    } else {
+      for (int64_t j=0;j<n->len;j++) sh_push(o,sh_unpack_edge(p,&n->edges[j]));
+    }
   }
   SV value=sh_unpack_edge(p,&p->root);
   for (size_t i=0;i<p->count;i++) sh_drop(p->nodes[i].local);
