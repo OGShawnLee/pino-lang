@@ -69,7 +69,7 @@ fn http_pool_helpers(m IRModule, a ABI) string {
     if params == 0 {
       cases:push("    case $fid: if (sh_pool_events) return (PinoNetResult){3,SH_S(\"Use a named HTTP factory without captures.\")}; res=sh_call($fid,NULL); break;")
     } else if params == 1 {
-      cases:push("    case $fid: { if (!sh_pool_events) return (PinoNetResult){3,SH_S(\"Use a named HTTP factory without captures.\")}; pino_chan_retain(sh_pool_events); SV ch=SH_ZERO; ch.t=sh_pool_chan_t; ch.u.ptr=sh_pool_events; SV *argv[1]={&ch}; res=sh_call($fid,argv); sh_drop(ch); break; }")
+      cases:push("    case $fid: { if (!sh_pool_events) return (PinoNetResult){3,SH_S(\"Use a named HTTP factory without captures.\")}; $(chan_prefix())retain(sh_pool_events); SV ch=SH_ZERO; ch.t=sh_pool_chan_t; ch.u.ptr=sh_pool_events; SV *argv[1]={&ch}; res=sh_call($fid,argv); sh_drop(ch); break; }")
     }
   }
   val dispatch = cases:join("\n")
@@ -167,12 +167,12 @@ static SV sh_run_http_pool(int t,PinoString addr,SV opt,SV events,SV make,bool w
   sh_pool_chan_t=with_chan ? events.t : 0;
   const char *stop_path=getenv("PINO_TEST_HTTP_STOP_FILE");
   ShPoolStop state={stop_path,0,0};
-  PinoTask *watcher=(stop_path && *stop_path) ? pino_task_try_spawn(sh_pool_watch,&state,0,NULL) : NULL;
+  PinoTask *watcher=(stop_path && *stop_path) ? $(task_prefix())try_spawn(sh_pool_watch,&state,0,NULL) : NULL;
   PinoNetResult r=pino_http_serve_pool(addr,&opts,&cb,fid,watcher ? (const volatile int *)&state.stop : NULL);
   if (watcher) {
     pino_atomic_add_fetch(&state.done,1);
-    pino_task_join(watcher,NULL,NULL);
-    pino_task_release(watcher);
+    $(task_prefix())join(watcher,NULL,NULL);
+    $(task_prefix())release(watcher);
   }
   sh_pool_events=NULL;
   sh_pool_chan_t=0;

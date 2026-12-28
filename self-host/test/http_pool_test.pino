@@ -79,11 +79,37 @@ fn main() Result[void, IOError] {
 }
 """, "PN3605", "Use a named HTTP factory without captures.")
 
-  rejects("""
+  val wrapper = """
 fn run(f fn () -> Result[fn (HTTPRequest) -> HTTPResponse, IOError]) Result[void, IOError] {
   return http_serve_pool("127.0.0.1:0", HTTPServerOptions {}, f)
 }
+"""
+  accepts(wrapper)
+  rejects(wrapper + """
+fn main() Result[void, IOError] {
+  val msg = "captured"
+  return run(fn () Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+    return Result::Failure(IOError::Gremlin(msg))
+  })
+}
 """, "PN3605", "Use a named HTTP factory without captures.")
+  val named = """
+fn factory() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  return Result::Failure(IOError::Gremlin("unused"))
+}
+"""
+  accepts(wrapper + named + "fn main() Result[void, IOError] { return run(factory) }")
+  for call in ["run", "alias"] {
+    val bind = if call == "alias" then "val alias = run" else ""
+    rejects(wrapper + named + """
+test "calls both paths" {
+  val _ = run(factory)
+  $bind
+  var dynamic = factory
+  val _ = $call(dynamic)
+}
+""", "PN3605", "Use a named HTTP factory without captures.")
+  }
 
   rejects("""
 fn h(r HTTPRequest) HTTPResponse { return HTTPResponse { status: 200, headers: []HTTPHeader, body: "" } }

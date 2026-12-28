@@ -10,8 +10,9 @@ fn define_builtins(mut c State) {
     "time", "sleep", "now_unix_ms", "monotonic_ms", "sleep_ms", "clear", "panic", "regex", "json_parse", "json_stringify", "read_file", "write_file", "append_file",
     "file_exists", "make_dir", "remove_file", "is_dir", "args", "env", "exit", "cwd", "temp_dir", "list_dir", "exec_process",
     "file_open", "read_stdin_bytes", "write_stdout_raw", "string_builder",
-    "path_join", "path_dir", "path_base", "path_ext",
+    "executable_path", "path_join", "path_dir", "path_base", "path_ext",
     "base64_encode", "base64_decode", "hex_encode", "hex_decode", "sha256", "sha256_str",
+    "base64url_encode", "base64url_decode", "hmac_sha256", "hmac_sha256_hex", "random_bytes", "constant_time_eq",
     "tcp_listen", "tcp_connect", "http_get", "http_request", "http_serve",
     "http_serve_pool", "http_serve_pool_with", "eprint_line_sync"
   ] {
@@ -77,16 +78,20 @@ fn check_builtin(mut c State, name string, count int, first int, second int) int
       return builtin_signature(mut c, [text_type, text_type], ret)
     }
     when "string_builder" { return builtin_signature(mut c, [integer], string_builder_type) }
-    when "path_join" { return builtin_signature(mut c, [text_type, text_type], text_type) }
+    when "path_join", "hmac_sha256_hex" { return builtin_signature(mut c, [text_type, text_type], text_type) }
     when "path_dir", "path_base", "path_ext", "sha256_str" { return builtin_signature(mut c, [text_type], text_type) }
-    when "base64_encode", "hex_encode", "sha256" {
+    when "base64_encode", "base64url_encode", "hex_encode", "sha256" {
       val bytes = c:types:vector(octet)
       return builtin_signature(mut c, [bytes], text_type)
     }
-    when "base64_decode", "hex_decode" {
+    when "hmac_sha256", "constant_time_eq" {
+      val bytes = c:types:vector(octet)
+      return builtin_signature(mut c, [bytes, bytes], if name == "hmac_sha256" then bytes else boolean)
+    }
+    when "base64_decode", "base64url_decode", "hex_decode", "random_bytes" {
       val bytes = c:types:vector(octet)
       val ret = result_type(mut c, bytes, io)
-      return builtin_signature(mut c, [text_type], ret)
+      return builtin_signature(mut c, [if name == "random_bytes" then integer else text_type], ret)
     }
     when "clear" { return builtin_signature(mut c, []int, unit_type) }
     when "exit" { return builtin_signature(mut c, [integer], never) }
@@ -144,7 +149,7 @@ fn check_builtin(mut c State, name string, count int, first int, second int) int
       val ret = c:types:vector(text_type)
       return builtin_signature(mut c, []int, ret)
     }
-    when "temp_dir" { return builtin_signature(mut c, []int, text_type) }
+    when "temp_dir", "executable_path" { return builtin_signature(mut c, []int, text_type) }
     when "env" {
       val ret = option_type(mut c, text_type)
       return builtin_signature(mut c, [text_type], ret)
@@ -206,6 +211,10 @@ fn check_method(mut c State, typ int, name string, arity int) int {
       return unknown
     }
     if c:types:types[typ]:name == "Channel" {
+      if name == "try_recv" or name == "recv_timeout" {
+        val ret = result_type(mut c, item, builtin_type(c, "RecvError"))
+        return builtin_signature(mut c, if name == "try_recv" then []int else [integer], ret)
+      }
       return match name {
         when "send" -> builtin_signature(mut c, [item], boolean)
         when "recv" -> builtin_signature(mut c, []int, option_type(mut c, item))

@@ -17,7 +17,9 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
         w:add("$dst=sh_send($a,$item);")
       }
       when "recv" { w:add("$dst=sh_recv($a,$t);") }
-      when "close" { w:add("pino_chan_close($a.u.ptr);") }
+      when "try_recv" { w:add("$dst=sh_poll($a,$t,false,0);") }
+      when "recv_timeout" { w:add("$dst=sh_poll($a,$t,true,$b);") }
+      when "close" { w:add("$(chan_prefix())close($a.u.ptr);") }
       else { return false }
     }
     return true

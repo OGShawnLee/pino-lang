@@ -1,0 +1,112 @@
+test "executable path names the running program" {
+  val path = executable_path()
+  assert path:byte_len > 0 and file_exists(path)
+  if env("OS"):unwrap_or("") == "Windows_NT" { assert path:lower():ends_with(".exe") }
+}
+
+fn expect_gremlin(result Result[[]byte, IOError]) {
+  match result {
+    when Result::Failure(err) { assert err is IOError::Gremlin }
+    else { panic("Expected an I/O error.") }
+  }
+}
+
+test "Base64url preserves binary data without padding" {
+  assert base64url_encode([]byte) == ""
+  assert base64url_decode(""):unwrap() == []byte
+  assert base64url_encode("f":bytes()) == "Zg"
+  assert base64url_encode("fo":bytes()) == "Zm8"
+  val binary = [byte(251), byte(255), byte(0), byte(0)]
+  assert base64url_encode(binary) == "-_8AAA"
+  assert base64url_decode("-_8AAA"):unwrap() == binary
+  var large = []byte
+  for i in 256 { large:push(byte(i)) }
+  assert base64url_decode(base64url_encode(large)):unwrap() == large
+  for text in ["a", "Zg==", "Zm8=", "+w", "/w", "Zm v", "?g"] {
+    expect_gremlin(base64url_decode(text))
+  }
+}
+
+fn repeat_byte(value int, count int) string {
+  val key = string_builder(count)
+  for count { key:write_byte(byte(value)) }
+  return key:to_string()
+}
+
+fn check_mac(key string, msg string, expected string) {
+  val raw = hmac_sha256(key:bytes(), msg:bytes())
+  assert raw:len == 32 and hex_encode(raw) == expected
+  assert hmac_sha256_hex(key, msg) == expected
+}
+
+test "RFC 4231 HMAC-SHA256 cases 1, 2 and 6" {
+  check_mac(repeat_byte(11, 20), "Hi There", "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+  check_mac("Jefe", "what do ya want for nothing?", "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+  check_mac(repeat_byte(170, 131), "Test Using Larger Than Block-Size Key - Hash Key First",
+    "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+}
+
+test "random bytes and constant-time comparison" {
+  expect_gremlin(random_bytes(-1))
+  assert random_bytes(0):unwrap() == []byte
+  val a = random_bytes(32):unwrap()
+  val b = random_bytes(32):unwrap()
+  val zeros = []byte { len: 32, init: byte(0) }
+  assert a:len == 32 and b:len == 32 and a != zeros and b != zeros and a != b
+  assert constant_time_eq([]byte, []byte)
+  assert constant_time_eq(a, a)
+  assert not constant_time_eq(a, b)
+  assert not constant_time_eq([byte(1)], [byte(0)])
+  assert not constant_time_eq([byte(0)], [byte(0), byte(0)])
+}
+
+@@Generic[T]
+fn receive_cases(value T) {
+  val ch = channel[T](2)
+  assert ch:try_recv() == Result::Failure(RecvError::Empty)
+  for ms in [-1, 0, 5] { assert ch:recv_timeout(ms) == Result::Failure(RecvError::Timeout) }
+  assert ch:send(value)
+  assert ch:try_recv():unwrap() == value
+  assert ch:send(value)
+  assert ch:recv_timeout(0):unwrap() == value
+
+  # Delay each worker on an empty channel, without relying on scheduler timing.
+  val delay = channel[int](1)
+  val sender = spawn fn {
+    assert delay:recv_timeout(20) == Result::Failure(RecvError::Timeout)
+    return ch:send(value)
+  }
+  assert ch:recv_timeout(5000):unwrap() == value
+  assert sender:join()
+  val closer = spawn fn {
+    assert delay:recv_timeout(20) == Result::Failure(RecvError::Timeout)
+    ch:close()
+    return true
+  }
+  assert ch:recv_timeout(5000) == Result::Failure(RecvError::Closed)
+  assert closer:join()
+  assert ch:try_recv() == Result::Failure(RecvError::Closed)
+
+  val buffered = channel[T](2)
+  assert buffered:send(value) and buffered:send(value)
+  buffered:close()
+  assert buffered:try_recv():unwrap() == value
+  assert buffered:recv_timeout(10):unwrap() == value
+  assert buffered:recv_timeout(0) == Result::Failure(RecvError::Closed)
+}
+
+test "poll and timed receive transfer integers and owned heap strings" {
+  receive_cases(42)
+  receive_cases(repeat_byte(65, 100))
+}
+
+test "RecvError can cross channel and task boundaries" {
+  val q = channel[RecvError](1)
+  val item = RecvError::Timeout
+  val task = spawn fn {
+    assert q:send(item)
+    return RecvError::Closed
+  }
+  assert q:recv_timeout(5000):unwrap() == item
+  assert task:join() == RecvError::Closed
+}

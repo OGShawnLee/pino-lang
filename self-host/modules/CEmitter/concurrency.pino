@@ -4,6 +4,10 @@ module CEmitter
 # names here so bootstrap artifacts contain no thread feature directives.
 pub fn thread_flag() string { return "PINO_" + "THREADS" }
 
+fn chan_prefix() string { return "pino_" + "chan_" }
+
+fn task_prefix() string { return "pino_" + "task_" }
+
 fn thread_file(ext string) string { return "pino_" + "threads.$ext" }
 
 fn snapshot_helpers() string {
@@ -96,7 +100,7 @@ static void sh_drop_edge(SV v) {
   if (v.t==8) {
     PinoStringPacket *s=v.u.ptr;
     pino_drop_string_packet(&s);
-  } else if (sh_kind(v.t)==SH_CHANNEL) pino_chan_release(v.u.ptr);
+  } else if (sh_kind(v.t)==SH_CHANNEL) $(chan_prefix())release(v.u.ptr);
 }
 static void sh_packet_drop(void *slot) {
   ShPacket *p=*(ShPacket**)slot;
@@ -134,7 +138,7 @@ static SV sh_restore(ShPacket *p) {
   return value;
 }
 
-/* pino_task_spawn enters this callback through pino_thread_run. Its
+/* $(task_prefix())spawn enters this callback through pino_thread_run. Its
  * closure and return value both live exclusively on the worker heap. */
 static void sh_worker(void *ctx,void *out,PinoString *panic) {
   (void)panic;
@@ -146,30 +150,37 @@ static void sh_worker(void *ctx,void *out,PinoString *panic) {
 }
 SV sh_spawn(int t,SV fn) {
   SV v={0}; v.t=t;
-  v.u.ptr=pino_task_spawn(sh_worker,sh_snapshot(fn),sizeof(ShPacket*),sh_packet_drop);
+  v.u.ptr=$(task_prefix())spawn(sh_worker,sh_snapshot(fn),sizeof(ShPacket*),sh_packet_drop);
   return v;
 }
 SV sh_join(SV task) {
   ShPacket *p=NULL;
   PinoString panic=PINO_STR_EMPTY;
-  if (!pino_task_join(task.u.ptr,&p,&panic)) pino_panic_at(panic,PINO_HERE);
+  if (!$(task_prefix())join(task.u.ptr,&p,&panic)) pino_panic_at(panic,PINO_HERE);
   return sh_restore(p);
 }
 SV sh_channel(int t,int64_t capacity) {
   SV v={0}; v.t=t;
-  v.u.ptr=pino_chan_new(capacity,sizeof(ShPacket*),sh_packet_drop);
+  v.u.ptr=$(chan_prefix())new(capacity,sizeof(ShPacket*),sh_packet_drop);
   return v;
 }
 bool sh_send(SV ch,SV value) {
   ShPacket *p=sh_snapshot(value);
-  if (pino_chan_send(ch.u.ptr,&p)) return true;
+  if ($(chan_prefix())send(ch.u.ptr,&p)) return true;
   sh_packet_drop(&p);
   return false;
 }
 SV sh_recv(SV ch,int t) {
   ShPacket *p=NULL;
-  if (!pino_chan_recv(ch.u.ptr,&p)) return sh_new(t,1,0);
+  if (!$(chan_prefix())recv(ch.u.ptr,&p)) return sh_new(t,1,0);
   return sh_wrap(t,0,sh_restore(p));
+}
+SV sh_poll(SV ch,int t,bool timed,int64_t ms) {
+  ShPacket *p=NULL;
+  int32_t status=timed ? $(chan_prefix())recv_timeout(ch.u.ptr,&p,ms) : $(chan_prefix())try_recv(ch.u.ptr,&p);
+  if (status==1) return sh_wrap(t,0,sh_restore(p));
+  /* RecvError variants in prelude order: Empty, Timeout, Closed. */
+  return sh_wrap(t,1,sh_int(sh_types[t].second,status<0 ? 2 : timed ? 1 : 0));
 }
 """
 }

@@ -190,6 +190,21 @@ SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
     return sh_float((sh_num(x)<sh_num(y))==SH_IS("min") ? sh_num(x) : sh_num(y));
   }
   if (SH_IS("args")) return sh_strings(t,pino_args());
+  if (SH_IS("executable_path")) {
+    PinoString path=pino_executable_path();
+#if defined(SH_FTLC_WINDOWS) && !defined(_WIN32)
+    /* FTLC supports /proc/self/exe but defines neither platform macro
+     * used by the runtime's Windows and Linux implementations. */
+    if (!pino_str_len(&path)) {
+      char *resolved=realpath("/proc/self/exe",NULL);
+      if (resolved) {
+        path=pino_str_from_bytes(resolved,(int64_t)strlen(resolved));
+        free(resolved);
+      }
+    }
+#endif
+    return sh_str(path);
+  }
   if (SH_IS("temp_dir")) return sh_str(pino_temp_dir());
   if (SH_IS("env") || SH_IS("readline")) {
     PinoString out=PINO_STR_EMPTY;
@@ -222,6 +237,37 @@ SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
   if (SH_IS("uuid_v4")) return sh_str(pino_uuid_v4());
   if (SH_IS("format_iso8601")) return sh_str(pino_format_iso8601(x.u.i));
   if (SH_IS("parse_iso8601")) return sh_iso_result(t,pino_parse_iso8601(x.u.s));
+  if (SH_IS("base64url_encode")) return sh_str(pino_base64url_encode((const uint8_t *)x.u.o->a,x.u.o->len));
+  if (SH_IS("base64url_decode")) {
+    PinoStrResult r=pino_base64url_decode(x.u.s);
+    if (!r.ok) return sh_error(t,3,r.err);
+    int64_t len=pino_str_len(&r.value);
+    SV v=sh_new(sh_types[t].first,0,len);
+    if (len) memcpy(v.u.o->a,pino_str_data(&r.value),(size_t)len);
+    v.u.o->len=len;
+    pino_str_release(r.value);
+    return sh_wrap(t,0,v);
+  }
+  if (SH_IS("hmac_sha256")) {
+    SV v=sh_new(t,0,32);
+    pino_hmac_sha256_bytes((const uint8_t *)x.u.o->a,x.u.o->len,
+                           (const uint8_t *)y.u.o->a,y.u.o->len,(uint8_t *)v.u.o->a);
+    v.u.o->len=32;
+    return v;
+  }
+  if (SH_IS("hmac_sha256_hex")) return sh_str(pino_hmac_sha256_hex(x.u.s,y.u.s));
+  if (SH_IS("constant_time_eq")) return sh_bool(pino_constant_time_eq(
+      (const uint8_t *)x.u.o->a,x.u.o->len,(const uint8_t *)y.u.o->a,y.u.o->len));
+  if (SH_IS("random_bytes")) {
+    if (x.u.i<0) return sh_error(t,3,SH_S("Byte count cannot be negative."));
+    SV v=sh_new(sh_types[t].first,0,x.u.i);
+    if (!pino_random_bytes((uint8_t *)v.u.o->a,x.u.i)) {
+      sh_drop(v);
+      return sh_error(t,3,SH_S("OS random source failed."));
+    }
+    v.u.o->len=x.u.i;
+    return sh_wrap(t,0,v);
+  }
   if (SH_IS("base64_encode")) return sh_str(pino_base64_encode((const uint8_t *)x.u.o->a,x.u.o->len));
   if (SH_IS("base64_decode")) return sh_bytes(t,pino_base64_decode(x.u.s));
   if (SH_IS("hex_encode")) return sh_str(pino_hex_encode((const uint8_t *)x.u.o->a,x.u.o->len));

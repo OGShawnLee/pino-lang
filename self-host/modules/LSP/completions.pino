@@ -93,6 +93,7 @@ fn intrinsic_names(c CheckResult, typ int) []string {
     return ["len", "length", "byte_len", "byte_at", "bytes", "lower", "upper", "trim", "trim_start", "trim_end",
       "contains", "starts_with", "ends_with", "split", "replace", "substring", "index_of", "last_index_of", "clone", "to_owned", "cstr", "to_cstring"]
   }
+  if t:name == "Channel" { return ["send", "recv", "try_recv", "recv_timeout", "close"] }
   if t:name == "TCPStream" { return ["read", "read_bytes", "write", "write_bytes", "close"] }
   if t:name == "Option" { return ["is_some", "is_none", "unwrap", "unwrap_or"] }
   if t:name == "Result" { return ["is_success", "is_failure", "unwrap", "unwrap_or"] }
@@ -112,6 +113,8 @@ fn property(name string) bool {
 
 fn intrinsic_params(c CheckResult, name string, sig int) []string {
   val labels = match name {
+    when "recv_timeout" -> ["timeout_ms"]
+    when "send" -> ["value"]
     when "push", "add", "remove" -> ["item"]
     when "substring" -> ["start", "len"]
     when "replace" -> ["old", "new"]

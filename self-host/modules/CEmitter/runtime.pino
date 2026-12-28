@@ -5,12 +5,12 @@ module CEmitter
 
 fn prelude(threads bool) string {
   val retain = if threads then """
-  else if (sh_kind(v.t)==SH_CHANNEL) pino_chan_retain(v.u.ptr);
-  else if (sh_kind(v.t)==SH_TASK) pino_task_retain(v.u.ptr);
+  else if (sh_kind(v.t)==SH_CHANNEL) $(chan_prefix())retain(v.u.ptr);
+  else if (sh_kind(v.t)==SH_TASK) $(task_prefix())retain(v.u.ptr);
 """ else ""
   val release = if threads then """
-  else if (sh_kind(v.t)==SH_CHANNEL) pino_chan_release(v.u.ptr);
-  else if (sh_kind(v.t)==SH_TASK) pino_task_release(v.u.ptr);
+  else if (sh_kind(v.t)==SH_CHANNEL) $(chan_prefix())release(v.u.ptr);
+  else if (sh_kind(v.t)==SH_TASK) $(task_prefix())release(v.u.ptr);
 """ else ""
   return """
 #include "pino_rt.h"

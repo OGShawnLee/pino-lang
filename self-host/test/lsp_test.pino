@@ -339,6 +339,21 @@ test "completion separates instance, static, variant, and standard library membe
   assert hover(mut server, 1, 4):contains("mut fn push(item int) void")
 }
 
+test "prelude and channel completions include crypto and timed receives" {
+  var server = LSPServer::new()
+  send(mut server, opened(uri, "val ch = channel[int](1)\nch:"))
+  val methods = labels(mut server, 1, 3)
+  for name in ["send", "recv", "try_recv", "recv_timeout", "close"] { assert name in methods }
+  send(mut server, changed(uri, "RecvError::"))
+  val variants = labels(mut server, 0, 11)
+  for name in ["Empty", "Timeout", "Closed"] { assert name in variants }
+  send(mut server, changed(uri, "println(1)"))
+  val names = labels(mut server, 0, 0)
+  for name in ["executable_path", "base64url_encode", "base64url_decode", "hmac_sha256", "hmac_sha256_hex", "random_bytes", "constant_time_eq", "RecvError"] {
+    assert name in names
+  }
+}
+
 test "lexical completion respects block scope, prefix, comments and strings" {
   var server = LSPServer::new()
   clean(mut server, """fn helper(arg int) {

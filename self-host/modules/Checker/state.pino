@@ -60,6 +60,7 @@ fn prelude() ParseResult {
   return parse(SourceFile::new("<prelude>", """
 @@Generic[T] pub union Option { Some(T) None }
 @@Generic[T E] pub union Result { Success(T) Failure(E) }
+pub enum RecvError { Empty Timeout Closed }
 pub union IOError { NotFound(string) PermissionDenied(string) AlreadyExists(string) Gremlin(string) }
 pub struct ProcessResult { pub exit_code int pub stdout string pub stderr string }
 pub struct HTTPHeader { pub name string pub value string }

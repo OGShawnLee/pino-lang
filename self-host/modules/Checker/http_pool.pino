@@ -39,6 +39,7 @@ struct FileReturnIndex {
 }
 
 struct HttpPoolIndex {
+  indirect_refs set[int]
   calls_by_callee map[int, []HttpSite]
   structs_by_owner map[int, []HttpSite]
   fn_by_scope map[int, int]
@@ -62,6 +63,7 @@ fn build_file_return_index(a ASTArena) FileReturnIndex {
 }
 
 fn build_http_pool_index(c State, unit CompiledUnit) HttpPoolIndex {
+  var indirect_refs = set[int]
   var calls_by_callee = map[int, []HttpSite]
   var structs_by_owner = map[int, []HttpSite]
   var fn_by_scope = map[int, int]
@@ -81,10 +83,12 @@ fn build_http_pool_index(c State, unit CompiledUnit) HttpPoolIndex {
     val has_syms = checked:resolved_syms:len == a:exprs:len
     val has_types = checked:expr_types:len == a:exprs:len
     if not has_syms and not has_types { continue }
+    var direct = set[int]
     for i, e in a:exprs {
       if has_syms and e:kind == ExprKind::Call {
         var callee = e:left
         if a:exprs[callee]:kind == ExprKind::Generic { callee = a:exprs[callee]:left }
+        direct:add(callee)
         val sym = checked:resolved_syms[callee]
         if sym >= 0 {
           if sym not in calls_by_callee { calls_by_callee[sym] = []HttpSite }
@@ -98,8 +102,17 @@ fn build_http_pool_index(c State, unit CompiledUnit) HttpPoolIndex {
         }
       }
     }
+    # A wrapper passed as a value can be called through an alias. Its
+    # factory arguments cannot be proved from the direct sites alone.
+    if not has_syms { continue }
+    for i, e in a:exprs {
+      if e:kind != ExprKind::Name and e:kind != ExprKind::StaticMember and e:kind != ExprKind::Member { continue }
+      val sym = checked:resolved_syms[i]
+      if sym >= 0 and c:symbols[sym]:kind == Binding::Function and i not in direct { indirect_refs:add(sym) }
+    }
   }
   return HttpPoolIndex {
+    indirect_refs: indirect_refs,
     calls_by_callee: calls_by_callee, structs_by_owner: structs_by_owner,
     fn_by_scope: fn_by_scope, owner_by_scope: owner_by_scope,
     returns_by_file: returns_by_file, file_exprs: file_exprs
@@ -122,10 +135,12 @@ fn collect_return_stmts(idx FileReturnIndex, a ASTArena, first int, end int) []i
   return result
 }
 
-fn is_uncalled_method(c State, idx HttpPoolIndex, sym int) bool {
-  if sym < 0 or sym in idx:calls_by_callee { return false }
+fn is_uncalled_fn(c State, idx HttpPoolIndex, sym int) bool {
+  if sym < 0 or sym in idx:calls_by_callee or sym in idx:indirect_refs { return false }
   val s = c:symbols[sym]
-  return s:kind == Binding::Function and s:scope in idx:owner_by_scope
+  if s:kind != Binding::Function or s:file < 0 { return false }
+  if s:scope in idx:owner_by_scope { return true }
+  return s:name != "main" and s:scope == c:files[s:file]:module_scope
 }
 
 fn enclosing_fn_of_token(c State, unit CompiledUnit, file int, token int) int {
@@ -278,8 +293,9 @@ fn trace_factory_param(c State, unit CompiledUnit, idx HttpPoolIndex, param_sym 
   visiting:add(key)
   val info = enclosing_param_index(c, unit, idx, param_sym)
   if info:owner < 0 or info:index < 0 { return false }
+  if info:owner in idx:indirect_refs { return false }
   if info:owner not in idx:calls_by_callee {
-    return skip_uncalled and is_uncalled_method(c, idx, info:owner)
+    return skip_uncalled and is_uncalled_fn(c, idx, info:owner)
   }
   var found = false
   for site in idx:calls_by_callee[info:owner] {
@@ -378,7 +394,7 @@ fn resolve_worker_targets(c State, unit CompiledUnit, idx HttpPoolIndex, body Ht
         val info = enclosing_param_index(c, unit, idx, sym)
         if info:owner < 0 or info:index < 0 { return false }
         if info:owner not in idx:calls_by_callee {
-          return is_uncalled_method(c, idx, info:owner)
+          return is_uncalled_fn(c, idx, info:owner)
         }
         var found = false
         for site in idx:calls_by_callee[info:owner] {
@@ -613,7 +629,7 @@ fn validate_http_pools(mut c State, unit CompiledUnit) {
   for use in c:http_pools {
     c:file = use:file
     c:a = unit:files[use:file]:tree:arena
-    val skip_uncalled = is_uncalled_method(c, idx, enclosing_fn_of_token(c, unit, use:file, use:token))
+    val skip_uncalled = is_uncalled_fn(c, idx, enclosing_fn_of_token(c, unit, use:file, use:token))
     var factories = []int
     var visiting = set[string]
     val ok = trace_factory(c, unit, idx, use:file, use:make, mut factories, mut visiting, skip_uncalled)

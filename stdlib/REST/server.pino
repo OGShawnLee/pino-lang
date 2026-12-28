@@ -55,10 +55,6 @@ pub struct Server {
   }
 }
 
-fn empty_event_factory(events Channel[AccessLog]) Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
-  return Result::Failure(IOError::Gremlin("No factory configured."))
-}
-
 pub fn listen_with(
   addr string,
   options HTTPServerOptions,
@@ -66,11 +62,4 @@ pub fn listen_with(
   factory fn (Channel[AccessLog]) -> Result[fn (HTTPRequest) -> HTTPResponse, IOError]
 ) Result[void, IOError] {
   return http_serve_pool_with(expand_addr(addr), options, events, factory)
-}
-
-# The pool checker can skip uncalled methods, but a free function like
-# listen_with still needs a named factory even in apps using only Server.
-fn ensure_listen_with_site() Result[void, IOError] {
-  val ch = channel[AccessLog](1)
-  return listen_with(":0", HTTPServerOptions {}, ch, empty_event_factory)
 }
