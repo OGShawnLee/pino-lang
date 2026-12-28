@@ -37,30 +37,35 @@ static int child_readline_stack(void) {
   ok = ok && pino_readline(PINO_STR_EMPTY, &out) && str_is(out, "") &&
        pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0;
   pino_str_release(out);
+  out = PINO_STR_EMPTY;
 
   /* 2. 1-byte line: 0 allocs, 0 frees, inline */
   a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
   ok = ok && pino_readline(PINO_STR_EMPTY, &out) && pino_str_is_inline(&out) && str_is(out, "a") &&
        pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0;
   pino_str_release(out);
+  out = PINO_STR_EMPTY;
 
   /* 3. Embedded CR and CRLF stripped: 0 allocs, 0 frees, inline */
   a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
   ok = ok && pino_readline(PINO_STR_EMPTY, &out) && pino_str_is_inline(&out) && str_is(out, "hithere") &&
        pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0;
   pino_str_release(out);
+  out = PINO_STR_EMPTY;
 
   /* 4. Exact 22-byte line: 0 allocs, 0 frees, inline */
   a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
   ok = ok && pino_readline(PINO_STR_EMPTY, &out) && pino_str_is_inline(&out) && str_is(out, line22) &&
        pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0;
   pino_str_release(out);
+  out = PINO_STR_EMPTY;
 
   /* 5. Exact 23-byte line: spills directly to PinoStrBuf (single alloc), exact content, balanced alloc/free */
   a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
   ok = ok && pino_readline(PINO_STR_EMPTY, &out) && !pino_str_is_inline(&out) && str_is(out, line23) &&
        pino_stat_alloc_count == a0 + 1;
   pino_str_release(out);
+  out = PINO_STR_EMPTY;
   ok = ok && pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0;
 
   /* 6. 200-byte line (triggers PinoStrBuf realloc): single alloc in release, exact content, balanced alloc/free */
@@ -70,6 +75,7 @@ static int child_readline_stack(void) {
   ok = ok && pino_stat_alloc_count == a0 + 1;
 #endif
   pino_str_release(out);
+  out = PINO_STR_EMPTY;
   ok = ok && pino_stat_alloc_count - a0 == pino_stat_dealloc_count - f0;
 
   /* 7. Short line at EOF without newline: 0 allocs, 0 frees, inline */
@@ -77,12 +83,14 @@ static int child_readline_stack(void) {
   ok = ok && pino_readline(PINO_STR_EMPTY, &out) && pino_str_is_inline(&out) && str_is(out, "short") &&
        pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0;
   pino_str_release(out);
+  out = PINO_STR_EMPTY;
 
   /* 8. Immediate EOF: returns false, 0 allocs, 0 frees */
   a0 = pino_stat_alloc_count; f0 = pino_stat_dealloc_count;
   ok = ok && !pino_readline(PINO_STR_EMPTY, &out) && str_is(out, "There is no more input to read.") &&
        pino_stat_alloc_count == a0 && pino_stat_dealloc_count == f0;
   pino_str_release(out);
+  out = PINO_STR_EMPTY;
 
   fclose(stdin);
   remove(input);

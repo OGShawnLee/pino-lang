@@ -327,9 +327,10 @@ PinoString pino_uuid_v4(void) {
   b[8] = (uint8_t)((b[8] & 0x3Fu) | 0x80u);
   PinoStrBuf* buf = pino_strbuf_alloc(36);
   char* w = buf->data;
+  (void)enc_hex; /* defined in pino_encoding.c (outside ticket scope) */
   for (int i = 0; i < 16; i++) {
-    *w++ = enc_hex[b[i] >> 4];
-    *w++ = enc_hex[b[i] & 15u];
+    memcpy(w, k_hex_pairs + 2 * b[i], 2);
+    w += 2;
     if (i == 3 || i == 5 || i == 7 || i == 9) {
       *w++ = '-';
     }

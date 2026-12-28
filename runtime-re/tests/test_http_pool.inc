@@ -354,11 +354,52 @@ static void pool_test_receive_timeout(void) {
   pino_tcp_listener_release(l.value);
 }
 
+static void pool_test_direct_conn(void) {
+  PinoTcpListenerResult l = pino_net_listen(LIT("127.0.0.1:0"));
+  CHECK(!l.err_kind && l.value);
+  PinoNetAddrResult a = pino_tcp_listener_local_addr(l.value);
+  CHECK(!a.err_kind);
+  PinoTcpStreamResult c = pino_net_connect(a.value);
+  CHECK(!c.err_kind && c.value);
+  PinoTcpStreamResult s = pino_tcp_listener_accept(l.value);
+  CHECK(!s.err_kind && s.value);
+
+  pool_send(c.value, "POST /" POOL_HOST "Content-Length: 20\r\n\r\n{\"amountCents\":1250}");
+  PinoHttpConn conn;
+  pino_http_conn_init(&conn, s.value, pino_net_now_ms());
+  PinoHttpMessage req;
+  bool keep_alive = false;
+  int rejection = 0;
+  /* stop_flag == NULL exercises the direct-deadline conn_read fast path. */
+  CHECK(pino_http_conn_receive(&conn, 1000, 1000, 50, NULL, &req, &keep_alive, &rejection));
+  CHECK(keep_alive && rejection == 0 && str_is(req.body, "{\"amountCents\":1250}") && pino_str_is_inline(&req.body));
+  pino_http_release(&req);
+
+  /* Exercise write_borrowed status lines (201, 204, 404, 418) with direct deadline. */
+  PinoHttpResponse resp = {201, NULL, 0, LIT("{\"amountCents\":1250}")};
+  CHECK(pino_http_write_response_ex(s.value, &resp, false, true, pino_net_now_ms() + 1000));
+  pool_expect(c.value, "HTTP/1.1 201 Created\r\nConnection: keep-alive\r\nContent-Length: 20\r\n\r\n{\"amountCents\":1250}");
+  resp.status = 418;
+  resp.body = PINO_STR_EMPTY;
+  CHECK(pino_http_write_response_ex(s.value, &resp, false, false, pino_net_now_ms() + 1000));
+  pool_expect(c.value, "HTTP/1.1 418 \r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+
+  pino_tcp_stream_release(s.value);
+  pino_tcp_stream_release(c.value);
+  pino_str_release(a.value);
+  pino_str_release(a.err_msg);
+  pino_str_release(c.err_msg);
+  pino_str_release(s.err_msg);
+  pino_str_release(l.err_msg);
+  pino_tcp_listener_release(l.value);
+}
+
 static void test_http_pool(void) {
   uint64_t allocs = pino_stat_alloc_count, frees = pino_stat_dealloc_count;
   PinoHttpPoolOptions o = PINO_HTTP_POOL_DEFAULTS;
   CHECK(pino_net_test_open_sockets() == 0);
   pool_test_receive_timeout();
+  pool_test_direct_conn();
   CHECK(pino_net_test_open_sockets() == 0);
   o.workers = INT64_MAX;
   PinoNetResult r = pino_http_serve_pool(LIT("127.0.0.1:0"), &o, &pool_test_callbacks, 0, NULL);

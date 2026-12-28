@@ -93,13 +93,39 @@ static bool append(char* block, size_t* used, const char* bytes, size_t n) {
   return true;
 }
 
+static bool format_content_length(char* block, size_t* used, size_t len) {
+  static const char prefix[] = "Content-Length: ";
+  char digits[20];
+  size_t d = sizeof digits;
+  if (len == 0) {
+    digits[--d] = '0';
+  } else {
+    size_t v = len;
+    while (v) {
+      digits[--d] = (char)('0' + (v % 10u));
+      v /= 10u;
+    }
+  }
+  size_t dlen = sizeof digits - d;
+  size_t total = (sizeof prefix - 1u) + dlen + 2u;
+  if (total > HEADER_LIMIT - *used) return false;
+  char* dst = block + *used;
+  memcpy(dst, prefix, sizeof prefix - 1u);
+  dst += sizeof prefix - 1u;
+  memcpy(dst, digits + d, dlen);
+  dst += dlen;
+  dst[0] = '\r';
+  dst[1] = '\n';
+  *used += total;
+  return true;
+}
+
 static bool format_headers(char* block, size_t* size, const char* host, size_t host_len, bool omit_length,
                            bool keep_alive, const PinoHttpHeader* headers, int64_t count, PinoString body) {
-  char length[32];
   size_t used = 0, len = (size_t)pino_str_len(&body);
   int reserved = 1 + (host != NULL) + !omit_length;
   if (count < 0 || count > PINO_HTTP_MAX_HEADERS - reserved || len > BODY_LIMIT ||
-      (omit_length && len) || !utf8(pino_str_data(&body), len)) return false;
+      (omit_length && len) || (!pino_str_is_ascii(&body) && !utf8(pino_str_data(&body), len))) return false;
   if (host && (!append(block, &used, "Host: ", 6) || !append(block, &used, host, host_len) ||
                !append(block, &used, "\r\n", 2))) return false;
   const char* connection = "Connection: close\r\n";
@@ -113,10 +139,7 @@ static bool format_headers(char* block, size_t* size, const char* host, size_t h
   (void)keep_alive;
 #endif
   if (!append(block, &used, connection, connection_len)) return false;
-  if (!omit_length) {
-    int n = snprintf(length, sizeof length, "Content-Length: %d\r\n", (int)len);
-    if (n < 0 || !append(block, &used, length, (size_t)n)) return false;
-  }
+  if (!omit_length && !format_content_length(block, &used, len)) return false;
   for (int i = 0; i < count; i++) {
     const char* name = pino_str_data(&headers[i].name);
     const char* value = pino_str_data(&headers[i].value);
@@ -208,6 +231,37 @@ static const char* reason_phrase(int status) {
   }
 }
 
+static int write_status_line(char* dst, size_t cap, int status) {
+#define STATUS_LINE(code, reason) \
+  case code: { \
+    static const char lit[] = "HTTP/1.1 " #code " " reason "\r\n"; \
+    if (sizeof lit - 1u >= cap) return -1; \
+    memcpy(dst, lit, sizeof lit - 1u); \
+    dst[sizeof lit - 1u] = '\0'; \
+    return (int)(sizeof lit - 1u); \
+  }
+  switch (status) {
+    STATUS_LINE(200, "OK")
+    STATUS_LINE(201, "Created")
+    STATUS_LINE(202, "Accepted")
+    STATUS_LINE(204, "No Content")
+    STATUS_LINE(304, "Not Modified")
+    STATUS_LINE(400, "Bad Request")
+    STATUS_LINE(401, "Unauthorized")
+    STATUS_LINE(403, "Forbidden")
+    STATUS_LINE(404, "Not Found")
+    STATUS_LINE(405, "Method Not Allowed")
+    STATUS_LINE(409, "Conflict")
+    STATUS_LINE(422, "Unprocessable Entity")
+    STATUS_LINE(429, "Too Many Requests")
+    STATUS_LINE(500, "Internal Server Error")
+    STATUS_LINE(503, "Service Unavailable")
+  }
+#undef STATUS_LINE
+  int n = snprintf(dst, cap, "HTTP/1.1 %d %s\r\n", status, reason_phrase(status));
+  return (n < 0 || (size_t)n >= cap) ? -1 : n;
+}
+
 static PinoNetResult encode_response(int64_t status, const PinoHttpHeader* headers, int64_t count,
                                      PinoString body, bool head, PinoString* wire) {
   if (status < 200 || status > 599) return FAIL(INVALID_RESPONSE);
@@ -227,9 +281,8 @@ static PinoNetResult encode_response(int64_t status, const PinoHttpHeader* heade
 #undef EMPTY_REPLY
   }
   char line[64];
-  int n = snprintf(line, sizeof line, "HTTP/1.1 %d %s\r\n", (int)status, reason_phrase((int)status));
-  if (n < 0 || (size_t)n >= sizeof line ||
-      !encode(line, (size_t)n, NULL, 0, no_body(status), head, headers, count, body, wire))
+  int n = write_status_line(line, sizeof line, (int)status);
+  if (n < 0 || !encode(line, (size_t)n, NULL, 0, no_body(status), head, headers, count, body, wire))
     return FAIL(INVALID_RESPONSE);
   return OK;
 }
@@ -320,6 +373,36 @@ static bool header(PinoHttpMessage* msg, char* p, size_t n, HttpFrame frame, boo
 }
 
 static PinoNetResult read_body(HttpReader* in, int length, PinoHttpMessage* msg, PinoNetResult invalid) {
+  if (length > 0) {
+    size_t want = (size_t)length;
+    size_t avail = in->end - in->pos;
+    if (want <= avail) {
+      const char* data = (const char*)(in->bytes + in->pos);
+      if (!utf8(data, want)) return invalid;
+      msg->body = pino_str_from_bytes(data, (int64_t)want);
+      in->pos += want;
+      return OK;
+    }
+    if (want <= PINO_STR_INLINE_MAX) {
+      char small[PINO_STR_INLINE_MAX];
+      size_t used = 0;
+      while (used < want) {
+        if (in->pos == in->end) {
+          PinoNetResult r = refill(in);
+          if (r.err_kind) return r;
+          if (!in->end) return invalid;
+        }
+        size_t n = in->end - in->pos;
+        if (n > want - used) n = want - used;
+        memcpy(small + used, in->bytes + in->pos, n);
+        used += n;
+        in->pos += n;
+      }
+      if (!utf8(small, used)) return invalid;
+      msg->body = pino_str_from_bytes(small, (int64_t)used);
+      return OK;
+    }
+  }
   size_t used = 0, cap = length < 0 ? sizeof in->bytes : (size_t)length;
   if (!cap) return OK;
   PinoStrBuf* buf = pino_strbuf_alloc((int64_t)cap);

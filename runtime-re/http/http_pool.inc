@@ -37,7 +37,9 @@ static PinoNetResult conn_read_from(PinoHttpConn* conn, uint8_t* data, size_t ca
 }
 
 static PinoNetResult conn_read(void* ctx, uint8_t* data, size_t cap, int64_t deadline, size_t* count) {
-  return conn_read_from(ctx, data, cap, deadline, count, pino_net_now_ms());
+  PinoHttpConn* conn = ctx;
+  if (!conn->stop) return pino_tcp_stream_receive(conn->stream, data, cap, deadline, count);
+  return conn_read_from(conn, data, cap, deadline, count, pino_net_now_ms());
 }
 
 static PinoNetResult conn_read_idle(PinoHttpConn* conn, uint8_t* data, size_t cap,
@@ -195,10 +197,10 @@ static bool write_borrowed(PinoTcpStream* stream, const PinoHttpResponse* resp, 
   size_t used;
   int n = -1;
   if (resp->status >= 200 && resp->status <= 599 && (!resp->count || resp->headers)) {
-    n = snprintf(block, 64, "HTTP/1.1 %d %s\r\n", (int)resp->status, reason_phrase((int)resp->status));
+    n = write_status_line(block, 64, (int)resp->status);
   }
-  if (n < 0 || n >= 64 || !format_headers(block + n, &used, NULL, 0, no_body(resp->status), keep_alive,
-                                          resp->headers, resp->count, resp->body)) {
+  if (n < 0 || !format_headers(block + n, &used, NULL, 0, no_body(resp->status), keep_alive,
+                                resp->headers, resp->count, resp->body)) {
     PinoString wire;
     PinoNetResult r = pino_http_encode_response(500, NULL, 0, PINO_STR_EMPTY, &wire);
     if (!r.err_kind) {
