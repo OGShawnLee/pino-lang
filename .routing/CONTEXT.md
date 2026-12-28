@@ -6,7 +6,7 @@ Central routing directory for all agents. Read this first.
 - [spec/SPEC.md](../spec/SPEC.md) & [spec/rules.json](../spec/rules.json): the normative language spec (features, rule IDs, grammar, decisions) and machine-readable rule index (auto-enforced by `SpecLintTests`).
 - [conformance/](../conformance/): executable proof of the spec.
 - [PROGRESS.md](PROGRESS.md): where we are, what's next, open decisions. History is in [archive/](archive/).
-- [FRICTION.md](FRICTION.md): rolling worker friction log (`## Friction (max 2)` in ticket changelogs).
+- [FRICTION.md](FRICTION.md): rolling worker friction & perf log (`## Friction (max 6)` / `## Perf Opportunities (max 12)` in ticket changelogs).
 - [docs/guide/](../docs/guide/): the user guide (`values-and-mutation.md`, `surprises.md`, `testing.md`).
 - Scoped subsystem maps: `pino-csharp-re/Pino.Compiler/IR/AGENTS.md`, `CodeGen/C/AGENTS.md`, `runtime-re/AGENTS.md`.
 - `docs/archive/LANGUAGE_REFERENCE.md` and `docs/archive/ARCHITECTURE.md` are **archived/stale**. Defer to `spec/` and `-re`.
@@ -37,10 +37,10 @@ Central routing directory for all agents. Read this first.
   - Full .NET gate: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify.ps1 -Gate` (`dotnet format whitespace --verify-no-changes`, `dotnet build -warnaserror -m:1 -nr:false`, `build-server shutdown`, full `dotnet vstest` with **0 failures**).
   - C runtime gate (whenever `runtime-re/` changes): `powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify.ps1 -CRuntime` (or `-All` for both).
   - Agent CLI probes: `pino ir`, `pino check --json --stdin`, `pino test --json`, `pino run -e`, `pino run --c --stats`, and `pino mcp` (sub-ms stdio MCP server).
-  - **Two-tier verification & machine-load rules (owner, 2026-12-24):**
-    - Run **at most 1 heavy `.NET` code writer at a time** (may pair with 1 doc/spec writer or read-only auditor in `shared` mode; avoid 2–3 simultaneous full builds on 8 GB RAM).
-    - **Keep warm worktrees alive** across sequential tickets (`git checkout -b <next-branch> main`) so `obj/`, `bin/`, and `tooling/tcc/` stay warm (2–4 s incremental builds instead of 50 s cold builds).
-    - **Split full-gate load:** Workers iterate with `-Quick -Filter "<Area>"`, then verify `-Format -ChangedOnly`, `dotnet build -warnaserror`, targeted tests (plus `-CRuntime` when touching `runtime-re/`), and commit. The **router runs the single full `-Gate` (or `-All`)** on the branch before merging — zero weakened coverage, half the CPU/heat.
+  - **Two-tier verification & machine-load rules (owner, 2026-12-24; updated 2026-12-28):**
+    - Run **at most 2 heavy compiler/runtime writers + 1 light worker** (spec/docs/small pure-Pino stdlib) in parallel on this host — avoid 3 simultaneous heavy GCC/FTLC build loops, which stretch build times ~35–45% from CPU contention. Keep at most 1 `.NET` writer if ever touching frozen test harnesses.
+    - **Keep warm worktrees alive** across sequential tickets (`git checkout -b <next-branch> main`, up to 2 tickets per clean thread) so `obj/`, `bin/`, and `tooling/tcc/` stay warm.
+    - **Split full-gate load:** Workers iterate fast, then verify their scoped gate (`bootstrap-selfhost.ps1` / `-CRuntime` / targeted tests) and commit. The **router runs independent verification** before `--ff-only` merge onto `main`.
   - ReVm and ReC have 0 known failures
   - Conformance, spec lint, `spec/rules.json` (`PINO_UPDATE_SPEC_INDEX=1`), `.ir.snap` golden snapshots (`PINO_UPDATE_SNAPSHOTS=1`), and `STATUS.md` (`PINO_CONFORMANCE_STATUS=1`) live in `pino-csharp-re/Pino.Compiler.Tests/`.
 - **Spec and rule IDs:** tickets that change language behavior cite rule IDs (for example `LOOP-2`). Behavior with no rule ID needs a decision file first. Only the owner changes a decision's `Status`.
@@ -86,11 +86,11 @@ Central routing directory for all agents. Read this first.
   - **The site router** ([skill](../.claude/skills/site-router/SKILL.md)) owns `pino-site-next/**` and `README.md`. Its workers are Opus for UI and Neon Low for side tasks. It tracks work in [SITE.md](SITE.md) and numbers tickets `S<NN>`. The site renders `docs/guide/` at build time and never copies it.
   - Neither router edits the other's files.
 - **Compiler router & planner:** **Gemini 4 Neon (High)** (or Claude Opus 5.5). Keeps [PROGRESS.md](PROGRESS.md), answers architecture questions, writes tickets in `.tickets/` (untracked: they exist only in the main checkout, so say so in every brief), verifies every deliverable by running the tests itself, and integrates. Never writes compiler code. Instructions: [router skill](../.claude/skills/router/SKILL.md).
-- **Workers** (owner, 2026-12-27 — Codex `gpt-6.3-astra` & **Gemini Helium High/XHigh/Medium**; keep `pino-csharp-re/` frozen and run 100% of new work in `self-host/` + `runtime-re/` + `spec/` + `tools/`):
+- **Workers** (owner, 2026-12-28 — balance work evenly across **Gemini Helium (High)** and **Codex `gpt-6.3-astra` (Medium/High)** across **ALL** subsystems — do NOT pigeonhole Helium into `runtime-re/` or Astra into `stdlib/`/`self-host/`! Helium High handles ~90% of `self-host/`, `stdlib/`, and `runtime-re/` tickets cleanly in one pass; reserve Helium `XHigh` for deep IR/aliasing/borrow passes):
 
   | Work | Model |
   | :--- | :--- |
-  | Hardest compiler, runtime, and `self-host/` work (IR passes, emitters, RC, concurrency, stdlib wiring) | **GPT-6.3 Astra (High)** or **Gemini Helium (High / XHigh)** |
-  | Mid-sized features, `self-host/` refactors, tooling & C99 runtime perf packs | **GPT-6.3 Astra (Medium)** or **Gemini Helium (Medium / High)** |
-  | Small mechanical tickets, docs, spec & read-only audits | **GPT-6.3 Astra (Low)** or **Gemini Helium (Low / Medium)** |
+  | Deep IR/aliasing/borrow passes & hardest compiler/protocol designs | **GPT-6.3 Astra (High)** or **Gemini Helium (High / XHigh)** |
+  | Standard `self-host/` features, pure-Pino `stdlib/` modules, `runtime-re/` features & C99 perf packs | **Gemini Helium (High)** or **GPT-6.3 Astra (Medium / High)** (alternate to balance quotas!) |
+  | Small mechanical tickets, docs, normative specs & read-only audits | **Gemini Helium (Medium)** or **GPT-6.3 Astra (Low / Medium)** |
 - **Reviewer:** the owner. Approves plans and owns architecture and language decisions.

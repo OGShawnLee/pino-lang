@@ -17,6 +17,7 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Open (Active Native Pino)
 
+- **Ticket `201o` / Workflow:** `tools/verify.ps1 -CRuntime` runs all 62 compile checks + all 3.41M runtime assertions (~55–85 s); adding a fast `-CRuntimeFilter` / area-only iteration switch (while keeping full `-CRuntime` as the final pre-commit gate) will give ~5 s edit-test loops for `runtime-re/` workers.
 - **Ticket `205`:** `Checker/http_pool.pino` rejects `Channel:recv`/`try_recv` inside HTTP pool workers (`PN3605`), forcing concurrent services with shared channel-backed DB/Redis pools to split into an edge + core process (`env(...)` in HTTP pool resolved in `202c`).
 - **Tickets `200b` / `207b` / `209a`:** `Checker/concurrency.pino` rejects `Channel` inside captured structs/requests (3× recurring `PN3603` pre-join loop friction resolved in `202c`!).
 - **Ticket `136`:** `pino check` writes diagnostics to `stdout` while `pino run` writes diagnostics to `stderr` (inconsistent stream convention across CLI subcommands).
