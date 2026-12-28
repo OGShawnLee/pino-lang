@@ -204,10 +204,28 @@ test "two workers share channel pins and wake after close" {
   assert seen:len == 200
 }
 
+test "completed loops may precede an unconditional join" {
+  val checked = check(SourceFile::new("loop.pino", """
+fn main {
+  val t = spawn fn { return 42 }
+  for i in 4 {
+    if i == 0 { continue }
+    if i == 2 { break }
+  }
+  println(t:join())
+}
+"""))
+  for d in checked:diagnostics { assert d:severity != Severity::Error }
+  for jump in ["break", "continue"] {
+    rejected_body("for 2 { val t = spawn fn { return true } if true { $jump } t:join() }", "PN3603")
+  }
+}
+
 test "join is mandatory, lexical, unconditional and unique" {
-  for suffix in ["", "t:join() t:join()", "val other = t t:join()", "println(t)", "if true { t:join() }", "if false { return } t:join()", "for 2 {} t:join()", "val f = fn() -> t:join()", "val x = false and t:join()", "val a = [t]"] {
+  for suffix in ["", "t:join() t:join()", "val other = t t:join()", "println(t)", "if true { t:join() }", "if false { return } t:join()", "for 2 { t:join() }", "for 2 { if true { return } } t:join()", "val f = fn() -> t:join()", "val x = false and t:join()", "val a = [t]"] {
     rejects("fn main { val t = spawn fn { return true } $suffix }", "PN3603", "Join task 't' exactly once before leaving this block.")
   }
+  rejects("fn f(x Option[int]) { val t = spawn fn { return 1 } for 2 { val n = x or { yield 0 } println(n) } t:join() }", "PN3603", "")
   rejects("fn f(x Option[int]) Option[int] { val t = spawn fn { return 1 } val n = x? return Option::Some(n + t:join()) }", "PN3603", "")
   rejects("fn f() Task[int] { val t = spawn fn { return 1 } return t }", "PN3603", "")
   rejected_body("val t = spawn fn { return 2 } val xs = [1, 2] val result = xs:map(it + t:join())", "PN3603")

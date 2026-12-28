@@ -37,8 +37,13 @@ fn has_addr_arg(f IRFunc, x IRInst) bool {
   return false
 }
 
-fn safe_by_ptr_arg(f IRFunc, x IRInst, i int, arg_id int, has_effects bool) bool {
-  val arg = f:insts[arg_id]
+fn safe_by_ptr_arg(f IRFunc, x IRInst, i int, arg_id int, has_effects bool, a ABI) bool {
+  var base = arg_id
+  for f:insts[base]:op == Op::Field {
+    base = f:insts[base]:args[0]
+    if not a:records[f:insts[base]:typ] { return false }
+  }
+  val arg = f:insts[base]
   if (arg:op != Op::Load and arg:op != Op::Borrow) or f:slots[arg:aux]:cell { return false }
   val slot = arg:aux
   val is_inout_slot = f:slots[slot]:role == Role::Inout
@@ -108,7 +113,7 @@ fn layout(m IRModule, f IRFunc, a ABI) Layout {
           if bumps {
             for ai, arg_id in x:args {
               if ai < callee:slots:len and by_pointer(callee, ai, a) and roots[arg_id] == epoch and
-                safe_by_ptr_arg(f, x, ai, arg_id, a:effects[x:aux]) and
+                safe_by_ptr_arg(f, x, ai, arg_id, a:effects[x:aux], a) and
                 immediate_dec_after(block:code, ci, arg_id, f) {
                   plan:borrowed[arg_id] = true
                 }
@@ -120,7 +125,11 @@ fn layout(m IRModule, f IRFunc, a ABI) Layout {
           if a:managed[x:typ] or f:slots[x:aux]:cell { epoch += 1 }
         }
         when Op::Method {
-          if not (x:text == "byte_at" and x:args:len == 2 and f:insts[x:args[0]]:typ == text_type) {
+          val query = match x:text {
+            when "byte_at", "starts_with", "ends_with", "index_of", "last_index_of", "contains" -> true
+            else -> false
+          }
+          if not query or x:args:len != 2 or f:insts[x:args[0]]:typ != text_type {
             epoch += 1
           }
         }

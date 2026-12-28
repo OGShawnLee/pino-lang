@@ -12,7 +12,7 @@ struct HttpPoolUse {
 }
 
 fn http_worker_builtin(name string) bool {
-  return name != "channel" and worker_builtin(name)
+  return name == "env" or (name != "channel" and worker_builtin(name))
 }
 
 fn is_named_static_factory(c State, sym int) bool {

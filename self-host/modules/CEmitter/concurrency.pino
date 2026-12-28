@@ -28,7 +28,7 @@ typedef struct {
   SV root;
   size_t count,cap;
   ShNode *nodes;
-  ShNode inline_nodes[SH_INLINE_NODES];
+  ShNode inline_nodes[];
 } ShPacket;
 typedef struct {
   ShPacket *packet;
@@ -96,9 +96,13 @@ static SV sh_pack_edge(ShPacker *w,SV v) {
   } else sh_drop(v);
   return sh_int(v.t,(int64_t)(w->slots[k]-1));
 }
+static size_t sh_packet_size(int has_nodes) {
+  return sizeof(ShPacket)+(has_nodes ? SH_INLINE_NODES*sizeof(ShNode) : 0);
+}
 static ShPacket *sh_snapshot(SV value) {
-  ShPacket *p=sh_packet_array(1,sizeof *p);
-  p->root=SH_ZERO; p->count=0; p->cap=SH_INLINE_NODES; p->nodes=p->inline_nodes;
+  int graph=sh_kind(value.t)>=SH_VECTOR;
+  ShPacket *p=sh_packet_array(1,sh_packet_size(graph));
+  p->count=0; p->cap=graph ? SH_INLINE_NODES : 0; p->nodes=p->inline_nodes;
   ShPacker w; w.packet=p; w.slots=w.inline_slots;
   memset(w.inline_slots,0,sizeof w.inline_slots);
   p->root=sh_pack_edge(&w,sh_copy(value));
@@ -132,7 +136,7 @@ static void sh_packet_drop(void *slot) {
     }
   }
   if (p->nodes!=p->inline_nodes) pino_packet_free(p->nodes,p->cap*sizeof(ShNode));
-  pino_packet_free(p,sizeof *p);
+  pino_packet_free(p,sh_packet_size(p->count!=0));
 }
 static SV sh_unpack_edge(ShPacket *p,SV *edge) {
   SV v=sh_take(edge);

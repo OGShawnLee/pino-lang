@@ -42,6 +42,7 @@ struct ConcurrencyIndex {
   assert_msgs []AssertMsgSpan
   for_stmts []SpanRange
   exit_stmts []SpanRange
+  loop_jumps []SpanRange
 }
 
 fn build_concurrency_index(c State, file int, a ASTArena) ConcurrencyIndex {
@@ -93,6 +94,7 @@ fn build_concurrency_index(c State, file int, a ASTArena) ConcurrencyIndex {
   var assert_msgs = []AssertMsgSpan
   var for_stmts = []SpanRange
   var exit_stmts = []SpanRange
+  var loop_jumps = []SpanRange
   for s in a:stmts {
     if s:kind == StmtKind::Block {
       block_stmts:push(SpanRange { first: s:first, end: s:end })
@@ -100,14 +102,16 @@ fn build_concurrency_index(c State, file int, a ASTArena) ConcurrencyIndex {
       assert_msgs:push(AssertMsgSpan { stmt_first: s:first, msg_first: a:exprs[s:message]:first, end: s:end })
     } else if s:kind == StmtKind::For {
       for_stmts:push(SpanRange { first: s:first, end: s:end })
-    } else if s:kind == StmtKind::Return or s:kind == StmtKind::Yield or s:kind == StmtKind::Break or s:kind == StmtKind::Continue {
+    } else if s:kind == StmtKind::Return or s:kind == StmtKind::Yield {
       exit_stmts:push(SpanRange { first: s:first, end: s:end })
+    } else if s:kind == StmtKind::Break or s:kind == StmtKind::Continue {
+      loop_jumps:push(SpanRange { first: s:first, end: s:end })
     }
   }
   return ConcurrencyIndex {
     bound_by_value: bound_by_value, uses: uses, join_calls: join_calls,
     bodies: bodies, callbacks: callbacks, bubbles: bubbles, branches: branches,
-    block_stmts: block_stmts, assert_msgs: assert_msgs, for_stmts: for_stmts, exit_stmts: exit_stmts
+    block_stmts: block_stmts, assert_msgs: assert_msgs, for_stmts: for_stmts, exit_stmts: exit_stmts, loop_jumps: loop_jumps
   }
 }
 
@@ -144,7 +148,20 @@ fn joined_once(idx ConcurrencyIndex, a ASTArena, sym int, start int) bool {
     if s:stmt_first >= start and s:stmt_first <= pos and s:msg_first <= pos and pos < s:end { return false }
   }
   for s in idx:for_stmts {
-    if s:first >= start and s:first <= pos and not separate_body(idx, start, s:first) { return false }
+    if s:first >= start and s:first <= pos and pos < s:end { return false }
+  }
+  # A jump in a completed loop cannot skip the join. A jump out of
+  # the loop enclosing the spawn can.
+  for jump in idx:loop_jumps {
+    if jump:first < start or jump:end > pos or separate_body(idx, start, jump:first) { continue }
+    var local = false
+    for s in idx:for_stmts {
+      if s:first >= start and s:first <= jump:first and jump:end <= s:end and s:end <= pos {
+        local = true
+        break
+      }
+    }
+    if not local { return false }
   }
   for s in idx:exit_stmts {
     if s:first >= start and s:end <= pos and not separate_body(idx, start, s:first) { return false }

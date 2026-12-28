@@ -564,6 +564,13 @@ struct Big {
   mut w int
   mut items []int
 }
+struct Wrapper { mut nested Big }
+struct Outer { mut inner Wrapper }
+fn nested_alias(orig Big, mut s Wrapper) {
+  s:nested:x = 123
+  s:nested:items[0] = 456
+  println(orig:x, orig:items[0], s:nested:x, s:nested:items[0])
+}
 fn check_alias(orig Big, mut cur Big) {
   cur:x = 77
   cur:items[0] = 99
@@ -591,11 +598,30 @@ fn main {
   var out = []int
   read_disjoint(s, mut out)
   println(out[0], find_byte("hello/world", 47))
+  var box = Outer { inner: Wrapper { nested: s } }
+  read_disjoint(box:inner:nested, mut out)
+  println(out[1])
+  var wrapper = box:inner
+  nested_alias(wrapper:nested, mut wrapper)
 }
 """)
   val code = emit_c(m, true, false)
   assert code:contains("sh_byte(p0,")
   assert not code:contains("pino_str_retain(x")
-  val expected = "1 10 77 99\n99 55\n141 5\n"
+  val expected = "1 10 77 99\n99 55\n141 5\n141\n77 55 123 456\n"
   for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+}
+
+test "string queries borrow their receiver and needle" {
+  val m = lower_source("""
+fn queries(s string, needle string) {
+  println(s:starts_with(needle), s:ends_with(needle), s:index_of(needle), s:last_index_of(needle), s:contains(needle))
+}
+fn main { queries("abcabc", "ab") }
+""")
+  val code = emit_c(m, true, false)
+  assert not code:contains("pino_str_retain(p")
+  assert not code:contains("pino_str_retain(x")
+  assert not code:contains("pino_str_release(x")
+  expect(run(m, "run", "tcc", true, []string), "true false 0 3 true\n")
 }

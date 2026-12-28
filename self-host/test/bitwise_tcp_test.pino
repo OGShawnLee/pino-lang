@@ -159,8 +159,9 @@ test "binary TCP preserves every octet, validates limits and reports EOF" {
   client:close()
   var received = 0
   for received < payload:len {
-    val chunk = peer:read_bytes(17) or { panic(str(err)) }
-    assert chunk:len > 0 and chunk:len <= 17
+    val limit = if received == 0 then 17 else 1048576
+    val chunk = peer:read_bytes(limit) or { panic(str(err)) }
+    assert chunk:len > 0 and chunk:len <= limit
     for b in chunk {
       assert b == payload[received]
       received += 1

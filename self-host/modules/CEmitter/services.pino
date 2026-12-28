@@ -237,6 +237,10 @@ SV sh_tcp_read(int t,PinoTcpStream *stream,int64_t limit) {
     sh_drop(bytes);
     return sh_wrap(t,0,sh_new(sh_types[t].first,0,0));
   }
+  if (r.n>0 && r.n*4<limit && limit>4096) {
+    bytes.u.o->a=PINO_REALLOC(pino_cur_alloc,bytes.u.o->a,(size_t)limit,(size_t)r.n,"PIR items");
+    bytes.u.o->cap=r.n;
+  }
   bytes.u.o->len=r.n;
   return sh_wrap(t,0,bytes);
 }

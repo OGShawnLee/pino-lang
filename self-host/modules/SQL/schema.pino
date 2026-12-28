@@ -17,10 +17,11 @@ struct Column {
 struct Table {
   name string
   mut columns []Column = []Column
+  mut column_index map[string, int] = map[string, int]
 
   fn lookup(name string) int {
-    for i, col in self:columns { if col:name:lower() == name:lower() { return i } }
-    return -1
+    val key = name:lower()
+    return if key in self:column_index then self:column_index[key] else -1
   }
 }
 
@@ -150,13 +151,15 @@ fn table(mut p Cursor) Result[Table, string] {
     } else {
       val pos = p:pos
       val field = p:name()?
-      if result:lookup(field) >= 0 {
+      val normalized = field:lower()
+      if normalized in result:column_index {
         p:pos = pos
         return Result::Failure(p:message("Duplicate column '$field' in table '$name'."))
       }
       val col = column(mut p, field)?
       if col:primary and primary { return Result::Failure(p:message("Duplicate primary key in table '$name'.")) }
       primary = primary or col:primary
+      result:column_index[normalized] = result:columns:len
       result:columns:push(col)
     }
     if not p:eat(",") { break }

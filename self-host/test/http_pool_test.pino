@@ -68,6 +68,20 @@ fn accepts(text string) {
   }
 }
 
+test "HTTP pool factories may read environment configuration" {
+  accepts("""
+fn factory() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  val body = env("PINO_GREETING"):unwrap_or("hello")
+  return Result::Success(fn (r HTTPRequest) HTTPResponse {
+    return HTTPResponse { status: 200, headers: []HTTPHeader, body: body }
+  })
+}
+fn main() Result[void, IOError] {
+  return http_serve_pool("127.0.0.1:0", HTTPServerOptions {}, factory)
+}
+""")
+}
+
 test "checker enforces HTTP pool factory and worker boundaries" {
   rejects("""
 fn main() Result[void, IOError] {
