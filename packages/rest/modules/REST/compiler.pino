@@ -1,0 +1,676 @@
+module REST
+
+struct TrieNode {
+  mut ep_seg int = -1
+  mut ep_slash int = -1
+  mut empty_child int = -1
+  mut param_child int = -1
+  mut wild_child int = -1
+  mut lit_root int = -1
+}
+
+struct NfaState {
+  kind int
+  ref_id int
+  accept_ep int
+}
+
+# Flat compile-time arena: literal trie nodes store intrusive linked edges in
+# parallel arrays (zero per-node vectors, zero quadratic sibling reallocs),
+# and endpoints store flat 7-slot rows and capture slices directly.
+struct RouteBuild {
+  mut trie []TrieNode = []TrieNode
+  mut lit_trie_node []int = []int
+  mut lit_first_edge []int = []int
+  mut edge_byte []int = []int
+  mut edge_child []int = []int
+  mut edge_next []int = []int
+  mut ep_pattern []string = []string
+  mut ep_slots []int = []int
+  mut ep_cap_start []int = []int
+  mut ep_cap_count []int = []int
+  mut cap_meta []CaptureMeta = []CaptureMeta
+}
+
+fn ensure_lit_child(mut b RouteBuild, lit_id int, byte_val int) int {
+  var eid = b:lit_first_edge[lit_id]
+  for eid >= 0 {
+    if b:edge_byte[eid] == byte_val { return b:edge_child[eid] }
+    eid = b:edge_next[eid]
+  }
+  val new_id = b:lit_trie_node:len
+  b:lit_trie_node:push(-1)
+  b:lit_first_edge:push(-1)
+  val new_eid = b:edge_byte:len
+  b:edge_byte:push(byte_val)
+  b:edge_child:push(new_id)
+  b:edge_next:push(b:lit_first_edge[lit_id])
+  b:lit_first_edge[lit_id] = new_eid
+  return new_id
+}
+
+fn find_lit_child(first_edge []int, edge_byte []int, edge_child []int, edge_next []int, lit_id int, byte_val int) int {
+  var eid = first_edge[lit_id]
+  for eid >= 0 {
+    if edge_byte[eid] == byte_val { return edge_child[eid] }
+    eid = edge_next[eid]
+  }
+  return -1
+}
+
+fn has_capture_name(caps []CaptureMeta, name string) bool {
+  for existing in caps {
+    if existing:name == name { return true }
+  }
+  return false
+}
+
+fn parse_and_insert(mut b RouteBuild, spec RouteSpec, mut tmp_caps []CaptureMeta) Result[int, string] {
+  val pattern = spec:pattern
+  val n = pattern:byte_len
+  if n == 0 or int(pattern:byte_at(0)) != 47 {
+    return Result::Failure("Route path must start with '/'.")
+  }
+  if find_raw_byte(pattern, 0, n, 0) >= 0 or find_raw_byte(pattern, 0, n, 63) >= 0 {
+    return Result::Failure("Route path contains invalid characters.")
+  }
+  if spec:method < 0 or spec:method >= method_count() {
+    return Result::Failure("Unsupported HTTP method.")
+  }
+  tmp_caps:clear()
+  var node = 0
+  var trailing_slash = false
+  if n == 1 {
+    trailing_slash = true
+  } else {
+    var pos = 1
+    var seg_num = 1
+    for {
+      val slash = find_raw_byte(pattern, pos, n, 47)
+      val seg_end = if slash >= 0 then slash else n
+      val seg_len = seg_end - pos
+      val is_last = slash < 0
+      if seg_len == 0 {
+        trailing_slash = true
+        if not is_last {
+          var ec = b:trie[node]:empty_child
+          if ec < 0 {
+            ec = b:trie:len
+            b:trie:push(TrieNode {})
+            b:trie[node]:empty_child = ec
+          }
+          node = ec
+        }
+      } else {
+        trailing_slash = false
+        val first = int(pattern:byte_at(pos))
+        if first == 58 {
+          if seg_len == 1 {
+            return Result::Failure("Route parameter name cannot be empty.")
+          }
+          val name = pattern:byte_slice(pos + 1, seg_end)
+          if has_capture_name(tmp_caps, name) {
+            return Result::Failure("Duplicate capture name '$name'.")
+          }
+          tmp_caps:push(CaptureMeta { name: name, kind: 0, seg: seg_num })
+          var pc = b:trie[node]:param_child
+          if pc < 0 {
+            pc = b:trie:len
+            b:trie:push(TrieNode {})
+            b:trie[node]:param_child = pc
+          }
+          node = pc
+        } else if first == 42 {
+          if not is_last {
+            return Result::Failure("Wildcard must be the final segment.")
+          }
+          if seg_len == 1 {
+            return Result::Failure("Route wildcard name cannot be empty.")
+          }
+          val name = pattern:byte_slice(pos + 1, seg_end)
+          if has_capture_name(tmp_caps, name) {
+            return Result::Failure("Duplicate capture name '$name'.")
+          }
+          tmp_caps:push(CaptureMeta { name: name, kind: 1, seg: seg_num })
+          var wc = b:trie[node]:wild_child
+          if wc < 0 {
+            wc = b:trie:len
+            b:trie:push(TrieNode {})
+            b:trie[node]:wild_child = wc
+          }
+          node = wc
+        } else {
+          var lit_id = b:trie[node]:lit_root
+          if lit_id < 0 {
+            lit_id = b:lit_trie_node:len
+            b:lit_trie_node:push(-1)
+            b:lit_first_edge:push(-1)
+            b:trie[node]:lit_root = lit_id
+          }
+          var p = pos
+          for p < seg_end {
+            lit_id = ensure_lit_child(mut b, lit_id, int(pattern:byte_at(p)))
+            p += 1
+          }
+          var tc = b:lit_trie_node[lit_id]
+          if tc < 0 {
+            tc = b:trie:len
+            b:trie:push(TrieNode {})
+            b:lit_trie_node[lit_id] = tc
+          }
+          node = tc
+        }
+      }
+      if is_last { break }
+      pos = slash + 1
+      seg_num += 1
+    }
+  }
+  var ep = if trailing_slash then b:trie[node]:ep_slash else b:trie[node]:ep_seg
+  if ep < 0 {
+    ep = b:ep_pattern:len
+    b:ep_pattern:push(pattern)
+    for method_count() {
+      b:ep_slots:push(-1)
+    }
+    b:ep_cap_start:push(b:cap_meta:len)
+    b:ep_cap_count:push(tmp_caps:len)
+    for cap in tmp_caps {
+      b:cap_meta:push(cap)
+    }
+    if trailing_slash { b:trie[node]:ep_slash = ep }
+    else { b:trie[node]:ep_seg = ep }
+  }
+  val slot_idx = ep * 7 + spec:method
+  if b:ep_slots[slot_idx] >= 0 {
+    return Result::Failure("Duplicate route for this method and path.")
+  }
+  b:ep_slots[slot_idx] = spec:slot
+  return Result::Success(0)
+}
+
+fn append_allow(mut sb StringBuilder, mut first bool, label string) bool {
+  if not first { sb:write_str(", ") }
+  sb:write_str(label)
+  return false
+}
+
+fn build_allow_header(ep_slots []int, base int, mut sb StringBuilder) string {
+  val has_del = ep_slots[base + 4] >= 0
+  val has_get = ep_slots[base + 0] >= 0
+  val has_head = ep_slots[base + 5] >= 0 or has_get
+  val has_patch = ep_slots[base + 3] >= 0
+  val has_post = ep_slots[base + 1] >= 0
+  val has_put = ep_slots[base + 2] >= 0
+  if has_get and not has_del and not has_patch and not has_post and not has_put {
+    return "GET, HEAD, OPTIONS"
+  }
+  if has_post and not has_del and not has_get and not has_head and not has_patch and not has_put {
+    return "OPTIONS, POST"
+  }
+  sb:clear()
+  var first = true
+  if has_del { first = append_allow(mut sb, mut first, "DELETE") }
+  if has_get { first = append_allow(mut sb, mut first, "GET") }
+  if has_head { first = append_allow(mut sb, mut first, "HEAD") }
+  first = append_allow(mut sb, mut first, "OPTIONS")
+  if has_patch { first = append_allow(mut sb, mut first, "PATCH") }
+  if has_post { first = append_allow(mut sb, mut first, "POST") }
+  if has_put { first = append_allow(mut sb, mut first, "PUT") }
+  return sb:to_string()
+}
+
+fn push_unique_int(mut list []int, value int) {
+  if value < 0 { return }
+  for item in list {
+    if item == value { return }
+  }
+  list:push(value)
+}
+
+fn step_nfa_state(
+  nfa []NfaState,
+  trie []TrieNode,
+  first_edge []int,
+  edge_byte []int,
+  edge_child []int,
+  edge_next []int,
+  lit_trie_node []int,
+  entry_nfa []int,
+  lit_nfa []int,
+  param_nfa []int,
+  wild_nfa []int,
+  state_id int,
+  byte_val int,
+  mut out []int
+) {
+  val st = nfa[state_id]
+  if st:kind == 4 {
+    if byte_val == 47 { push_unique_int(mut out, entry_nfa[0]) }
+    return
+  }
+  if st:kind == 0 {
+    val tn = trie[st:ref_id]
+    if byte_val == 47 {
+      if tn:empty_child >= 0 { push_unique_int(mut out, entry_nfa[tn:empty_child]) }
+      return
+    }
+    if tn:lit_root >= 0 {
+      val next_lit = find_lit_child(first_edge, edge_byte, edge_child, edge_next, tn:lit_root, byte_val)
+      if next_lit >= 0 { push_unique_int(mut out, lit_nfa[next_lit]) }
+    }
+    if tn:param_child >= 0 {
+      push_unique_int(mut out, param_nfa[tn:param_child])
+    }
+    if tn:wild_child >= 0 {
+      push_unique_int(mut out, wild_nfa[tn:wild_child])
+    }
+    return
+  }
+  if st:kind == 1 {
+    if byte_val == 47 {
+      val tn_id = lit_trie_node[st:ref_id]
+      if tn_id >= 0 { push_unique_int(mut out, entry_nfa[tn_id]) }
+      return
+    }
+    val next_lit = find_lit_child(first_edge, edge_byte, edge_child, edge_next, st:ref_id, byte_val)
+    if next_lit >= 0 { push_unique_int(mut out, lit_nfa[next_lit]) }
+    return
+  }
+  if st:kind == 2 {
+    if byte_val == 47 {
+      push_unique_int(mut out, entry_nfa[st:ref_id])
+    } else {
+      push_unique_int(mut out, state_id)
+    }
+    return
+  }
+  if st:kind == 3 {
+    push_unique_int(mut out, state_id)
+  }
+}
+
+fn collect_exceptional_bytes(
+  nfa []NfaState,
+  trie []TrieNode,
+  first_edge []int,
+  edge_byte []int,
+  edge_next []int,
+  active []int,
+  mut bytes []int
+) {
+  bytes:clear()
+  for sid in active {
+    val st = nfa[sid]
+    var lit_id = -1
+    if st:kind == 0 {
+      lit_id = trie[st:ref_id]:lit_root
+    } else if st:kind == 1 {
+      lit_id = st:ref_id
+    }
+    if lit_id < 0 { continue }
+    var eid = first_edge[lit_id]
+    for eid >= 0 {
+      push_unique_int(mut bytes, edge_byte[eid])
+      eid = edge_next[eid]
+    }
+  }
+  var i = 1
+  for i < bytes:len {
+    val cur = bytes[i]
+    var j = i - 1
+    for j >= 0 and bytes[j] > cur {
+      bytes[j + 1] = bytes[j]
+      j -= 1
+    }
+    bytes[j + 1] = cur
+    i += 1
+  }
+}
+
+fn compute_accept(nfa []NfaState, active []int) int {
+  for sid in active {
+    val ep = nfa[sid]:accept_ep
+    if ep >= 0 { return ep }
+  }
+  return -1
+}
+
+fn intern_dfa_state(
+  active []int,
+  nfa []NfaState,
+  mut single_to_dfa []int,
+  mut seen map[string, int],
+  mut work_ref []int,
+  mut multi_start []int,
+  mut multi_count []int,
+  mut work_pool []int,
+  mut dfa_accept []int,
+  mut dfa_slash []int,
+  mut dfa_default []int,
+  mut dfa_edge_start []int,
+  mut dfa_edge_count []int,
+  mut key_buf StringBuilder
+) Result[int, string] {
+  if active:len == 0 { return Result::Success(-1) }
+  if active:len == 1 {
+    val only = active[0]
+    val existing = single_to_dfa[only]
+    if existing >= 0 { return Result::Success(existing) }
+    if dfa_accept:len >= max_dfa_states() {
+      return Result::Failure("The route table is too large.")
+    }
+    val id = dfa_accept:len
+    single_to_dfa[only] = id
+    work_ref:push(only)
+    dfa_accept:push(nfa[only]:accept_ep)
+    dfa_slash:push(-1)
+    dfa_default:push(-1)
+    dfa_edge_start:push(0)
+    dfa_edge_count:push(0)
+    return Result::Success(id)
+  }
+  key_buf:clear()
+  for i, sid in active {
+    if i > 0 { key_buf:write_byte(byte(44)) }
+    key_buf:write_int(sid)
+  }
+  val key = key_buf:to_string()
+  if key in seen { return Result::Success(seen[key]) }
+  if dfa_accept:len >= max_dfa_states() {
+    return Result::Failure("The route table is too large.")
+  }
+  val id = dfa_accept:len
+  seen[key] = id
+  val multi_id = multi_start:len
+  multi_start:push(work_pool:len)
+  multi_count:push(active:len)
+  for sid in active {
+    work_pool:push(sid)
+  }
+  work_ref:push(0 - multi_id - 1)
+  dfa_accept:push(compute_accept(nfa, active))
+  dfa_slash:push(-1)
+  dfa_default:push(-1)
+  dfa_edge_start:push(0)
+  dfa_edge_count:push(0)
+  return Result::Success(id)
+}
+
+pub fn compile_matcher(specs []RouteSpec) Result[Matcher, string] {
+  var b = RouteBuild {
+    trie: [TrieNode {}]
+  }
+  var tmp_caps = []CaptureMeta
+  for spec in specs {
+    parse_and_insert(mut b, spec, mut tmp_caps) or { return Result::Failure(err) }
+  }
+  val ep_count = b:ep_pattern:len
+  var ep_allow = []string
+  ep_allow:reserve(ep_count)
+  var allow_buf = string_builder(32)
+  var ep = 0
+  for ep < ep_count {
+    val base = ep * 7
+    ep_allow:push(build_allow_header(b:ep_slots, base, mut allow_buf))
+    if b:ep_slots[base + 5] < 0 and b:ep_slots[base + 0] >= 0 {
+      b:ep_slots[base + 5] = b:ep_slots[base + 0]
+    }
+    ep += 1
+  }
+  if ep_count == 0 {
+    return Result::Success(Matcher {
+      dfa_slash: []int,
+      dfa_default: []int,
+      dfa_edge_start: []int,
+      dfa_edge_count: []int,
+      dfa_edge_byte: []int,
+      dfa_edge_next: []int,
+      dfa_accept: []int,
+      ep_slots: b:ep_slots,
+      ep_allow: ep_allow,
+      ep_pattern: b:ep_pattern,
+      ep_cap_start: b:ep_cap_start,
+      ep_cap_count: b:ep_cap_count,
+      cap_meta: b:cap_meta
+    })
+  }
+  val est_nfa = 1 + b:trie:len + b:lit_trie_node:len
+  var nfa = []NfaState
+  nfa:reserve(est_nfa)
+  nfa:push(NfaState { kind: 4, ref_id: 0, accept_ep: -1 })
+  var entry_nfa = []int
+  var param_nfa = []int
+  var wild_nfa = []int
+  entry_nfa:reserve(b:trie:len)
+  param_nfa:reserve(b:trie:len)
+  wild_nfa:reserve(b:trie:len)
+  for ti, tn in b:trie {
+    val eid = nfa:len
+    nfa:push(NfaState { kind: 0, ref_id: ti, accept_ep: tn:ep_slash })
+    entry_nfa:push(eid)
+    param_nfa:push(-1)
+    wild_nfa:push(-1)
+  }
+  for ti, tn in b:trie {
+    if tn:param_child >= 0 {
+      val pc = tn:param_child
+      val pid = nfa:len
+      nfa:push(NfaState { kind: 2, ref_id: pc, accept_ep: b:trie[pc]:ep_seg })
+      param_nfa[pc] = pid
+    }
+    if tn:wild_child >= 0 {
+      val wc = tn:wild_child
+      val wid = nfa:len
+      nfa:push(NfaState { kind: 3, ref_id: wc, accept_ep: b:trie[wc]:ep_seg })
+      wild_nfa[wc] = wid
+    }
+  }
+  var lit_nfa = []int
+  lit_nfa:reserve(b:lit_trie_node:len)
+  for li, tn_id in b:lit_trie_node {
+    val accept = if tn_id >= 0 then b:trie[tn_id]:ep_seg else -1
+    val id = nfa:len
+    nfa:push(NfaState { kind: 1, ref_id: li, accept_ep: accept })
+    lit_nfa:push(id)
+  }
+  val dfa_est = if nfa:len > max_dfa_states() then max_dfa_states() else nfa:len
+  var single_to_dfa = []int
+  single_to_dfa:reserve(nfa:len)
+  for nfa:len { single_to_dfa:push(-1) }
+  var seen = map[string, int]
+  var work_ref = []int
+  var multi_start = []int
+  var multi_count = []int
+  var work_pool = []int
+  var dfa_slash = []int
+  var dfa_default = []int
+  var dfa_edge_start = []int
+  var dfa_edge_count = []int
+  var dfa_edge_byte = []int
+  var dfa_edge_next = []int
+  var dfa_accept = []int
+  work_ref:reserve(dfa_est)
+  dfa_slash:reserve(dfa_est)
+  dfa_default:reserve(dfa_est)
+  dfa_edge_start:reserve(dfa_est)
+  dfa_edge_count:reserve(dfa_est)
+  dfa_accept:reserve(dfa_est)
+  dfa_edge_byte:reserve(b:edge_byte:len)
+  dfa_edge_next:reserve(b:edge_byte:len)
+  var key_buf = string_builder(64)
+  var active = [0]
+  var step_buf = []int
+  var exc_bytes = []int
+  val _ = intern_dfa_state(
+    active,
+    nfa,
+    mut single_to_dfa,
+    mut seen,
+    mut work_ref,
+    mut multi_start,
+    mut multi_count,
+    mut work_pool,
+    mut dfa_accept,
+    mut dfa_slash,
+    mut dfa_default,
+    mut dfa_edge_start,
+    mut dfa_edge_count,
+    mut key_buf
+  ) or { return Result::Failure(err) }
+  var cursor = 0
+  for cursor < work_ref:len {
+    val ref_val = work_ref[cursor]
+    active:clear()
+    if ref_val >= 0 {
+      active:push(ref_val)
+    } else {
+      val mid = 0 - ref_val - 1
+      val mstart = multi_start[mid]
+      val mcount = multi_count[mid]
+      var k = 0
+      for k < mcount {
+        active:push(work_pool[mstart + k])
+        k += 1
+      }
+    }
+    step_buf:clear()
+    for sid in active {
+      step_nfa_state(
+        nfa,
+        b:trie,
+        b:lit_first_edge,
+        b:edge_byte,
+        b:edge_child,
+        b:edge_next,
+        b:lit_trie_node,
+        entry_nfa,
+        lit_nfa,
+        param_nfa,
+        wild_nfa,
+        sid,
+        47,
+        mut step_buf
+      )
+    }
+    val slash_id = intern_dfa_state(
+      step_buf,
+      nfa,
+      mut single_to_dfa,
+      mut seen,
+      mut work_ref,
+      mut multi_start,
+      mut multi_count,
+      mut work_pool,
+      mut dfa_accept,
+      mut dfa_slash,
+      mut dfa_default,
+      mut dfa_edge_start,
+      mut dfa_edge_count,
+      mut key_buf
+    ) or { return Result::Failure(err) }
+    dfa_slash[cursor] = slash_id
+    step_buf:clear()
+    for sid in active {
+      step_nfa_state(
+        nfa,
+        b:trie,
+        b:lit_first_edge,
+        b:edge_byte,
+        b:edge_child,
+        b:edge_next,
+        b:lit_trie_node,
+        entry_nfa,
+        lit_nfa,
+        param_nfa,
+        wild_nfa,
+        sid,
+        -1,
+        mut step_buf
+      )
+    }
+    val def_id = intern_dfa_state(
+      step_buf,
+      nfa,
+      mut single_to_dfa,
+      mut seen,
+      mut work_ref,
+      mut multi_start,
+      mut multi_count,
+      mut work_pool,
+      mut dfa_accept,
+      mut dfa_slash,
+      mut dfa_default,
+      mut dfa_edge_start,
+      mut dfa_edge_count,
+      mut key_buf
+    ) or { return Result::Failure(err) }
+    dfa_default[cursor] = def_id
+    collect_exceptional_bytes(nfa, b:trie, b:lit_first_edge, b:edge_byte, b:edge_next, active, mut exc_bytes)
+    val start_edge = dfa_edge_byte:len
+    var added = 0
+    for byte_val in exc_bytes {
+      step_buf:clear()
+      for sid in active {
+        step_nfa_state(
+          nfa,
+          b:trie,
+          b:lit_first_edge,
+          b:edge_byte,
+          b:edge_child,
+          b:edge_next,
+          b:lit_trie_node,
+          entry_nfa,
+          lit_nfa,
+          param_nfa,
+          wild_nfa,
+          sid,
+          byte_val,
+          mut step_buf
+        )
+      }
+      val next_id = intern_dfa_state(
+        step_buf,
+        nfa,
+        mut single_to_dfa,
+        mut seen,
+        mut work_ref,
+        mut multi_start,
+        mut multi_count,
+        mut work_pool,
+        mut dfa_accept,
+        mut dfa_slash,
+        mut dfa_default,
+        mut dfa_edge_start,
+        mut dfa_edge_count,
+        mut key_buf
+      ) or { return Result::Failure(err) }
+      if next_id != def_id {
+        if dfa_edge_byte:len >= max_dfa_edges() {
+          return Result::Failure("The route table is too large.")
+        }
+        dfa_edge_byte:push(byte_val)
+        dfa_edge_next:push(next_id)
+        added += 1
+      }
+    }
+    dfa_edge_start[cursor] = start_edge
+    dfa_edge_count[cursor] = added
+    cursor += 1
+  }
+  return Result::Success(Matcher {
+    dfa_slash: dfa_slash,
+    dfa_default: dfa_default,
+    dfa_edge_start: dfa_edge_start,
+    dfa_edge_count: dfa_edge_count,
+    dfa_edge_byte: dfa_edge_byte,
+    dfa_edge_next: dfa_edge_next,
+    dfa_accept: dfa_accept,
+    ep_slots: b:ep_slots,
+    ep_allow: ep_allow,
+    ep_pattern: b:ep_pattern,
+    ep_cap_start: b:ep_cap_start,
+    ep_cap_count: b:ep_cap_count,
+    cap_meta: b:cap_meta
+  })
+}

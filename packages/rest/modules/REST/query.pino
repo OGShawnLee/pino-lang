@@ -112,29 +112,39 @@ pub fn validate_target_bytes(target string) bool {
   return need == 0
 }
 
+struct CaptureMeta {
+  name string
+  kind int
+  seg int
+}
+
 pub struct Params {
   target string
   path_len int
   pattern string
-  cap_names []string
-  cap_kinds []int
-  cap_segs []int
+  cap_meta []CaptureMeta
+  cap_start int
+  cap_count int
 
   pub fn route() string {
     return self:pattern
   }
 
   pub fn raw(name string) Option[string] {
-    var idx = -1
-    for i, cap in self:cap_names {
-      if cap == name {
-        idx = i
+    if self:cap_count == 0 { return Option::None }
+    var want_seg = -1
+    var kind = 0
+    var i = 0
+    for i < self:cap_count {
+      val meta = self:cap_meta[self:cap_start + i]
+      if meta:name == name {
+        want_seg = meta:seg
+        kind = meta:kind
         break
       }
+      i += 1
     }
-    if idx < 0 { return Option::None }
-    val want_seg = self:cap_segs[idx]
-    val kind = self:cap_kinds[idx]
+    if want_seg < 0 { return Option::None }
     var seg = 0
     var pos = 0
     for pos < self:path_len {

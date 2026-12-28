@@ -133,8 +133,6 @@ pub struct CompiledRouter {
   empty_headers []HTTPHeader
   text_headers []HTTPHeader
   json_headers []HTTPHeader
-  empty_strings []string
-  empty_ints []int
 
   pub fn handle(req HTTPRequest) HTTPResponse {
     val method = method_id(req:method)
@@ -261,9 +259,7 @@ pub struct Router {
       tree: self:tree,
       empty_headers: []HTTPHeader,
       text_headers: [HTTPHeader { name: "content-type", value: "text/plain; charset=utf-8" }],
-      json_headers: [HTTPHeader { name: "content-type", value: "application/json" }],
-      empty_strings: []string,
-      empty_ints: []int
+      json_headers: [HTTPHeader { name: "content-type", value: "application/json" }]
     })
   }
 
