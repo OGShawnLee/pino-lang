@@ -28,6 +28,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - `pino_numeric.h` / `pino_numeric.c` expose D-208 numeric helpers with `-DPINO_NUMERIC`. Disabled builds emit no code or data.
   - `numeric/convert.inc` packs unsigned significands with ties-to-even rounding, checks truncated integer ranges, and implements binary32 division, remainder and map keys.
   - `numeric/half.inc` widens binary16 encodings, rounds binary32 and binary64 directly to binary16, and canonicalizes binary16 map keys.
+  - `numeric/format.inc` writes unsigned decimal pairs and shortest TYPE-20 binary16 and binary32 decimals into NUL-terminated buffers or inline ASCII strings.
 - `pino_threads.h` / `pino_threads.c` implement D-198 OS tasks and bounded FIFO channels. Define `PINO_THREADS` consistently for every translation unit and use `-pthread` on POSIX. Enable the stress suite with `PINO_TEST_THREADS`.
 - `pino_net.h` / `pino_net.c` implement blocking IPv4 TCP with opaque RC handles and monotonic deadlines (thread-safe tri-state `InterlockedCompareExchange` Win32 init for `WSAStartup` and TCC `GetTickCount64` under `PINO_THREADS`). Enable the loopback suite with `-DPINO_TEST_NET`.
 - `pino_tls.h` / `pino_tls.c`: opt-in (`-DPINO_TLS`; empty ISO C99 TU when undefined) TLS 1.2/1.3 client over a retained `PinoTcpStream*` (supports `pino_tls_connect`, StartTLS `pino_tls_upgrade_tcp`, deadline-aware read/receive/write, and idempotent `close_notify`). Zero changes to `pino_net.{h,c}`.
@@ -54,6 +55,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 ### Test Suite Map (`runtime-re/tests/`)
 - `test_harness.h`: shared `CHECK`/`LIT` macros, `str_is`, `run_child`, `contains`, `expect_panic`.
 - `test_optional.inc` registers optional suites for the test hub. With `PINO_NUMERIC` and `PINO_TEST_NUMERIC`, `test_half.inc` checks every binary16 encoding and finite midpoint, direct rounding, checked casts, binary32 arithmetic and map keys.
+- `test_numeric_format.inc` checks exact rounding intervals, minimality and nearest decimal selection for every finite binary16 and sampled binary32 values, plus special values, unsigned boundaries and allocation-free strings.
 - `test_alloc.inc`: layout, RC, slab freelist/reclaim, panics, `-DPINO_DEBUG_RC`, and `-DPINO_STATS` tests.
 - `test_str_1.inc`: core `PinoString`, UTF-8 SWAR boundary, and owned-append tests.
 - `test_str_2.inc`: SSO, string hashing, formatting, byte slice/stdio helpers, and `PinoStringBuilder` tests.

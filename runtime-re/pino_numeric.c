@@ -14,6 +14,7 @@ typedef char pino_num_check_double_precision[(DBL_MANT_DIG == 53) ? 1 : -1];
 
 #include "numeric/convert.inc"
 #include "numeric/half.inc"
+#include "numeric/format.inc"
 #else
 typedef int pino_numeric_disabled_tu_;
 #endif

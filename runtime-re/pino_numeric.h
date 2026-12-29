@@ -3,8 +3,7 @@
 #define PINO_NUMERIC_H
 
 #ifdef PINO_NUMERIC
-#include <stdbool.h>
-#include <stdint.h>
+#include "pino_rt.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,6 +19,15 @@ uint16_t pino_i64_to_f16(int64_t v);
 uint16_t pino_u64_to_f16(uint64_t v);
 float pino_u64_to_f32(uint64_t v);
 double pino_u64_to_f64(uint64_t v);
+
+/* Decimal buffers are NUL-terminated. Lengths exclude the terminator.
+ * Floats use TYPE-20 at source precision. All strings fit inline. */
+size_t pino_format_u64_buf(uint64_t v, char buf[32]);
+size_t pino_format_f32_buf(float x, char buf[32]);
+size_t pino_format_f16_buf(uint16_t h, char buf[32]);
+PinoString pino_u64_to_str(uint64_t v);
+PinoString pino_f32_to_str(float x);
+PinoString pino_f16_to_str(uint16_t h);
 
 /* Truncate toward zero. Nonfinite or out-of-range results leave *out intact. */
 bool pino_f64_to_i32_checked(double x, int32_t* out);
