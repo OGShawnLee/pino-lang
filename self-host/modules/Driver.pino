@@ -7,7 +7,8 @@ from Checker import check_unit, CheckResult
 from Lowerer import lower
 from IR import verify_module, IRModule, print_module
 from RCPasses import run_passes
-from CEmitter import thread_flag, tls_flag, emit_with_features, features, runtime_files, Features
+from CEmitter import program_features, emit_with_features
+from NativeDeps import HostOS, BuildPlan, FeatureSet, compiler_kind, compiler_name, plan_build, compile_args
 import Formatter
 import MCP
 import LSP
@@ -86,19 +87,19 @@ fn locate_compiler(name string) string {
       if name == "ftlc" and file_exists(flat) { return flat }
     }
   }
-  if name == "ftlc" {
-    val path = env("PATH") or { yield "" }
-    val dirs = path:split(if windows() then ";" else ":")
-    for exe in ["ftlc-x64-windows.exe", "ftlc.exe", "ftlc"] {
-      for dir in dirs {
-        if dir == "" { continue }
-        val base = dir:replace("\"", "")
-        val candidate = "$base/$exe"
-        if file_exists(candidate) { return candidate }
-      }
+  val path = env("PATH") or { yield env("Path") or { yield "" } }
+  val dirs = path:split(if windows() then ";" else ":")
+  var names = ["$name$(suffix())"]
+  if name == "ftlc" { names = ["ftlc-x64-windows.exe", "ftlc.exe", "ftlc"] }
+  for exe in names {
+    for dir in dirs {
+      if dir == "" { continue }
+      val base = dir:replace("\"", "")
+      val candidate = "$base/$exe"
+      if file_exists(candidate) { return candidate }
     }
   }
-  return name
+  return ""
 }
 
 fn temporary() string {
@@ -128,51 +129,29 @@ fn remove(path string) {
   if file_exists(path) { remove_file(path) or { eprintln("Cannot remove '$path'. $(str(err))") return } }
 }
 
-fn compile_c(source string, exe string, options Options, used Features) Output {
+fn host_os() HostOS {
+  if windows() { return HostOS::Windows }
+  if file_exists("/System/Library/CoreServices/SystemVersion.plist") { return HostOS::MacOS }
+  return HostOS::Linux
+}
+
+fn native_plan(action string, options Options, feat FeatureSet) Result[BuildPlan, string] {
+  val os = host_os()
+  val cc = compiler_kind(options:cc, options:opt)
+  # Standalone C can be emitted even without a local compiler. Cache
+  # executable discovery separately from the per-program build plan.
+  val emitting = action == "emit-c" or action == "compile"
+  val tcc = emitting or compiler("tcc") != ""
+  val gcc = emitting or compiler("gcc") != ""
+  val clang = emitting or compiler("clang") != ""
+  val ftlc = emitting or compiler("ftlc") != ""
+  return plan_build(os, cc, tcc, gcc, clang, ftlc, options:unity, options:memory or action == "test", false, feat)
+}
+
+fn compile_c(source string, exe string, opt string, plan BuildPlan) Output {
   val rt = runtime()
   if rt == "" { return error("Cannot find runtime-re in the working directory or user installation.") }
-  var cc = options:cc
-  if cc == "" { cc = if options:opt == "low" then "tcc" else "gcc" }
-  # Windows FTLC 0.4.26 has a POSIX ABI without dynamic loading or
-  # OpenSSL. Use a Win32 compiler for SChannel clients only.
-  if used:uses_tls and cc == "ftlc" and windows() {
-    cc = if file_exists(compiler("tcc")) then "tcc" else "gcc"
-  }
-  var flags = ["-I", rt]
-  if cc == "gcc" or cc == "clang" {
-    for flag in ["-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror"] { flags:push(flag) }
-    if options:opt == "high" {
-      flags:push("-O3")
-      flags:push("-flto")
-      # A single partition avoids GCC falling back to serial LTRANS jobs
-      # when the native driver is invoked without a make jobserver.
-      if cc == "gcc" { flags:push("-flto-partition=one") }
-    } else { flags:push(if options:opt == "medium" then "-O2" else "-O0") }
-  }
-  if cc == "ftlc" {
-    if windows() { flags:push("-DSH_FTLC_WINDOWS") }
-    flags:push(if options:opt == "low" then "-O0" else "-O3")
-  }
-  if used:uses_tls and not options:unity { flags:push("-D$(tls_flag())") }
-  if used:threads {
-    if not options:unity { flags:push("-D$(thread_flag())") }
-    if not windows() { flags:push("-pthread") }
-  }
-  if options:memory { flags:push("-DPINO_DEBUG_RC") }
-  flags:push(source)
-  if not options:unity {
-    for name in runtime_files(used) { flags:push("$rt/$name") }
-  }
-  if used:net and windows() and cc != "ftlc" {
-    flags:push(if cc == "tcc" then "$rt/ws2_32.def" else "-lws2_32")
-  }
-  if cc == "gcc" or cc == "clang" {
-    if used:uses_tls and not windows() { flags:push("-lssl") flags:push("-lcrypto") }
-    flags:push("-lm")
-  }
-  flags:push("-o")
-  flags:push(exe)
-  return invoke(compiler(cc), flags)
+  return invoke(compiler(compiler_name(plan:effective)), compile_args(plan, opt, rt, source, exe))
 }
 
 fn diagnostics(unit CompiledUnit, checked CheckResult) string {
@@ -274,9 +253,9 @@ fn run_tests(m IRModule, exe string, options Options) Output {
 }
 
 pub fn execute(m IRModule, action string, options Options) Output {
-  val unity = options:unity or options:cc == "ftlc"
-  val used = features(m)
-  val code = emit_with_features(m, unity, action == "test", used)
+  val used = program_features(m, action == "test")
+  val plan = native_plan(action, options, used:native_features()) or { return error(err) }
+  val code = emit_with_features(m, plan, action == "test", used)
   if action == "emit-c" or action == "compile" {
     if options:output == "" { return ok(code) }
     write_file(options:output, code) or { return error("Cannot write C output. $(str(err))") }
@@ -286,10 +265,7 @@ pub fn execute(m IRModule, action string, options Options) Output {
   val source = if options:emit_path == "" then "$path.c" else options:emit_path
   val exe = if action == "build" then options:output else path + suffix()
   write_file(source, code) or { return error("Cannot write temporary C source. $(str(err))") }
-  var build_options = options
-  build_options:unity = unity
-  if action == "test" { build_options:memory = true }
-  val build = compile_c(source, exe, build_options, used)
+  val build = compile_c(source, exe, options:opt, plan)
   if options:emit_path == "" { remove(source) }
   if build:code != 0 or action == "build" {
     if action != "build" { remove(exe) }

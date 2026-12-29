@@ -1,0 +1,178 @@
+from NativeDeps import HostOS, CompilerKind, FeatureSet, BuildPlan, plan_build, compile_args, compiler_name, compiler_kind, format_link_recipe
+from CodegenSupport import lower_source, run, expect
+from CEmitter import program_features, emit_with_features
+from Driver import execute, defaults
+
+val targets = [HostOS::Windows, HostOS::Linux, HostOS::MacOS]
+val kinds = [CompilerKind::TCC, CompilerKind::GCC, CompilerKind::Clang, CompilerKind::FTLC]
+
+fn plan(os HostOS, cc CompilerKind, feat FeatureSet, unity bool) BuildPlan {
+  return plan_build(os, cc, true, true, true, true, unity, false, false, feat):unwrap()
+}
+
+test "plain programs need only the core runtime on every target" {
+  assert compiler_kind("", "low") == CompilerKind::TCC
+  assert compiler_kind("", "medium") == CompilerKind::GCC
+  assert compiler_kind("", "high") == CompilerKind::GCC
+  for os in targets {
+    for cc in kinds {
+      assert compiler_kind(compiler_name(cc), "low") == cc
+      val p = plan(os, cc, FeatureSet {}, false)
+      assert p:target == os and p:requested == cc and p:effective == cc
+      assert not p:redirected and p:redirect_reason == ""
+      assert p:unity == (cc == CompilerKind::FTLC)
+      assert p:runtime_c:join(" ") == "pino_alloc.c pino_str.c pino_io.c pino_regex.c"
+      assert p:runtime_h:join(" ") == "pino_rt.h pino_regex.h"
+      val win = os == HostOS::Windows and cc == CompilerKind::FTLC
+      assert p:defines:join(" ") == (if win then "SH_FTLC_WINDOWS" else "")
+      val math = os != HostOS::Windows or cc == CompilerKind::GCC or cc == CompilerKind::Clang
+      assert p:link_libs:join(" ") == (if math then "-lm" else "")
+    }
+  }
+}
+
+test "Windows FTLC chooses TCC then GCC before selecting unity and the ABI" {
+  val feat = FeatureSet { tls: true }
+  for unity in [false, true] {
+    val tcc = plan(HostOS::Windows, CompilerKind::FTLC, feat, unity)
+    assert tcc:redirected and tcc:effective == CompilerKind::TCC and tcc:unity == unity
+    assert "SH_FTLC_WINDOWS" not in tcc:defines and tcc:redirect_reason:contains("TLS")
+    assert tcc:link_libs:join(" ") == "ws2_32.def"
+    assert "rt/ws2_32.def" in compile_args(tcc, "low", "rt", "app.c", "app")
+    val gcc = plan_build(HostOS::Windows, CompilerKind::FTLC, false, true, true, true, unity, false, false, feat):unwrap()
+    assert gcc:redirected and gcc:effective == CompilerKind::GCC and gcc:unity == unity
+    assert "SH_FTLC_WINDOWS" not in gcc:defines and gcc:redirect_reason:contains("gcc")
+    assert gcc:link_libs:join(" ") == "-lws2_32 -lm"
+  }
+  val missing = plan_build(HostOS::Windows, CompilerKind::FTLC, false, false, true, true, false, false, false, feat)
+  if missing is Result::Failure(msg) {
+    assert msg == "Compiler 'ftlc' cannot build TLS on Windows and no fallback compiler (tcc or gcc) is available."
+  } else { panic("Expected a missing fallback diagnostic.") }
+}
+
+test "Win32 loading redirects SQLite and WebView while numeric stays on FTLC" {
+  for feat in [FeatureSet { sqlite: true }, FeatureSet { webview: true }] {
+    val p = plan(HostOS::Windows, CompilerKind::FTLC, feat, false)
+    assert p:redirected and p:redirect_reason:contains(if feat:sqlite then "SQLite" else "WebView")
+    assert p:link_libs:len == 0
+  }
+  val native = plan(HostOS::Windows, CompilerKind::FTLC, FeatureSet { numeric: true, http: true }, false)
+  assert not native:redirected and "SH_FTLC_WINDOWS" in native:defines
+  assert "PINO_NUMERIC" in native:defines and native:link_libs:len == 0
+}
+
+test "POSIX dependencies and split compile arguments are ordered" {
+  val feat = FeatureSet { threads: true, tls: true, numeric: true }
+  val p = plan(HostOS::Linux, CompilerKind::GCC, feat, false)
+  assert p:runtime_c:join(" ") == "pino_alloc.c pino_str.c pino_io.c pino_regex.c pino_threads.c pino_net.c pino_tls.c pino_numeric.c"
+  assert p:runtime_h:join(" ") == "pino_rt.h pino_regex.h pino_threads.h pino_net.h pino_tls.h pino_numeric.h"
+  assert p:link_libs:join(" ") == "-lpthread -lssl -lcrypto -lm"
+  val flags = compile_args(p, "high", "rt", "app.c", "app")
+  assert "-DPINO_THREADS" in flags and "-DPINO_TLS" in flags and "-DPINO_NUMERIC" in flags
+  assert "-flto-partition=one" in flags and "-pthread" in flags
+  assert flags:join(" "):ends_with("rt/pino_numeric.c -lpthread -lssl -lcrypto -lm -o app")
+}
+
+test "unavailable requested compilers fail even when a fallback is installed" {
+  for cc in kinds {
+    val result = plan_build(HostOS::Windows, cc, cc != CompilerKind::TCC, cc != CompilerKind::GCC, cc != CompilerKind::Clang, cc != CompilerKind::FTLC, false, false, false, FeatureSet { tls: true })
+    if result is Result::Failure(msg) {
+      assert msg == "Compiler '$(compiler_name(cc))' is unavailable."
+    } else { panic("Unexpected compiler selection.") }
+  }
+}
+
+test "all feature defines precede headers and split units share them" {
+  val m = lower_source("val get = http_get\nval task = spawn fn { return 1 }\nprintln(task:join(), json_encode(1), uuid_v4())")
+  val used = program_features(m, false)
+  for unity in [true, false] {
+    val p = plan_build(HostOS::Windows, CompilerKind::FTLC, true, true, true, true, unity, true, true, used:native_features()):unwrap()
+    val code = emit_with_features(m, p, false, used)
+    val flags = compile_args(p, "low", "rt", "app.c", "app")
+    assert not code:contains("#define SH_FTLC_WINDOWS")
+    assert "PINO_STATS" in p:defines and "PINO_DEBUG_RC" in p:defines
+    assert "PINO_THREADS" in p:defines and "PINO_TLS" in p:defines
+    for name in p:defines {
+      val pos = code:index_of("#define $name 1")
+      assert pos >= 0 and pos < code:index_of("#include")
+      assert("-D$name" in flags) == (not unity)
+    }
+    for h in p:runtime_h { assert code:split("#include \"$h\""):len == 2 }
+    for file in p:runtime_c {
+      assert code:contains("#include \"$file\"") == unity
+      assert("rt/$file" in flags) == (not unity)
+    }
+  }
+}
+
+test "link recipes are deterministic and include the effective toolchain" {
+  val p = plan(HostOS::MacOS, CompilerKind::Clang, FeatureSet {}, false)
+  val recipe = format_link_recipe(p)
+  assert recipe == format_link_recipe(plan(HostOS::MacOS, CompilerKind::Clang, FeatureSet {}, false))
+  assert recipe == "target=MacOS\ncompiler=clang\nunity=false\ndefines=\nheaders=pino_rt.h pino_regex.h\nruntime=pino_alloc.c pino_str.c pino_io.c pino_regex.c\nlibs=-lm"
+}
+
+test "the driver compiles plain programs without dependencies from test roots" {
+  val m = lower_source("""
+fn main { println("hello") }
+test "unused" { println(http_get("bad"), uuid_v4(), json_encode(1)) }
+""")
+  for unity in [true, false] {
+    var opts = defaults()
+    opts:unity = unity
+    val emitted = execute(m, "emit-c", opts)
+    assert emitted:code == 0 and emitted:stdout:contains("hello")
+    for token in ["PINO_TLS", "PINO_THREADS", "PINO_NUMERIC", "PINO_WEBVIEW", "PINO_SQLITE", "pino_json.", "pino_http.", "pino_net.", "pino_encoding."] {
+      assert not emitted:stdout:contains(token)
+    }
+    expect(run(m, "run", "tcc", unity, []string), "hello\n")
+  }
+}
+
+fn combination(bits int) FeatureSet {
+  return FeatureSet {
+    json: (bits & 1) != 0, net: (bits & 2) != 0, http: (bits & 4) != 0,
+    tls: (bits & 8) != 0, threads: (bits & 16) != 0, encoding: (bits & 32) != 0,
+    numeric: (bits & 64) != 0, sqlite: (bits & 128) != 0, webview: (bits & 256) != 0
+  }
+}
+
+test "all 98304 target, compiler, feature and availability combinations" {
+  for os in targets {
+    for index, cc in kinds {
+      for mask in 512 {
+        val f = combination(mask)
+        val redirect = os == HostOS::Windows and cc == CompilerKind::FTLC and (f:tls or f:sqlite or f:webview)
+        for tools in 16 {
+          val tcc = (tools & 1) != 0
+          val gcc = (tools & 2) != 0
+          val available = (tools & (1 << index)) != 0
+          val result = plan_build(os, cc, tcc, gcc, (tools & 4) != 0, (tools & 8) != 0, false, false, false, f)
+          if not available or (redirect and not tcc and not gcc) {
+            assert result:is_failure()
+            continue
+          }
+          val p = result:unwrap()
+          val fallback = if tcc then CompilerKind::TCC else CompilerKind::GCC
+          assert p:redirected == redirect and p:effective == (if redirect then fallback else cc)
+          assert p:unity == (p:effective == CompilerKind::FTLC)
+          assert("SH_FTLC_WINDOWS" in p:defines) == (os == HostOS::Windows and p:unity)
+          assert("pino_net.c" in p:runtime_c) == (f:net or f:tls or f:http)
+          assert("pino_json.c" in p:runtime_c) == f:json and ("pino_encoding.c" in p:runtime_c) == f:encoding
+          assert("pino_http.c" in p:runtime_c) == f:http
+          assert("pino_numeric.c" in p:runtime_c) == f:numeric and ("pino_numeric.h" in p:runtime_h) == f:numeric
+          assert("pino_sqlite.c" in p:runtime_c) == f:sqlite and ("pino_sqlite.h" in p:runtime_h) == f:sqlite
+          assert("pino_webview.c" in p:runtime_c) == f:webview and ("pino_webview.h" in p:runtime_h) == f:webview
+          val winsock = os == HostOS::Windows and (f:net or f:tls or f:http) and p:effective != CompilerKind::FTLC
+          assert("ws2_32.def" in p:link_libs) == (winsock and p:effective == CompilerKind::TCC)
+          assert("-lws2_32" in p:link_libs) == (winsock and p:effective != CompilerKind::TCC)
+          assert("PINO_THREADS" in p:defines) == f:threads and ("PINO_TLS" in p:defines) == f:tls
+          assert("PINO_NUMERIC" in p:defines) == f:numeric and ("PINO_SQLITE" in p:defines) == f:sqlite
+          assert("PINO_WEBVIEW" in p:defines) == f:webview
+          assert("-lssl" in p:link_libs) == (os != HostOS::Windows and f:tls)
+          assert("-lpthread" in p:link_libs) == (os != HostOS::Windows and f:threads)
+        }
+      }
+    }
+  }
+}

@@ -1,5 +1,6 @@
 module CEmitter
 
+import NativeDeps
 from AST import literal_body
 from Tokens import integer_value
 from IR import IRModule, IRInst, Op, MemberKind
@@ -93,14 +94,23 @@ pub struct Features {
   pub mut str_split bool = false
   pub mut str_join bool = false
   pub mut threads bool
+  pub mut numeric bool = false
+  pub mut sqlite bool = false
+  pub mut webview bool = false
+
+  pub fn native_features() NativeDeps::FeatureSet {
+    return NativeDeps::FeatureSet {
+      json: json, net: net, tls: uses_tls, http: http, threads: threads,
+      encoding: encoding, numeric: numeric, sqlite: sqlite, webview: webview
+    }
+  }
 }
 
 pub fn features(m IRModule) Features {
-  # The driver needs link flags before it supplies the emission mode.
   return program_features(m, m:tests:len > 0)
 }
 
-fn program_features(m IRModule, tests bool) Features {
+pub fn program_features(m IRModule, tests bool) Features {
   val plan = reachability(m, tests)
   var result = Features { plan: plan, json: false, net: false, http: false, http_pool: false, encoding: false, threads: false }
   for id, f in m:funcs {
@@ -152,22 +162,10 @@ fn program_features(m IRModule, tests bool) Features {
   return result
 }
 
-# Keep optional runtime directives out of the compiler's own translation unit.
-pub fn tls_flag() string { return "PINO_" + "TLS" }
-
 fn tls_prefix() string { return "pino_" + "tls_" }
 
-fn tls_file(ext string) string { return "pino_" + "tls.$ext" }
-
 pub fn runtime_files(options Features) []string {
-  var files = ["pino_alloc.c", "pino_str.c", "pino_io.c", "pino_regex.c"]
-  if options:threads { files:push(thread_file("c")) }
-  if options:json { files:push("pino_json.c") }
-  if options:encoding { files:push("pino_encoding.c") }
-  if options:net { files:push("pino_net.c") }
-  if options:uses_tls { files:push(tls_file("c")) }
-  if options:http { files:push("pino_http.c") }
-  return files
+  return NativeDeps::runtime_files(options:native_features())
 }
 
 fn offset(m IRModule, typ int, name string) int {

@@ -52,7 +52,7 @@ function Invoke-BootstrapStep {
 function Invoke-Stage2Suites {
   param([string]$Compiler, [string[]]$NativeFlags)
 
-  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'codegen_cli', 'codegen_runtime', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'crypto_chan', 'bytes', 'json_serde', 'http_pool', 'rest', 'rest_middleware', 'mysql', 'redis', 'ws', 'jwt', 'env', 'log', 'cache', 'bitwise_tcp', 'sql_cli', 'tls', 'toml', 'csv', 's3', 'cli', 'metrics', 'webhook', 'workspace', 'postgres', 'sse', 'ai', 'jobs', 'gzip', 'math', 'stats', 'dataframe', 'tensor', 'optional_prune'
+  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'codegen_cli', 'codegen_runtime', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'crypto_chan', 'bytes', 'json_serde', 'http_pool', 'rest', 'rest_middleware', 'mysql', 'redis', 'ws', 'jwt', 'env', 'log', 'cache', 'bitwise_tcp', 'sql_cli', 'tls', 'toml', 'csv', 's3', 'cli', 'metrics', 'webhook', 'workspace', 'postgres', 'sse', 'ai', 'jobs', 'gzip', 'math', 'stats', 'dataframe', 'tensor', 'optional_prune', 'native_deps'
   $heavy = 'codegen_runtime', 'checker', 'codegen', 'dirmod', 'codegen_cli', 'sql_cli', 'ir', 'bitwise_tcp', 'concurrency', 'mysql', 'tls', 's3'
   $queue = $heavy + @($suites | Where-Object { $_ -notin $heavy })
   $limit = [Math]::Min([Math]::Max([Environment]::ProcessorCount, 1), 4)

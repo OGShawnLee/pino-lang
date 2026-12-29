@@ -1,0 +1,188 @@
+module NativeDeps
+
+# The driver probes the host. Planning depends solely on those observations
+# and the features reachable from the selected program entry points.
+pub enum HostOS { Windows Linux MacOS }
+pub enum CompilerKind { TCC GCC Clang FTLC }
+
+pub struct FeatureSet {
+  pub json bool = false
+  pub net bool = false
+  pub http bool = false
+  pub tls bool = false
+  pub threads bool = false
+  pub encoding bool = false
+  pub numeric bool = false
+  pub sqlite bool = false
+  pub webview bool = false
+
+  fn networking() bool { return net or http or tls }
+}
+
+pub struct BuildPlan {
+  pub target HostOS
+  pub requested CompilerKind
+  pub effective CompilerKind
+  pub redirected bool
+  pub redirect_reason string
+  pub unity bool
+  pub defines []string
+  pub runtime_c []string
+  pub runtime_h []string
+  pub link_libs []string
+}
+
+pub fn compiler_kind(cc string, opt string) CompilerKind {
+  return match cc {
+    when "ftlc" -> CompilerKind::FTLC
+    when "clang" -> CompilerKind::Clang
+    when "gcc" -> CompilerKind::GCC
+    when "tcc" -> CompilerKind::TCC
+    else -> if opt == "low" then CompilerKind::TCC else CompilerKind::GCC
+  }
+}
+
+pub fn compiler_name(cc CompilerKind) string {
+  return match cc {
+    when CompilerKind::TCC -> "tcc"
+    when CompilerKind::GCC -> "gcc"
+    when CompilerKind::Clang -> "clang"
+    when CompilerKind::FTLC -> "ftlc"
+  }
+}
+
+# FTLC 0.4.26 on Windows exposes POSIX sockets but lacks Win32 dynamic
+# loading. Keep this check independent of compiler discovery and unity.
+fn win32_requirements(os HostOS, cc CompilerKind, feat FeatureSet) string {
+  if os != HostOS::Windows or cc != CompilerKind::FTLC { return "" }
+  var names = []string
+  if feat:tls { names:push("TLS") }
+  if feat:sqlite { names:push("SQLite") }
+  if feat:webview { names:push("WebView") }
+  return names:join(", ")
+}
+
+# Each optional hub has a matching public header. Keep dependencies ahead
+# of their callers in both the unity includes and the split source list.
+pub fn runtime_files(feat FeatureSet) []string {
+  var files = ["pino_alloc.c", "pino_str.c", "pino_io.c", "pino_regex.c"]
+  if feat:threads { files:push("pino_" + "threads.c") }
+  if feat:json { files:push("pino_json.c") }
+  if feat:encoding { files:push("pino_encoding.c") }
+  if feat:networking() { files:push("pino_net.c") }
+  if feat:tls { files:push("pino_" + "tls.c") }
+  if feat:http { files:push("pino_http.c") }
+  if feat:numeric { files:push("pino_numeric.c") }
+  if feat:sqlite { files:push("pino_sqlite.c") }
+  if feat:webview { files:push("pino_webview.c") }
+  return files
+}
+
+fn headers(files []string) []string {
+  var names = ["pino_rt.h"]
+  for file in files {
+    if file in ["pino_alloc.c", "pino_str.c", "pino_io.c"] { continue }
+    names:push(file:replace(".c", ".h"))
+  }
+  return names
+}
+
+fn definitions(feat FeatureSet, win_ftlc bool, debug_rc bool, stats bool) []string {
+  var defs = []string
+  # Avoid embedding optional directives as string literals in stage2.c.
+  if feat:threads { defs:push("PINO_" + "THREADS") }
+  if feat:tls { defs:push("PINO_" + "TLS") }
+  if feat:numeric { defs:push("PINO_" + "NUMERIC") }
+  if feat:sqlite { defs:push("PINO_" + "SQLITE") }
+  if feat:webview { defs:push("PINO_" + "WEBVIEW") }
+  if feat:encoding { defs:push("SH_ENCODING") }
+  if feat:networking() { defs:push("SH_NET") }
+  if feat:http { defs:push("SH_HTTP") }
+  if debug_rc { defs:push("PINO_DEBUG_RC") }
+  if stats { defs:push("PINO_STATS") }
+  if win_ftlc { defs:push("SH_FTLC_WINDOWS") }
+  return defs
+}
+
+fn libraries(os HostOS, cc CompilerKind, feat FeatureSet) []string {
+  var libs = []string
+  if os == HostOS::Windows {
+    if feat:networking() and cc != CompilerKind::FTLC {
+      libs:push(if cc == CompilerKind::TCC then "ws2_32.def" else "-lws2_32")
+    }
+  } else {
+    if feat:threads { libs:push("-lpthread") }
+    if feat:tls { libs:push("-lssl") libs:push("-lcrypto") }
+  }
+  if os != HostOS::Windows or cc == CompilerKind::GCC or cc == CompilerKind::Clang { libs:push("-lm") }
+  return libs
+}
+
+pub fn plan_build(os HostOS, requested CompilerKind, avail_tcc bool, avail_gcc bool, avail_clang bool, avail_ftlc bool, unity_req bool, debug_rc bool, stats bool, feat FeatureSet) Result[BuildPlan, string] {
+  val available = match requested {
+    when CompilerKind::TCC -> avail_tcc
+    when CompilerKind::GCC -> avail_gcc
+    when CompilerKind::Clang -> avail_clang
+    when CompilerKind::FTLC -> avail_ftlc
+  }
+  if not available { return Result::Failure("Compiler '$(compiler_name(requested))' is unavailable.") }
+  var cc = requested
+  var reason = ""
+  val needs = win32_requirements(os, requested, feat)
+  if needs != "" {
+    if avail_tcc { cc = CompilerKind::TCC }
+    else if avail_gcc { cc = CompilerKind::GCC }
+    else { return Result::Failure("Compiler 'ftlc' cannot build $needs on Windows and no fallback compiler (tcc or gcc) is available.") }
+    reason = "Compiler 'ftlc' cannot build $needs on Windows. Using '$(compiler_name(cc))'."
+  }
+  val files = runtime_files(feat)
+  return Result::Success(BuildPlan {
+    target: os, requested: requested, effective: cc, redirected: cc != requested, redirect_reason: reason,
+    unity: unity_req or cc == CompilerKind::FTLC,
+    defines: definitions(feat, os == HostOS::Windows and cc == CompilerKind::FTLC, debug_rc, stats),
+    runtime_c: files, runtime_h: headers(files), link_libs: libraries(os, cc, feat)
+  })
+}
+
+pub fn compile_args(plan BuildPlan, opt string, rt string, source string, exe string) []string {
+  val cc = plan:effective
+  var flags = ["-I", rt]
+  if cc == CompilerKind::GCC or cc == CompilerKind::Clang {
+    for flag in ["-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror"] { flags:push(flag) }
+    if opt == "high" {
+      flags:push("-O3")
+      flags:push("-flto")
+      # Avoid serial LTRANS warnings when invoked without a make jobserver.
+      if cc == CompilerKind::GCC { flags:push("-flto-partition=one") }
+    } else { flags:push(if opt == "medium" then "-O2" else "-O0") }
+  }
+  if cc == CompilerKind::FTLC { flags:push(if opt == "low" then "-O0" else "-O3") }
+  if "-lpthread" in plan:link_libs { flags:push("-pthread") }
+  # A single invocation applies every definition to every translation unit.
+  if not plan:unity {
+    for name in plan:defines { flags:push("-D$name") }
+  }
+  flags:push(source)
+  if not plan:unity {
+    for name in plan:runtime_c { flags:push("$rt/$name") }
+  }
+  for lib in plan:link_libs {
+    flags:push(if lib:ends_with(".def") then "$rt/$lib" else lib)
+  }
+  flags:push("-o")
+  flags:push(exe)
+  return flags
+}
+
+pub fn format_link_recipe(plan BuildPlan) string {
+  val target = match plan:target {
+    when HostOS::Windows -> "Windows"
+    when HostOS::Linux -> "Linux"
+    when HostOS::MacOS -> "MacOS"
+  }
+  return [
+    "target=$target", "compiler=$(compiler_name(plan:effective))", "unity=$(plan:unity)",
+    "defines=$(plan:defines:join(" "))", "headers=$(plan:runtime_h:join(" "))",
+    "runtime=$(plan:runtime_c:join(" "))", "libs=$(plan:link_libs:join(" "))"
+  ]:join("\n")
+}
