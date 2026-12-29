@@ -1,0 +1,65 @@
+module REST
+
+from STD::Log import Logger, Level, format_entry
+from STD::Metrics import MetricsRegistry, Histogram, http_response
+
+fn safe_id(id string) bool {
+  if id == "" or id:byte_len > 128 { return false }
+  for i in id:byte_len {
+    val b = int(id:byte_at(i))
+    if b >= 48 and b <= 57 or b >= 65 and b <= 90 or b >= 97 and b <= 122 { continue }
+    if b != 45 and b != 46 and b != 95 { return false }
+  }
+  return true
+}
+
+pub fn request_id_or_new(req HTTPRequest) string {
+  val id = single_header(req:headers, "x-request-id")
+  if safe_id(id) { return id }
+  return uuid_v4()
+}
+
+pub fn with_request_id(resp HTTPResponse, id string) HTTPResponse {
+  var headers = []HTTPHeader
+  for h in resp:headers {
+    if h:name:lower() != "x-request-id" { headers:push(h) }
+  }
+  headers:push(HTTPHeader { name: "X-Request-Id", value: if safe_id(id) then id else uuid_v4() })
+  return HTTPResponse { status: resp:status, headers, body: resp:body }
+}
+
+# Only the route template is logged. The raw target can contain credentials.
+pub fn access_log_json(logger Logger, c Context, resp HTTPResponse, elapsed_ms int) string {
+  val id = single_header(resp:headers, "x-request-id")
+  val entry = logger:with_request_id(id):with_field("method", c:req:method):with_field("route", c:params:route())
+  val fields = entry:with_field("status", str(resp:status)):with_field("elapsed_ms", str(elapsed_ms))
+  return format_entry(fields, Level::Info, "Request served", now_unix_ms())
+}
+
+pub fn trace_access(c Context, next fn (Context) -> HTTPResponse) HTTPResponse {
+  val started = monotonic_ms()
+  val id = request_id_or_new(c:req)
+  val resp = with_request_id(next(c), id)
+  eprint_line_sync(access_log_json(Logger { service: "http" }, c, resp, monotonic_ms() - started))
+  return resp
+}
+
+# Register once, using milliseconds for both observations and bucket bounds.
+pub fn http_metrics() MetricsRegistry {
+  var reg = MetricsRegistry {}
+  reg:histogram(Histogram {
+    name: "http_request_duration_ms",
+    help: "HTTP request duration in milliseconds",
+    buckets: [1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0]
+  })
+  return reg
+}
+
+pub fn record_http_metrics(mut reg MetricsRegistry, c Context, resp HTTPResponse, elapsed_ms int) {
+  val labels = map[string, string] { "method" -> c:req:method, "route" -> c:params:route() }
+  reg:inc("http_requests_total", labels, 1.0)
+  reg:inc("http_errors_total", labels, if resp:status >= 400 then 1.0 else 0.0)
+  reg:observe("http_request_duration_ms", labels, float(elapsed_ms))
+}
+
+pub fn metrics_response(reg MetricsRegistry) HTTPResponse { return http_response(reg) }

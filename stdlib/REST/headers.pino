@@ -1,0 +1,33 @@
+module REST
+
+# Singleton fields such as Origin and Authorization must be unambiguous.
+fn single_header(headers []HTTPHeader, name string) string {
+  var seen = false
+  var value = ""
+  for h in headers {
+    if h:name:lower() != name { continue }
+    if seen { return "" }
+    seen = true
+    value = h:value
+  }
+  return value
+}
+
+fn vary(mut headers []HTTPHeader, field string) {
+  for h in headers {
+    if h:name:lower() != "vary" { continue }
+    for part in h:value:split(",") {
+      if part:trim() == "*" or part:trim():lower() == field:lower() { return }
+    }
+  }
+  headers:push(HTTPHeader { name: "Vary", value: field })
+}
+
+fn visible_ascii(value string) bool {
+  if value == "" { return false }
+  for i in value:byte_len {
+    val b = int(value:byte_at(i))
+    if b < 33 or b > 126 { return false }
+  }
+  return true
+}

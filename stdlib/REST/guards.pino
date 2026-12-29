@@ -1,0 +1,69 @@
+module REST
+
+from STD::JWT import Claims, VerifyOptions, verify_hs256
+from STD::Cache import RateLimiter, IdempotencyStore, IdemDecision
+
+fn denied() HTTPResponse {
+  return HTTPResponse {
+    status: 401,
+    headers: [HTTPHeader { name: "WWW-Authenticate", value: "Bearer" }],
+    body: "Unauthorized"
+  }
+}
+
+pub fn require_bearer_jwt(req HTTPRequest, opts VerifyOptions) Result[Claims, HTTPResponse] {
+  val auth = single_header(req:headers, "authorization")
+  val space = auth:index_of(" ")
+  if space != 6 or auth:byte_slice(0, space):lower() != "bearer" { return Result::Failure(denied()) }
+  var start = space + 1
+  for start < auth:byte_len and auth:byte_at(start) == byte(' ') { start += 1 }
+  val token = auth:byte_slice(start, auth:byte_len)
+  if not visible_ascii(token) { return Result::Failure(denied()) }
+  val claims = verify_hs256(token, opts) or { return Result::Failure(denied()) }
+  if claims:exp == 0 { return Result::Failure(denied()) }
+  return Result::Success(claims)
+}
+
+# Success carries the remaining quota. Round the retry delay up to whole seconds.
+pub fn check_rate_limit(mut limiter RateLimiter, key string, now_ms int) Result[int, HTTPResponse] {
+  val decision = limiter:allow(key, now_ms)
+  if decision:allowed { return Result::Success(decision:remaining) }
+  val ms = decision:retry_after_ms
+  val wait = if ms > 0 then 1 + (ms - 1) // 1000 else 0
+  return Result::Failure(HTTPResponse {
+    status: 429,
+    headers: [
+      HTTPHeader { name: "Retry-After", value: str(wait) },
+      HTTPHeader { name: "X-RateLimit-Remaining", value: str(decision:remaining) }
+    ],
+    body: "Too Many Requests"
+  })
+}
+
+# Scope each client key to a trusted principal, method and exact target.
+# Return the reservation key on success, or a response ready for early return.
+pub fn check_idempotency(mut store IdempotencyStore, req HTTPRequest, principal string, now_ms int) Result[string, HTTPResponse] {
+  val raw = single_header(req:headers, "idempotency-key")
+  if raw:byte_len > 128 or not visible_ascii(raw) {
+    return Result::Failure(HTTPResponse { status: 400, headers: []HTTPHeader, body: "Invalid Idempotency-Key" })
+  }
+  val key = sha256_str(json_encode([principal, req:method, req:target, raw]))
+  match store:begin(key, sha256_str(req:body), now_ms) {
+    when IdemDecision::Proceed { return Result::Success(key) }
+    when IdemDecision::Replay(status, body, kind) {
+      var headers = []HTTPHeader
+      if kind != "" { headers:push(HTTPHeader { name: "Content-Type", value: kind }) }
+      return Result::Failure(HTTPResponse { status, headers, body })
+    }
+    when IdemDecision::InFlight {
+      return Result::Failure(HTTPResponse { status: 409, headers: []HTTPHeader, body: "Request in progress" })
+    }
+    when IdemDecision::PayloadMismatch {
+      return Result::Failure(HTTPResponse { status: 409, headers: []HTTPHeader, body: "Payload mismatch" })
+    }
+  }
+}
+
+pub fn store_idempotency(mut store IdempotencyStore, key string, resp HTTPResponse, now_ms int) {
+  store:complete(key, resp:status, resp:body, single_header(resp:headers, "content-type"), now_ms)
+}

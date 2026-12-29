@@ -1,0 +1,76 @@
+module REST
+
+pub struct CORSConfig {
+  pub allow_origins []string = []string
+  pub allow_methods []string = ["GET", "HEAD", "POST"]
+  pub allow_headers []string = ["Content-Type"]
+  pub max_age int = 600
+  pub allow_credentials bool = false
+}
+
+fn allowed_origin(req HTTPRequest, cfg CORSConfig) string {
+  val origin = single_header(req:headers, "origin")
+  if not visible_ascii(origin) or origin:contains(",") { return "" }
+  if "*" in cfg:allow_origins and not cfg:allow_credentials { return "*" }
+  if origin != "*" and origin in cfg:allow_origins { return origin }
+  return ""
+}
+
+fn allowed_headers(req HTTPRequest, cfg CORSConfig) bool {
+  for h in req:headers {
+    if h:name:lower() != "access-control-request-headers" { continue }
+    for part in h:value:split(",") {
+      val name = part:trim():lower()
+      var found = false
+      for allowed in cfg:allow_headers {
+        if name == allowed:lower() { found = true }
+      }
+      if not found { return false }
+    }
+  }
+  return true
+}
+
+fn grant_origin(mut headers []HTTPHeader, origin string, cfg CORSConfig) {
+  headers:push(HTTPHeader { name: "Access-Control-Allow-Origin", value: origin })
+  if cfg:allow_credentials {
+    headers:push(HTTPHeader { name: "Access-Control-Allow-Credentials", value: "true" })
+  }
+}
+
+# Replace existing policy headers, including when the current origin is denied.
+pub fn apply_cors(req HTTPRequest, resp HTTPResponse, cfg CORSConfig) HTTPResponse {
+  var headers = []HTTPHeader
+  for h in resp:headers {
+    val name = h:name:lower()
+    if not name:starts_with("access-control-allow-") and name != "access-control-max-age" {
+      headers:push(h)
+    }
+  }
+  vary(mut headers, "Origin")
+  val origin = allowed_origin(req, cfg)
+  if origin != "" and req:method in cfg:allow_methods { grant_origin(mut headers, origin, cfg) }
+  return HTTPResponse { status: resp:status, headers, body: resp:body }
+}
+
+# Call before dispatch so the router's automatic OPTIONS fallback stays intact.
+pub fn cors_preflight(req HTTPRequest, cfg CORSConfig) Option[HTTPResponse] {
+  if req:method != "OPTIONS" or not has_header_ci(req:headers, "origin") or not has_header_ci(req:headers, "access-control-request-method") {
+    return Option::None
+  }
+  val method = single_header(req:headers, "access-control-request-method")
+  val origin = allowed_origin(req, cfg)
+  var headers = [HTTPHeader { name: "Vary", value: "Origin, Access-Control-Request-Method, Access-Control-Request-Headers" }]
+  if origin == "" or method == "" or method not in cfg:allow_methods or not allowed_headers(req, cfg) {
+    return Option::Some(HTTPResponse { status: 403, headers, body: "" })
+  }
+  grant_origin(mut headers, origin, cfg)
+  headers:push(HTTPHeader { name: "Access-Control-Allow-Methods", value: cfg:allow_methods:join(", ") })
+  if cfg:allow_headers:len > 0 {
+    headers:push(HTTPHeader { name: "Access-Control-Allow-Headers", value: cfg:allow_headers:join(", ") })
+  }
+  if cfg:max_age >= 0 {
+    headers:push(HTTPHeader { name: "Access-Control-Max-Age", value: str(cfg:max_age) })
+  }
+  return Option::Some(HTTPResponse { status: 204, headers, body: "" })
+}

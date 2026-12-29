@@ -1,0 +1,89 @@
+module REST
+
+from STD::GZIP import gzip_compress_string
+
+# RFC quality weights allow up to three decimal digits, from 0 through 1.
+fn positive_weight(param string) bool {
+  val parts = param:split("=")
+  if parts:len != 2 or parts[0]:trim():lower() != "q" { return false }
+  val q = parts[1]:trim()
+  if q == "1" { return true }
+  if q:byte_len < 2 or q:byte_len > 5 or not (q:starts_with("0.") or q:starts_with("1.")) { return false }
+  val one = q:starts_with("1.")
+  var positive = one
+  for i in q:byte_len {
+    if i < 2 { continue }
+    val b = int(q:byte_at(i))
+    if b < 48 or b > 57 or (one and b != 48) { return false }
+    if b != 48 { positive = true }
+  }
+  return positive
+}
+
+pub fn accepts_gzip(req HTTPRequest) bool {
+  var wildcard = false
+  var explicit = false
+  for h in req:headers {
+    if h:name:lower() != "accept-encoding" { continue }
+    for part in h:value:split(",") {
+      val item = part:split(";")
+      val coding = item[0]:trim():lower()
+      if coding != "gzip" and coding != "*" { continue }
+      val accept = item:len == 1 or (item:len == 2 and positive_weight(item[1]))
+      if coding == "gzip" {
+        if not accept { return false }
+        explicit = true
+      } else {
+        wildcard = accept
+      }
+    }
+  }
+  return explicit or wildcard
+}
+
+fn no_transform(headers []HTTPHeader) bool {
+  for h in headers {
+    if h:name:lower() == "cache-control" {
+      for directive in h:value:split(",") {
+        if directive:trim():lower() == "no-transform" { return true }
+      }
+    }
+  }
+  return false
+}
+
+pub struct GZIPOptions {
+  pub min_bytes int = 256
+}
+
+pub struct WireBody {
+  pub headers []HTTPHeader
+  pub body []byte
+}
+
+# Binary transports only. HTTPResponse.body always retains its original UTF-8.
+pub fn gzip_wire_body(req HTTPRequest, resp HTTPResponse, opts GZIPOptions) WireBody {
+  val status = resp:status
+  if req:method == "HEAD" or status < 200 or status == 204 or status == 205 or status == 304 {
+    return WireBody { headers: resp:headers, body: []byte }
+  }
+  var headers = resp:headers
+  if status == 206 or has_header_ci(headers, "content-range") or has_header_ci(headers, "content-encoding") or no_transform(headers) {
+    return WireBody { headers, body: resp:body:bytes() }
+  }
+  vary(mut headers, "Accept-Encoding")
+  if resp:body:byte_len >= opts:min_bytes and accepts_gzip(req) and not no_transform(req:headers) {
+    val compressed = gzip_compress_string(resp:body)
+    if compressed:len < resp:body:byte_len {
+      var out = []HTTPHeader
+      for h in headers {
+        if h:name:lower() not in ["content-length", "etag", "content-md5", "content-digest", "digest", "accept-ranges"] {
+          out:push(h)
+        }
+      }
+      out:push(HTTPHeader { name: "Content-Encoding", value: "gzip" })
+      return WireBody { headers: out, body: compressed }
+    }
+  }
+  return WireBody { headers, body: resp:body:bytes() }
+}

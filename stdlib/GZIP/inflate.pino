@@ -1,4 +1,4 @@
-module Gzip
+module GZIP
 
 struct Reader {
   src []byte

@@ -1,4 +1,4 @@
-from STD::Gzip import crc32, crc32_update, adler32, adler32_update, deflate, deflate_stored, inflate, inflate_limited, gzip_compress, gzip_decompress, gzip_decompress_limited, gzip_compress_string, gzip_decompress_string, zlib_compress, zlib_decompress, zlib_decompress_limited
+from STD::GZIP import crc32, crc32_update, adler32, adler32_update, deflate, deflate_stored, inflate, inflate_limited, gzip_compress, gzip_decompress, gzip_decompress_limited, gzip_compress_string, gzip_decompress_string, zlib_compress, zlib_decompress, zlib_decompress_limited
 
 fn hex(s string) []byte { return hex_decode(s):unwrap() }
 

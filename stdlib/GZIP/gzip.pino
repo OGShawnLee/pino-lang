@@ -1,4 +1,4 @@
-module Gzip
+module GZIP
 
 fn little(src []byte, p int, n int) int {
   var v = 0

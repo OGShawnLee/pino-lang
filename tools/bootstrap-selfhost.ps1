@@ -52,7 +52,7 @@ function Invoke-BootstrapStep {
 function Invoke-Stage2Suites {
   param([string]$Compiler, [string[]]$NativeFlags)
 
-  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'codegen_cli', 'codegen_runtime', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'crypto_chan', 'bytes', 'json_serde', 'http_pool', 'rest', 'mysql', 'redis', 'ws', 'jwt', 'env', 'log', 'cache', 'bitwise_tcp', 'sql_cli', 'tls', 'toml', 'csv', 's3', 'cli', 'metrics', 'webhook', 'workspace', 'postgres', 'sse', 'ai', 'jobs', 'gzip'
+  $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'codegen_cli', 'codegen_runtime', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'crypto_chan', 'bytes', 'json_serde', 'http_pool', 'rest', 'rest_middleware', 'mysql', 'redis', 'ws', 'jwt', 'env', 'log', 'cache', 'bitwise_tcp', 'sql_cli', 'tls', 'toml', 'csv', 's3', 'cli', 'metrics', 'webhook', 'workspace', 'postgres', 'sse', 'ai', 'jobs', 'gzip', 'math', 'stats', 'dataframe', 'tensor'
   $heavy = 'codegen_runtime', 'checker', 'codegen', 'dirmod', 'codegen_cli', 'sql_cli', 'ir', 'bitwise_tcp', 'concurrency', 'mysql', 'tls', 's3'
   $queue = $heavy + @($suites | Where-Object { $_ -notin $heavy })
   $limit = [Math]::Min([Math]::Max([Environment]::ProcessorCount, 1), 4)
@@ -76,6 +76,7 @@ function Invoke-Stage2Suites {
         $proc.StartInfo.WorkingDirectory = $root
         $testPath = switch ($suite) {
           'rest' { 'stdlib/REST/rest_test.pino' }
+          'rest_middleware' { 'stdlib/REST/middleware_test.pino' }
           'mysql' { 'stdlib/MySQL/mysql_test.pino' }
           'redis' { 'stdlib/Redis/redis_test.pino' }
           'ws' { 'stdlib/WS/ws_test.pino' }
@@ -93,7 +94,11 @@ function Invoke-Stage2Suites {
           'sse' { 'stdlib/SSE/sse_test.pino' }
           'ai' { 'stdlib/AI/ai_test.pino' }
           'jobs' { 'stdlib/Jobs/jobs_test.pino' }
-          'gzip' { 'stdlib/Gzip/gzip_test.pino' }
+          'gzip' { 'stdlib/GZIP/gzip_test.pino' }
+          'math' { 'stdlib/Math/math_test.pino' }
+          'stats' { 'stdlib/Stats/stats_test.pino' }
+          'dataframe' { 'stdlib/DataFrame/dataframe_test.pino' }
+          'tensor' { 'stdlib/Tensor/tensor_test.pino' }
           default { "self-host/test/$($suite)_test.pino" }
         }
         $proc.StartInfo.Arguments = (@('test', $testPath, '--strict') + $NativeFlags) -join ' '

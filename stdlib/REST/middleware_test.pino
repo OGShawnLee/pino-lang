@@ -1,0 +1,276 @@
+from STD::REST import Context, Router, CORSConfig, apply_cors, cors_preflight, with_request_id, request_id_or_new, access_log_json, http_metrics, metrics_response, record_http_metrics, accepts_gzip, gzip_wire_body, GZIPOptions, require_bearer_jwt, check_rate_limit, check_idempotency, store_idempotency
+from STD::JWT import Claims, VerifyOptions, sign_hs256
+from STD::Cache import RateLimiter, IdempotencyStore
+from STD::Log import Logger
+from STD::Metrics import MetricsRegistry
+from STD::GZIP import gzip_decompress_string
+
+fn h(name string, value string) HTTPHeader { return HTTPHeader { name, value } }
+
+fn request(method string, headers []HTTPHeader, body string) HTTPRequest {
+  return HTTPRequest { method, headers, target: "/orders/42?key=private", body }
+}
+
+fn response(headers []HTTPHeader, body string) HTTPResponse { return HTTPResponse { status: 201, headers, body } }
+
+fn values(headers []HTTPHeader, name string) string {
+  var out = []string
+  for field in headers {
+    if field:name:lower() == name { out:push(field:value) }
+  }
+  return out:join(", ")
+}
+
+fn policy() CORSConfig {
+  return CORSConfig {
+    allow_origins: ["https://shop.test"],
+    allow_methods: ["POST"],
+    allow_headers: ["Authorization", "Idempotency-Key"],
+    max_age: 90,
+    allow_credentials: true
+  }
+}
+
+fn preflight(method string, fields string) HTTPRequest {
+  return request("OPTIONS", [
+    h("Origin", "https://shop.test"),
+    h("Access-Control-Request-Method", method),
+    h("Access-Control-Request-Headers", fields)
+    ], "")
+}
+
+test "preflight checks method and every requested field before dispatch" {
+  val req = preflight("POST", "authorization, IDEMPOTENCY-Key")
+  val resp = cors_preflight(req, policy()):unwrap()
+  assert resp:status == 204 and resp:body == ""
+  assert values(resp:headers, "access-control-allow-origin") == "https://shop.test"
+  assert values(resp:headers, "access-control-allow-credentials") == "true"
+  assert values(resp:headers, "access-control-allow-methods") == "POST"
+  assert values(resp:headers, "access-control-allow-headers") == "Authorization, Idempotency-Key"
+  assert values(resp:headers, "access-control-max-age") == "90"
+  assert values(resp:headers, "vary"):contains("Origin")
+  assert cors_preflight(preflight("PUT", "Authorization"), policy()):unwrap():status == 403
+  assert cors_preflight(preflight("POST", "Authorization, X-Other"), policy()):unwrap():status == 403
+  assert cors_preflight(req, CORSConfig {}):unwrap():status == 403
+  assert cors_preflight(request("OPTIONS", []HTTPHeader, ""), policy()) == Option::None
+}
+
+test "CORS replaces stale grants, preserves Vary and fails closed for credentials" {
+  val origin = h("Origin", "https://shop.test")
+  val req = request("POST", [origin], "")
+  val base = response([h("Access-Control-Allow-Origin", "*"), h("Vary", "Accept, origin")], "ok")
+  val resp = apply_cors(req, base, policy())
+  assert resp:status == 201 and resp:body == "ok"
+  assert values(resp:headers, "vary") == "Accept, origin"
+  assert values(resp:headers, "access-control-allow-origin") == origin:value
+  val wildcard = CORSConfig { allow_origins: ["*"] }
+  assert values(apply_cors(req, base, wildcard):headers, "access-control-allow-origin") == "*"
+  val unsafe = CORSConfig { allow_origins: ["*"], allow_credentials: true }
+  assert values(apply_cors(req, base, unsafe):headers, "access-control-allow-origin") == ""
+  val get = request("GET", [origin], "")
+  assert values(apply_cors(get, base, policy()):headers, "access-control-allow-origin") == ""
+  for fields in [[origin, origin], [h("origin", "https://shop.test.bad")], []HTTPHeader] {
+    val denied = apply_cors(request("POST", fields, ""), base, policy())
+    assert values(denied:headers, "access-control-allow-origin") == ""
+    assert values(denied:headers, "access-control-allow-credentials") == ""
+  }
+}
+
+fn repeated(text string, count int) string {
+  val sb = string_builder(count * text:byte_len)
+  for _ in count { sb:write_str(text) }
+  return sb:to_string()
+}
+
+test "trace IDs reject duplicates, unsafe or oversized values and replace stale headers" {
+  val id = h("X-REQUEST-id", "abc-42._")
+  assert request_id_or_new(request("GET", [id], "")) == id:value
+  for fields in [[]HTTPHeader, [id, id], [h(id:name, "x\r\ny")], [h(id:name, repeated("a", 129))], [h(id:name, "bad id")]] {
+    val fresh = request_id_or_new(request("GET", fields, ""))
+    assert fresh:byte_len == 36 and fresh:byte_at(14) == byte('4')
+  }
+  val base = response([id, id, h("custom", "ok")], "hello")
+  val resp = with_request_id(base, "new")
+  assert values(resp:headers, "x-request-id") == "new" and values(resp:headers, "custom") == "ok"
+  assert values(with_request_id(base, "\r"):headers, "x-request-id"):byte_len == 36
+}
+
+fn encoding(value string) HTTPRequest { return request("GET", [h("Accept-Encoding", value)], "") }
+
+test "gzip negotiation handles repeated fields, quality values and wildcard exclusions" {
+  for value in ["br, GZip", "gzip;q=1.000", "gzip; Q=0.001", "br, *;q=0.5", "*;q=0, gzip"] {
+    assert accepts_gzip(encoding(value))
+  }
+  for value in ["", "xgzip", "gzip;q=0", "gzip;q=0.000, *", "gzip;q=1.1", "gzip;q=bogus", "gzip;q=0.0001"] {
+    assert not accepts_gzip(encoding(value))
+  }
+  assert not accepts_gzip(request("GET", [h("accept-encoding", "*"), h("Accept-Encoding", "gzip;q=0")], ""))
+}
+
+test "gzip keeps the HTTP response UTF-8 and only encodes smaller eligible payloads" {
+  val req = encoding("gzip")
+  val opts = GZIPOptions {}
+  val body = repeated("é", 128)
+  val base = response([h("Content-Length", "256"), h("ETag", "old"), h("Vary", "Origin")], body)
+  val wire = gzip_wire_body(req, base, opts)
+  assert wire:body:len < 256 and gzip_decompress_string(wire:body):unwrap() == body
+  assert values(wire:headers, "content-encoding") == "gzip"
+  assert values(wire:headers, "content-length") == "" and values(wire:headers, "etag") == ""
+  assert values(wire:headers, "vary") == "Origin, Accept-Encoding"
+  assert base:body == body and base:headers:len == 3
+  assert gzip_wire_body(encoding("br"), base, opts):body == body:bytes()
+  assert gzip_wire_body(req, base, GZIPOptions { min_bytes: 257 }):body == body:bytes()
+  assert gzip_wire_body(req, response([]HTTPHeader, "abc"), GZIPOptions { min_bytes: 1 }):body == "abc":bytes()
+  for header in [h("Content-Encoding", "br"), h("Content-Range", "bytes 0-255/512"), h("Cache-Control", "public, no-transform")] {
+    assert gzip_wire_body(req, response([header], body), opts):body == body:bytes()
+  }
+  assert gzip_wire_body(request("HEAD", req:headers, ""), base, opts):body:len == 0
+}
+
+fn options() VerifyOptions {
+  return VerifyOptions { secret: "0123456789abcdef0123456789abcdef", now_unix_sec: 100, expected_iss: "shop", expected_aud: "api" }
+}
+
+fn bearer(claims Claims) HTTPHeader {
+  return h("Authorization", "bEaReR " + sign_hs256(claims, options():secret))
+}
+
+fn good() HTTPHeader { return bearer(Claims { sub: "alice", exp: 101, nbf: 100, iss: "shop", aud: "api" }) }
+
+fn authenticate(fields []HTTPHeader) HTTPResponse {
+  val claims = require_bearer_jwt(request("POST", fields, ""), options()) or { return err }
+  return response([]HTTPHeader, claims:sub)
+}
+
+test "Bearer guard verifies signature, expiration, not-before, issuer and audience" {
+  assert authenticate([good()]):body == "alice"
+  assert authenticate([h("authorization", good():value + "\r\n")]):status == 401
+  val expired = bearer(Claims { exp: 100, iss: "shop", aud: "api" })
+  val early = bearer(Claims { exp: 200, nbf: 101, iss: "shop", aud: "api" })
+  val no_exp = bearer(Claims { iss: "shop", aud: "api" })
+  val issuer = bearer(Claims { exp: 200, iss: "bad", aud: "api" })
+  val audience = bearer(Claims { exp: 200, iss: "shop", aud: "bad" })
+  val bad = sign_hs256(Claims { exp: 200, iss: "shop", aud: "api" }, "wrong")
+  for fields in [[]HTTPHeader, [good(), good()], [expired], [early], [no_exp], [issuer], [audience], [h("Authorization", "Basic abc")], [h("authorization", "Bearer " + bad)]] {
+    val denied = authenticate(fields)
+    assert denied:status == 401 and values(denied:headers, "www-authenticate") == "Bearer"
+  }
+}
+
+test "rate limits isolate principals, round up seconds and reset at the boundary" {
+  var limiter = RateLimiter::new(2, 1, 1001)
+  assert check_rate_limit(mut limiter, "alice", 0):unwrap() == 0
+  assert check_rate_limit(mut limiter, "bob", 0):unwrap() == 0
+  val denied = check_rate_limit(mut limiter, "alice", 0)
+  if denied is Result::Failure(resp) {
+    assert resp:status == 429 and values(resp:headers, "retry-after") == "2"
+    assert values(resp:headers, "x-ratelimit-remaining") == "0"
+  } else { panic("Expected rate limit") }
+  assert check_rate_limit(mut limiter, "alice", 1001):unwrap() == 0
+}
+
+fn reserve(mut store IdempotencyStore, fields []HTTPHeader, body string) HTTPResponse {
+  val req = request("POST", fields, body)
+  val key = check_idempotency(mut store, req, "alice", 10) or { return err }
+  return response([]HTTPHeader, key)
+}
+
+test "idempotency rejects ambiguous keys and isolates reservations by principal" {
+  var store = IdempotencyStore::new(4, 100)
+  val id = h("Idempotency-Key", "first")
+  for fields in [[]HTTPHeader, [id, id], [h(id:name, " ")], [h(id:name, repeated("a", 129))]] {
+    assert reserve(mut store, fields, ""):status == 400
+  }
+  val key = reserve(mut store, [id], "x"):body
+  assert reserve(mut store, [id], "x"):status == 409
+  assert reserve(mut store, [id], "y"):status == 409
+  val req = request("POST", [id], "x")
+  assert check_idempotency(mut store, req, "bob", 10):unwrap() != key
+  store_idempotency(mut store, key, response([h("Content-Type", "custom/type"), h("Set-Cookie", "private")], "saved"), 15)
+  val replay = reserve(mut store, [id], "x")
+  assert replay:status == 201 and replay:body == "saved"
+  assert replay:headers:len == 1 and values(replay:headers, "content-type") == "custom/type"
+  assert check_idempotency(mut store, req, "alice", 115):unwrap() == key
+}
+
+struct State {
+  mut registry MetricsRegistry
+  mut rates RateLimiter
+  mut store IdempotencyStore
+  mut calls int = 0
+  mut line string = ""
+}
+
+fn create(mut state State, c Context) HTTPResponse {
+  val claims = require_bearer_jwt(c:req, options()) or { return err }
+  val remaining = check_rate_limit(mut state:rates, claims:sub, 0) or { return err }
+  val key = check_idempotency(mut state:store, c:req, claims:sub, 0) or { return err }
+  state:calls += 1
+  val resp = c:status(201):header("X-RateLimit-Remaining", str(remaining)):send_text(repeated("order", 100))
+  store_idempotency(mut state:store, key, resp, 1)
+  return resp
+}
+
+struct Service {
+  slot Channel[State]
+
+  fn handle(c Context) HTTPResponse {
+    var state = self:slot:recv():unwrap()
+    val result = create(mut state, c)
+    val resp = with_request_id(apply_cors(c:req, result, policy()), request_id_or_new(c:req))
+    state:line = access_log_json(Logger { service: "orders" }, c, resp, 12)
+    record_http_metrics(mut state:registry, c, resp, 12)
+    self:slot:send(state)
+    return resp
+  }
+
+  fn scrape(c Context) HTTPResponse {
+    val state = self:slot:recv():unwrap()
+    self:slot:send(state)
+    return metrics_response(state:registry)
+  }
+}
+
+fn order(body string, id string) HTTPRequest {
+  return request("POST", [good(), h("origin", "https://shop.test"), h("X-Request-Id", id), h("Idempotency-Key", "one"), h("Accept-Encoding", "gzip")], body)
+}
+
+test "composed order pipeline logs templates, records errors and replays before wire encoding" {
+  val slot = channel[State](1)
+  slot:send(State { registry: http_metrics(), rates: RateLimiter::new(1, 3, 1000), store: IdempotencyStore::new(1, 1000) })
+  val service = Service { slot }
+  var router = Router::new()
+  router:post("/orders/:id", service:handle)
+  router:get("/metrics", service:scrape)
+  val dispatch = router:freeze():unwrap()
+  val app = fn (req HTTPRequest) HTTPResponse {
+    if cors_preflight(req, policy()) is Option::Some(resp) { return resp }
+    return dispatch(req)
+  }
+  assert app(preflight("POST", "Authorization")):status == 204
+  assert app(request("POST", []HTTPHeader, "")):status == 401
+  val first = app(order("secret", "first"))
+  assert first:status == 201 and values(first:headers, "x-ratelimit-remaining") == "2"
+  val req = order("secret", "second")
+  val replay = app(req)
+  assert replay:status == 201 and replay:body == first:body
+  assert values(replay:headers, "x-request-id") == "second"
+  assert values(replay:headers, "access-control-allow-origin") == "https://shop.test"
+  assert gzip_decompress_string(gzip_wire_body(req, replay, GZIPOptions {}):body):unwrap() == first:body
+  assert app(order("changed", "third")):status == 409
+  assert app(order("secret", "fourth")):status == 429
+  val scrape = app(HTTPRequest { method: "GET", target: "/metrics", headers: []HTTPHeader, body: "" })
+  assert scrape:status == 200 and values(scrape:headers, "content-type") == "text/plain; version=0.0.4; charset=utf-8"
+  val labels = "{method=\"POST\",route=\"/orders/:id\"}"
+  assert scrape:body:contains("http_requests_total" + labels + " 5\n")
+  assert scrape:body:contains("http_errors_total" + labels + " 3\n")
+  assert scrape:body:contains("http_request_duration_ms_count" + labels + " 5\n")
+  assert scrape:body:contains("http_request_duration_ms_sum" + labels + " 60\n")
+  val state = slot:recv():unwrap()
+  slot:close()
+  assert state:calls == 1
+  val log = json_decode[map[string, string]](state:line):unwrap()
+  assert log["request_id"] == "fourth" and log["method"] == "POST" and log["status"] == "429"
+  assert log["route"] == "/orders/:id" and log["elapsed_ms"] == "12" and log["service"] == "orders"
+  assert not state:line:contains("private") and not state:line:contains("secret") and not state:line:contains(good():value)
+}

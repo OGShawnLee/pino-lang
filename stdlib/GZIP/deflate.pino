@@ -1,4 +1,4 @@
-module Gzip
+module GZIP
 
 fn put_le(mut out []byte, value int, width int) {
   for i in width { out:push(byte(value >> (8 * i))) }

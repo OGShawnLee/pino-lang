@@ -1,4 +1,4 @@
-module Gzip
+module GZIP
 
 # Accept and return the finalized CRC so callers can chain chunks.
 pub fn crc32_update(crc int, data []byte) int {
