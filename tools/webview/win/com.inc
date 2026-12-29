@@ -28,6 +28,8 @@ HANDLER_METHODS(env, EnvHandler, env_handler, env_refs,
                 IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler)
 HANDLER_METHODS(ctrl, CtrlHandler, ctrl_handler, ctrl_refs,
                 IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler)
+#include "assets.inc"
+#include "events.inc"
 #undef HANDLER_METHODS
 
 static HRESULT configure_view(Host *h)
@@ -42,9 +44,15 @@ static HRESULT configure_view(Host *h)
     hr = ICoreWebView2Settings_put_AreDevToolsEnabled(settings, FALSE);
     if (SUCCEEDED(hr)) hr = ICoreWebView2Settings_put_AreDefaultContextMenusEnabled(settings, FALSE);
     if (SUCCEEDED(hr)) hr = ICoreWebView2Settings_put_IsStatusBarEnabled(settings, FALSE);
+    if (SUCCEEDED(hr)) hr = ICoreWebView2Settings_put_IsBuiltInErrorPageEnabled(settings, FALSE);
+    if (SUCCEEDED(hr)) hr = ICoreWebView2Settings_put_AreHostObjectsAllowed(settings, FALSE);
+    if (SUCCEEDED(hr)) hr = ICoreWebView2Settings_put_IsWebMessageEnabled(settings, TRUE);
+    if (SUCCEEDED(hr)) hr = ICoreWebView2Settings_put_IsScriptEnabled(settings, TRUE);
     ICoreWebView2Settings_Release(settings);
     if (FAILED(hr) || h->closing) return hr;
-    return set_bounds(h);
+    hr = set_bounds(h);
+    if (SUCCEEDED(hr) && !h->closing && h->cfg.asset_count) hr = load_assets(h);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE ctrl_invoke(CtrlHandler *self, HRESULT hr,
@@ -62,7 +70,7 @@ static HRESULT STDMETHODCALLTYPE ctrl_invoke(CtrlHandler *self, HRESULT hr,
         hr = configure_view(h);
     }
     if (FAILED(hr)) fail(h, hr);
-    else if (!h->closing) notify_ready(h);
+    else if (!h->closing && !h->cfg.asset_count) notify_ready(h);
     return S_OK;
 }
 
@@ -187,6 +195,7 @@ static void release_view(Host *h)
     }
     if (h->core) {
         UINT32 pid;
+        detach_events(h);
         if (SUCCEEDED(ICoreWebView2_get_BrowserProcessId(h->core, &pid)))
             h->browser = OpenProcess(SYNCHRONIZE, FALSE, pid);
         ICoreWebView2_Release(h->core);
@@ -202,6 +211,7 @@ static void release_view(Host *h)
         ICoreWebView2Environment_Release(h->env);
         h->env = NULL;
     }
+    check_event_refs(h);
     if (quit) PostQuitMessage(exit_code);
 }
 

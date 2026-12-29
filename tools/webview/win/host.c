@@ -2,6 +2,7 @@
 #define _WIN32_WINNT 0x0a00
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shlwapi.h>
 #include <WebView2.h>
 #include <assert.h>
 #include <limits.h>
@@ -13,6 +14,15 @@
 
 typedef ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler EnvHandler;
 typedef ICoreWebView2CreateCoreWebView2ControllerCompletedHandler CtrlHandler;
+
+typedef struct Message {
+    struct Message *next;
+    size_t len;
+    uint8_t bytes[];
+} Message;
+
+#define EVENT(type) struct { ICoreWebView2##type##EventHandler handler; \
+    volatile LONG refs; EventRegistrationToken token; BOOL attached; }
 
 typedef struct Host {
     PinoWebViewBackendConfig cfg;
@@ -32,7 +42,20 @@ typedef struct Host {
     ICoreWebView2Environment *env;
     ICoreWebView2Controller *controller;
     ICoreWebView2 *core;
+    ICoreWebView2_22 *extended;
+    EVENT(WebResourceRequested) resource;
+    EVENT(NavigationStarting) navigation, frame;
+    EVENT(ContentLoading) content;
+    EVENT(NewWindowRequested) popup;
+    EVENT(PermissionRequested) permission;
+    EVENT(DownloadStarting) download;
+    EVENT(LaunchingExternalUriScheme) external;
+    EVENT(WebMessageReceived) message;
+    BOOL filtered, workers_filtered, started, served, loaded, dispatching;
+    Message *first, *last;
+    size_t count, queued;
 } Host;
+#undef EVENT
 
 static HRESULT win_error(void)
 {
@@ -115,6 +138,8 @@ static int32_t create(const PinoWebViewBackendConfig *cfg, void **out)
     h->thread = GetCurrentThreadId();
     hr = init_com(h);
     if (SUCCEEDED(hr)) hr = create_window(h, title);
+    if (SUCCEEDED(hr) && cfg->asset_count &&
+        !SetWindowLongPtrW(h->hwnd, GWLP_WNDPROC, (LONG_PTR)dispatch_proc)) hr = win_error();
     free(title);
     if (SUCCEEDED(hr)) hr = start_environment(h);
     if (FAILED(hr)) {
@@ -130,7 +155,7 @@ static int32_t run(void *handle)
     Host *h = handle;
     if (!h || h->thread != GetCurrentThreadId() || h->ran || h->destroying) return E_UNEXPECTED;
     h->ran = h->running = TRUE;
-    if (h->core) notify_ready(h);
+    if (h->core && (!h->cfg.asset_count || h->loaded)) notify_ready(h);
     if (h->hwnd) pump(h);
     h->closing = TRUE;
     h->cfg.on_closed(h->cfg.host_ctx, h->cfg.session_token);
@@ -145,6 +170,8 @@ static int32_t post_message(void *handle, uint64_t token, const uint8_t *msg, si
     WCHAR *json;
     if (!h || h->thread != GetCurrentThreadId() || !h->ready || h->closing ||
         token != h->cfg.session_token) return E_UNEXPECTED;
+    if (len > MESSAGE_LIMIT || (h->cfg.asset_count && !trusted_document(h, NULL)))
+        return E_ACCESSDENIED;
     hr = utf16(msg, len, &json);
     if (FAILED(hr)) return hr;
     hr = ICoreWebView2_PostWebMessageAsJson(h->core, json);

@@ -20,7 +20,7 @@
 typedef struct Test {
     void *handle;
     uint64_t token;
-    int ready, closed;
+    int ready, closed, browser, stage;
 } Test;
 
 static const PinoWebViewBackendV1 *api;
@@ -28,6 +28,89 @@ static const uint8_t json[] = "{\"ok\":true}";
 static Test test;
 static HRESULT (WINAPI *initialize)(void *, DWORD);
 static void (WINAPI *uninitialize)(void);
+
+static const uint8_t page[] =
+    "<!doctype html><meta charset=utf-8><script src='/app.js'></script>"
+    "<script>window.__inline_ran=1</script>"
+    "<script src='/app.js?alias'></script>"
+    "<iframe src='/index.html'></iframe>";
+
+static const uint8_t script[] =
+    "(()=>{"
+    "if(window.loaded)chrome.webview.postMessage({error:'duplicate script'});"
+    "window.loaded=true;"
+    "const denied=new Set();"
+    "addEventListener('securitypolicyviolation',e=>denied.add(e.effectiveDirective));"
+    "const send=o=>chrome.webview.postMessage(o);"
+    "addEventListener('load',async()=>{"
+    " try{"
+    "  if(location.href!=='https://pino.invalid/index.html'||window!==top)throw Error('source');"
+    "  if(navigator.serviceWorker){"
+    "   const registered=await navigator.serviceWorker.register('/worker.js').then(()=>true,()=>false);"
+    "   if(registered)throw Error('worker');"
+    "  }"
+    /* A claimed origin inside the message cannot authorize a different document URL. */
+    "  history.replaceState(null,'','/forged.html');"
+    "  send({origin:'https://pino.invalid/index.html',forged:true});"
+    "  await new Promise(resolve=>setTimeout(resolve,150));"
+    "  history.replaceState(null,'','/index.html');"
+    "  let blocked=false;"
+    "  try{await fetch('https://example.invalid/blocked')}catch{blocked=true}"
+    "  const popup=window.open('https://example.invalid/');"
+    "  location.assign('https://example.invalid/blocked');"
+    "  await new Promise(resolve=>setTimeout(resolve,350));"
+    "  if(typeof window.__inline_ran!=='undefined'||!denied.has('script-src-elem'))throw Error('inline');"
+    "  if(!blocked||!denied.has('connect-src'))throw Error('fetch');"
+    "  if(!denied.has('frame-src'))throw Error('frame');"
+    "  if(popup!==null)throw Error('popup');"
+    "  if(location.href!=='https://pino.invalid/index.html')throw Error('navigation');"
+    "  chrome.webview.addEventListener('message',e=>{"
+    /* Chromium can reorder object keys when forwarding native JSON. */
+    "   const r=e.data;"
+    "   if(!r||Object.keys(r).length!==4||r.v!==1||r.id!=='1'||r.ok!==true||"
+    "      !r.value||Object.keys(r.value).length!==1||r.value.msg!=='hello_romdeau')send({error:'echo'});"
+    "   else send({done:true,csp_ok:true,fetch_blocked:true,popup_blocked:true});"
+    "  });"
+    "  send({v:1,id:'1',method:'echo',args:{msg:'hello_romdeau'}});"
+    " }catch(e){send({error:String(e)})}"
+    "});})();";
+
+static const uint8_t worker[] = "/* valid worker */";
+static const PinoWebViewAsset assets[] = {
+    {"app.js", "text/javascript", script, sizeof(script) - 1},
+    {"index.html", "text/html", page, sizeof(page) - 1},
+    {"worker.js", "text/javascript", worker, sizeof(worker) - 1}
+};
+
+static void on_message(void *ctx, uint64_t token, const uint8_t *msg, size_t len)
+{
+    static const char request[] =
+        "{\"v\":1,\"id\":\"1\",\"method\":\"echo\",\"args\":{\"msg\":\"hello_romdeau\"}}";
+    static const uint8_t reply[] =
+        "{\"v\":1,\"id\":\"1\",\"ok\":true,\"value\":{\"msg\":\"hello_romdeau\"}}";
+    static const char done[] =
+        "{\"done\":true,\"csp_ok\":true,\"fetch_blocked\":true,\"popup_blocked\":true}";
+    const char *expected = test.stage ? done : request;
+    CHECK(test.browser && test.ready && !test.closed && ctx == &test && token == test.token);
+    if (len != strlen(expected) || memcmp(msg, expected, len)) {
+        fprintf(stderr, "Unexpected WebView message: %.*s\n", (int)len, (const char *)msg);
+        test.stage = -1;
+        api->close(test.handle);
+        return;
+    }
+    if (++test.stage == 1)
+        CHECK(!api->post_message(test.handle, token, reply, sizeof(reply) - 1));
+    else api->close(test.handle);
+}
+
+static void CALLBACK timeout(HWND hwnd, UINT msg, UINT_PTR timer, DWORD time)
+{
+    (void)msg;
+    (void)time;
+    KillTimer(hwnd, timer);
+    fprintf(stderr, "Timed out awaiting IPC stage %d.\n", test.stage);
+    api->close(test.handle);
+}
 
 static BOOL CALLBACK find_window(HWND hwnd, LPARAM result)
 {
@@ -59,6 +142,10 @@ static void on_ready(void *ctx, uint64_t token)
     CHECK(GetClientRect(hwnd, &after) && after.right != before.right);
     CHECK(api->post_message(test.handle, token + 1, json, sizeof(json) - 1) != 0);
     CHECK(api->post_message(test.handle, token, invalid, sizeof(invalid)) != 0);
+    if (test.browser) {
+        CHECK(SetTimer(hwnd, 1, 15000, timeout));
+        return;
+    }
     CHECK(api->post_message(test.handle, token, json, sizeof(json) - 1) == 0);
     api->close(test.handle);
     CHECK(api->post_message(test.handle, token, json, sizeof(json) - 1) != 0);
@@ -101,6 +188,11 @@ static void cycle(PinoWebViewBackendConfig *cfg, int cancel)
     test.handle = NULL;
     CHECK(test.ready == !cancel && test.closed == 1);
     clean();
+    if (test.browser) {
+        CHECK(test.stage == 2);
+        puts("In-memory HTML/JS, CSP, fetch, frame, worker, popup, navigation, forged URI and IPC echo passed.");
+        return;
+    }
     puts(cancel ? "WM_CLOSE during startup passed." :
          "on_ready, resize, post_message, close, on_closed and destroy passed.");
 }
@@ -180,6 +272,11 @@ int main(void)
     destroy_before_run(&cfg);
     cycle(&cfg, 1);
     cycle(&cfg, 0);
+    cycle(&cfg, 0);
+    cfg.assets = assets;
+    cfg.asset_count = sizeof(assets) / sizeof(assets[0]);
+    cfg.on_ipc_message = on_message;
+    test.browser = 1;
     cycle(&cfg, 0);
     CHECK(FreeLibrary(dll));
     return 0;
