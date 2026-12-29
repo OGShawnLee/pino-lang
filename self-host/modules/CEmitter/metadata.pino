@@ -37,6 +37,7 @@ fn spelling(x IRInst) string {
 
 fn literal(x IRInst) string {
   val typ = x:typ
+  if fixed_type(typ) { return fixed_literal(typ, x:text) }
   if typ == unit_type { return "SH_ZERO" }
   if typ == text_type or typ == character or typ == regex_type {
     if typ == character {
@@ -156,7 +157,8 @@ pub fn program_features(m IRModule, tests bool) Features {
   result:plan:used = runtime_types(m, plan:used, result:json, result:http)
   for t in result:plan:used {
     val info = m:types:types[t]
-    if info:kind == TypeTag::Resource and info:count > 0 { result:threads = true break }
+    if m:types:is_fixed_numeric(t) { result:numeric = true }
+    if info:kind == TypeTag::Resource and info:count > 0 { result:threads = true }
   }
   if result:uses_tls { result:net = true }
   return result

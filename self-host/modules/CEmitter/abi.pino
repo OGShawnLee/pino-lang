@@ -7,6 +7,7 @@ from Types import TypeTag, integer, decimal, character, text_type, regex_type
 # type. Tuples, interfaces, cells and union payloads keep their runtime tag.
 struct ABI {
   mut names []string
+  mut enums []bool
   mut vectors []bool
   effects []bool
   mut records []bool
@@ -27,12 +28,13 @@ struct ABI {
 
   fn unboxed_union(t int) bool { return unions[t] }
 
-  fn scalar(t int) bool { return (t >= integer and t <= character) or names[t] == "int32_t" }
+  fn scalar(t int) bool { return (t >= integer and t <= character) or fixed_type(t) or enums[t] }
 
   fn vector(t int) bool { return vectors[t] }
 
   fn box(t int, v string) string {
     if not self:native(t) { return v }
+    if fixed_type(t) { return fixed_box(t, v) }
     if t == decimal { return "sh_float($v)" }
     if t == text_type { return "sh_str($v)" }
     if self:value_union(t) { return "sh_pack_vu$t($v)" }
@@ -44,6 +46,7 @@ struct ABI {
 
   fn unbox(t int, v string, take bool) string {
     if not self:native(t) { return v }
+    if fixed_type(t) { return fixed_unbox(t, v) }
     if self:value_union(t) { return if take then "sh_unpack_vu$t($v)" else "sh_view_vu$t($v)" }
     if self:unboxed_union(t) { return "((ShU$t *)($v).u.ptr)" }
     if records[t] { return if take then "sh_unpack$t($v)" else "sh_view$t($v)" }
@@ -112,7 +115,7 @@ struct ABI {
         var arm_size = 0
         for i in fn_type:count - 1 {
           val ft = m:types:arg(member:typ, i)
-          if ft == id or not vu_field_ok(m, ft) {
+          if ft == id or (not fixed_type(ft) and not vu_field_ok(m, ft)) {
             visiting:remove(id)
             return false
           }
@@ -146,6 +149,8 @@ struct ABI {
           if arity != 1 { all_single = false break }
           has_payload = true
           val ft = m:types:arg(member:typ, 0)
+          # Fixed payloads must retain their native tagged arm.
+          if fixed_type(ft) { all_single = false break }
           val fk = m:types:types[ft]:kind
           if ft == decimal { has_float = true }
           else if (ft >= integer and ft <= character) or fk == TypeTag::Enum { all_float = false }
@@ -245,7 +250,7 @@ fn runtime_types(m IRModule, live set[int], json bool, http bool) set[int] {
 }
 
 fn abi(m IRModule, used set[int]) ABI {
-  var a = ABI { names: []string, vectors: []bool, effects: effects(m), records: []bool, value_unions: []bool, flat_vu: []int, unions: []bool, union_order: []int, managed: []bool, order: []int, sizes: []int, used: used }
+  var a = ABI { names: []string, enums: []bool, vectors: []bool, effects: effects(m), records: []bool, value_unions: []bool, flat_vu: []int, unions: []bool, union_order: []int, managed: []bool, order: []int, sizes: []int, used: used }
   for t, info in m:types:types {
     var name = "SV"
     var size = 32
@@ -253,11 +258,15 @@ fn abi(m IRModule, used set[int]) ABI {
     if t >= integer and t <= character {
       name = scalar_type(t)
       size = 8
+    } else if fixed_type(t) {
+      name = scalar_type(t)
+      size = m:types:numeric_bit_width(t) // 8
     } else if t == text_type { name = "PinoString" }
     else if info:kind == TypeTag::Vector { name = "PinoVec$t*" size = 8 }
     else if info:kind == TypeTag::Enum { name = "int32_t" size = 4 }
     else if is_rec_union(m, t, used) { name = "ShU$t*" size = 8 rec_u = true a:union_order:push(t) }
     a:names:push(name)
+    a:enums:push(info:kind == TypeTag::Enum)
     a:vectors:push(info:kind == TypeTag::Vector)
     a:records:push(false)
     a:value_unions:push(false)

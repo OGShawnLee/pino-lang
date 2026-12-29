@@ -1,0 +1,311 @@
+from Source import SourceFile, Severity
+from Modules import load
+from Checker import check_fixed_unit
+from Lowerer import lower
+from RCPasses import run_passes
+from IR import IRModule, Op, inst, verify_module
+from CEmitter import emit_c, emit_with_features, program_features, runtime_files
+from NativeDeps import HostOS, compiler_kind, plan_build, compile_args
+from Driver import kit_roots
+from Types import TypeTag, i32_type, u32_type, u64_type, f32_type, f16_type
+
+val names = ["i32", "u32", "u64", "f32", "f16"]
+val native = ["int32_t", "uint32_t", "uint64_t", "float", "uint16_t"]
+val widths = [4, 4, 8, 4, 2]
+val ids = [i32_type, u32_type, u64_type, f32_type, f16_type]
+
+fn build(source string) IRModule {
+  val unit = load(SourceFile::new("fixed.pino", source))
+  val checked = check_fixed_unit(unit)
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error { panic("$(d:code) $(d:message) at $(d:span:start)") }
+  }
+  var m = lower(unit, checked)
+  for problem in verify_module(m) { panic(problem) }
+  run_passes(mut m)
+  for problem in verify_module(m) { panic(problem) }
+  return m
+}
+
+fn function_id(m IRModule, name string) int {
+  for id, f in m:funcs { if f:name == name { return id } }
+  panic("Missing $name")
+}
+
+fn vector_id(m IRModule, item int) int {
+  for t, info in m:types:types {
+    if info:kind == TypeTag::Vector and m:types:arg(t, 0) == item { return t }
+  }
+  panic("Missing vector of $item")
+}
+
+fn plain(m IRModule) {
+  val features = program_features(m, false)
+  assert not features:numeric and "pino_numeric.c" not in runtime_files(features)
+  for unity in [true, false] {
+    val c = emit_c(m, unity, false)
+    for token in ["PINO_NUMERIC", "pino_numeric", "sh_u64(", "sh_f32(", "ShLegacyValue", "sh_fixed_", "uint64_t u64;", "float f32;"] {
+      assert not c:contains(token)
+    }
+  }
+}
+
+test "unused primitive descriptors add no optional C support" {
+  plain(build("fn main { println(42) }"))
+}
+
+test "unreachable functions and unselected tests do not activate numeric" {
+  val m = build("""
+struct Unused { x f32 }
+fn unused(x []Unused) u64 { return u64(1) }
+fn main {}
+test "only in tests" { val v = []f16 }
+""")
+  plain(m)
+  assert program_features(m, true):numeric
+}
+
+test "a global or a reachable nested field activates numeric" {
+  for source in ["val g = []u32 fn main {}", "struct R { x f16 } fn main { val rows = []R }",
+    "union U { Data(i32) Empty } fn main { val u = U::Empty }"] {
+      assert program_features(build(source), false):numeric
+    }
+}
+
+test "thread detection cannot stop before a numeric vector is discovered" {
+  val m = build("fn main { val ch = channel[int](1) val samples = []f32 ch:close() }")
+  val features = program_features(m, false)
+  assert features:threads and features:numeric
+}
+
+test "unity and split builds agree on numeric headers and definitions" {
+  val m = build("fn main { val x = u64(1) }")
+  assert "pino_numeric.c" in runtime_files(program_features(m, false))
+  for unity in [true, false] {
+    val c = emit_c(m, unity, false)
+    assert c:contains("#define PINO_NUMERIC 1")
+    assert c:contains("#include \"pino_numeric.h\"")
+    assert c:contains("#include \"pino_numeric.c\"") == unity
+  }
+}
+
+test "maximum unsigned constant never passes through signed C" {
+  val c = emit_c(build("fn high() u64 { return u64((000_18_446_744_073_709_551_615)) }"), false, false)
+  assert c:contains("uint64_t result=UINT64_C(18446744073709551615);")
+  assert not c:contains("18446744073709551615ULL")
+}
+
+test "native signatures, dense widths and no scalar RC cases" {
+  for i, t in names {
+    val m = build("fn first(xs []$t) $t { return xs[0] }")
+    val c = emit_c(m, false, false)
+    val vt = vector_id(m, ids[i])
+    assert c:contains("$(native[i]) sh_f$(function_id(m, "first"))(PinoVec$vt* p0)")
+    assert c:contains("case $vt:return $(ids[i]);")
+    assert c:contains("case $(ids[i]):return sizeof($(native[i]));")
+    assert not c:contains("case $(ids[i]):for(int64_t i=start;")
+  }
+}
+
+test "fixed payloads retain the tagged value union" {
+  for i, t in names {
+    val m = build("fn some(x $t) Option[$t] { return Option::Some(x) }")
+    val result = m:funcs[function_id(m, "some")]:result
+    val c = emit_c(m, false, false)
+    assert c:contains("struct { $(native[i]) f0; } v0; } u; } ShVU$result;")
+    assert c:contains("sh_pack_vu$result(") and c:contains("sh_unpack_vu$result(")
+  }
+}
+
+test "i32 never uses the enum binary shortcut" {
+  val c = emit_c(build("fn sum(x i32, y i32) i32 { return x + y }"), false, false)
+  assert not c:contains("=p0+p1;") and not c:contains("=x0+x1;")
+}
+
+test "half literals preserve signed zero, subnormals and ties to even" {
+  var m = build("fn value(x f16) f16 { return x }")
+  val id = function_id(m, "value")
+  val bits = [32768, 1, 15360, 15362, 31744]
+  for i, text in ["-0.0", "0.000000059604644775390625", "1.00048828125", "1.00146484375", "65520"] {
+    m:funcs[id]:insts[0] = inst(Op::Literal, f16_type, text, 0, []int, 1)
+    assert verify_module(m):len == 0
+    assert emit_c(m, false, false):contains("uint16_t result=((uint16_t)$(bits[i])U);")
+  }
+}
+
+test "native zero and explicit fixed PIR literals use typed C expressions" {
+  val spellings = ["-2147483648", "4294967295", "18446744073709551615", "1.25", "-1.5"]
+  val constants = ["INT32_MIN", "UINT32_C(4294967295)", "UINT64_C(18446744073709551615)", "(1.25f)", "((uint16_t)48640U)"]
+  for i, t in names {
+    var m = build("fn value(x $t) $t { return x }")
+    val id = function_id(m, "value")
+    m:funcs[id]:insts[0] = inst(Op::Literal, ids[i], spellings[i], 0, []int, 1)
+    assert verify_module(m):len == 0
+    assert emit_c(m, false, false):contains("$(native[i]) result=$(constants[i]);")
+  }
+}
+
+# Pass typed inputs from C to isolate the ABI from arithmetic, casts and
+# rendering. All Pino functions below are compiled as library roots.
+fn fixture() IRModule {
+  var source = """
+struct Values { i i32 u u32 w u64 x f32 h f16 }
+struct Row { values Values }
+struct Wide { n u64 }
+fn fields(row Row) @(left Values, right u64) {
+  return @(left: row:values, right: row:values:w)
+}
+fn nested(v Values) Values {
+  val rows = [Row { values: v }]
+  val @(left, right) = fields(rows[0])
+  assert right == v:w
+  return left
+}
+fn maximum() u64 {
+  val n = u64(18446744073709551615)
+  val wide = Wide { n: n }
+  val item = Option::Some(wide:n)
+  val id = fn(x Option[u64]) -> x
+  val xs = [id(item):unwrap()]
+  return xs[0]
+}
+"""
+  for t in names {
+    source += """
+fn zero_$t() $t {
+  val blank = []$t { len: 1 }
+  val value = blank[0]
+  return value
+}
+fn round_$t(x $t) $t {
+  val blank = []$t { len: 5 }
+  assert blank:len == 5
+  val zero = blank[4]
+  var growing = []$t
+  for 17 { growing:push(x) }
+  assert growing[16] == x
+  growing:clear()
+  assert growing:len == 0
+  var a = []$t { len: 6, init: x, cap: 11 }
+  var b = a
+  b[0] = zero
+  assert b:cap == 11 and a[0] == x and b[0] == zero
+  b:reserve(41)
+  b:push(x)
+  b:swap(0, 1)
+  assert b:cap >= 41 and b[0] == x and b[1] == zero
+  val y = b:pop():unwrap()
+  assert b:len == 6
+  var count = 0
+  for item in a { if item == x { count += 1 } }
+  assert count == 6
+  val o = Option::Some(y)
+  val r Result[$t, string] = Result::Success(o:unwrap())
+  val pass = fn(arg Result[$t, string]) -> arg
+  return pass(r):unwrap()
+}
+"""
+  }
+  return build(source)
+}
+
+fn probe(m IRModule) string {
+  val values = ["INT32_MIN", "UINT32_MAX", "UINT64_MAX", "-1.25f", "0xbc00U"]
+  val members = ["i", "i", "u64", "f32", "i"]
+  val nested = function_id(m, "nested")
+  val record = m:funcs[nested]:result
+  var c = """
+#define CHECK(x) do { if (!(x)) { fprintf(stderr,"ABI failure at %d\\n",__LINE__); return 1; } } while(0)
+int main(int argc,char **argv) {
+  CHECK(sizeof(SV)==sizeof(ShLegacyValue));
+  CHECK(sh_f$(function_id(m, "maximum"))()==UINT64_MAX);
+  ShRec$record blank={0};
+  ShRec$record row={INT32_MIN,UINT32_MAX,UINT64_MAX,-1.25f,0xbc00U};
+  ShRec$record result=sh_f$nested(row);
+  SV halves=sh_new($(vector_id(m, f16_type)),0,4);
+  sh_push(halves.u.o,sh_int($f16_type,0xfe55));
+  CHECK(sh_get(halves.u.o,0).u.i==0xfe55);
+  sh_drop(halves);
+  SV singles=sh_new($(vector_id(m, f32_type)),0,4);
+  sh_push(singles.u.o,sh_f32(-0.0f));
+  SV negzero=sh_get(singles.u.o,0);
+  uint32_t bits;
+  memcpy(&bits,&negzero.u.f32,sizeof bits);
+  CHECK(bits==UINT32_C(0x80000000));
+  sh_drop(singles);
+"""
+  for i, t in names {
+    val elem = ids[i]
+    val vector = vector_id(m, elem)
+    val value = values[i]
+    val field = members[i]
+    val name = "round_$t"
+    val zero = "zero_$t"
+    c += """
+  {
+    CHECK(blank.f$i==0 && result.f$i==$value);
+    CHECK(sh_f$(function_id(m, zero))()==0);
+    CHECK(sh_f$(function_id(m, name))($value)==$value);
+    CHECK(sh_element($vector)==$elem && sh_width($elem)==$(widths[i]));
+    SV v=sh_init($vector,262144,262144,NULL,PINO_HERE);
+    CHECK(v.u.o->len==262144 && v.u.o->cap==262144);
+    CHECK(sh_get(v.u.o,0).u.$field==0 && sh_get(v.u.o,262143).u.$field==0);
+    $(native[i]) *p=($(native[i]) *)v.u.o->a;
+    p[1]=$value;
+    SV item=sh_get(v.u.o,1);
+    CHECK(item.t==$elem && item.u.$field==$value);
+    SV copy=sh_copy(v);
+    sh_fill(&copy,item);
+    CHECK(sh_get(copy.u.o,262143).u.$field==$value && p[262143]==0);
+    sh_put(v.u.o,3,item);
+    SV part=sh_slice(v,1,3,PINO_HERE);
+    CHECK(part.u.o->len==3 && sh_get(part.u.o,0).u.$field==$value);
+    SV old=sh_copy(part);
+    CHECK(sh_remove(&part,1,PINO_HERE).u.$field==0);
+    CHECK(part.u.o->len==2 && sh_get(part.u.o,1).u.$field==$value);
+    CHECK(old.u.o->len==3 && sh_get(old.u.o,1).u.$field==0);
+    sh_drop(old); sh_drop(part); sh_drop(copy); sh_drop(v);
+  }
+"""
+  }
+  return c + "  return program_main(argc,argv);\n}\n"
+}
+
+fn compiler(cc string, ext string) string {
+  val home = env("USERPROFILE") or { yield env("HOME") or { yield "" } }
+  for root in kit_roots(cwd():unwrap(), executable_path(), "$home/.pino") {
+    for path in ["$root/tooling/$cc/$cc$ext", "$root/tooling/$cc$ext", "$root/$cc$ext"] {
+      if file_exists(path) { return path }
+    }
+  }
+  return "$cc$ext"
+}
+
+fn run_native(cc string, unity bool) {
+  val m = fixture()
+  val features = program_features(m, false)
+  val windows = (env("OS") or { yield "" }) == "Windows_NT"
+  val host = if windows then HostOS::Windows else HostOS::Linux
+  val plan = plan_build(host, compiler_kind(cc, "medium"), true, true, true, true, unity, true, false, features:native_features()):unwrap()
+  val c = emit_with_features(m, plan, false, features)
+  val source = c:replace("int main(int argc", "int program_main(int argc") + probe(m)
+  val ext = if windows then ".exe" else ""
+  val dir = if windows then env("TEMP"):unwrap() else temp_dir()
+  val base = "$dir/fixed-abi-$(uuid_v4())"
+  val file = "$base.c"
+  val exe = "$base$ext"
+  val flags = compile_args(plan, "medium", "runtime-re", file, exe)
+  write_file(file, source):unwrap()
+  val built = exec_process(compiler(cc, ext), flags):unwrap()
+  remove_file(file):unwrap()
+  if built:exit_code != 0 { panic("$cc $(built:stdout) $(built:stderr)") }
+  val result = exec_process(exe, []string):unwrap()
+  remove_file(exe):unwrap()
+  if result:exit_code != 0 { panic("$cc exit $(result:exit_code) $(result:stdout) $(result:stderr)") }
+  assert built:stderr == "" and result:stderr == ""
+}
+
+test "FTLC native storage, value passing, dense mutations and lifetime" { run_native("ftlc", true) }
+test "TCC native storage, value passing, dense mutations and lifetime" { run_native("tcc", true) }
+test "strict GCC O2 native storage, value passing, dense mutations and lifetime" { run_native("gcc", true) }
+test "strict GCC O2 split runtime uses the same numeric ABI" { run_native("gcc", false) }

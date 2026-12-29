@@ -1,11 +1,27 @@
 module CEmitter
 
-from Types import tls_stream
+from Types import tls_stream, u64_type, f32_type, f16_type
 
 # Direct calls and storage use the PIR type. SV is the interchange format
 # for dynamic operations, closures, interfaces and heterogeneous containers.
 
-fn prelude(threads bool, uses_tls bool, has_unions bool) string {
+fn prelude(threads bool, uses_tls bool, has_unions bool, numeric bool) string {
+  val arms = if numeric then " uint64_t u64; float f32;" else ""
+  val number = if numeric then """
+  if (v.t==$u64_type) return pino_u64_to_f64(v.u.u64);
+  if (v.t==$f32_type) return v.u.f32;
+  if (v.t==$f16_type) return pino_f16_to_f64((uint16_t)v.u.i);
+""" else ""
+  val hash = if numeric then """
+  if (v.t==$u64_type) return sh_mix(v.u.u64);
+  if (v.t==$f32_type) return sh_mix(pino_f32_hash_bits(v.u.f32));
+  if (v.t==$f16_type) return sh_mix(pino_f16_hash_bits((uint16_t)v.u.i));
+""" else ""
+  val equal = if numeric then """
+  if (a.t==$u64_type) return a.u.u64==b.u.u64;
+  if (a.t==$f32_type) return a.u.f32==b.u.f32;
+  if (a.t==$f16_type) return sh_num(a)==sh_num(b);
+""" else ""
   val keep_tls = if uses_tls then "  else if (v.t==$tls_stream) $(tls_prefix())stream_retain(v.u.ptr);" else ""
   val drop_tls = if uses_tls then "  else if (v.t==$tls_stream) $(tls_prefix())stream_release(v.u.ptr);" else ""
   val retain = if threads then """
@@ -43,7 +59,7 @@ enum { SH_SCALAR, SH_ENUM, SH_HANDLE, SH_VECTOR, SH_MAP, SH_SET, SH_POOL,
 typedef struct ShObj ShObj;
 typedef struct {
   int t;
-  union { int64_t i; double d; PinoString s; PinoHandle h; PinoRegex *re; ShObj *o; void *ptr; } u;
+  union { int64_t i; double d;$arms PinoString s; PinoHandle h; PinoRegex *re; ShObj *o; void *ptr; } u;
 } ShValue;
 typedef ShValue SV;
 /* String/int maps keep the same logical key,value offsets as boxed
@@ -97,7 +113,7 @@ SV sh_handle(int t, uint32_t index, uint32_t gen) {
 SV sh_regex(PinoString s, PinoLoc loc) {
   SV v = {0}; v.t=9; v.u.re=pino_regex_compile(s,loc); return v;
 }
-double sh_num(SV v) { return v.t==4 ? v.u.d : (double)v.u.i; }
+double sh_num(SV v) {$number return v.t==4 ? v.u.d : (double)v.u.i; }
 PinoString sh_text(const char *s) { return PINO_STR_STATIC(s,strlen(s)); }
 SV sh_named_new(int t, int tag, int64_t cap, const char *label) {
   (void)label;
@@ -353,7 +369,7 @@ uint64_t sh_hash(SV v) {
   if (v.t==3) return sh_hash_int(v.u.i);
   if (v.t==4) return sh_hash_double(v.u.d);
   int k=sh_kind(v.t);
-""" + u_hash + """
+""" + hash + u_hash + """
   if (k==SH_HANDLE) return sh_mix(((uint64_t)v.u.h.gen<<32)|v.u.h.index);
   if (k<SH_VECTOR) return sh_mix((uint64_t)v.u.i);
   if (k==SH_FUNCTION) return sh_mix((uintptr_t)v.u.o);
@@ -564,7 +580,7 @@ bool sh_eq(SV a,SV b) {
   if (a.t==9) return pino_str_eq(a.u.re->pattern,b.u.re->pattern);
   if (a.t==4) return a.u.d==b.u.d;
   int k=sh_kind(a.t);
-""" + u_eq + """
+""" + equal + u_eq + """
   if (k==SH_HANDLE) return a.u.h.index==b.u.h.index && a.u.h.gen==b.u.h.gen;
   if (k<SH_VECTOR) return a.u.i==b.u.i;
   ShObj *x=a.u.o,*y=b.u.o;

@@ -1,7 +1,7 @@
 module CEmitter
 
 from IR import IRModule, IRFunc, IRInst, Op, End, Role, address
-from Types import TypeTag, integer, decimal, octet, character, boolean, text_type, regex_type, unit_type
+from Types import TypeTag, integer, decimal, octet, character, boolean, text_type, regex_type, unit_type, f16_type
 
 struct Layout {
   mut values []string
@@ -169,7 +169,7 @@ fn layout(m IRModule, f IRFunc, a ABI) Layout {
       val x = f:insts[id]
       if address(x:op) { continue }
       val t = x:typ
-      if (x:op == Op::Literal and t >= integer and t <= text_type and x:text:byte_len < 256) or (x:op == Op::Variant and m:types:types[t]:kind == TypeTag::Enum) {
+      if (x:op == Op::Literal and ((t >= integer and t <= text_type) or fixed_type(t)) and x:text:byte_len < 256) or (x:op == Op::Variant and m:types:types[t]:kind == TypeTag::Enum) {
         plan:values[id] = if x:op == Op::Literal then literal(x) else str(offset(m, t, x:text))
         plan:borrowed[id] = true
       } else if x:op == Op::Index and a:records[t] and plan:borrowed[id] {
@@ -244,6 +244,7 @@ fn needs_location(f IRFunc, x IRInst) bool {
 }
 
 fn scalar_type(typ int) string {
+  if fixed_type(typ) { return fixed_name(typ) }
   if typ == decimal { return "double" }
   if typ == boolean { return "bool" }
   if typ == octet { return "uint8_t" }
@@ -251,6 +252,10 @@ fn scalar_type(typ int) string {
 }
 
 fn binary(op string, t int, left int, right int, a string, b string, types ABI) string {
+  if left == right and fixed_type(left) and t == boolean {
+    if left == f16_type { return "pino_f16_to_f32($a)$(op)pino_f16_to_f32($b)" }
+    return "($a)$op($b)"
+  }
   if left >= integer and left <= character and right >= integer and right <= character {
     if a == b and left != decimal and t == boolean {
       if op == "==" or op == "<=" or op == ">=" { return "true" }
@@ -292,7 +297,7 @@ fn binary(op string, t int, left int, right int, a string, b string, types ABI) 
     if op == "==" { return "sh_eq_u$left($a,$b)" }
     if op == "!=" { return "!sh_eq_u$left($a,$b)" }
   }
-  if left == right and types:names[left] == "int32_t" { return "$a$op$b" }
+  if left == right and types:enums[left] { return "$a$op$b" }
   return ""
 }
 

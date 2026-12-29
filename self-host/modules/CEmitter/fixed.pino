@@ -1,0 +1,148 @@
+module CEmitter
+
+from IR import IRModule
+from Types import i32_type, u32_type, u64_type, f32_type, f16_type
+
+fn fixed_type(t int) bool { return t >= i32_type and t <= f16_type }
+
+fn fixed_name(t int) string {
+  if t == i32_type { return "int32_t" }
+  if t == u32_type { return "uint32_t" }
+  if t == u64_type { return "uint64_t" }
+  if t == f32_type { return "float" }
+  return "uint16_t"
+}
+
+fn fixed_zero(t int) string {
+  if t == i32_type { return "0" }
+  if t == u32_type { return "0U" }
+  if t == u64_type { return "UINT64_C(0)" }
+  if t == f32_type { return "0.0f" }
+  return "(uint16_t)0U"
+}
+
+fn fixed_box(t int, v string) string {
+  if t == u64_type { return "sh_u64($v)" }
+  if t == f32_type { return "sh_f32($v)" }
+  if t == i32_type { return "sh_int($t,(int64_t)($v))" }
+  return "sh_int($t,(int64_t)(uint64_t)($v))"
+}
+
+fn fixed_unbox(t int, v string) string {
+  if t == u64_type { return "(($v).u.u64)" }
+  if t == f32_type { return "(($v).u.f32)" }
+  return "(($(fixed_name(t)))($v).u.i)"
+}
+
+# An explicit half PIR literal carries decimal text. Scale by exact
+# powers of two to count units of the last place, then round ties to even.
+fn half_literal(text string) int {
+  val sign = if text:starts_with("-") then 32768 else 0
+  var x = abs(float(text):unwrap())
+  if x >= 65520.0 { return sign + 31744 }
+  x *= 16777216.0
+  var base = sign
+  for x >= 2048.0 {
+    x *= 0.5
+    base += 1024
+  }
+  val n = int(x)
+  val tail = x - float(n)
+  if tail > 0.5 or (tail == 0.5 and n % 2 == 1) { return base + n + 1 }
+  return base + n
+}
+
+fn fixed_literal(t int, text string) string {
+  if text == "0" { return fixed_zero(t) }
+  if t == u64_type { return "UINT64_C($text)" }
+  if t == f32_type {
+    val suffix = if text:contains(".") or text:contains("e") or text:contains("E") then "f" else ".0f"
+    return "($text$suffix)"
+  }
+  if t == f16_type { return "((uint16_t)$(half_literal(text))U)" }
+  val n = int(text):unwrap()
+  if t == u32_type { return "UINT32_C($n)" }
+  if n == -2147483648 { return "INT32_MIN" }
+  return "((int32_t)$n)"
+}
+
+fn fixed_helpers() string {
+  return """
+typedef struct {
+  int t;
+  union { int64_t i; double d; PinoString s; PinoHandle h; PinoRegex *re; ShObj *o; void *ptr; } u;
+} ShLegacyValue;
+typedef char ShValueSizeCheck[sizeof(SV)==sizeof(ShLegacyValue) ? 1 : -1];
+typedef char ShFixedSizeCheck[sizeof(int32_t)==4 && sizeof(uint32_t)==4 &&
+  sizeof(uint64_t)==8 && sizeof(float)==4 && sizeof(uint16_t)==2 ? 1 : -1];
+static inline SV sh_u64(uint64_t n) { SV v={0}; v.t=$u64_type; v.u.u64=n; return v; }
+static inline SV sh_f32(float n) { SV v={0}; v.t=$f32_type; v.u.f32=n; return v; }
+"""
+}
+
+fn has_fixed_vector(m IRModule, a ABI) bool {
+  for t in a:used {
+    if a:vector(t) and fixed_type(m:types:arg(t, 0)) { return true }
+  }
+  return false
+}
+
+# These operations apply only to dense, pointer-free storage. Capacity
+# was checked by sh_named_new or sh_reserve, so every live subrange fits.
+fn fixed_vectors() string {
+  var zeros = []string
+  var fills = []string
+  for t in i32_type .. (f16_type + 1) {
+    zeros:push("case $t: return $(fixed_box(t, fixed_zero(t)));")
+    val typ = fixed_name(t)
+    val value = fixed_unbox(t, "item")
+    fills:push("case $t: { $typ *p=($typ *)o->a,x=$value; for(int64_t i=0;i<o->len;i++) p[i]=x; return; }")
+  }
+  return """
+#undef sh_init
+static inline SV sh_fixed_zero(int elem) {
+  switch (elem) {
+    $(zeros:join("\n    "))
+    default: return SH_ZERO;
+  }
+}
+static inline void sh_fill(SV *v,SV item) {
+  ShObj *o=sh_unique(v);
+  if (item.t==o->elem) switch (o->elem) {
+    $(fills:join("\n    "))
+  }
+  pino_panic_cstr_at("Expected a matching numeric element.",PINO_HERE);
+}
+static inline SV sh_slice(SV v,int64_t start,int64_t count,PinoLoc loc) {
+  ShObj *o=v.u.o;
+  int elem=sh_element(v.t);
+  if (elem<$i32_type || elem>$f16_type || start<0 || count<0 || start>o->len || count>o->len-start)
+    pino_panic_cstr_at("Invalid numeric slice.",loc);
+  SV out=sh_new(v.t,0,count<4 ? 4 : count);
+  size_t width=sh_width(elem);
+  if (count) memcpy(out.u.o->a,(char *)o->a+(size_t)start*width,(size_t)count*width);
+  out.u.o->len=count;
+  return out;
+}
+static inline SV sh_remove(SV *v,int64_t i,PinoLoc loc) {
+  ShObj *o=sh_unique(v);
+  if (o->elem<$i32_type || o->elem>$f16_type) pino_panic_cstr_at("Expected a numeric vector.",loc);
+  SV item=sh_get(o,sh_check(o,i,loc));
+  size_t width=sh_width(o->elem);
+  char *p=(char *)o->a+(size_t)i*width;
+  o->len--;
+  if (i<o->len) memmove(p,p+width,(size_t)(o->len-i)*width);
+  return item;
+}
+/* Keep sh_init's clamping, allocation and callback behavior. Only a
+ * length without a callback on a fixed vector needs a typed zero fill. */
+static inline SV sh_init(int t,int64_t len,int64_t cap,SV *fn,PinoLoc loc) {
+  SV v=sh_init_default(t,len,cap,fn,loc);
+  if (!fn && len>0) {
+    SV zero=sh_fixed_zero(v.u.o->elem);
+    if (zero.t) { v.u.o->len=len; sh_fill(&v,zero); }
+  }
+  return v;
+}
+"""
+}

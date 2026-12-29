@@ -49,7 +49,8 @@ pub fn emit_with_features(source IRModule, plan BuildPlan, tests bool, options F
       }
     }
   }
-  w:add(prelude(options:threads, options:uses_tls, has_unions))
+  w:add(prelude(options:threads, options:uses_tls, has_unions, options:numeric))
+  if options:numeric { w:add(fixed_helpers()) }
   w:add(metadata(m, types, options))
   w:add(layouts(m, types, options:threads))
   if options:json { w:add(json_helpers()) }
@@ -57,7 +58,10 @@ pub fn emit_with_features(source IRModule, plan BuildPlan, tests bool, options F
   if options:net { w:add(network_helpers(options:uses_tls)) }
   if options:http { w:add(http_helpers(m, types)) }
   if options:threads { w:add(snapshot_helpers(has_unions)) }
+  val dense = options:numeric and has_fixed_vector(m, types)
+  if dense { w:add("#define sh_init sh_init_default") }
   w:add(operations(options:threads, has_unions))
+  if dense { w:add(fixed_vectors()) }
   if options:bytes_to_string { w:add(bytes_helper()) }
   if options:str_split { w:add(string_split_helper()) }
   if options:str_join { w:add(string_join_helper()) }
