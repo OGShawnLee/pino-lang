@@ -8,8 +8,8 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Perf Opportunities (Open — Active Native Pino)
 
-- **Ticket `221c` — Sizing scan for fixed-width `pino_regex_replace` (`runtime-re/regex/re_api.inc`)** & **Ticket `224c.2` — bounded integer fast path in `json_target_float` (`runtime-re/json/json_target.inc`)**.
-- **Ticket `224-p1` — Lazy compiler probing in `Driver.pino::native_plan` (skip absent Clang/unused PATH scans) & remove `template_body` directive filter in `CEmitter/emitter.pino`**.
+- **Ticket `221e` — Sizing prepass for unequal-width `pino_str_replace` (`str_search.inc`) & cached-ASCII shortcut in `re_ascii_run_replace` (`re_api.inc`)**.
+- **Ticket `221d` — Typed scalar `sh_hash` (`CEmitter/runtime.pino`), hit-before-grow `sh_pack_edge` (`CEmitter/concurrency.pino`), single-pass PATH quote strip (`Driver.pino`)**.
 - **Ticket `222c` — Single-probe `group_ids` & direct column appends in `STD::DataFrame`** (Windows QPC `pino_monotonic_ms` resolved in `221c`!).
 - **Ticket `224-p2` — Dense runtime `sh_types` descriptor index in `CEmitter/metadata.pino`** (saves ~31 KB of sparse zero entries per REST binary) & lazy reachability-driven lowering in `Lowerer/functions.pino::prepare_jobs`.
 - **Ticket `224-design` — Bulk raw-vector `Channel` snapshots for `int`/`f32`/`f16`, direct scalar `sh_find`/`sh_eq` loops, `TypeTable.intern` hash mix, single-pass `parser_parse_number` span callback, and `SQL/pull` pre-sorted order vector**.
@@ -20,9 +20,8 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Open (Active Native Pino)
 
-- **Ticket `224-p3`:** `Driver.pino::runtime()` and `locate_compiler()` search cwd + `~/.pino/` but not `executable_path()`'s sibling directory (unlike `Modules.pino` for `stdlib/`); adding executable-relative lookup lets an unpacked native kit run from any working directory.
+- **Ticket `224-p3`:** `Driver.pino::runtime()` and `locate_compiler()` search cwd + `~/.pino/` but not `executable_path()`'s sibling directory (unlike `Modules.pino` for `stdlib/`); drafted in `.tickets/228a-...` (paused for strategic review).
 - **Ticket `227c`:** Passing a bare literal `[1]` directly to a generic parameter `[]T` (`non_empty_list([1])`) emits `PN3102` (expected `T`, found `int`); binding the list first succeeds.
-- **Ticket `224-p2`:** Whole-vector interface conversion `[]Item` → `[]Named` followed by `labels()[0]:label()` indexes a native record array as boxed values ("Missing function."); fix dispatched in `221d`.
 - **Ticket `205`:** `Checker/http_pool.pino` rejects `Channel:recv`/`try_recv` inside HTTP pool workers (`PN3605`), forcing concurrent services with shared channel-backed DB/Redis pools to split into an edge + core process (`env(...)` in HTTP pool resolved in `202c`).
 - **Tickets `200b` / `207b` / `209a`:** `Checker/concurrency.pino` rejects `Channel` inside captured structs/requests (3× recurring `PN3603` pre-join loop friction resolved in `202c`!).
 - **Ticket `136`:** `pino check` writes diagnostics to `stdout` while `pino run` writes diagnostics to `stderr` (inconsistent stream convention across CLI subcommands).
@@ -31,6 +30,12 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 - **Ticket `159`:** FTLC 0.4.26 on Windows returns `ENOSYS` from POSIX `fork()` in `pino_io.c`; worked around in `self-host` FTLC unity output via `posix_spawnp`.
 
 ## Resolved (recent — 0.6 Sprint)
+
+- **Runtime C99 Perf Pass 33 (Exact-Sized `ReAsciiRun replace` `1.74×`/`0` Reallocs, `json_target_float` Int Fast Path `4.16×`/`5.08×` & `pino_str_append_lit_i64_lit`)** → `221e` (`5f3e2832`, `runtime-re/`, `77` files UTF-8/LF, `80/80` checks, `10,510,884` checks, `allocs=58,290 == frees=58,290`, `~/.pino/runtime-re/` synced).
+
+- **Pure-Pino DevTools Pack (`STD::URL` RFC 3986 & `STD::Diff` Myers Unified Patch)** → `227e` (`0056d2b3`, `stdlib/{URL,Diff}/`, max `147` LOC, `19/19` FTLC/TCC/strict GCC `0` warnings/leaks, `~/.pino/stdlib/` synced — **31 `STD::` modules**).
+
+- **`self-host/` Perf Pass 13 (`45.9×` `[]int` `==`, `34.7×` `in`, `4×` Smaller `Channel` Snapshots, Lazy Probes & `[]Item -> []Named` Fix)** → `221d` (`19ba2974`, `self-host/`, `47/47` suites in `113.0 s`, Stage 3 `6.30 s`, `0` warnings/leaks, Stage 0 promoted).
 
 - **Pure-Pino Batteries Pack (`STD::Time` RFC 3339/HTTP-Date & `STD::YAML` 1.2)** → `227d` (`bc0ed34d`, `stdlib/{Time,YAML}/`, max `167` LOC, `21/21` FTLC/TCC/strict GCC `0` warnings/leaks, `Friction: None`, `~/.pino/stdlib/` synced — **29 `STD::` modules**).
 - **Self-Host Native Release Packaging Pipeline & Offline Unpacked Kit Verification** → `224-p3` (`a8513538`, `.github/scripts/package-selfhost.{ps1,sh}`, `.github/workflows/selfhost-release.yml`, `tools/test-native-kit.ps1`, verified offline in path with spaces, `0` leaks).
