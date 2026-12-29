@@ -68,6 +68,8 @@ Stdlib files have a `## Signatures` table (`Member | Signature | Returns`) follo
 | `stdlib/set.md` | `SETLIB` | 033 | migrated |
 | `stdlib/pool.md` | `POOLLIB` | 054 | migrated |
 | [`stdlib/sql.md`](stdlib/sql.md) | `SQL` | 200b, 203a | native stdlib |
+| [`stdlib/sqlite.md`](stdlib/sqlite.md) | `SQLITE` | 224-2 | accepted |
+| [`stdlib/desktop.md`](stdlib/desktop.md) | `DESK` | 224-2 | accepted |
 
 ## Memory
 

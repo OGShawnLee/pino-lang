@@ -1,5 +1,5 @@
 {
-  "ruleCount": 814,
+  "ruleCount": 851,
   "rules": [
     {
       "id": "IF-1",
@@ -4314,6 +4314,132 @@
       "summary": "Sandboxed hosts (playground, WASM, and other disabled hosts) reject task and channel operations before blocking or creating threads with `\"Concurrency is disabled on this host.\"`. [src: spec/decisions/D-198-snapshot-tasks-and-bounded-channels.md, runtime-re/pino_threads.h, ticket 170] [no-case: native runtime contract pending compiler integration in ticket 174]"
     },
     {
+      "id": "DESK-1",
+      "file": "spec/stdlib/desktop.md",
+      "line": 16,
+      "section": "Rules",
+      "summary": "Only reachable desktop use enables `-DPINO_WEBVIEW`. An unused import contributes zero bytes, SDK dependencies, adapters, assets or initialization. Platform SDK types stay behind the C99 `pino_webview.h` boundary. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-2",
+      "file": "spec/stdlib/desktop.md",
+      "line": 17,
+      "section": "Rules",
+      "summary": "Windows ships first with an architecture-matched app-local WebView2 loader loaded by absolute path and an installed Evergreen runtime. macOS WKWebView and Linux WebKitGTK 4.1 each require independent platform, isolation and teardown verification. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-3",
+      "file": "spec/stdlib/desktop.md",
+      "line": 18,
+      "section": "Rules",
+      "summary": "The direct builtin `embed_dir` takes one ordinary string literal relative to the declaring source file inside its package. Only trusted local checks and builds read files. Verify containment and read regular files through checked handles without following links. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-4",
+      "file": "spec/stdlib/desktop.md",
+      "line": 19,
+      "section": "Rules",
+      "summary": "Return an immutable `EmbeddedDir` with a static table of slash-separated paths sorted by byte order, fixed MIME types and exact bytes. Track additions, deletions and content changes. Omit host paths, timestamps and build IDs. Desktop requires root `index.html`. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-5",
+      "file": "spec/stdlib/desktop.md",
+      "line": 20,
+      "section": "Rules",
+      "summary": "Allow HTML, CSS, JS/MJS, JSON, SVG, PNG, JPEG, WebP, ICO, WOFF2 and WASM. Limit paths to 240 bytes and 32 levels, with at most 4096 files, 16 MiB per file and 32 MiB total. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-6",
+      "file": "spec/stdlib/desktop.md",
+      "line": 21,
+      "section": "Rules",
+      "summary": "`Desktop::new` creates shared app state with a nonempty NUL-free title and dimensions of 1..16384 logical pixels. Only `run` opens the window. It runs once on the main UI thread and blocks until close or fatal host error. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-7",
+      "file": "spec/stdlib/desktop.md",
+      "line": 22,
+      "section": "Rules",
+      "summary": "Before startup, each direct `bind` specializes a unique literal name matching `[a-z][a-z0-9_]{0,63}` and a named noncapturing module function of the displayed type. Generate readers and writers for [JSON-12](json.md) payloads and dispatch only registered names. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-8",
+      "file": "spec/stdlib/desktop.md",
+      "line": 23,
+      "section": "Rules",
+      "summary": "Install handlers before navigating to `index.html` under `https://pino.invalid/` on Windows or `pino://app/` on WebKit. Map `/` to that file. Serve only exact table matches via GET or HEAD with explicit MIME type, length and no-sniff protection. Never fall back to disk or network. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-9",
+      "file": "spec/stdlib/desktop.md",
+      "line": 24,
+      "section": "Rules",
+      "summary": "Enforce `default-src 'none'`, `script-src 'self'`, `style-src 'self'`, `img-src 'self'`, `font-src 'self'`, `connect-src 'none'`, `frame-src 'none'`, `base-uri 'none'` and `form-action 'none'`. Block remote navigation, popups, downloads, permissions, service workers and release developer tools. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-10",
+      "file": "spec/stdlib/desktop.md",
+      "line": 25,
+      "section": "Rules",
+      "summary": "Verify the canonical document origin, top frame and current session from native metadata on receipt and reply. Disable IPC unless isolation is proven. Send data through native messaging or replies without interpolating script source. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-11",
+      "file": "spec/stdlib/desktop.md",
+      "line": 26,
+      "section": "Rules",
+      "summary": "Each UTF-8 JSON request contains exactly `v` (1), `id` (1..20 decimal digits as a string, unique while pending), `method` and `args`. Replies echo `v` and `id` with either `ok: true` and `value` or `ok: false` and an `error` containing `code` and `message`. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-12",
+      "file": "spec/stdlib/desktop.md",
+      "line": 27,
+      "section": "Rules",
+      "summary": "Limit each request and reply to 1 MiB and JSON depth 64, with 32 pending calls and 4 MiB queued per window. Enforce bounds during allocation and encoding. Dispatch valid calls once, serially on the UI thread after browser callbacks return. Settle each admitted ID once. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-13",
+      "file": "spec/stdlib/desktop.md",
+      "line": 28,
+      "section": "Rules",
+      "summary": "Pin the app from startup through callback drain. Queue foreign notifications as copied native bytes. Cancel outstanding calls on navigation or close and discard late replies. On shutdown stop admission, unregister listeners, disconnect callbacks and release streams, windows and handles in reverse order, including after failed startup. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-E1",
+      "file": "spec/stdlib/desktop.md",
+      "line": 32,
+      "section": "Errors",
+      "summary": "Reject indirect or nonliteral asset arguments, missing source roots, absolute paths, traversal, backslashes, NUL, empty internal components, links, reparse points, case collisions and changes during packing. Allow one trailing slash. Components use ASCII letters, digits, dot, underscore and hyphen, excluding hidden names, trailing dots and reserved devices. Reject unknown MIME extensions and exceeded limits. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-E2",
+      "file": "spec/stdlib/desktop.md",
+      "line": 33,
+      "section": "Errors",
+      "summary": "Reject invalid titles or dimensions, worker access, nested loops, repeated runs and late or duplicate bindings. Reject indirect registration, captures, mutable parameters and non-JSON payloads. Apps, asset capabilities and callback contexts cannot enter JSON or channels. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-E3",
+      "file": "spec/stdlib/desktop.md",
+      "line": 34,
+      "section": "Errors",
+      "summary": "Report missing platform prerequisites without downloading an engine. Deny requests outside the allowlist, including userinfo, ports, percent escapes, traversal, backslashes and query aliases. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-E4",
+      "file": "spec/stdlib/desktop.md",
+      "line": 35,
+      "section": "Errors",
+      "summary": "Reject malformed UTF-8 or JSON, duplicate, missing or unknown envelope fields, unknown versions, duplicate pending IDs and stale sessions. Reject queue overflow as busy. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
+      "id": "DESK-E5",
+      "file": "spec/stdlib/desktop.md",
+      "line": 36,
+      "section": "Errors",
+      "summary": "Distinguish unknown method, invalid arguments, handler failure, encoding failure, oversized output and closed window in error codes. Expose only user-facing messages without paths, traces or raw SQL. Browser timeout does not roll back native work. Pino panics remain fatal. [src: spec/decisions/D-210-desktop.md] [no-case: native webview and asset build outside the frozen engine suite]"
+    },
+    {
       "id": "ENC-1",
       "file": "spec/stdlib/encoding.md",
       "line": 23,
@@ -5355,6 +5481,139 @@
       "line": 36,
       "section": "Errors",
       "summary": "`pino sql check` exits nonzero on query type errors, missing, extra or byte-different generated files, invalid migration filenames or checksum drift. [src: spec/decisions/D-205-native-sql-codegen-and-migrations.md] [no-case: native CLI requires a project filesystem outside the engine harness]"
+    },
+    {
+      "id": "SQLITE-1",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 36,
+      "section": "Rules",
+      "summary": "Only reachable use, including through a closure, enables `-DPINO_SQLITE`. An unused import adds zero bytes, imports or shipped files compared with a disabled build for the same revision and target. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-2",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 37,
+      "section": "Rules",
+      "summary": "The kit pins the upstream source ID, hashes, options and target ABI for offline builds. Supported GCC and Clang targets link a matching static archive. Windows TCC verifies a versioned private DLL beside the executable and loads it by absolute path. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-3",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 38,
+      "section": "Rules",
+      "summary": "`DB`, `Statement` and `Tx` stay on their creating worker. Copies share state, each statement pins its connection until finalized, and close is idempotent. Final release cleans up owned state once. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-4",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 39,
+      "section": "Rules",
+      "summary": "`open` uses the displayed defaults to open or create a local writable file. `ReadWrite` requires an existing writable file. `ReadOnly` and `Memory` require `Keep`, which preserves the journal mode. `Memory` requires `:memory:`. Disk modes reject that path. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-5",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 40,
+      "section": "Rules",
+      "summary": "Each connection enables foreign keys, disables trusted schema, applies a busy timeout of 0..60000 ms and verifies requested WAL before returning. The timeout bounds lock waits only. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-6",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 41,
+      "section": "Rules",
+      "summary": "Prepare exactly one nonempty UTF-8 statement of at most 1 MiB with only whitespace or comments following it. Bind one value per anonymous `?` in order, up to 999, ignoring quoted text and comments. Preserve signed 64-bit integers, finite doubles, embedded NUL data and the distinction between null, empty text and empty blobs. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-7",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 42,
+      "section": "Rules",
+      "summary": "`exec` requires zero result columns and reports direct DML changes, zero for DDL. `last_insert_rowid` records the connection's last successful rowid insertion and can survive rollback. `query` requires columns, supports `RETURNING` and reads through completion. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-8",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 43,
+      "section": "Rules",
+      "summary": "Copy column names and storage-class values by position before advancing or resetting, preserving duplicate names. Enforce `max_rows` and `max_bytes` with checked accounting for columns, names, cells and payloads. Reset and clear bindings on every exit and finalize one-shot statements. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-9",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 44,
+      "section": "Rules",
+      "summary": "After `BEGIN IMMEDIATE`, call the transaction body once. Commit on success and roll back on failure or failed commit if still active. Nested savepoints use private names to depth 32. Release on success and roll back to the savepoint before releasing on failure. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-10",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 45,
+      "section": "Rules",
+      "summary": "Check the active scope and generation on each operation, including statement reuse. Finalize scoped statements and invalidate aliases on exit. A parent can recover from child failure only after successful cleanup. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-11",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 46,
+      "section": "Rules",
+      "summary": "The connection authorizer reserves transaction and savepoint control for the wrapper and denies user `ATTACH`, `DETACH` and unsafe pragmas, including in prepared SQL. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-12",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 47,
+      "section": "Rules",
+      "summary": "`pino sql pull` routes `sqlite://` directly to the kit's `pino-sqlite-pull` by absolute path without a shell. The stage-2 compiler stays engine-free. Resolve `sqlite://./data/app.db` from the invocation directory and `sqlite:///var/db/app.db` or `sqlite:///C:/data/app.db` as absolute paths. Decode once with literal plus. `--dir` selects output only. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-13",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 48,
+      "section": "Rules",
+      "summary": "Read an existing database in one read-only snapshot without changing journals. Project main tables in binary name order, columns by ordinal and keys in declared order, skipping `sqlite_*` and `_pino_migrations`. Preserve INTEGER, REAL, TEXT and BLOB declarations, nullability, literal defaults and ordinary unique keys. Validate the bounded, versioned UTF-8 reply and marked schema before atomically replacing `db/schema/schema.sql`. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-E1",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 52,
+      "section": "Errors",
+      "summary": "Reject handle comparison, JSON serialization and cross-thread access or transfer, including through containers. Closing a DB with live statements returns `Busy` and leaves it usable. Operations on closed handles return `Closed` except repeated close. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-E2",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 53,
+      "section": "Errors",
+      "summary": "Fail on missing or mismatched engine artifacts without system lookup. Reject empty paths, NUL, `file:` URIs and conflicting options. Fail if requested writability or WAL cannot be verified. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-E3",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 54,
+      "section": "Errors",
+      "summary": "Reject NUL in SQL, extra statements, named or numbered parameters and count mismatches. Discard partial results on failure, including invalid UTF-8, nonfinite values and exceeded limits. Preserve the first error and report cleanup separately, with zero engine codes for wrapper errors. Omit SQL and parameters from diagnostics. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-E4",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 55,
+      "section": "Errors",
+      "summary": "Return `Scope` for DB close during a transaction, bypassing the active scope via a captured handle or using an expired scope. Check for automatic rollback after errors. Only close is allowed after unresolved rollback. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-E5",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 56,
+      "section": "Errors",
+      "summary": "Reject authorities, queries, fragments, invalid escapes or UTF-8, NUL, UNC, device and memory paths. Fail without replacing the schema on helper, protocol, validation or replacement errors, including duplicate tables and unsupported projections such as views, generated columns, expression indexes or nullable primary keys. [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
+    },
+    {
+      "id": "SQLITE-E6",
+      "file": "spec/stdlib/sqlite.md",
+      "line": 57,
+      "section": "Errors",
+      "summary": "Reject SQLite migrations and reject `gen` or `check` on SQLite snapshots with `SQLite query generation is not available yet.` [src: spec/decisions/D-209-embedded-sqlite.md] [no-case: native SQLite kit outside the frozen engine suite]"
     },
     {
       "id": "STRLIB-1",

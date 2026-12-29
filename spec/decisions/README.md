@@ -29,8 +29,8 @@ Allowed `Status:` values: `open`, `accepted`, `rejected`.
 
 | Decision | Status | Summary |
 | :--- | :--- | :--- |
-| [`D-209`](D-209-embedded-sqlite.md) | `open` | Opt-in `STD::SQLite`, engine packaging and isolated schema pulls. |
-| [`D-210`](D-210-desktop.md) | `open` | Romdeau desktop webviews, embedded assets, typed IPC and cost targets. |
+| [`D-209`](D-209-embedded-sqlite.md) | `accepted` | Opt-in `STD::SQLite`, engine packaging and isolated schema pulls. |
+| [`D-210`](D-210-desktop.md) | `accepted` | Romdeau desktop webviews, embedded assets, typed IPC and cost targets. |
 
 ## Accepted decisions since Pino 0.6
 

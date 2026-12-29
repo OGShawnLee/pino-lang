@@ -1,8 +1,8 @@
 # D-210: Desktop applications (Romdeau)
 
-Status: open
+Status: accepted
 Raised by: 224-design
-Feature: spec/stdlib/desktop.md (proposed)
+Feature: spec/stdlib/desktop.md
 
 ## Question
 
@@ -25,7 +25,7 @@ Bundling a browser would give applications control over engine versions at the c
 - Serve only table entries under `https://pino.invalid/` on Windows or `pino://app/` on WebKit. Enforce a strict CSP with `default-src 'none'`, self-only scripts, styles, images and fonts, and no connections, frames, forms or base overrides. Block remote navigation and disk or network fallback.
 - Specialize `app:bind("name", handler)` for a named, noncapturing function of type `fn (Req) -> Result[Res, string]`. Generate typed JSON readers and writers for a closed set of methods. Verify native origin, top frame and session on receipt and reply. Disable IPC if isolation cannot be proven. Cap messages at 1 MiB and pending calls at 32.
 
-**Proposed release gates** — Measure a 960×640 release fixture with 16 KiB of assets, one echo binding and a pinned engine version against a matched headless build. These targets await measurement.
+**Release gates** — Measure a 960×640 release fixture with 16 KiB of assets, one echo binding and a pinned engine version against a matched headless build. These targets await measurement.
 
 | Metric | Target |
 | :--- | :--- |
@@ -36,4 +36,4 @@ Bundling a browser would give applications control over engine versions at the c
 
 ## Decision
 
-Pending owner decision.
+Adopt the recommended default and the release gates above. The [desktop rules](../stdlib/desktop.md) define the single UI loop, embedded assets and typed bridge. Ship WebView2 first and qualify each WebKit adapter separately. Measure the fixture against the matched headless build before claiming the targets. Report host and process-tree costs separately.

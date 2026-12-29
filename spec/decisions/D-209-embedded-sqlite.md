@@ -1,8 +1,8 @@
 # D-209: Opt-in embedded SQLite
 
-Status: open
+Status: accepted
 Raised by: 224-design
-Feature: spec/stdlib/sql.md, spec/stdlib/sqlite.md (proposed)
+Feature: spec/stdlib/sql.md, spec/stdlib/sqlite.md
 
 ## Question
 
@@ -29,4 +29,4 @@ Compiling the amalgamation on every application build adds compilation time and 
 
 ## Decision
 
-Pending owner decision.
+Adopt the recommended default. The [SQLite rules](../stdlib/sqlite.md) define the opt-in engine, worker-local connections, bounded statements and scoped transactions. Ship the pinned engine with the target kit and isolate read-only schema pulls in the kit companion. SQLite query generation and migrations remain out of scope.
