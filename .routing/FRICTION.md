@@ -20,7 +20,9 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Open (Active Native Pino)
 
-- **Ticket `224-p2`:** Whole-vector interface conversion `[]Item` → `[]Named` followed by `labels()[0]:label()` indexes a native record array as boxed values ("Missing function."); tuple interface conversion works (`optional_prune_test.pino`).
+- **Ticket `224-p3`:** `Driver.pino::runtime()` and `locate_compiler()` search cwd + `~/.pino/` but not `executable_path()`'s sibling directory (unlike `Modules.pino` for `stdlib/`); adding executable-relative lookup lets an unpacked native kit run from any working directory.
+- **Ticket `227c`:** Passing a bare literal `[1]` directly to a generic parameter `[]T` (`non_empty_list([1])`) emits `PN3102` (expected `T`, found `int`); binding the list first succeeds.
+- **Ticket `224-p2`:** Whole-vector interface conversion `[]Item` → `[]Named` followed by `labels()[0]:label()` indexes a native record array as boxed values ("Missing function."); fix dispatched in `221d`.
 - **Ticket `205`:** `Checker/http_pool.pino` rejects `Channel:recv`/`try_recv` inside HTTP pool workers (`PN3605`), forcing concurrent services with shared channel-backed DB/Redis pools to split into an edge + core process (`env(...)` in HTTP pool resolved in `202c`).
 - **Tickets `200b` / `207b` / `209a`:** `Checker/concurrency.pino` rejects `Channel` inside captured structs/requests (3× recurring `PN3603` pre-join loop friction resolved in `202c`!).
 - **Ticket `136`:** `pino check` writes diagnostics to `stdout` while `pino run` writes diagnostics to `stderr` (inconsistent stream convention across CLI subcommands).
@@ -29,6 +31,9 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 - **Ticket `159`:** FTLC 0.4.26 on Windows returns `ENOSYS` from POSIX `fork()` in `pino_io.c`; worked around in `self-host` FTLC unity output via `posix_spawnp`.
 
 ## Resolved (recent — 0.6 Sprint)
+
+- **Pure-Pino Batteries Pack (`STD::Time` RFC 3339/HTTP-Date & `STD::YAML` 1.2)** → `227d` (`bc0ed34d`, `stdlib/{Time,YAML}/`, max `167` LOC, `21/21` FTLC/TCC/strict GCC `0` warnings/leaks, `Friction: None`, `~/.pino/stdlib/` synced — **29 `STD::` modules**).
+- **Self-Host Native Release Packaging Pipeline & Offline Unpacked Kit Verification** → `224-p3` (`a8513538`, `.github/scripts/package-selfhost.{ps1,sh}`, `.github/workflows/selfhost-release.yml`, `tools/test-native-kit.ps1`, verified offline in path with spaces, `0` leaks).
 
 - **Pure-Pino Full-Stack Web Pack (`STD::Template` Auto-Escaping HTML/Text Engine & `STD::Validate` 422 Validator)** → `227c` (`0a33a2f1`, `stdlib/{Template,Validate}/`, max `169` LOC, `15/15` FTLC/TCC/strict GCC `0` warnings/leaks, `~/.pino/stdlib/` synced — **27 `STD::` modules**).
 - **Centralized `NativeDeps.pino` Target, Feature & Link Planner (98,304 Matrix, 47/47 Bootstrap Suites)** → `224-p1` (`bc3a95f6`, `self-host/`, `188` LOC, `47/47` suites byte-identical, Stage 0 promoted).
