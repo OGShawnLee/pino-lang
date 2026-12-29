@@ -11,6 +11,7 @@ struct ABI {
   effects []bool
   mut records []bool
   mut value_unions []bool
+  mut flat_vu []int
   mut unions []bool
   mut union_order []int
   mut managed []bool
@@ -132,6 +133,29 @@ struct ABI {
       sizes[id] = if max_payload == 0 then 4 else 8 + max_payload
       managed[id] = owned
       value_unions[id] = true
+      if not owned {
+        var all_single = true
+        var has_payload = false
+        var all_float = true
+        var has_float = false
+        for member in m:defs[id]:members {
+          if member:kind != MemberKind::Variant { continue }
+          val fn_type = m:types:types[member:typ]
+          val arity = fn_type:count - 1
+          if arity == 0 { continue }
+          if arity != 1 { all_single = false break }
+          has_payload = true
+          val ft = m:types:arg(member:typ, 0)
+          val fk = m:types:types[ft]:kind
+          if ft == decimal { has_float = true }
+          else if (ft >= integer and ft <= character) or fk == TypeTag::Enum { all_float = false }
+          else { all_single = false break }
+        }
+        if all_single and has_payload {
+          if all_float and has_float { flat_vu[id] = 2 }
+          else if not has_float { flat_vu[id] = 1 }
+        }
+      }
       names[id] = "ShVU$id"
       order:push(id)
       return true
@@ -217,7 +241,7 @@ fn reachable_types(m IRModule) set[int] {
 
 fn abi(m IRModule) ABI {
   val used = reachable_types(m)
-  var a = ABI { names: []string, vectors: []bool, effects: effects(m), records: []bool, value_unions: []bool, unions: []bool, union_order: []int, managed: []bool, order: []int, sizes: []int, used: used }
+  var a = ABI { names: []string, vectors: []bool, effects: effects(m), records: []bool, value_unions: []bool, flat_vu: []int, unions: []bool, union_order: []int, managed: []bool, order: []int, sizes: []int, used: used }
   for t, info in m:types:types {
     var name = "SV"
     var size = 32
@@ -233,6 +257,7 @@ fn abi(m IRModule) ABI {
     a:vectors:push(info:kind == TypeTag::Vector)
     a:records:push(false)
     a:value_unions:push(false)
+    a:flat_vu:push(0)
     a:unions:push(rec_u)
     a:managed:push(m:defs[t]:managed)
     a:sizes:push(size)

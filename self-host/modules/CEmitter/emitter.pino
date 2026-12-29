@@ -12,7 +12,7 @@ pub fn emit_with_features(m IRModule, unity bool, tests bool, options Features) 
   val has_unions = types:union_order:len > 0
   var w = Writer {
     m: m, types: types, threads: options:threads, lines: []string, plan: empty_layout(), after: []string, serial: 0,
-    loops: empty_loops(), strings: empty_strings(), unions: empty_union_plan(),
+    loops: empty_loops(), strings: empty_strings(), unions: empty_union_plan(), fbip: empty_fbip(),
     parses: set[int], map_pos: map[int, string], map_hits: map[int, string], map_misses: map[int, string],
     compound_reads: map[int, int], cached_places: map[int, Place]
   }
@@ -71,8 +71,8 @@ pub fn emit_with_features(m IRModule, unity bool, tests bool, options Features) 
   if options:http_pool {
     for id in m:http_factories { indirect:add(id) }
   }
+  val own_fns = find_fbip_own_fns(m, types)
   for i, f in m:funcs {
-    w:add(signature(i, f, types) + ";")
     for x in f:insts {
       if x:op == Op::Closure and x:aux >= 0 { indirect:add(x:aux) }
       else if x:op == Op::Dispatch or (x:op == Op::Closure and x:args:len > 0) { dispatched:add(x:text) }
@@ -80,6 +80,11 @@ pub fn emit_with_features(m IRModule, unity bool, tests bool, options Features) 
   }
   for d in m:defs {
     for field in d:members { if field:target >= 0 and field:name in dispatched { indirect:add(field:target) } }
+  }
+  val inline_fns = find_inline_fns(m, indirect)
+  for i, f in m:funcs {
+    w:add(signature_named(i, f, types, "sh_f$i", i in inline_fns) + ";")
+    if i in own_fns { w:add(signature_named(i, f, types, "sh_f$(i)_own", false) + ";") }
   }
   if options:json { emit_codecs(mut w) }
   w:add("SV sh_call(int id,SV **args){ (void)args;switch(id){")
@@ -91,9 +96,14 @@ pub fn emit_with_features(m IRModule, unity bool, tests bool, options Features) 
   val panic_fns = may_panic(m, types)
   var chunks = []string
   for i, f in m:funcs {
-    emit_body(mut w, i, f, panic_fns[i])
+    emit_body(mut w, i, f, panic_fns[i], own_fns, false, i in inline_fns)
     chunks:push(w:lines:join("\n"))
     w:lines:clear()
+    if i in own_fns {
+      emit_body(mut w, i, f, panic_fns[i], own_fns, true, false)
+      chunks:push(w:lines:join("\n"))
+      w:lines:clear()
+    }
   }
   w:entry(tests)
   chunks:push(w:lines:join("\n"))

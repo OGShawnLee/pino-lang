@@ -1,0 +1,285 @@
+module CEmitter
+
+from IR import IRFunc, Op, End, Role, successors
+from Types import integer
+
+struct FastLoop {
+  pre int
+  head int
+  exit_no int
+  guard string
+  blocks []int
+  unchecked_ids set[int]
+}
+
+fn slot_mutated_in_blocks(f IRFunc, blocks []int, slot int) bool {
+  for b in blocks {
+    for id in f:blocks[b]:code {
+      val x = f:insts[id]
+      if (x:op == Op::Store or x:op == Op::Move or x:op == Op::DropSlot) and x:aux == slot { return true }
+      if x:op == Op::Write and f:insts[x:args[0]]:op == Op::Addr and f:insts[x:args[0]]:aux == slot { return true }
+    }
+  }
+  return false
+}
+
+fn is_step_inc_dec(f IRFunc, blk_id int, slot int, op_text string, target int) bool {
+  val blk = f:blocks[blk_id]
+  if blk:exit:kind != End::Jump or blk:exit:yes != target { return false }
+  var saw = false
+  for id in blk:code {
+    val x = f:insts[id]
+    if x:op == Op::Write and f:insts[x:args[0]]:op == Op::Addr and f:insts[x:args[0]]:aux == slot {
+      val rhs = f:insts[x:args[1]]
+      if rhs:op != Op::Binary or rhs:text != op_text { return false }
+      val ra = f:insts[rhs:args[0]]
+      val rb = f:insts[rhs:args[1]]
+      val ra_ok = (ra:op == Op::Read and f:insts[ra:args[0]]:op == Op::Addr and f:insts[ra:args[0]]:aux == slot) or key_slot_of(f, rhs:args[0]) == slot
+      if not ra_ok or rb:op != Op::Literal or rb:typ != integer or rb:text != "1" { return false }
+      saw = true
+    } else if x:op == Op::Store or x:op == Op::Move or x:op == Op::DropSlot or x:op == Op::Write or x:op == Op::Call or x:op == Op::Invoke or x:op == Op::Dispatch or x:op == Op::Method {
+      return false
+    }
+  }
+  return saw
+}
+
+fn follow_empty_jumps(f IRFunc, start int, preds [][]int, bset set[int]) int {
+  var cur = start
+  var seen = set[int]
+  for (cur in bset) and (cur not in seen) {
+    seen:add(cur)
+    val blk = f:blocks[cur]
+    if blk:code:len == 0 and blk:exit:kind == End::Jump {
+      cur = blk:exit:yes
+      continue
+    }
+    break
+  }
+  return cur
+}
+
+# Pre-loop `if (bound <= vec_n)` unchecked fast path for invariant-bound
+# `for i < bound` loops (e.g. `val n = 25000; for i < n { ... arr[i] ... }`).
+# When `bound > vec_n`, execution takes the original checked loop verbatim,
+# preserving exact side effects and OOB panic location.
+fn try_invariant_bound_fast_loop(mut w Writer, f IRFunc, preds [][]int, head int, pre int, blocks []int, name string) {
+  if head in w:loops:fast_loops or pre in w:loops:fast_pre { return }
+  if blocks:len > 6 or f:blocks[pre]:exit:kind != End::Jump or f:blocks[pre]:exit:yes != head { return }
+  val exit = f:blocks[head]:exit
+  if exit:kind != End::Branch or preds[exit:yes]:len != 1 or exit:no < 0 { return }
+  val cond = f:insts[exit:value]
+  if cond:op != Op::Binary or cond:text != "<" or cond:args:len != 2 { return }
+  val idx_slot = key_slot_of(f, cond:args[0])
+  if idx_slot < 0 or f:slots[idx_slot]:typ != integer or f:slots[idx_slot]:cell { return }
+  var bset = set[int]
+  for b in blocks { bset:add(b) }
+  if exit:no in bset { return }
+  for b in blocks {
+    if b == head { continue }
+    for p in preds[b] { if p not in bset { return } }
+    for dst in successors(f:blocks[b]:exit) {
+      if dst == head { continue }
+      if dst in bset and dst <= b { return }
+    }
+  }
+  # Check idx_slot initialized to a non-negative integer literal in pre.
+  var init_ok = false
+  for pid in f:blocks[pre]:code {
+    val px = f:insts[pid]
+    if px:op == Op::Store and px:aux == idx_slot {
+      val src = f:insts[px:args[0]]
+      if src:op == Op::Literal and src:typ == integer and not src:text:starts_with("-") { init_ok = true }
+      else { init_ok = false }
+    }
+  }
+  if not init_ok { return }
+  # Check bound is loop-invariant integer literal or unmutated non-cell int slot.
+  val bx = f:insts[cond:args[1]]
+  var bound_expr = ""
+  if bx:op == Op::Literal and bx:typ == integer and not bx:text:starts_with("-") {
+    bound_expr = literal(bx)
+  } else {
+    val bslot = key_slot_of(f, cond:args[1])
+    if bslot < 0 or f:slots[bslot]:typ != integer or f:slots[bslot]:cell or bslot == idx_slot { return }
+    if slot_mutated_in_blocks(f, blocks, bslot) { return }
+    bound_expr = local(f, bslot, w:types, w:plan:heap)
+  }
+  # Check idx_slot only increments by 1 on latch block(s) jumping to head.
+  var mut_pos = map[int, int]
+  for b in blocks {
+    for ci, id in f:blocks[b]:code {
+      val x = f:insts[id]
+      if (x:op == Op::Store or x:op == Op::Move) and x:aux == idx_slot { return }
+      if x:op == Op::Write and f:insts[x:args[0]]:op == Op::Addr and f:insts[x:args[0]]:aux == idx_slot {
+        val exb = f:blocks[b]:exit
+        if exb:kind != End::Jump or exb:yes != head { return }
+        val rhs = f:insts[x:args[1]]
+        if rhs:op != Op::Binary or rhs:text != "+" { return }
+        val ra = f:insts[rhs:args[0]]
+        val rb = f:insts[rhs:args[1]]
+        val ra_ok = (ra:op == Op::Read and f:insts[ra:args[0]]:op == Op::Addr and f:insts[ra:args[0]]:aux == idx_slot) or key_slot_of(f, rhs:args[0]) == idx_slot
+        if not ra_ok or rb:op != Op::Literal or rb:typ != integer or rb:text != "1" { return }
+        if b not in mut_pos { mut_pos[b] = ci }
+      }
+      if x:op == Op::Call or x:op == Op::Invoke or x:op == Op::Dispatch { return }
+    }
+  }
+  var unchecked_ids = set[int]
+  for b in blocks {
+    if b == head { continue }
+    val limit = if b in mut_pos then mut_pos[b] else f:blocks[b]:code:len
+    for ci in limit {
+      val id = f:blocks[b]:code[ci]
+      val x = f:insts[id]
+      if (x:op == Op::Index or x:op == Op::IndexAddr) and id in w:loops:views and w:loops:views[id] == name and id not in w:loops:unchecked_views {
+        if key_slot_of(f, x:args[1]) == idx_slot { unchecked_ids:add(id) }
+      }
+    }
+  }
+  if unchecked_ids:len == 0 { return }
+  val fl = FastLoop {
+    pre: pre, head: head, exit_no: exit:no,
+    guard: "($bound_expr)<=$(name)n",
+    blocks: blocks, unchecked_ids: unchecked_ids
+  }
+  w:loops:fast_loops[head] = fl
+  w:loops:fast_pre[pre] = head
+}
+
+fn is_mid_index(f IRFunc, id int, lo_slot int, hi_slot int) bool {
+  val s = key_slot_of(f, id)
+  if s >= 0 { return s == lo_slot or s == hi_slot }
+  val x = f:insts[id]
+  if x:op != Op::Binary or x:text != "+" or x:args:len != 2 { return false }
+  if key_slot_of(f, x:args[0]) != lo_slot { return false }
+  val half = f:insts[x:args[1]]
+  if half:op != Op::Binary or half:text != "//" or half:args:len != 2 { return false }
+  val two = f:insts[half:args[1]]
+  if two:op != Op::Literal or two:typ != integer or two:text != "2" { return false }
+  val diff = f:insts[half:args[0]]
+  if diff:op != Op::Binary or diff:text != "-" or diff:args:len != 2 { return false }
+  return key_slot_of(f, diff:args[0]) == hi_slot and key_slot_of(f, diff:args[1]) == lo_slot
+}
+
+# Hoare partition range proof for `quicksort`-style loops:
+#   val pivot = arr[lo + (hi - lo) // 2]
+#   var i = lo; var j = hi
+#   for i <= j {
+#     for arr[i] < pivot { i += 1 }
+#     for arr[j] > pivot { j -= 1 }
+#     if i <= j { arr:swap(i, j); i += 1; j -= 1 }
+#   }
+# Guards `(uint64_t)lo < (uint64_t)n && (uint64_t)hi < (uint64_t)n && lo <= hi`
+# once before the outer loop, keeping the original checked loop as fallback.
+fn try_hoare_fast_loop(mut w Writer, f IRFunc, preds [][]int, head int, pre int, blocks []int, slot int, item int, name string) {
+  if item != integer or head in w:loops:fast_loops or pre in w:loops:fast_pre { return }
+  if f:blocks[pre]:exit:kind != End::Jump or f:blocks[pre]:exit:yes != head { return }
+  val exit = f:blocks[head]:exit
+  if exit:kind != End::Branch or exit:no < 0 or preds[exit:yes]:len != 1 { return }
+  val cond = f:insts[exit:value]
+  if cond:op != Op::Binary or cond:text != "<=" or cond:args:len != 2 { return }
+  val i_slot = key_slot_of(f, cond:args[0])
+  val j_slot = key_slot_of(f, cond:args[1])
+  if i_slot < 0 or j_slot < 0 or i_slot == j_slot { return }
+  if f:slots[i_slot]:typ != integer or f:slots[j_slot]:typ != integer or f:slots[i_slot]:cell or f:slots[j_slot]:cell { return }
+  var bset = set[int]
+  for b in blocks { bset:add(b) }
+  if exit:no in bset { return }
+  # Check pre initializes i = lo, j = hi, and pivot = arr[mid].
+  var lo_slot = -1
+  var hi_slot = -1
+  var pivot_id = -1
+  var pivot_slot = -1
+  for pid in f:blocks[pre]:code {
+    val px = f:insts[pid]
+    if px:op == Op::Store and px:aux == i_slot { lo_slot = key_slot_of(f, px:args[0]) }
+    else if px:op == Op::Store and px:aux == j_slot { hi_slot = key_slot_of(f, px:args[0]) }
+    else if px:op == Op::Index and w:types:vector(f:insts[px:args[0]]:typ) and key_slot_of(f, px:args[0]) == slot {
+      pivot_id = pid
+    } else if px:op == Op::Store and px:args[0] == pivot_id and pivot_id >= 0 {
+      pivot_slot = px:aux
+    } else if px:op == Op::Write and f:insts[px:args[0]]:op == Op::IndexAddr {
+      pivot_id = -1
+      pivot_slot = -1
+    } else if px:op == Op::Method and px:text == "swap" {
+      pivot_id = -1
+      pivot_slot = -1
+    }
+  }
+  if lo_slot < 0 or hi_slot < 0 or pivot_id < 0 or pivot_slot < 0 { return }
+  if not is_mid_index(f, f:insts[pivot_id]:args[1], lo_slot, hi_slot) { return }
+  if slot_mutated_in_blocks(f, blocks, lo_slot) or slot_mutated_in_blocks(f, blocks, hi_slot) or slot_mutated_in_blocks(f, blocks, pivot_slot) {
+    return
+  }
+  # Inner loop 1: for arr[i] < pivot { i += 1 }
+  val h1 = follow_empty_jumps(f, exit:yes, preds, bset)
+  if h1 not in bset or h1 == head or f:blocks[h1]:exit:kind != End::Branch { return }
+  val c1 = f:insts[f:blocks[h1]:exit:value]
+  if c1:op != Op::Binary or c1:text != "<" or key_slot_of(f, c1:args[1]) != pivot_slot { return }
+  val ix1 = c1:args[0]
+  val ix1_inst = f:insts[ix1]
+  if ix1_inst:op != Op::Index or ix1 not in w:loops:views or w:loops:views[ix1] != name or key_slot_of(f, ix1_inst:args[1]) != i_slot {
+    return
+  }
+  val b1_yes = f:blocks[h1]:exit:yes
+  if b1_yes not in bset or not is_step_inc_dec(f, b1_yes, i_slot, "+", h1) { return }
+  # Inner loop 2: for arr[j] > pivot { j -= 1 }
+  val h2 = follow_empty_jumps(f, f:blocks[h1]:exit:no, preds, bset)
+  if h2 not in bset or h2 == head or h2 == h1 or f:blocks[h2]:exit:kind != End::Branch { return }
+  val c2 = f:insts[f:blocks[h2]:exit:value]
+  if c2:op != Op::Binary or c2:text != ">" or key_slot_of(f, c2:args[1]) != pivot_slot { return }
+  val ix2 = c2:args[0]
+  val ix2_inst = f:insts[ix2]
+  if ix2_inst:op != Op::Index or ix2 not in w:loops:views or w:loops:views[ix2] != name or key_slot_of(f, ix2_inst:args[1]) != j_slot {
+    return
+  }
+  val b2_yes = f:blocks[h2]:exit:yes
+  if b2_yes not in bset or not is_step_inc_dec(f, b2_yes, j_slot, "-", h2) { return }
+  # Match `if i <= j { arr:swap(i, j); i += 1; j -= 1 }` joining back to head.
+  val cmp_b = follow_empty_jumps(f, f:blocks[h2]:exit:no, preds, bset)
+  if cmp_b not in bset or f:blocks[cmp_b]:exit:kind != End::Branch { return }
+  val c3 = f:insts[f:blocks[cmp_b]:exit:value]
+  if c3:op != Op::Binary or c3:text != "<=" or key_slot_of(f, c3:args[0]) != i_slot or key_slot_of(f, c3:args[1]) != j_slot {
+    return
+  }
+  val sw_b = f:blocks[cmp_b]:exit:yes
+  if sw_b not in bset { return }
+  var saw_swap = -1
+  var saw_inc = false
+  var saw_dec = false
+  for id in f:blocks[sw_b]:code {
+    val x = f:insts[id]
+    if x:op == Op::Method and x:text == "swap" and id in w:loops:views and w:loops:views[id] == name {
+      if key_slot_of(f, x:args[1]) != i_slot or key_slot_of(f, x:args[2]) != j_slot or saw_swap >= 0 { return }
+      saw_swap = id
+    } else if x:op == Op::Write and f:insts[x:args[0]]:op == Op::Addr {
+      val ws = f:insts[x:args[0]]:aux
+      val rhs = f:insts[x:args[1]]
+      if rhs:op != Op::Binary { return }
+      val rb = f:insts[rhs:args[1]]
+      if ws == i_slot and rhs:text == "+" and rb:op == Op::Literal and rb:text == "1" { saw_inc = true }
+      else if ws == j_slot and rhs:text == "-" and rb:op == Op::Literal and rb:text == "1" { saw_dec = true }
+      else { return }
+    } else if x:op == Op::Store or x:op == Op::Move or x:op == Op::DropSlot or x:op == Op::Call or x:op == Op::Invoke or x:op == Op::Dispatch or x:op == Op::Method or x:op == Op::Index or x:op == Op::IndexAddr {
+      return
+    }
+  }
+  if saw_swap < 0 or not saw_inc or not saw_dec { return }
+  # Ensure no other block inside the outer loop mutates i_slot, j_slot, or arr.
+  for b in blocks {
+    if b == head or b == h1 or b == h2 or b == b1_yes or b == b2_yes or b == cmp_b or b == sw_b { continue }
+    val blk = f:blocks[b]
+    if blk:code:len != 0 or blk:exit:kind != End::Jump { return }
+  }
+  val lo_expr = local(f, lo_slot, w:types, w:plan:heap)
+  val hi_expr = local(f, hi_slot, w:types, w:plan:heap)
+  var unchecked_ids = set[int] { ix1, ix2, saw_swap }
+  val fl = FastLoop {
+    pre: pre, head: head, exit_no: exit:no,
+    guard: "((uint64_t)$lo_expr<(uint64_t)$(name)n && (uint64_t)$hi_expr<(uint64_t)$(name)n && $lo_expr<=$hi_expr)",
+    blocks: blocks, unchecked_ids: unchecked_ids
+  }
+  w:loops:fast_loops[head] = fl
+  w:loops:fast_pre[pre] = head
+}

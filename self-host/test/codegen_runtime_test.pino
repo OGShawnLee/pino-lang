@@ -615,3 +615,326 @@ fn main { println(outer(0)) }
   val res = execute(bt, "run", opts)
   assert res:code == 101 and res:stderr:contains("boom") and res:stderr:contains("mid") and res:stderr:contains("outer")
 }
+
+test "fused split loop builds cleanly under strict GCC high with static inline helpers" {
+  val m = lower_source("""
+fn main {
+  val text = "alpha beta  gamma alpha delta alpha"
+  var counts = map[string, int]
+  var total = 0
+  for w in text:split(" ") {
+    if w:len == 0 { continue }
+    total += 1
+    if w in counts { counts[w] += 1 }
+    else { counts[w] = 1 }
+  }
+  println(total, counts:len, counts["alpha"], counts["gamma"])
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("static inline ShObj *sh_split_vec(") and code:contains("sh_split_start(")
+  var opts = defaults()
+  opts:cc = "gcc"
+  opts:opt = "high"
+  opts:unity = true
+  opts:memory = true
+  expect(execute(m, "run", opts), "6 4 3 1\n")
+}
+
+test "Perceus FBIP reset/reuse recycles unique nodes in place and preserves CoW isolation" {
+  val m = lower_source("""
+union Tree {
+  Leaf
+  Node(Tree, Tree)
+}
+union List {
+  Nil
+  Cons(int, List)
+}
+union Expr {
+  Empty
+  Num(int)
+  Text(string)
+  Add(Expr, Expr)
+}
+fn make_tree(d int) Tree {
+  if d <= 0 { return Tree::Leaf }
+  return Tree::Node(make_tree(d - 1), make_tree(d - 1))
+}
+fn flip(t Tree) Tree {
+  return match t {
+    when Tree::Leaf -> Tree::Leaf
+    when Tree::Node(l, r) -> Tree::Node(flip(r), flip(l))
+  }
+}
+fn sum_left_bias(t Tree, depth int) int {
+  return match t {
+    when Tree::Leaf -> 0
+    when Tree::Node(l, r) -> depth + sum_left_bias(l, depth + 1) + 2 * sum_left_bias(r, depth + 1)
+  }
+}
+fn check_tree(t Tree) int {
+  return match t {
+    when Tree::Leaf -> 1
+    when Tree::Node(l, r) -> 1 + check_tree(l) + check_tree(r)
+  }
+}
+fn bump_list(xs List) List {
+  return match xs {
+    when List::Nil -> List::Nil
+    when List::Cons(v, rest) -> List::Cons(v + 1, bump_list(rest))
+  }
+}
+fn sum_list(xs List) int {
+  return match xs {
+    when List::Nil -> 0
+    when List::Cons(v, rest) -> v + sum_list(rest)
+  }
+}
+fn keep_left(e Expr) Expr {
+  return match e {
+    when Expr::Empty -> Expr::Empty
+    when Expr::Num(n) -> Expr::Num(n + 1)
+    when Expr::Text(s) -> Expr::Text(s)
+    when Expr::Add(a, _) -> a
+  }
+}
+fn main {
+  val unique_res = flip(make_tree(5))
+  val orig = Tree::Node(Tree::Node(Tree::Leaf, Tree::Leaf), Tree::Leaf)
+  val orig_sig = sum_left_bias(orig, 1)
+  val copied = flip(orig)
+  val alias_a = make_tree(3)
+  val alias_b = alias_a
+  val alias_c = flip(alias_b)
+  val shared_leaf = Tree::Node(Tree::Leaf, Tree::Leaf)
+  val dag = Tree::Node(shared_leaf, shared_leaf)
+  val dag_flipped = flip(dag)
+  var list = List::Nil
+  for i in 10 { list = List::Cons(i, list) }
+  val bumped = bump_list(list)
+  val e1 = Expr::Add(Expr::Num(41), Expr::Text("a dropped string payload longer than twenty two bytes"))
+  val e2 = keep_left(e1)
+  val e3 = match e2 {
+    when Expr::Num(n) -> n
+    else -> -1
+  }
+  val e4 = match keep_left(Expr::Num(9)) {
+    when Expr::Num(n) -> n
+    else -> -1
+  }
+  println(check_tree(unique_res), orig_sig == sum_left_bias(orig, 1), orig_sig != sum_left_bias(copied, 1), check_tree(alias_a), check_tree(alias_c), check_tree(dag_flipped), sum_list(bumped), e3, e4)
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("sh_reuse_u") and code:contains("_own(") and code:contains("fbip_0")
+  val expected = "63 true true 15 15 7 55 41 10\n"
+  for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+}
+
+test "flat 2-field scalar ShVU, switch dispatch, static inline helpers, and borrowed string params" {
+  val m = lower_source("""
+enum Kind { A, B, C }
+union Tok {
+  Num(int)
+  Flag(bool)
+  Tag(Kind)
+  End
+}
+fn is_small_kw(s string) bool {
+  return match s {
+    when "if", "else", "for", "fn", "val", "var", "return", "match" -> true
+    else -> false
+  }
+}
+fn is_alpha(c byte) bool {
+  return (c >= byte('a') and c <= byte('z')) or (c >= byte('A') and c <= byte('Z'))
+}
+fn score(t Tok) int {
+  return match t {
+    when Tok::Num(n) -> n
+    when Tok::Flag(b) -> if b then 10 else 0
+    when Tok::Tag(k) -> if k == Kind::C then 30 else 5
+    when Tok::End -> -1
+  }
+}
+fn main {
+  val items = [Tok::Num(7), Tok::Flag(true), Tok::Flag(false), Tok::Tag(Kind::C), Tok::End]
+  var total = 0
+  for it in items { total += score(it) }
+  val of1 Option[float] = Option::Some(1.5)
+  val of2 Option[float] = Option::Some(1.5)
+  val of3 Option[float] = Option::Some(2.5)
+  val oz1 Option[float] = Option::Some(0.0)
+  val oz2 Option[float] = Option::Some(-0.0)
+  var ofn Option[float] = Option::None
+  println(total, Tok::End == Tok::End, Tok::Num(7) == Tok::Num(7), Tok::Num(7) == Tok::Num(8), of1 == of2, of1 == ofn, of1 == of3, oz1 == oz2, of1:unwrap(), ofn:unwrap_or(9.5), is_small_kw("match"), is_small_kw("other"), is_alpha(byte('Z')))
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("typedef struct { int32_t tag; int64_t val; } ShVU")
+  assert code:contains("typedef struct { int32_t tag; double val; } ShVU")
+  assert code:contains("switch(") and code:contains("static inline bool sh_f")
+  assert not code:contains("pino_str_retain(x0)") and not code:contains("pino_str_release(x0)")
+  val expected = "46 true true false true false false true 1.5 9.5 true false true\n"
+  for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+}
+
+test "Hoare quicksort and invariant-bound fast loops preserve exact results and OOB panics" {
+  val m = lower_source("""
+fn qsort(mut arr []int, lo int, hi int) {
+  if lo >= hi { return }
+  val pivot = arr[lo + (hi - lo) // 2]
+  var i = lo
+  var j = hi
+  for i <= j {
+    for arr[i] < pivot { i += 1 }
+    for arr[j] > pivot { j -= 1 }
+    if i <= j {
+      arr:swap(i, j)
+      i += 1
+      j -= 1
+    }
+  }
+  if lo < j { qsort(mut arr, lo, j) }
+  if i < hi { qsort(mut arr, i, hi) }
+}
+fn checksum(arr []int, n int) int {
+  var acc = 0
+  var i = 0
+  for i < n {
+    acc += arr[i] * (i + 1)
+    i += 1
+  }
+  return acc
+}
+fn main {
+  var xs = [9, 2, 7, 4, 4, 1, 8, 3, 6, 5]
+  qsort(mut xs, 0, xs:len - 1)
+  println(xs[0], xs[3], xs[4], xs[9], checksum(xs, xs:len))
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("goto bf_") and (code:contains("<=loop") or code:contains("<=vec_"))
+  val expected = "1 4 4 9 340\n"
+  for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+  val oob_bound = lower_source("""
+fn checksum(arr []int, n int) int {
+  var acc = 0
+  var i = 0
+  for i < n {
+    acc += arr[i]
+    i += 1
+  }
+  return acc
+}
+fn main {
+  val xs = [1, 2, 3]
+  println(checksum(xs, 5))
+}
+""")
+  var opts = defaults()
+  opts:cc = "tcc"
+  opts:memory = true
+  val r1 = execute(oob_bound, "run", opts)
+  assert r1:code == 101 and r1:stderr:contains("out of range")
+  val oob_qsort = lower_source("""
+fn qsort(mut arr []int, lo int, hi int) {
+  if lo >= hi { return }
+  val pivot = arr[lo + (hi - lo) // 2]
+  var i = lo
+  var j = hi
+  for i <= j {
+    for arr[i] < pivot { i += 1 }
+    for arr[j] > pivot { j -= 1 }
+    if i <= j {
+      arr:swap(i, j)
+      i += 1
+      j -= 1
+    }
+  }
+}
+fn main {
+  var xs = [5, 1, 3, 2]
+  qsort(mut xs, -1, 3)
+}
+""")
+  val r2 = execute(oob_qsort, "run", opts)
+  assert r2:code == 101 and r2:stderr:contains("out of range")
+}
+
+test "SWAR split pre-count, fused multi-part append, fused vec reads, and borrowed ShRec locals" {
+  val m = lower_source("""
+struct Body {
+  mut x float
+  mut y float
+  mut vx float
+  mut vy float
+  m float
+}
+fn step(mut bs []Body, dt float) {
+  val n = bs:len
+  var i = 0
+  for i < n {
+    var j = i + 1
+    for j < n {
+      val dx = bs[i]:x - bs[j]:x
+      val dy = bs[i]:y - bs[j]:y
+      val mj = bs[j]:m
+      val mi = bs[i]:m
+      bs[i]:vx -= dx * mj * dt
+      bs[i]:vy -= dy * mj * dt
+      bs[j]:vx += dx * mi * dt
+      bs[j]:vy += dy * mi * dt
+      j += 1
+    }
+    i += 1
+  }
+}
+fn energy(bs []Body) float {
+  var e = 0.0
+  val n = bs:len
+  var i = 0
+  for i < n {
+    val bi = bs[i]
+    e += bi:m * (bi:vx * bi:vx + bi:vy * bi:vy)
+    var j = i + 1
+    for j < n {
+      val bj = bs[j]
+      e += (bi:x - bj:x) * (bi:y - bj:y)
+      j += 1
+    }
+    i += 1
+  }
+  return e
+}
+fn main {
+  var s = ""
+  var i = 0
+  for i < 64 {
+    val piece = "w" + str(i) + ","
+    s = s + piece
+    i += 1
+  }
+  var aliased = "abc"
+  aliased = aliased + (aliased + "!")
+  val p0 = "":split(",")
+  val p1 = "only":split(",")
+  val p7 = "a,b,c,d":split(",")
+  val p8 = "12,34,56":split(",")
+  val p16 = "a,b,c,d,e,f,g,h,":split(",")
+  val pall = s:split(",")
+  var bs = [
+    Body { x: 1.0, y: 2.0, vx: 0.0, vy: 0.0, m: 2.0 }
+    Body { x: 3.0, y: 6.0, vx: 0.0, vy: 0.0, m: 1.0 }
+  ]
+  step(mut bs, 0.5)
+  println(s:len, pall:len, p0:len, p1:len, p7:len, p8:len, p16:len, aliased, energy(bs))
+}
+""")
+  val code = emit_c(m, true, false)
+  assert code:contains("sh_count_byte(") and code:contains("sh_ap=pino_str_append_owned(")
+  assert not code:contains("pino_str_concat_n(") and code:contains("const ShRec") and code:contains("*rec_")
+  val expected = "246 65 0 1 4 3 9 abcabc! 38.0\n"
+  for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), expected) }
+}

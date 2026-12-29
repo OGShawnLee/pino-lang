@@ -1,7 +1,18 @@
 module CEmitter
 
 from IR import IRModule, IRFunc, IRInst, MemberKind
-from Types import TypeTag, integer, character, text_type
+from Types import TypeTag, integer, decimal, octet, boolean, character, text_type
+
+fn vu_payload_expr(a ABI, t int, tag int, pos int, ft int, expr string) string {
+  val fk = a:flat_vu[t]
+  if fk == 2 { return "($expr).val" }
+  if fk == 1 {
+    if ft == boolean { return "(($expr).val!=0)" }
+    if ft == integer { return "($expr).val" }
+    return "(($(a:names[ft]))($expr).val)"
+  }
+  return "($expr).u.v$tag.f$pos"
+}
 
 fn vu_field_ok(m IRModule, ft int) bool {
   if ft >= integer and ft <= character { return true }
@@ -27,6 +38,15 @@ fn vu_variant_fields(m IRModule, t int, tag int) []int {
 
 fn emit_value_union_typedef(m IRModule, a ABI, u UnionInfo, mut lines []string) {
   val t = u:id
+  val fk = a:flat_vu[t]
+  if fk == 1 {
+    lines:push("typedef struct { int32_t tag; int64_t val; } ShVU$t;")
+    return
+  }
+  if fk == 2 {
+    lines:push("typedef struct { int32_t tag; double val; } ShVU$t;")
+    return
+  }
   var arms = []string
   for pt in u:payload_tags {
     var fdecls = []string
@@ -42,6 +62,7 @@ fn emit_value_union_typedef(m IRModule, a ABI, u UnionInfo, mut lines []string) 
 
 fn emit_value_union_helpers(m IRModule, a ABI, u UnionInfo, mut lines []string) {
   val t = u:id
+  val fk = a:flat_vu[t]
   val managed = a:managed[t]
   if managed {
     var inc = ["static inline void sh_inc_vu$t(ShVU$t *p){switch(p->tag){"]
@@ -67,33 +88,42 @@ fn emit_value_union_helpers(m IRModule, a ABI, u UnionInfo, mut lines []string) 
     lines:push(dec:join(""))
   }
   # Equality checks tag and active arm fields explicitly (no padding memcmp).
-  var eq = ["static inline bool sh_eq_vu$t(ShVU$t a,ShVU$t b){(void)a;(void)b;if(a.tag!=b.tag)return false;"]
-  if u:payload_tags:len > 0 {
-    eq:push("switch(a.tag){")
-    for pt in u:payload_tags {
-      eq:push("case $pt:")
-      for i, ft in u:variant_fields[pt] {
-        val fa = "a.u.v$pt.f$i"
-        val fb = "b.u.v$pt.f$i"
-        if ft == text_type { eq:push("if(!pino_str_eq($fa,$fb))return false;") }
-        else if a:value_union(ft) { eq:push("if(!sh_eq_vu$ft($fa,$fb))return false;") }
-        else if a:records[ft] {
-          eq:push("{SV ba=sh_pack$ft($fa),bb=sh_pack$ft($fb);bool same=sh_eq(ba,bb);sh_drop(ba);sh_drop(bb);if(!same)return false;}")
-        } else { eq:push("if($fa!=$fb)return false;") }
+  if fk == 1 {
+    lines:push("static inline bool sh_eq_vu$t(ShVU$t a,ShVU$t b){return a.tag==b.tag && a.val==b.val;}")
+  } else if fk == 2 {
+    var eq = ["static inline bool sh_eq_vu$t(ShVU$t a,ShVU$t b){if(a.tag!=b.tag)return false;switch(a.tag){"]
+    for pt in u:payload_tags { eq:push("case $pt:return a.val==b.val;") }
+    eq:push("default:return true;}}")
+    lines:push(eq:join(""))
+  } else {
+    var eq = ["static inline bool sh_eq_vu$t(ShVU$t a,ShVU$t b){(void)a;(void)b;if(a.tag!=b.tag)return false;"]
+    if u:payload_tags:len > 0 {
+      eq:push("switch(a.tag){")
+      for pt in u:payload_tags {
+        eq:push("case $pt:")
+        for i, ft in u:variant_fields[pt] {
+          val fa = "a.u.v$pt.f$i"
+          val fb = "b.u.v$pt.f$i"
+          if ft == text_type { eq:push("if(!pino_str_eq($fa,$fb))return false;") }
+          else if a:value_union(ft) { eq:push("if(!sh_eq_vu$ft($fa,$fb))return false;") }
+          else if a:records[ft] {
+            eq:push("{SV ba=sh_pack$ft($fa),bb=sh_pack$ft($fb);bool same=sh_eq(ba,bb);sh_drop(ba);sh_drop(bb);if(!same)return false;}")
+          } else { eq:push("if($fa!=$fb)return false;") }
+        }
+        eq:push("break;")
       }
-      eq:push("break;")
+      eq:push("default:break;}")
     }
-    eq:push("default:break;}")
+    eq:push("return true;}")
+    lines:push(eq:join(""))
   }
-  eq:push("return true;}")
-  lines:push(eq:join(""))
   # Boxing produces a standard SH_UNION ShObj with owned fields, matching sh_pack.
   var pack = ["static inline SV sh_pack_vu$t(ShVU$t r){switch(r.tag){"]
   for pt in u:payload_tags {
     val ftypes = u:variant_fields[pt]
     var pushes = []string
     for i, ft in ftypes {
-      var boxed = a:box(ft, "r.u.v$pt.f$i")
+      var boxed = a:box(ft, vu_payload_expr(a, t, pt, i, ft, "r"))
       if a:managed[ft] and not a:owned_box(ft) { boxed = "sh_copy($boxed)" }
       pushes:push("sh_push(v.u.o,$boxed);")
     }
@@ -108,7 +138,10 @@ fn emit_value_union_helpers(m IRModule, a ABI, u UnionInfo, mut lines []string) 
     for pt in u:payload_tags {
       var assigns = []string
       for i, ft in u:variant_fields[pt] {
-        assigns:push("r.u.v$pt.f$i=$(a:unbox(ft, "o->a[$i]", false));")
+        val raw = a:unbox(ft, "o->a[$i]", false)
+        if fk == 1 { assigns:push("r.val=(int64_t)($raw);") }
+        else if fk == 2 { assigns:push("r.val=$raw;") }
+        else { assigns:push("r.u.v$pt.f$i=$raw;") }
       }
       view:push("case $pt:$(assigns:join(""))break;")
     }
@@ -122,8 +155,19 @@ fn emit_value_union_helpers(m IRModule, a ABI, u UnionInfo, mut lines []string) 
 
 fn emit_value_union_variant(mut w Writer, f IRFunc, code []int, ci int, x IRInst, dst string) {
   val t = x:typ
+  val fk = w:types:flat_vu[t]
   val tag = offset(w:m, t, x:text)
   val n = x:args:len
+  if fk == 1 {
+    if n == 0 { w:add("$dst=(ShVU$t){.tag=$tag,.val=0};") }
+    else { w:add("$dst=(ShVU$t){.tag=$tag,.val=(int64_t)($(w:plan:values[x:args[0]]))};") }
+    return
+  }
+  if fk == 2 {
+    if n == 0 { w:add("$dst=(ShVU$t){.tag=$tag,.val=0.0};") }
+    else { w:add("$dst=(ShVU$t){.tag=$tag,.val=$(w:plan:values[x:args[0]])};") }
+    return
+  }
   if n == 0 {
     w:add("$dst=(ShVU$t){.tag=$tag};")
     return
@@ -162,14 +206,14 @@ fn emit_value_union_method(mut w Writer, x IRInst, dst string, left int, a strin
     when "unwrap" {
       val v0 = vu_variant_fields(w:m, left, 0)
       w:add("if(PINO_UNLIKELY($a.tag!=0))pino_panic_cstr_at(\"Cannot unwrap a failed result or empty option.\",loc);")
-      if v0:len == 1 { w:assign(t, dst, "$a.u.v0.f0", true) }
+      if v0:len == 1 { w:assign(t, dst, vu_payload_expr(w:types, left, 0, 0, v0[0], a), true) }
       return true
     }
     when "unwrap_or" {
       val v0 = vu_variant_fields(w:m, left, 0)
       if v0:len == 1 {
         w:add("if($a.tag==0){")
-        w:assign(t, dst, "$a.u.v0.f0", true)
+        w:assign(t, dst, vu_payload_expr(w:types, left, 0, 0, v0[0], a), true)
         w:add("}else{")
         w:assign(t, dst, b, true)
         w:add("}")

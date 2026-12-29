@@ -96,6 +96,7 @@ struct Writer {
   mut loops LoopPlan
   mut strings StringPlan
   mut unions UnionPlan
+  mut fbip FBIPPlan
   mut parses set[int]
   mut map_pos map[int, string]
   mut map_hits map[int, string]
@@ -174,7 +175,7 @@ struct Writer {
       if id in loops:row_elems { return Place { value: loops:row_elems[id], boxed: false } }
       if id in loops:views {
         val view = loops:views[id]
-        val bound = if id in loops:unchecked_views then index else "sh_bound($(view)n,$index,loc)"
+        val bound = if id in loops:unchecked_views or id in loops:fast_unchecked then index else "sh_bound($(view)n,$index,loc)"
         return Place { value: "$(view)d[$bound]", boxed: false }
       }
       val seq = if parent:boxed then "$base.u.o" else base
@@ -246,7 +247,7 @@ struct Writer {
     self:add("return out;}")
   }
 
-  mut fn call(f IRFunc, x IRInst, dst string) {
+  mut fn call_target(f IRFunc, x IRInst, dst string, target_override string) {
     val op = x:op
     val k = x:aux
     val n = x:args:len
@@ -283,7 +284,8 @@ struct Writer {
     var rhs = ""
     match op {
       when Op::Call {
-        val call = "sh_f$k($(args:join(",")));"
+        val fn_name = if target_override != "" then target_override else "sh_f$k"
+        val call = "$fn_name($(args:join(",")));"
         self:add(if t == unit_type then call else "$dst=$call")
       }
       when Op::Invoke { rhs = "sh_invoke(*av[0],$t,$(n - 1),av+1,loc)" }
@@ -295,6 +297,10 @@ struct Writer {
     if rhs != "" { self:add("$dst=$(types:unbox(t, rhs, true));") }
     self:finish()
     self:add("}")
+  }
+
+  mut fn call(f IRFunc, x IRInst, dst string) {
+    self:call_target(f, x, dst, "")
   }
 
   mut fn aggregate(x IRInst, dst string) {

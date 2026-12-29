@@ -86,9 +86,11 @@ fn may_panic(m IRModule, a ABI) []bool {
   return dirty
 }
 
-fn emit_body(mut w Writer, id int, f IRFunc, framed bool) {
+fn emit_body(mut w Writer, id int, f IRFunc, framed bool, own_fns set[int], own_mode bool, is_inline bool) {
   w:plan = layout(w:m, f, w:types)
-  emit_frame(mut w, id, f, framed)
+  val own_scrut = if own_mode then fbip_check_own_scrut(f, w:types) else -1
+  val sig = if own_mode then signature_named(id, f, w:types, "sh_f$(id)_own", false) else signature_named(id, f, w:types, "sh_f$id", is_inline)
+  emit_frame(mut w, id, f, framed, sig)
   var preds = []int { len: f:blocks:len, init: 0 }
   for block in f:blocks {
     if block:exit:yes >= 0 { preds[block:exit:yes] += 1 }
@@ -107,9 +109,17 @@ fn emit_body(mut w Writer, id int, f IRFunc, framed bool) {
   }
   plan_loops(mut w, f, ptr_uses)
   plan_elements(mut w, f)
+  for rs, _ in w:loops:rec_slots {
+    w:add("const $(w:types:names[f:slots[rs]:typ]) *rec_$rs=NULL;(void)rec_$rs;")
+  }
   plan_parses(mut w, f)
-  plan_borrowed_unions(mut w, f)
+  if own_mode { w:unions = empty_union_plan() }
+  else { plan_borrowed_unions(mut w, f) }
+  plan_fbip(mut w, f, preds, own_fns, own_scrut)
   plan_strings(mut w, f, ptr_uses)
+  for sp in w:strings:saved_parts {
+    w:add("PinoString sh_sv_$sp=PINO_STR_EMPTY;(void)sh_sv_$sp;")
+  }
   plan_map_lookups(mut w, f, preds, ptr_uses)
   plan_compound_reads(mut w, f, ptr_uses)
   val switches = plan_switches(w:m, w:types, f, preds, w:plan)
@@ -138,9 +148,9 @@ fn plan_parses(mut w Writer, f IRFunc) {
   }
 }
 
-fn emit_frame(mut w Writer, id int, f IRFunc, framed bool) {
+fn emit_frame(mut w Writer, id int, f IRFunc, framed bool, sig string) {
   val width = w:plan:width
-  w:add(signature(id, f, w:types) + "{")
+  w:add(sig + "{")
   if framed { w:add("PINO_FRAME_PUSH($(quote(f:name)));") }
   # Separate automatic variables let the C compiler keep scalar values
   # in registers. Spill bulky records together to bound recursive frames.
@@ -266,6 +276,7 @@ fn plan_compound_reads(mut w Writer, f IRFunc, ptr_uses []int) {
       val ptr_inst = f:insts[ptr_id]
       if ptr_inst:op == Op::Addr and not f:slots[ptr_inst:aux]:cell and w:types:scalar(f:slots[ptr_inst:aux]:typ) { continue }
       if ptr_inst:op == Op::FieldAddr and ptr_inst:args[0] in w:loops:row_scalar { continue }
+      if ptr_inst:op == Op::FieldAddr and ptr_inst:args[0] in w:loops:views and w:types:scalar(f:insts[ptr_id]:typ) { continue }
       val root = place_root(w:m, f, ptr_id, w:types, true)
       if not root:ok { continue }
       var wi = ri + 1
@@ -345,6 +356,7 @@ fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan], framed boo
     if i in w:loops:hoisted { w:add(w:loops:hoisted[i]) }
     if i in w:loops:row_decls { w:add(w:loops:row_decls[i]) }
     if i in w:loops:row_store { w:add(w:loops:row_store[i]) }
+    if i in w:fbip:resets { emit_fbip_reset(mut w, f, i) }
     for j in limit {
       val n = block:code[j]
       val next = f:insts[n]:line
@@ -359,6 +371,15 @@ fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan], framed boo
     }
     if i in w:loops:before { w:add(w:loops:before[i]) }
     if i in w:loops:row_load { w:add(w:loops:row_load[i]) }
+    if i in w:loops:fast_pre {
+      val fh = w:loops:fast_pre[i]
+      val fl = w:loops:fast_loops[fh]
+      var ok_fast = true
+      for fb in fl:blocks {
+        if fb in switches or fb in w:fbip:resets { ok_fast = false break }
+      }
+      if ok_fast { w:add("if($(fl:guard))goto bf_$fh;") }
+    }
     if dispatch != "" { w:add(dispatch) continue }
     match exit:kind {
       when End::Return {
@@ -371,5 +392,43 @@ fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan], framed boo
       when End::Jump { w:add("goto b$(exit:yes);") }
       else { w:add("pino_panic_cstr_at(\"Unreachable block.\",loc);") }
     }
+  }
+  for fh, fl in w:loops:fast_loops {
+    var ok_fast = true
+    var bset = set[int]
+    for fb in fl:blocks {
+      bset:add(fb)
+      if fb in switches or fb in w:fbip:resets { ok_fast = false break }
+    }
+    if not ok_fast { continue }
+    w:loops:fast_unchecked = fl:unchecked_ids
+    for bi in fl:blocks {
+      val blk = f:blocks[bi]
+      w:add("bf_$bi:;")
+      var line = -1
+      for j, n in blk:code {
+        val next = f:insts[n]:line
+        if next != line and next > 0 and needs_location(f, f:insts[n]) {
+          w:add("loc.line=$next;")
+          line = next
+        }
+        emit_instruction(mut w, f, blk:code, j, n)
+        w:finish()
+      }
+      val ex = blk:exit
+      match ex:kind {
+        when End::Branch {
+          val yes_lbl = if ex:yes in bset then "bf_$(ex:yes)" else "b$(ex:yes)"
+          val no_lbl = if ex:no in bset then "bf_$(ex:no)" else "b$(ex:no)"
+          w:add("if($(w:plan:values[ex:value])){goto $yes_lbl;}goto $no_lbl;")
+        }
+        when End::Jump {
+          val dst_lbl = if ex:yes in bset then "bf_$(ex:yes)" else "b$(ex:yes)"
+          w:add("goto $dst_lbl;")
+        }
+        else { w:add("pino_panic_cstr_at(\"Unreachable block.\",loc);") }
+      }
+    }
+    w:loops:fast_unchecked = set[int]
   }
 }

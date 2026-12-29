@@ -16,10 +16,18 @@ struct LoopPlan {
   mut len_exprs map[int, string]
   mut views map[int, string]
   mut unchecked_views set[int]
+  mut fast_unchecked set[int]
+  mut fast_loops map[int, FastLoop]
+  mut fast_pre map[int, int]
   mut swap_i_unchecked set[int]
   mut swap_j_unchecked set[int]
   mut bytes map[int, string]
   mut elements map[int, int]
+  mut read_elems map[int, int]
+  mut rec_slots map[int, int]
+  mut rec_stores map[int, int]
+  mut rec_reads map[int, int]
+  mut rec_skip_idx set[int]
   mut active int
 }
 
@@ -32,8 +40,13 @@ fn empty_loops() LoopPlan {
     len_exprs: map[int, string],
     views: map[int, string],
     unchecked_views: set[int],
+    fast_unchecked: set[int],
+    fast_loops: map[int, FastLoop],
+    fast_pre: map[int, int],
     swap_i_unchecked: set[int], swap_j_unchecked: set[int],
-    bytes: map[int, string], elements: map[int, int], active: -1
+    bytes: map[int, string], elements: map[int, int], read_elems: map[int, int],
+    rec_slots: map[int, int], rec_stores: map[int, int], rec_reads: map[int, int],
+    rec_skip_idx: set[int], active: -1
   }
 }
 
@@ -189,6 +202,8 @@ fn plan_vectors(mut w Writer, f IRFunc, preds [][]int, head int, pre int, blocks
     for id in slot_reads { w:loops:views[id] = name }
     plan_loop_local_bce(mut w, f, preds, head, pre, blocks, slot, name)
     plan_dominating_bounds(mut w, f, preds, head, blocks, name)
+    try_hoare_fast_loop(mut w, f, preds, head, pre, blocks, slot, item, name)
+    try_invariant_bound_fast_loop(mut w, f, preds, head, pre, blocks, name)
   }
 }
 
@@ -295,6 +310,61 @@ fn plan_elements(mut w Writer, f IRFunc) {
       }
       first = -1
       if fresh:len > 0 { fresh:clear() }
+    }
+  }
+  plan_read_elems(mut w, f)
+}
+
+# Fuse consecutive borrowed Op::Index reads of the same hoisted `vec[j]`
+# element (e.g. `bodies[j]:x`, `:y`, `:z`, `:mass` in `nbody::advance`) into
+# one `const ShRec *r<first> = &vec[j];` pointer.
+fn plan_read_elems(mut w Writer, f IRFunc) {
+  for block in f:blocks {
+    var cur_first = -1
+    var cur_view = ""
+    var cur_key = -1
+    for id in block:code {
+      val x = f:insts[id]
+      if x:op == Op::Index and (id in w:loops:row_scalar or id in w:loops:row_elems) { continue }
+      if x:op == Op::Index and id in w:loops:views and id not in w:loops:row_scalar and id not in w:loops:row_elems and
+        id not in w:loops:rec_skip_idx and w:types:records[x:typ] and w:plan:borrowed[id] {
+          val view = w:loops:views[id]
+          val kslot = key_slot_of(f, x:args[1])
+          if kslot >= 0 {
+            if cur_first >= 0 and cur_view == view and cur_key == kslot {
+              w:loops:read_elems[id] = cur_first
+              val old_val = w:plan:values[id]
+              w:plan:values[id] = "(*r$cur_first)"
+              for fid, fx in f:insts {
+                if fx:op == Op::Field and fx:args:len == 1 and fx:args[0] == id {
+                  val off = offset(w:m, x:typ, fx:text)
+                  if w:plan:values[fid] == "$old_val.f$off" {
+                    w:plan:values[fid] = "(*r$cur_first).f$off"
+                  }
+                }
+              }
+            } else {
+              cur_first = id
+              cur_view = view
+              cur_key = kslot
+            }
+            continue
+          }
+        }
+      match x:op {
+        when Op::Literal, Op::Unary, Op::Binary, Op::Convert, Op::Borrow, Op::Dec, Op::Keep,
+        Op::Addr, Op::FieldAddr, Op::IndexAddr, Op::Field, Op::Read { continue }
+        when Op::Load {
+          if x:aux == cur_key { continue }
+          if w:plan:borrowed[id] { continue }
+        }
+        when Op::Store {
+          if x:aux != cur_key and w:types:scalar(f:slots[x:aux]:typ) { continue }
+        }
+        when Op::Intrinsic { if pure_scalar_intrinsic(f, x) { continue } }
+        else {}
+      }
+      cur_first = -1
     }
   }
 }

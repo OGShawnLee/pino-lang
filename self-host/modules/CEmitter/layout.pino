@@ -1,6 +1,6 @@
 module CEmitter
 
-from IR import IRModule, IRFunc, IRInst, Op, Role, address
+from IR import IRModule, IRFunc, IRInst, Op, End, Role, address
 from Types import TypeTag, integer, decimal, octet, character, boolean, text_type, regex_type, unit_type
 
 struct Layout {
@@ -144,7 +144,8 @@ fn layout(m IRModule, f IRFunc, a ABI) Layout {
         else if last[arg] != -2 {
           last[arg] = id
           val typ = f:insts[arg]:typ
-          if typ >= integer and typ <= character and f:insts[arg]:op == Op::Load {
+          val unmanaged_agg = not a:managed[typ] and (a:value_union(typ) or a:records[typ])
+          if ((typ >= integer and typ <= character) or unmanaged_agg) and f:insts[arg]:op == Op::Load {
             plan:borrowed[arg] = roots[arg] == epoch
           }
         }
@@ -156,6 +157,8 @@ fn layout(m IRModule, f IRFunc, a ABI) Layout {
       if f:insts[v]:op == Op::Load and roots[v] != epoch { plan:borrowed[v] = false }
     }
   }
+  val borrowed_str_reads = find_borrowed_str_reads(f)
+  for id in borrowed_str_reads { plan:borrowed[id] = true }
   # Per-type free lists. Reserve a destination before freeing its operands.
   var free = []int { len: a:names:len, init: -1 }
   var next = []int
@@ -173,7 +176,7 @@ fn layout(m IRModule, f IRFunc, a ABI) Layout {
         # Keep the address of an immutable element for short projections.
         plan:values[id] = "(*r$id)"
       } else {
-        val slot_read = last[id] != -2 and (x:op == Op::Borrow or x:op == Op::Load)
+        val slot_read = (last[id] != -2 or id in borrowed_str_reads) and (x:op == Op::Borrow or x:op == Op::Load)
         val projection = x:op == Op::Field and ids[x:args[0]] < 0
         if plan:borrowed[id] and (slot_read or projection) { continue }
         if x:op == Op::Load { plan:borrowed[id] = false }
@@ -304,7 +307,103 @@ fn local(f IRFunc, i int, a ABI, heap bool) string {
   return if heap and (s:cell or not a:scalar(s:typ)) then "v->s$i" else "s$i"
 }
 
-fn signature(id int, f IRFunc, a ABI) string {
+fn find_borrowed_str_reads(f IRFunc) set[int] {
+  var safe_slots = set[int]
+  for i, s in f:slots {
+    if s:role == Role::Param and s:borrowed and not s:cell and s:typ == text_type {
+      safe_slots:add(i)
+    }
+  }
+  if safe_slots:len == 0 { return set[int] }
+  for x in f:insts {
+    if x:op == Op::Store or x:op == Op::Move or x:op == Op::DropSlot or x:op == Op::Addr {
+      safe_slots:remove(x:aux)
+    }
+  }
+  if safe_slots:len == 0 { return set[int] }
+  var reads = set[int]
+  for id, x in f:insts {
+    if (x:op == Op::Load or x:op == Op::Borrow) and x:aux in safe_slots {
+      reads:add(id)
+    }
+  }
+  if reads:len == 0 { return reads }
+  for blk in f:blocks {
+    if blk:exit:value >= 0 { reads:remove(blk:exit:value) }
+  }
+  for x in f:insts {
+    for arg in x:args {
+      if arg not in reads { continue }
+      val ok = match x:op {
+        when Op::Dec, Op::Keep, Op::Call, Op::Assert, Op::Interpolate -> true
+        when Op::Binary -> x:text == "==" or x:text == "!=" or x:text == "in" or x:text == "not in"
+        when Op::Field -> x:text == "len" or x:text == "byte_len"
+        when Op::Method -> match x:text {
+          when "byte_at", "substring", "starts_with", "ends_with", "index_of", "last_index_of", "contains", "split" -> true
+          else -> false
+        }
+        else -> false
+      }
+      if not ok { reads:remove(arg) }
+    }
+  }
+  return reads
+}
+
+fn find_inline_fns(m IRModule, indirect set[int]) set[int] {
+  val nf = m:funcs:len
+  var callees = [][]int { len: nf, init: []int }
+  var has_loop = []bool { len: nf, init: false }
+  var has_effect = []bool { len: nf, init: false }
+  for fid, f in m:funcs {
+    var seen_call = set[int]
+    for x in f:insts {
+      if x:op == Op::Call {
+        if x:aux not in seen_call {
+          seen_call:add(x:aux)
+          callees[fid]:push(x:aux)
+        }
+      } else if x:op == Op::Invoke or x:op == Op::Dispatch or x:op == Op::Method or x:op == Op::Intrinsic or x:op == Op::Closure or x:op == Op::Spawn {
+        has_effect[fid] = true
+      }
+    }
+    for bi, blk in f:blocks {
+      val y = blk:exit:yes
+      val n = blk:exit:no
+      if (y >= 0 and y <= bi and f:blocks[y]:exit:kind != End::Return) or (n >= 0 and n <= bi and f:blocks[n]:exit:kind != End::Return) {
+        has_loop[fid] = true
+        break
+      }
+    }
+  }
+  var result = set[int]
+  for fid, f in m:funcs {
+    if fid in indirect { continue }
+    val n_inst = f:insts:len
+    val pure_matcher = callees[fid]:len == 0 and not has_loop[fid] and not has_effect[fid] and f:slots:len <= 3 and n_inst <= 140
+    if n_inst > 64 and not pure_matcher { continue }
+    # DFS to ensure fid is not self- or mutually recursive.
+    var visited = set[int]
+    var stack = []int
+    var recursive = false
+    for c in callees[fid] {
+      if c == fid { recursive = true break }
+      if c not in visited { visited:add(c) stack:push(c) }
+    }
+    for not recursive and stack:len > 0 {
+      val cur = stack[stack:len - 1]
+      stack:pop()
+      for c in callees[cur] {
+        if c == fid { recursive = true break }
+        if c not in visited { visited:add(c) stack:push(c) }
+      }
+    }
+    if not recursive { result:add(fid) }
+  }
+  return result
+}
+
+fn signature_named(id int, f IRFunc, a ABI, fn_name string, is_inline bool) string {
   var params = []string
   for i, s in f:slots {
     if s:role == Role::Local { continue }
@@ -315,5 +414,10 @@ fn signature(id int, f IRFunc, a ABI) string {
   }
   if params:len == 0 { params:push("void") }
   val result = if f:result == unit_type then "void" else a:names[f:result]
-  return "$result sh_f$id($(params:join(",")))"
+  val prefix = if is_inline then "static inline " else ""
+  return "$prefix$result $fn_name($(params:join(",")))"
+}
+
+fn signature(id int, f IRFunc, a ABI) string {
+  return signature_named(id, f, a, "sh_f$id", false)
 }

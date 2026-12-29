@@ -186,7 +186,7 @@ fn emit_writer(mut w Writer, t int) {
   else if info:name == "Option" {
     val item = w:m:types:arg(t, 0)
     if a:value_union(t) {
-      w:add("return v.tag ? pino_json_write_null(w) : sj_write$item(w,v.u.v0.f0,d);")
+      w:add("return v.tag ? pino_json_write_null(w) : sj_write$item(w,$(vu_payload_expr(a, t, 0, 0, item, "v")),d);")
     } else {
       val value = a:unbox(item, "v.u.o->a[0]", false)
       w:add("return sh_tag(v) ? pino_json_write_null(w) : sj_write$item(w,$value,d);")

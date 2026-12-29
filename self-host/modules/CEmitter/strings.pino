@@ -11,6 +11,10 @@ struct StringPlan {
   mut skip_insts set[int]
   mut concat_parts map[int, []int]
   mut concat_drops map[int, []int]
+  mut append_parts map[int, []int]
+  mut append_drops map[int, []int]
+  mut save_at map[int, []int]
+  mut saved_parts set[int]
 }
 
 fn empty_strings() StringPlan {
@@ -21,7 +25,11 @@ fn empty_strings() StringPlan {
     append_ptrs: set[int],
     skip_insts: set[int],
     concat_parts: map[int, []int],
-    concat_drops: map[int, []int]
+    concat_drops: map[int, []int],
+    append_parts: map[int, []int],
+    append_drops: map[int, []int],
+    save_at: map[int, []int],
+    saved_parts: set[int]
   }
 }
 
@@ -236,6 +244,209 @@ fn plan_strings(mut w Writer, f IRFunc, ptr_uses []int) {
       w:strings:skip_insts:add(dec_id)
     }
   }
+  plan_fused_append_parts(mut w, f, ptr_uses)
+}
+
+fn find_dec_in_tail(f IRFunc, code []int, start_i int, target int) int {
+  var k = start_i + 1
+  for k < code:len {
+    val next = f:insts[code[k]]
+    if next:op != Op::Dec and next:op != Op::Keep { return -1 }
+    if next:op == Op::Dec and next:args[0] == target { return code[k] }
+    k += 1
+  }
+  return -1
+}
+
+fn part_needs_save(w Writer, f IRFunc, code []int, pos_of map[int, int], p int, bin_i int, dst_name string, lhs_name string) bool {
+  val pname = w:plan:values[p]
+  if pname == dst_name or pname == lhs_name { return true }
+  var k = pos_of[p] + 1
+  for k < bin_i {
+    val mid_id = code[k]
+    if mid_id not in w:strings:skip_insts and w:plan:values[mid_id] == pname {
+      val mop = f:insts[mid_id]:op
+      if mop != Op::Dec and mop != Op::Keep and mop != Op::Store and mop != Op::Write and mop != Op::DropSlot {
+        return true
+      }
+    }
+    k += 1
+  }
+  return false
+}
+
+fn part_safe_for_append(w Writer, f IRFunc, code []int, pos_of map[int, int], p int, bin_i int, slot int, is_inout bool) bool {
+  val px = f:insts[p]
+  if px:op == Op::Literal and w:plan:borrowed[p] { return true }
+  if p not in pos_of { return false }
+  if (px:op == Op::Load or px:op == Op::Borrow or px:op == Op::Move) and px:aux == slot { return false }
+  if (px:op == Op::Load or px:op == Op::Borrow) and w:plan:borrowed[p] {
+    var k0 = pos_of[p] + 1
+    for k0 < bin_i {
+      val mx = f:insts[code[k0]]
+      if (mx:op == Op::Store or mx:op == Op::Move or mx:op == Op::DropSlot) and mx:aux == px:aux { return false }
+      if mx:op == Op::Write and addr_root_slot(f, mx:args[0]) == px:aux { return false }
+      k0 += 1
+    }
+  }
+  if px:op == Op::Read and addr_root_slot(f, px:args[0]) == slot { return false }
+  if is_inout {
+    if px:op == Op::Read or px:op == Op::Global { return false }
+    if (px:op == Op::Load or px:op == Op::Borrow or px:op == Op::Move) and f:slots[px:aux]:role == Role::Inout {
+      return false
+    }
+  }
+  return w:plan:values[p] != ""
+}
+
+fn plan_fused_append_parts(mut w Writer, f IRFunc, ptr_uses []int) {
+  var slot_stores = []int { len: f:slots:len, init: 0 }
+  var slot_reads = []int { len: f:slots:len, init: 0 }
+  var slot_pinned = []bool { len: f:slots:len, init: false }
+  for x in f:insts {
+    if x:op == Op::Store { slot_stores[x:aux] += 1 }
+    else if x:op == Op::Load or x:op == Op::Borrow or x:op == Op::Move { slot_reads[x:aux] += 1 }
+    else if x:op == Op::Addr { slot_pinned[x:aux] = true }
+  }
+  var pos_of = map[int, int]
+  for block in f:blocks {
+    val code = block:code
+    pos_of:clear()
+    for ci, id in code { pos_of[id] = ci }
+    for ci, id in code {
+      if id not in w:strings:append_writes { continue }
+      val x = f:insts[id]
+      val bin_id = if x:op == Op::Write then x:args[1] else x:args[0]
+      if bin_id in w:strings:append_parts { continue }
+      val slot = if x:op == Op::Write then f:insts[x:args[0]]:aux else x:aux
+      val is_inout = f:slots[slot]:role == Role::Inout
+      val bi = pos_of[bin_id]
+      val bin = f:insts[bin_id]
+      val lhs_id = bin:args[0]
+      val rhs_id = bin:args[1]
+      if rhs_id not in pos_of { continue }
+      var concat_id = -1
+      var extra_skips = []int
+      val rx = f:insts[rhs_id]
+      if (rhs_id in w:strings:concat_parts or (is_str_concat(f, rhs_id) and rhs_id not in w:strings:append_bins and rhs_id not in w:strings:skip_insts)) and ptr_uses[rhs_id] == 2 {
+        val rdec = find_dec_in_tail(f, code, bi, rhs_id)
+        if rdec >= 0 {
+          concat_id = rhs_id
+          extra_skips:push(rdec)
+        }
+      } else if (rx:op == Op::Move or rx:op == Op::Load or rx:op == Op::Borrow) and rx:aux != slot {
+        val ts = rx:aux
+        val tslot = f:slots[ts]
+        if tslot:role == Role::Local and not tslot:cell and not slot_pinned[ts] and slot_stores[ts] == 1 and slot_reads[ts] == 1 {
+          var st_id = -1
+          var st_i = -1
+          for si in bi {
+            val sid = code[si]
+            val sx = f:insts[sid]
+            if sx:op == Op::Store and sx:aux == ts {
+              st_id = sid
+              st_i = si
+              break
+            }
+          }
+          if st_id >= 0 {
+            val src_id = f:insts[st_id]:args[0]
+            val src_ok = src_id in pos_of and ptr_uses[src_id] == 1 and
+              (src_id in w:strings:concat_parts or (is_str_concat(f, src_id) and src_id not in w:strings:append_bins and src_id not in w:strings:skip_insts))
+            if src_ok {
+              var ok_dec = true
+              if rx:op != Op::Borrow {
+                val rdec = find_dec_in_tail(f, code, bi, rhs_id)
+                if rdec >= 0 { extra_skips:push(rdec) }
+                else { ok_dec = false }
+              }
+              if ok_dec and safe_str_overwrite_gap(f, code, st_i, bi, slot, is_inout) {
+                concat_id = src_id
+                extra_skips:push(st_id)
+                extra_skips:push(rhs_id)
+              }
+            }
+          }
+        }
+      }
+      if concat_id < 0 { continue }
+      val cpos = pos_of[concat_id]
+      if not safe_str_overwrite_gap(f, code, cpos, bi, slot, is_inout) { continue }
+      var parts = []int
+      var drops = []int
+      if concat_id in w:strings:concat_parts {
+        for p in w:strings:concat_parts[concat_id] { parts:push(p) }
+        for d in w:strings:concat_drops[concat_id] { drops:push(d) }
+      } else {
+        val cx = f:insts[concat_id]
+        parts:push(cx:args[0])
+        parts:push(cx:args[1])
+      }
+      var all_safe = true
+      for p in parts {
+        if not part_safe_for_append(w, f, code, pos_of, p, bi, slot, is_inout) {
+          all_safe = false
+          break
+        }
+      }
+      if not all_safe { continue }
+      val dst_name = w:plan:values[bin_id]
+      val lhs_name = w:plan:values[lhs_id]
+      for p in parts {
+        val px = f:insts[p]
+        if px:op == Op::Literal and w:plan:borrowed[p] { continue }
+        if p in w:strings:saved_parts { continue }
+        if part_needs_save(w, f, code, pos_of, p, bi, dst_name, lhs_name) {
+          w:strings:saved_parts:add(p)
+          if concat_id in w:strings:save_at { w:strings:save_at[concat_id]:push(p) }
+          else { w:strings:save_at[concat_id] = [p] }
+        }
+      }
+      if concat_id in w:strings:concat_parts {
+        w:strings:concat_parts:remove(concat_id)
+        w:strings:concat_drops:remove(concat_id)
+      }
+      # Defer any Op::Dec of a fused part between concat_id and bin_id until
+      # after the fused pino_str_append_owned sequence completes.
+      var dk = cpos + 1
+      for dk < bi {
+        val did = code[dk]
+        val dx = f:insts[did]
+        if dx:op == Op::Dec and did not in w:strings:skip_insts and dx:args:len == 1 {
+          var in_parts = false
+          for p in parts { if p == dx:args[0] { in_parts = true break } }
+          if in_parts {
+            drops:push(did)
+            w:strings:skip_insts:add(did)
+          }
+        }
+        dk += 1
+      }
+      w:strings:skip_insts:add(concat_id)
+      for es in extra_skips { w:strings:skip_insts:add(es) }
+      w:strings:append_parts[bin_id] = parts
+      w:strings:append_drops[bin_id] = drops
+    }
+  }
+}
+
+fn emit_append_parts(mut w Writer, f IRFunc, id int, lhs string, dst string) {
+  val parts = w:strings:append_parts[id]
+  w:add("{PinoString sh_ap=$lhs;")
+  for p in parts {
+    val expr = if p in w:strings:saved_parts then "sh_sv_$p" else w:plan:values[p]
+    w:add("sh_ap=pino_str_append_owned(sh_ap,$expr);")
+  }
+  if id in w:strings:append_drops {
+    for d in w:strings:append_drops[id] {
+      val v = f:insts[d]:args[0]
+      if not w:plan:borrowed[v] {
+        val expr = if v in w:strings:saved_parts then "sh_sv_$v" else w:plan:values[v]
+        w:add(w:types:ref(text_type, expr, false))
+      }
+    }
+  }
+  w:add("$dst=sh_ap;}")
 }
 
 fn emit_concat_n(mut w Writer, f IRFunc, id int, dst string) {
@@ -260,7 +471,7 @@ fn emit_concat_n(mut w Writer, f IRFunc, id int, dst string) {
 # Direct unboxed []string helpers eliminating PinoVec_string <-> boxed SV double copy.
 fn string_split_helper() string {
   return """
-static const char *sh_find_bytes(const char *h,int64_t hl,const char *n,int64_t nl) {
+static inline const char *sh_find_bytes(const char *h,int64_t hl,const char *n,int64_t nl) {
   if (nl==0) return h;
   if (hl<nl) return NULL;
   unsigned char first=(unsigned char)n[0];
@@ -275,13 +486,33 @@ static const char *sh_find_bytes(const char *h,int64_t hl,const char *n,int64_t 
   }
   return NULL;
 }
+static inline int64_t sh_count_byte(const char *p,int64_t n,unsigned char d) {
+  int64_t count=0;
+  uint64_t mask=0x0101010101010101ULL*(uint64_t)d;
+  while (n>=8) {
+    uint64_t w;
+    memcpy(&w,p,8);
+    uint64_t x=w^mask;
+    uint64_t m=((x-0x0101010101010101ULL)&~x)&0x8080808080808080ULL;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    count+=__builtin_popcountll(m);
+#else
+    m=(m>>7)&0x0101010101010101ULL;
+    m=(m*0x0101010101010101ULL)>>56;
+    count+=(int64_t)m;
+#endif
+    p+=8; n-=8;
+  }
+  for (int64_t i=0;i<n;i++) if ((unsigned char)p[i]==d) count++;
+  return count;
+}
 static inline PinoString sh_split_piece(const PinoString *s,bool ascii,const char *p,int64_t n) {
   if (n<=0) return PINO_STR_EMPTY;
   if ((uint64_t)n<=PINO_STR_INLINE_MAX)
     return ascii ? pino_str_make_inline_ascii(p,(size_t)n) : pino_str_make_inline(p,(size_t)n);
   return pino_str_retain(pino_str_make_heap(s->u.heap.owner,p,n));
 }
-static ShObj *sh_split_vec(int t,PinoString s,PinoString sep) {
+static inline ShObj *sh_split_vec(int t,PinoString s,PinoString sep) {
   int64_t slen=pino_str_len(&s);
   if (slen==0) return &sh_empty;
   const char *base=pino_str_data(&s);
@@ -314,10 +545,11 @@ static ShObj *sh_split_vec(int t,PinoString s,PinoString sep) {
     o->len=1;
     return o;
   }
-  ShObj *o=sh_new(t,0,8).u.o;
+  unsigned char delim=(unsigned char)sepdata[0];
+  int64_t init_cap=seplen==1 ? (2+sh_count_byte(pos+1,end-(pos+1),delim)) : 8;
+  ShObj *o=sh_new(t,0,init_cap).u.o;
   PinoString *dst=(PinoString *)o->a;
   int64_t len=0,cap=o->cap;
-  unsigned char delim=(unsigned char)sepdata[0];
   for (;;) {
     if (PINO_UNLIKELY(len==cap)) {
       o->len=len; sh_reserve(o,cap ? cap*2 : 8);
@@ -342,7 +574,7 @@ static ShObj *sh_split_vec(int t,PinoString s,PinoString sep) {
 
 fn string_join_helper() string {
   return """
-static PinoString sh_join_strings(const ShObj *o,PinoString sep) {
+static inline PinoString sh_join_strings(const ShObj *o,PinoString sep) {
   int64_t count=o->len;
   if (count<=0) return PINO_STR_EMPTY;
   const PinoString *items=(const PinoString *)o->a;

@@ -213,17 +213,23 @@ fn emit_union_helpers(m IRModule, a ABI, u UnionInfo, threads bool, mut lines []
     lines:push("}")
   }
   lines:push("}")
-  # Constructors for payload variants.
+  # Constructors and Perceus reuse constructors for payload variants.
   for pt in u:payload_tags {
     val ftypes = u:variant_fields[pt]
     var params = []string
+    var arg_names = []string
     var assigns = []string
+    var rassigns = []string
     for i, ft in ftypes {
       params:push("$(a:names[ft]) f$i")
+      arg_names:push("f$i")
       assigns:push("$(union_field_path(u, pt, i, "p"))=f$i;")
+      rassigns:push("$(union_field_path(u, pt, i, "tok"))=f$i;")
     }
     val set_tag = if u:no_tag_field then "" else "p->tag=$pt;"
+    val rset_tag = if u:no_tag_field then "" else "tok->tag=$pt;"
     lines:push("static inline ShU$t *sh_new_u$(t)_$pt($(params:join(","))){ShU$t *p=PINO_RC_ALLOC(pino_cur_alloc,sizeof *p,0,0,$label);$set_tag$(assigns:join(""))return p;}")
+    lines:push("static inline ShU$t *sh_reuse_u$(t)_$pt(ShU$t *tok,$(params:join(","))){if(tok){$rset_tag$(rassigns:join(""))return tok;}return sh_new_u$(t)_$pt($(arg_names:join(",")));}")
   }
   if threads {
     lines:push("static int64_t sh_count_u$t(const ShU$t *p){switch(sh_tag_u$t(p)){")
@@ -433,5 +439,10 @@ fn emit_union_variant(mut w Writer, f IRFunc, code []int, ci int, id int, x IRIn
     }
     arg_vals:push(aval)
   }
-  w:add("$dst=sh_new_u$(t)_$tag($(arg_vals:join(",")));")
+  if id in w:fbip:reuse_tok {
+    val tid = w:fbip:reuse_tok[id]
+    w:add("{ShU$t *sh_tok=fbip_$tid;fbip_$tid=NULL;$dst=sh_reuse_u$(t)_$tag(sh_tok,$(arg_vals:join(",")));}")
+  } else {
+    w:add("$dst=sh_new_u$(t)_$tag($(arg_vals:join(",")));")
+  }
 }
