@@ -1,0 +1,88 @@
+module Plot
+
+pub enum PlotError { EmptyData LengthMismatch InvalidSize InvalidBins NonFiniteValue }
+
+pub fn message(err PlotError) string {
+  if err == PlotError::EmptyData { return "Provide at least one data point." }
+  if err == PlotError::LengthMismatch { return "Data and label counts must agree." }
+  if err == PlotError::InvalidSize { return "The chart dimensions are too small." }
+  if err == PlotError::InvalidBins { return "Choose between 1 and 10000 bins." }
+  return "All values must be finite."
+}
+
+pub struct Theme {
+  pub mut bg string
+  pub mut surface string
+  pub mut ink string
+  pub mut muted string
+  pub mut grid string
+  pub mut palette []string
+  pub mut font_family string = "Inter, system-ui, sans-serif"
+}
+
+pub fn light_theme() Theme {
+  return Theme { bg: "#faf8f3", surface: "#fffefa", ink: "#1d332f", muted: "#596965", grid: "#e3e5dd",
+    palette: ["#126555", "#bf5539", "#536c91", "#96612a", "#805588"] }
+}
+
+pub fn dark_theme() Theme {
+  return Theme { bg: "#101923", surface: "#172433", ink: "#f1f5fa", muted: "#b2c2d3", grid: "#324354",
+    palette: ["#62dec1", "#ff997d", "#92b9ff", "#ffd27a", "#deb1f5"] }
+}
+
+pub struct PlotConfig {
+  pub mut width int = 760
+  pub mut height int = 440
+  pub mut title string = ""
+  pub mut subtitle string = ""
+  pub mut x_label string = ""
+  pub mut y_label string = ""
+  pub mut show_grid bool = true
+  pub mut show_legend bool = true
+  pub mut show_markers bool = true
+  pub mut theme Theme = light_theme()
+}
+
+pub fn default_config(title string) PlotConfig { return PlotConfig { title: title } }
+
+pub struct Series {
+  pub name string = ""
+  pub xs []float
+  pub ys []float
+  pub color string = ""
+}
+
+pub struct BarGroup {
+  pub name string = ""
+  pub values []float
+  pub color string = ""
+}
+
+fn finite(x float) bool { return x - x == 0.0 }
+
+struct Bounds {
+  mut lo float
+  mut hi float
+
+  mut fn add(v float) {
+    self:lo = min(self:lo, v)
+    self:hi = max(self:hi, v)
+  }
+
+  fn fraction(v float) float {
+    if self:lo == self:hi { return 0.5 }
+    val span = self:hi - self:lo
+    if finite(span) { return (v - self:lo) / span }
+    return (v * 0.5 - self:lo * 0.5) / (self:hi * 0.5 - self:lo * 0.5)
+  }
+}
+
+fn bounds(values []float) Result[Bounds, PlotError] {
+  if values:len == 0 { return Result::Failure(PlotError::EmptyData) }
+  var b = Bounds { lo: values[0], hi: values[0] }
+  for v in values {
+    if not finite(v) { return Result::Failure(PlotError::NonFiniteValue) }
+    b:add(v)
+  }
+  return Result::Success(b)
+}

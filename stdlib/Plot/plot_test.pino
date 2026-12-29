@@ -1,0 +1,141 @@
+from STD::Plot import PlotError, Series, BarGroup, default_config, dark_theme, light_theme, nice_ticks, format_tick, line_chart, scatter_chart, bar_chart, grouped_bar_chart, histogram, heatmap, sparkline, message
+from STD::Math import linspace
+
+fn count(s string, token string) int { return s:split(token):len - 1 }
+
+fn sample() Series { return Series { name: "Wind", xs: [-1.0, 0.0, 1.0], ys: [2.0, 0.0, -2.0] } }
+
+test "nice ticks span the data and suppress decimal noise" {
+  assert nice_ticks(0.0, 10.0, 6) == [0.0, 2.0, 4.0, 6.0, 8.0, 10.0]
+  assert nice_ticks(-1.5, 1.6, 4) == [-2.0, -1.0, 0.0, 1.0, 2.0]
+  assert format_tick(-0.0) == "0"
+  assert format_tick(0.1 + 0.2) == "0.3"
+  assert format_tick(-0.03) == "-0.03"
+  assert format_tick(0.000001) == "1e-6"
+}
+
+test "flat line stays centered and markers are optional" {
+  var cfg = default_config("Reading")
+  cfg:show_markers = false
+  val s = Series { xs: [0.0, 1.0], ys: [4.0, 4.0] }
+  val svg = line_chart([s], cfg):unwrap()
+  assert svg:contains("<polyline") and not svg:contains("<circle")
+  assert count(svg, ",235 ") == 2
+}
+
+test "series share a scale and a legend" {
+  var cfg = default_config("Forecast")
+  val both = [sample(), Series { name: "Rain", xs: [1.0], ys: [1.0], color: "#123456" }]
+  val svg = line_chart(both, cfg):unwrap()
+  assert count(svg, "<polyline") == 2 and count(svg, "<circle") == 4
+  assert svg:contains(">Rain</text>") and svg:contains("#123456")
+  cfg:show_legend = false
+  cfg:show_grid = false
+  val plain = line_chart(both, cfg):unwrap()
+  assert not plain:contains("Rain") and not plain:contains(cfg:theme:grid)
+}
+
+test "scatter spans all four quadrants" {
+  val s = Series { xs: [-1.0, 1.0], ys: [-1.0, 1.0] }
+  val svg = scatter_chart([s, sample()], default_config("Pairs")):unwrap()
+  assert count(svg, "<circle") == 5 and not svg:contains("<polyline")
+  assert svg:contains("cx=\"406\" cy=\"235\"")
+}
+
+test "signed bars meet at zero" {
+  val svg = bar_chart(["A", "B"], [-2.0, 2.0], default_config("Balance")):unwrap()
+  assert svg:contains("y=\"235\" width=\"234.9312\" height=\"143\"")
+  assert svg:contains("y=\"92\" width=\"234.9312\" height=\"143\"")
+}
+
+test "grouped bars use distinct swatches and positions" {
+  val groups = [BarGroup { name: "East", values: [1.0] }, BarGroup { name: "West", values: [2.0] }]
+  val svg = grouped_bar_chart(["March"], groups, default_config("Sales")):unwrap()
+  assert svg:contains("East") and svg:contains("West") and svg:contains("March")
+  assert svg:contains("x=\"161.28\"") and svg:contains("x=\"406\"")
+  assert count(svg, light_theme():palette[1]) == 2
+}
+
+test "uniform and skewed samples include the maximum in the last bin" {
+  val cfg = default_config("Counts")
+  val uniform = histogram([0.0, 1.0, 2.0, 3.0], 2, cfg):unwrap()
+  assert count(uniform, "<title>2</title>") == 2
+  val skew = histogram([0.0, 0.1, 0.2, 1.0, 2.0], 2, cfg):unwrap()
+  assert skew:contains("<title>3</title>") and skew:contains("<title>2</title>")
+  val flat = histogram([4.0, 4.0], 3, cfg):unwrap()
+  assert count(flat, "<title>0</title>") == 2 and flat:contains("<title>2</title>")
+}
+
+test "heatmap uses the endpoints and annotates a rectangular matrix" {
+  val cfg = default_config("Beds")
+  val svg = heatmap(["A", "B"], ["X", "Y", "Z"], [[-2.0, 0.0, 2.0], [0.0, 1.0, 1.5]], cfg):unwrap()
+  assert count(svg, "rgb(237,246,229)") == 2
+  assert count(svg, "rgb(12,76,73)") == 2
+  assert svg:contains(">1.5</text>") and svg:contains(">Z</text>")
+  val flat = heatmap(["A"], ["X"], [[3.0]], cfg):unwrap()
+  assert count(flat, "rgb(125,161,151)") == 2
+  assert not flat:contains("rgb(12,76,73)")
+}
+
+test "sparklines fit the viewBox including a single reading" {
+  val svg = sparkline([-3.0, 2.0], 80, 20, "red"):unwrap()
+  assert svg:byte_slice(0, 5) == "<svg " and svg:contains("<polyline")
+  assert svg:contains("1,19 79,1 ") and svg:byte_slice(svg:byte_len - 6, svg:byte_len) == "</svg>"
+  assert sparkline([2.0], 80, 20, "blue"):unwrap():contains("1,10 79,10 ")
+}
+
+test "text and attributes cannot inject SVG" {
+  val bad = "<script>alert(1)</script>&'\" onload=\"evil"
+  var cfg = default_config(bad)
+  cfg:subtitle = bad
+  cfg:x_label = bad
+  cfg:y_label = bad
+  cfg:theme:font_family = bad
+  cfg:theme:bg = bad
+  val g = BarGroup { name: bad, values: [1.0], color: bad }
+  val svg = grouped_bar_chart([bad], [g], cfg):unwrap()
+  assert not svg:contains("<script>") and not svg:contains("\" onload=\"")
+  assert count(svg, "&lt;script&gt;alert(1)&lt;/script&gt;&amp;&apos;&quot; onload=&quot;evil") == 8
+  assert not sparkline([1.0], 10, 10, "url(https://example.org)"):unwrap():contains("url(")
+}
+
+test "NaN and both infinities fail before rendering" {
+  val cfg = default_config("")
+  for bad in [sqrt(-1.0), log(0.0), -log(0.0)] {
+    val s = Series { xs: [bad], ys: [0.0] }
+    assert line_chart([s], cfg) == Result::Failure(PlotError::NonFiniteValue)
+    assert scatter_chart([Series { xs: [1.0], ys: [bad] }], cfg) == Result::Failure(PlotError::NonFiniteValue)
+    assert bar_chart(["A"], [bad], cfg) == Result::Failure(PlotError::NonFiniteValue)
+    assert histogram([0.0, bad], 3, cfg) == Result::Failure(PlotError::NonFiniteValue)
+    assert heatmap(["A"], ["B"], [[bad]], cfg) == Result::Failure(PlotError::NonFiniteValue)
+    assert sparkline([bad], 40, 20, "") == Result::Failure(PlotError::NonFiniteValue)
+  }
+  assert message(PlotError::NonFiniteValue):contains("finite")
+}
+
+test "invalid sizes, bins, shapes and empty input" {
+  var cfg = default_config("")
+  assert line_chart([]Series, cfg) == Result::Failure(PlotError::EmptyData)
+  assert bar_chart(["A"], []float, cfg) == Result::Failure(PlotError::LengthMismatch)
+  assert heatmap(["A"], ["X"], [[]float], cfg) == Result::Failure(PlotError::LengthMismatch)
+  assert heatmap(["A"], ["X", "Y"], [[1.0]], cfg) == Result::Failure(PlotError::LengthMismatch)
+  assert scatter_chart([Series { xs: [1.0], ys: []float }], cfg) == Result::Failure(PlotError::LengthMismatch)
+  for n in [-1, 0, 10001] { assert histogram([1.0], n, cfg) == Result::Failure(PlotError::InvalidBins) }
+  assert sparkline([]float, 40, 20, "") == Result::Failure(PlotError::EmptyData)
+  assert sparkline([0.0], 0, 20, "") == Result::Failure(PlotError::InvalidSize)
+  cfg:height = -1
+  assert line_chart([sample()], cfg) == Result::Failure(PlotError::InvalidSize)
+}
+
+test "Math samples render deterministically in both themes" {
+  val xs = linspace(0.0, 6.28, 40)
+  var ys = []float
+  for x in xs { ys:push(sin(x)) }
+  val wave = [Series { xs: xs, ys: ys }]
+  var cfg = default_config("Wave")
+  for theme in [light_theme(), dark_theme()] {
+    cfg:theme = theme
+    val svg = line_chart(wave, cfg):unwrap()
+    assert svg:contains(theme:bg) and svg == line_chart(wave, cfg):unwrap()
+  }
+}

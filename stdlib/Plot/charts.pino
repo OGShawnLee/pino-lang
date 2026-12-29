@@ -1,0 +1,113 @@
+module Plot
+
+fn padded(b Bounds, n int) []float {
+  val pad = (b:hi - b:lo) * 0.035
+  if finite(b:lo - pad) and finite(b:hi + pad) { return nice_ticks(b:lo - pad, b:hi + pad, n) }
+  return nice_ticks(b:lo, b:hi, n)
+}
+
+fn dot(x float, y float, r int, color string) string {
+  return "<circle cx=\"$(format_tick(x))\" cy=\"$(format_tick(y))\" r=\"$r\" fill=\"$color\"/>"
+}
+
+fn polyline(points string, color string) string {
+  return "<polyline fill=\"none\" stroke=\"$color\" stroke-width=\"2\" stroke-linejoin=\"round\" stroke-linecap=\"round\" points=\"$points\"/>"
+}
+
+fn xy(series []Series, cfg PlotConfig, lines bool) Result[string, PlotError] {
+  val f = frame(cfg)?
+  if series:len == 0 { return Result::Failure(PlotError::EmptyData) }
+  var xb = Bounds { lo: 0.0, hi: 0.0 }
+  var yb = xb
+  for i in series:len {
+    val s = series[i]
+    if s:xs:len != s:ys:len { return Result::Failure(PlotError::LengthMismatch) }
+    val x = bounds(s:xs)?
+    val y = bounds(s:ys)?
+    if i == 0 { xb = x yb = y }
+    else {
+      xb:add(x:lo)
+      xb:add(x:hi)
+      yb:add(y:lo)
+      yb:add(y:hi)
+    }
+  }
+  val xt = padded(xb, min(8, max(2, cfg:width // 98)))
+  val yt = padded(yb, min(7, max(2, cfg:height // 70)))
+  val xs = extent(xt)
+  val ys = extent(yt)
+  val out = string_builder(2048)
+  out:write_str(f:open())
+  out:write_str(f:axis(xt, true))
+  out:write_str(f:axis(yt, false))
+  out:write_str(rect(f:left, f:top, 1.0, f:h, cfg:theme:muted))
+  out:write_str(rect(f:left, f:y(0.0), f:w, 1.0, cfg:theme:muted))
+  for i in series:len {
+    val s = series[i]
+    val color = swatch(cfg:theme, i, s:color)
+    out:write_str(f:key(i, series:len, s:name, color))
+    val points = string_builder(256)
+    val markers = string_builder(256)
+    for j in s:xs:len {
+      val x = f:x(xs:fraction(s:xs[j]))
+      val y = f:y(ys:fraction(s:ys[j]))
+      if lines {
+        points:write_str("$(format_tick(x)),$(format_tick(y)) ")
+        if cfg:show_markers or s:xs:len == 1 { markers:write_str(dot(x, y, 3, color)) }
+      } else { markers:write_str(dot(x, y, 4, color)) }
+    }
+    if lines { out:write_str(polyline(points:to_string(), color)) }
+    out:write_str(markers:to_string())
+  }
+  out:write_str("</g></svg>")
+  return Result::Success(out:to_string())
+}
+
+pub fn line_chart(series []Series, cfg PlotConfig) Result[string, PlotError] {
+  return xy(series, cfg, true)
+}
+
+pub fn scatter_chart(series []Series, cfg PlotConfig) Result[string, PlotError] {
+  return xy(series, cfg, false)
+}
+
+pub fn bar_chart(categories []string, values []float, cfg PlotConfig) Result[string, PlotError] {
+  return grouped_bar_chart(categories, [BarGroup { values: values }], cfg)
+}
+
+pub fn grouped_bar_chart(categories []string, groups []BarGroup, cfg PlotConfig) Result[string, PlotError] {
+  val f = frame(cfg)?
+  if groups:len == 0 or categories:len == 0 { return Result::Failure(PlotError::EmptyData) }
+  var b = Bounds { lo: 0.0, hi: 0.0 }
+  for g in groups {
+    if g:values:len != categories:len { return Result::Failure(PlotError::LengthMismatch) }
+    val range = bounds(g:values)?
+    b:add(range:lo)
+    b:add(range:hi)
+  }
+  val ticks = nice_ticks(b:lo, b:hi, 6)
+  val scale = extent(ticks)
+  val zero = f:y(scale:fraction(0.0))
+  val slot = f:w / float(categories:len)
+  val width = slot * 0.76 / float(groups:len)
+  val out = string_builder(2048)
+  out:write_str(f:open())
+  out:write_str(f:axis(ticks, false))
+  for i in categories:len {
+    val x = f:left + (float(i) + 0.5) * slot
+    out:write_str(label(x, f:y(0.0) + 20.0, categories[i], "middle", 12, cfg:theme:muted))
+  }
+  for j in groups:len {
+    val g = groups[j]
+    val color = swatch(cfg:theme, j, g:color)
+    out:write_str(f:key(j, groups:len, g:name, color))
+    for i in categories:len {
+      val x = f:left + (float(i) + 0.12) * slot + float(j) * width
+      val y = f:y(scale:fraction(g:values[i]))
+      out:write_str(rect(x, min(zero, y), width * 0.96, abs(zero - y), color))
+    }
+  }
+  out:write_str(rect(f:left, zero, f:w, 1.0, cfg:theme:muted))
+  out:write_str("</g></svg>")
+  return Result::Success(out:to_string())
+}

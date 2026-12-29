@@ -1,0 +1,157 @@
+module Plot
+
+fn xml(s string) string {
+  val buf = string_builder(s:byte_len)
+  for c in s {
+    if c == '&' { buf:write_str("&amp;") }
+    else if c == '<' { buf:write_str("&lt;") }
+    else if c == '>' { buf:write_str("&gt;") }
+    else if c == '"' { buf:write_str("&quot;") }
+    else if c == rune(39) { buf:write_str("&apos;") }
+    else if c < rune(32) and c != '\t' and c != '\n' and c != '\r' or c == rune(65534) or c == rune(65535) {
+      buf:write_str(" ")
+    }
+    else { buf:write_str(str(c)) }
+  }
+  return buf:to_string()
+}
+
+# Accept only literal colors. SVG paint servers can reference remote resources.
+fn paint(s string) string {
+  if s == "" { return "currentColor" }
+  for c in s {
+    if c == '#' or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') { continue }
+    return "currentColor"
+  }
+  return s
+}
+
+fn swatch(t Theme, i int, override string) string {
+  if override != "" { return paint(override) }
+  if t:palette:len == 0 { return paint(t:ink) }
+  return paint(t:palette[i % t:palette:len])
+}
+
+pub fn format_tick(v float) string {
+  if not finite(v) or v == 0.0 { return "0" }
+  var a = abs(v)
+  var e = 0
+  for a >= 10.0 { a /= 10.0 e += 1 }
+  for a < 1.0 { a *= 10.0 e -= 1 }
+  var n = int(floor(a * 1000000.0 + 0.5))
+  if n == 10000000 { n = 1000000 e += 1 }
+  var suffix = ""
+  if e < -4 or e > 6 { suffix = "e$e" e = 0 }
+  var digits = str(n)
+  if e < 0 {
+    for i in 0 - e { digits = "0" + digits }
+    e = 0
+  }
+  val cut = e + 1
+  var end = digits:byte_len
+  for end > cut and int(digits:byte_at(end - 1)) == 48 { end -= 1 }
+  var text = digits:byte_slice(0, cut)
+  if end > cut { text += "." + digits:byte_slice(cut, end) }
+  if v < 0.0 { text = "-" + text }
+  return text + suffix
+}
+
+# Round the interval to a multiple of 1, 2 or 5. Generate by index so
+# accumulated rounding error cannot move a zero tick off the origin.
+pub fn nice_ticks(min_v float, max_v float, target_count int) []float {
+  if not finite(min_v) or not finite(max_v) or min_v > max_v { return []float }
+  var lo = min_v
+  var hi = max_v
+  if lo == hi {
+    val pad = max(1.0, abs(lo) * 0.1)
+    lo -= pad
+    hi += pad
+  }
+  val rough = (hi - lo) / float(max(1, min(100, max(2, target_count)) - 1))
+  if not finite(rough) or rough <= 0.0 { return [min_v, max_v] }
+  var unit = 1.0
+  for unit > rough and unit / 10.0 > 0.0 { unit /= 10.0 }
+  for unit * 10.0 <= rough { unit *= 10.0 }
+  var step = unit
+  if rough > unit * 7.0 { step *= 10.0 }
+  else if rough > unit * 3.5 { step *= 5.0 }
+  else if rough > unit * 1.5 { step *= 2.0 }
+  val first = floor(lo / step)
+  val count = ceil(hi / step) - first
+  if not finite(step) or count < 1.0 or count > 200.0 { return [min_v, max_v] }
+  var ticks = []float
+  for i in int(count) + 1 {
+    val v = (first + float(i)) * step
+    if not finite(v) { return [min_v, max_v] }
+    ticks:push(v)
+  }
+  return ticks
+}
+
+fn rect(x float, y float, w float, h float, color string) string {
+  return "<rect x=\"$(format_tick(x))\" y=\"$(format_tick(y))\" width=\"$(format_tick(w))\" height=\"$(format_tick(h))\" fill=\"$(paint(color))\"/>"
+}
+
+fn label(x float, y float, text string, anchor string, size int, color string) string {
+  return "<text x=\"$(format_tick(x))\" y=\"$(format_tick(y))\" text-anchor=\"$anchor\" font-size=\"$size\" fill=\"$(paint(color))\">$(xml(text))</text>"
+}
+
+fn root(w int, h int) string {
+  return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $w $h\" width=\"$w\" height=\"$h\" role=\"img\">"
+}
+
+struct Frame {
+  cfg PlotConfig
+  left float = 84.0
+  top float = 92.0
+  w float
+  h float
+
+  fn x(f float) float { return self:left + self:w * f }
+  fn y(f float) float { return self:top + self:h * (1.0 - f) }
+
+  fn open() string {
+    val c = self:cfg
+    val t = c:theme
+    val out = string_builder(1024)
+    out:write_str(root(c:width, c:height))
+    out:write_str("<title>$(xml(c:title))</title><g font-family=\"$(xml(t:font_family))\" color=\"$(paint(t:ink))\">")
+    out:write_str(rect(0.0, 0.0, float(c:width), float(c:height), t:bg))
+    out:write_str(rect(self:left, self:top, self:w, self:h, t:surface))
+    out:write_str("<g font-weight=\"600\">" + label(24.0, 32.0, c:title, "start", 21, t:ink) + "</g>")
+    out:write_str(label(24.0, 53.0, c:subtitle, "start", 13, t:muted))
+    out:write_str(label(self:x(0.5), float(c:height) - 16.0, c:x_label, "middle", 13, t:ink))
+    out:write_str("<g transform=\"rotate(-90)\">" + label(-self:y(0.5), 18.0, c:y_label, "middle", 13, t:ink) + "</g>")
+    return out:to_string()
+  }
+
+  fn key(i int, count int, name string, color string) string {
+    if not self:cfg:show_legend or name == "" { return "" }
+    val x = 24.0 + float(i) * min(160.0, (float(self:cfg:width) - 48.0) / float(count))
+    return rect(x, 69.0, 10.0, 10.0, color) + label(x + 16.0, 79.0, name, "start", 12, self:cfg:theme:ink)
+  }
+
+  fn axis(ticks []float, horizontal bool) string {
+    val b = extent(ticks)
+    val t = self:cfg:theme
+    val out = string_builder(512)
+    for v in ticks {
+      val f = b:fraction(v)
+      if horizontal {
+        if self:cfg:show_grid { out:write_str(rect(self:x(f), self:top, 1.0, self:h, t:grid)) }
+        out:write_str(label(self:x(f), self:y(0.0) + 20.0, format_tick(v), "middle", 12, t:muted))
+      } else {
+        if self:cfg:show_grid { out:write_str(rect(self:left, self:y(f), self:w, 1.0, t:grid)) }
+        out:write_str(label(self:left - 10.0, self:y(f) + 4.0, format_tick(v), "end", 12, t:muted))
+      }
+    }
+    return out:to_string()
+  }
+}
+
+fn extent(ticks []float) Bounds { return Bounds { lo: ticks[0], hi: ticks[ticks:len - 1] } }
+
+fn frame(c PlotConfig) Result[Frame, PlotError] {
+  if c:width < 240 or c:height < 200 { return Result::Failure(PlotError::InvalidSize) }
+  return Result::Success(Frame { cfg: c, w: float(c:width) - 116.0, h: float(c:height) - 154.0 })
+}

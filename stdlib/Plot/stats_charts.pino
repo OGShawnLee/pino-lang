@@ -1,0 +1,123 @@
+module Plot
+
+pub fn histogram(values []float, bins int, cfg PlotConfig) Result[string, PlotError] {
+  val f = frame(cfg)?
+  if bins < 1 or bins > 10000 { return Result::Failure(PlotError::InvalidBins) }
+  var b = bounds(values)?
+  if b:lo == b:hi { b = extent(nice_ticks(b:lo, b:hi, 3)) }
+  var counts = []int
+  for i in bins { counts:push(0) }
+  var peak = 0
+  for v in values {
+    # The final interval includes its right edge.
+    val i = min(bins - 1, int(b:fraction(v) * float(bins)))
+    counts[i] += 1
+    peak = max(peak, counts[i])
+  }
+  val ticks = nice_ticks(0.0, float(peak), min(6, peak + 1))
+  val scale = extent(ticks)
+  val out = string_builder(2048)
+  out:write_str(f:open())
+  out:write_str(f:axis(ticks, false))
+  val width = f:w / float(bins)
+  val color = swatch(cfg:theme, 0, "")
+  val stride = max(1, (bins + 5) // 6)
+  for i in bins {
+    val x = f:left + float(i) * width
+    val y = f:y(scale:fraction(float(counts[i])))
+    out:write_str("<g><title>$(counts[i])</title>" + rect(x, y, width - min(1.0, width * 0.05), f:y(0.0) - y, color) + "</g>")
+    if i % stride == 0 and bins - i >= stride {
+      val t = float(i) / float(bins)
+      val edge = b:lo * (1.0 - t) + b:hi * t
+      out:write_str(label(x, f:y(0.0) + 20.0, format_tick(edge), "middle", 12, cfg:theme:muted))
+    }
+  }
+  out:write_str(label(f:x(1.0), f:y(0.0) + 20.0, format_tick(b:hi), "middle", 12, cfg:theme:muted))
+  out:write_str(rect(f:left, f:y(0.0), f:w, 1.0, cfg:theme:muted))
+  out:write_str("</g></svg>")
+  return Result::Success(out:to_string())
+}
+
+# Linear interpolation from pale mint to deep pine.
+fn ramp(t float) string {
+  val r = 237 - int(t * 225.0)
+  val g = 246 - int(t * 170.0)
+  val b = 229 - int(t * 156.0)
+  return "rgb($r,$g,$b)"
+}
+
+fn tile(x float, y float, w float, h float, t float) string {
+  return "<rect x=\"$(format_tick(x))\" y=\"$(format_tick(y))\" width=\"$(format_tick(w))\" height=\"$(format_tick(h))\" fill=\"$(ramp(t))\"/>"
+}
+
+pub fn heatmap(row_labels []string, col_labels []string, matrix [][]float, cfg PlotConfig) Result[string, PlotError] {
+  val f = frame(cfg)?
+  if matrix:len == 0 or col_labels:len == 0 { return Result::Failure(PlotError::EmptyData) }
+  if matrix:len != row_labels:len { return Result::Failure(PlotError::LengthMismatch) }
+  if matrix[0]:len != col_labels:len { return Result::Failure(PlotError::LengthMismatch) }
+  var b = bounds(matrix[0])?
+  for i in matrix:len {
+    if i == 0 { continue }
+    val row = matrix[i]
+    if row:len != col_labels:len { return Result::Failure(PlotError::LengthMismatch) }
+    val span = bounds(row)?
+    b:add(span:lo)
+    b:add(span:hi)
+  }
+  val out = string_builder(2048)
+  out:write_str(f:open())
+  val color = cfg:theme:muted
+  if cfg:show_legend {
+    val x = f:x(1.0) - 72.0
+    if b:lo == b:hi {
+      out:write_str(tile(x, f:top, 12.0, f:h, 0.5))
+      out:write_str(label(x + 18.0, f:y(0.5) + 4.0, format_tick(b:lo), "start", 11, color))
+    } else {
+      for i in 64 {
+        val t = float(i) / 63.0
+        out:write_str(tile(x, f:top + f:h * float(63 - i) / 64.0, 12.0, f:h / 64.0 + 0.5, t))
+      }
+      out:write_str(label(x + 18.0, f:top + 10.0, format_tick(b:hi), "start", 11, color))
+      out:write_str(label(x + 18.0, f:y(0.0), format_tick(b:lo), "start", 11, color))
+    }
+  }
+  var width = f:w
+  if cfg:show_legend { width -= 84.0 }
+  val w = width / float(col_labels:len)
+  val h = f:h / float(row_labels:len)
+  for j in col_labels:len {
+    out:write_str(label(f:left + (float(j) + 0.5) * w, f:y(0.0) + 20.0, col_labels[j], "middle", 12, color))
+  }
+  for i in matrix:len {
+    val y = f:top + float(i) * h
+    out:write_str(label(f:left - 10.0, y + h * 0.5 + 4.0, row_labels[i], "end", 12, color))
+    for j in col_labels:len {
+      val x = f:left + float(j) * w
+      val v = matrix[i][j]
+      val t = b:fraction(v)
+      var ink = "#102625"
+      if t > 0.62 { ink = "#ffffff" }
+      val text = format_tick(v)
+      out:write_str("<g><title>$text</title>")
+      out:write_str(tile(x, y, w - min(1.0, w * 0.05), h - min(1.0, h * 0.05), t))
+      if w > float(text:len) * 8.0 and h >= 16.0 {
+        out:write_str(label(x + w * 0.5, y + h * 0.5 + 4.0, text, "middle", 12, ink))
+      }
+      out:write_str("</g>")
+    }
+  }
+  out:write_str("</g></svg>")
+  return Result::Success(out:to_string())
+}
+
+pub fn sparkline(values []float, width int, height int, color string) Result[string, PlotError] {
+  if width < 3 or height < 3 { return Result::Failure(PlotError::InvalidSize) }
+  val b = bounds(values)?
+  val points = string_builder(128)
+  for i in max(2, values:len) {
+    val x = 1.0 + float(width - 2) * float(i) / float(max(1, values:len - 1))
+    val y = 1.0 + float(height - 2) * (1.0 - b:fraction(values[min(i, values:len - 1)]))
+    points:write_str("$(format_tick(x)),$(format_tick(y)) ")
+  }
+  return Result::Success(root(width, height) + polyline(points:to_string(), paint(color)) + "</svg>")
+}
