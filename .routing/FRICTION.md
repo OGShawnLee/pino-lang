@@ -32,6 +32,12 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Resolved (recent — 0.6 Sprint)
 
+- **`STD::TUI` (Monad — 100% Pure-Pino ANSI Styling, Panels, Tables, Sparklines & Terminal Markdown)** → `227b` (`0bcd7abc`, `stdlib/TUI/`, max `161` LOC, `10/10` FTLC/TCC/strict GCC `0` warnings/leaks, `~/.pino/stdlib/TUI/` synced — **25 `STD::` modules**).
+
+- **Daedalus Exact-Precision JSON Number Span Parsers (`f16`/`f32`/`u64`/`i32`/`u32` — `10.18M` C Checks, Completing Daedalus C99 Runtime)** → `224c.2` (`8b42d9c0`, `runtime-re/json/`, `129` LOC, `77` files UTF-8/LF, `10,188,378` checks, `allocs=58,037 == frees=58,037`, `~/.pino/runtime-re/` synced).
+
+- **`STD::Search` (Cogito — 100% Pure-Pino BM25, Dense Vector Search, Hybrid RRF & JSON Snapshots)** → `227a` (`14d0d044`, `stdlib/Search/`, max `153` LOC, `11/11` FTLC/TCC/strict GCC `0` warnings/leaks, `Friction: None`, `~/.pino/stdlib/Search/` synced — **24 `STD::` modules**).
+
 - **Sound Reachability Pruning Before Feature Scan & C Emission (`-60.85%` Emitted C, `-40.4%` JSON REST Binary, 46/46 Suites & `lsp_test.pino` Fix)** → `224-p2` (`99c05364`, `self-host/`, `CEmitter/prune.pino` `157` LOC, `639 → 251 KB` `receipt_service.pino`, `46/46` suites byte-identical, Stage 0 promoted).
 - **Data Science & Stdlib Perf Pass 5 (`STD::CSV` Unquoted Fast Scan, `STD::DataFrame` `2.81×` Python ETL, `STD::Stats` GCC LTO Fix & `STD::WS` Zero-Copy UTF-8)** → `222c` (`164eb62a`, `stdlib/{CSV,DataFrame,Stats,WS}/`, `MAX_LOC=245`, `0` warnings/leaks, `~/.pino/stdlib/` synced).
 - **Daedalus Opt-In Shortest-Roundtrip Decimal Formatting (`f32`, `f16`, `u64` — `10.11M` C Checks, 100% Inline SSO, 0 Bytes Disabled)** → `224b.6` (`751cc281`, `runtime-re/`, `75` files UTF-8/LF, `80/80` checks, `10,116,407` checks, `allocs=58,037 == frees=58,037`, `~/.pino/runtime-re/` synced).
