@@ -17,7 +17,7 @@ Audited by Gemini Helium High (`229a`–`229d`, 141 files / 31,981 LOC), verifie
   - `stdlib/`: `AEGIS-C-07` (`Template` `max_steps`/nesting — high priority), `AEGIS-C-09` (`URL::resolve` `checked(r)` at `types.pino:49-53`, `%00`/`%31` host escapes, `normalize_path("a/..")`), `AEGIS-C-10` (`WS` `max_fragments_per_message` — high priority), `AEGIS-C-11` (`REST` encoded CTLs & `safe_segment`), `AEGIS-C-12` (`MySQL` SHA-1 opt-in & read timeout — high priority), `AEGIS-C-13` (`Cache/ratelimit` expired-first eviction), `AEGIS-C-14` (`YAML`/`TOML`/`CSV` bounds), plus unverified new candidate: `stdlib/SSE/types.pino:30` (`bytes_to_string(self:partial):unwrap()` on remote stream bytes — verify in next Neon High batch audit!).
   - `self-host/`: `AEGIS-D-06` (bounded recursion in `sh_hash`/`sh_eq`/`sh_show`/unions), `AEGIS-D-08` (`Driver::temporary` `0700` dir + CSPRNG).
   - Linux CI check needed: `tls_posix.inc` OpenSSL >= 1.2 & `close_notify`, and `-D_FORTIFY_SOURCE=2` on distros predefining `_FORTIFY_SOURCE=3`.
-- **Remaining P3 Low:** 20 from Phase 1 (`audit-229{a,b,c,d}-*.md`) + minor `229i`/`229j`/`229k`/`229l` notes (`loop_hoist.pino:61` `exit:no in blocks` guard, `str_search.inc:514` POSIX spin `sched_yield()`, `Redis::scan` `max_scan_keys`, `io_process.inc` 1024-char path cap, `RtlGenRandom` → `BCryptGenRandom`).
+- **Remaining P3 Low:** 20 from Phase 1 (`audit-229{a,b,c,d}-*.md`) + minor `229i`/`229j`/`229k`/`229l`/`225k` notes (`loop_hoist.pino:61` `exit:no in blocks` guard, `str_search.inc:514` POSIX spin `sched_yield()`, `Redis::scan` `max_scan_keys`, `io_process.inc` 1024-char path cap, `RtlGenRandom` → `BCryptGenRandom`, `SQL/sqlite.pino:126` bounded process stdout cap, `SQL/pull.pino:76` POSIX `0600` staging perms).
 
 ## Perf Opportunities (Open — Audited by Neon High `229v`)
 
@@ -38,7 +38,11 @@ Curated from [neon-perf-verification-report.md](../.tickets/229-aegis/neon-perf-
   - Compiler/LSP: lazy reachability-driven lowering (`Lowerer/functions.pino:258-271`), dense `sh_types` descriptor index (`CEmitter/metadata.pino`), workspace parse cache (`Modules.pino:32-42`, `LSP/{imports,server}.pino`), and `range.pino:find_nonneg_vals` propagation across permutation functions.
 - **New Unaudited Candidates (accumulate for next Astra High perf audit):**
   - `runtime-re/sqlite/connection.inc` (`225c`): add `sqlite3_db_readonly` to `PINO_SQLITE_EXPORTS` table to avoid per-open `GetModuleHandleExW`/`GetProcAddress` on Windows.
-  - `runtime-re/sqlite/statement.inc` (`225d`): stack-backed wrapper for one-shot `pino_sqlite_db_exec`/`query` to avoid 1 alloc+free per one-shot call.
+  - `runtime-re/sqlite/statement.inc` (`225d`, `225e`): stack-backed wrapper + skip redundant `get_autocommit` on one-shot `pino_sqlite_db_exec`/`query` & Tx one-shots.
+  - `self-host/modules/Lowerer/expressions.pino` (`224a.5`): build `labels` vector in `lower_call` only for `Op::Variant` (avoids per-call backing alloc on ordinary calls).
+  - `self-host/modules/CEmitter/operations.pino` (`224b.2`): typed fill fast-path in `sh_init` for constant pure scalar initializers.
+  - `tools/asset-pack/main.c` (`226b`): versioned binary pack output mode (saves ~130 MiB temp I/O on 32 MiB asset packs vs ASCII C hex rows).
+  - `self-host/modules/SQL/codegen.pino` (`225k`): reuse checked schema source text instead of reading each unmarked schema file twice.
 
 ## Open Friction (Active Native Pino)
 
