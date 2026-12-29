@@ -50,6 +50,8 @@ Curated from [neon-perf-verification-report.md](file:///C:/Users/OGSha/OneDrive/
 
 ## Resolved (recent — 0.6 Sprint)
 
+- **Pure-Pino `STD::Plot` SVG Data Visualization Library (7 Chart Types, XML-Escaped, Light/Dark Themes — 32nd `STD::` Module)** → `227f` (`ac8a9fd8`, `stdlib/Plot/`, max `157` LOC, `13/13` FTLC & strict GCC `0` warnings/leaks, `~/.pino/stdlib/Plot/` synced).
+
 - **Operation Aegis Surgical Patch — Close All 3 Live Gaps Found by Neon High `229v` (`D-02` Enclosing-Loop BCE, `D-03` Two-Pass Hoare + Extra Block Checks, `D-05` POSIX-TCC Mutex & Unified `sh_hash_seed()`)** → `229l` (`d52b3766`, `self-host/` + `runtime-re/str/str_search.inc`, `Friction: None`, `10,510,955` C checks + `47/47` bootstrap byte-identical SHA-256 `6216AEC8...`, `0` warnings/leaks, `sort` `goto bf_` & `nbody` `0` `sh_bound` preserved, Stage 0 promoted & `~/.pino/runtime-re/` synced).
 - **Bilingual Slow-Paced Human-Prose Guides (`docs/guide/` EN + `docs/guide/es/` ES, Astro 7 i18n Parity & `pino-prose` Skill)** → `230a` (`40540f41`, `docs/guide/**`, `EN=11, ES=11, PARITY=True`, `0` `pino-prose` issues, `130/130` native Pino snippets verified with `0` leaks).
 
