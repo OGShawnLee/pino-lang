@@ -150,6 +150,7 @@ fn check_binding(mut c State, d Decl, sym int) {
   }
   c:symbols[sym]:typ = expected
   c:symbols[sym]:ready = true
+  if c:allow_fixed and d:kind == DeclKind::Val and not d:mods:mutable { remember_fixed_val(mut c, sym, d:value) }
   if d:kind == DeclKind::Val and (expected == integer or expected == octet) {
     val n = c:constants[d:value]
     c:symbols[sym]:constant = n

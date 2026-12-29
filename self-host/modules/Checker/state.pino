@@ -129,6 +129,7 @@ fn make_seed() State {
     types: TypeTable::new(), symbols: []Symbol, scopes: []Scope, files: []CheckedFile,
     file_modules: []int, file_slots: map[int, int], file_states: []FileCheckState,
     words: []string, constants: []int, expr_types: []int, resolved: []int, declarations: []int,
+    fixed_exprs: [][]FixedConstant, fixed_vals: map[int, FixedConstant],
     diagnostics: []Diagnostic, diagnostic_files: []int,
     ctx: frame(), level: 0, hidden_scope: -1,
     codecs: []CodecUse, callbacks: []WorkerBody, transfers: []Transfer, http_pools: []HttpPoolUse, http_factories: []int, comparisons: []Comparison, instances: map[int, []int]
@@ -169,6 +170,7 @@ fn check_with_options(unit CompiledUnit, allow_fixed bool) CheckResult {
   for i, m in unit:files {
     c:files:push(empty_file())
     c:file_modules:push(m:module_id)
+    if allow_fixed { c:fixed_exprs:push([]FixedConstant { len: m:tree:arena:exprs:len, init: no_constant }) }
   }
   for mod_id in unit:module_order {
     visit_module(mut c, unit, mod_id)
@@ -258,6 +260,8 @@ struct State {
   mut file_modules []int
   mut file_slots map[int, int]
   mut file_states []FileCheckState
+  mut fixed_exprs [][]FixedConstant
+  mut fixed_vals map[int, FixedConstant]
   mut words []string
   mut constants []int
   mut expr_types []int

@@ -1,0 +1,187 @@
+module Checker
+
+from AST import Expr, ExprKind
+from Tokens import TokenKind
+from Types import unknown, integer, octet, decimal, i32_type, u32_type, u64_type
+
+# Always store two unsigned limbs. Canonical sign extension of i32 makes
+# widening a cast of the same bits, even when the destination is unsigned.
+struct FixedConstant {
+  known bool
+  typ int
+  lo int
+  hi int
+
+  fn zero() bool { return known and lo == 0 and hi == 0 }
+  fn negative() bool { return (typ == integer or typ == i32_type) and hi >= 0x8000_0000 }
+}
+
+val no_constant = FixedConstant { known: false, typ: unknown, lo: 0, hi: 0 }
+val limb_mask = 0xffff_ffff
+
+fn fixed_bits(typ int, low int, high int) FixedConstant {
+  val lo = low & (if typ == octet then 255 else limb_mask)
+  var hi = high & limb_mask
+  if typ == i32_type { hi = if lo >= 0x8000_0000 then limb_mask else 0 }
+  else if typ == u32_type or typ == octet { hi = 0 }
+  return FixedConstant { known: true, typ: typ, lo: lo, hi: hi }
+}
+
+fn fixed_add(typ int, a FixedConstant, b FixedConstant) FixedConstant {
+  val low = a:lo + b:lo
+  return fixed_bits(typ, low, a:hi + b:hi + (low >> 32))
+}
+
+fn fixed_sub(typ int, a FixedConstant, b FixedConstant) FixedConstant {
+  val borrow = if a:lo < b:lo then 1 else 0
+  return fixed_bits(typ, a:lo - b:lo, a:hi - b:hi - borrow)
+}
+
+fn fixed_negate(typ int, a FixedConstant) FixedConstant {
+  return fixed_sub(typ, fixed_bits(typ, 0, 0), a)
+}
+
+# Only the low 32 bits of each cross product reach the result.
+fn low_product(x int, y int) int {
+  return ((x & 0xffff) * y + (((x >> 16) * (y & 0xffff)) << 16)) & limb_mask
+}
+
+fn fixed_product(a FixedConstant, b FixedConstant) FixedConstant {
+  # Split one low limb in half. Each partial product is below 2^48.
+  val first = (a:lo & 0xffff) * b:lo
+  val second = (a:lo >> 16) * b:lo + (first >> 16)
+  val low = (first & 0xffff) | ((second & 0xffff) << 16)
+  val high = (second >> 16) + low_product(a:lo, b:hi) + low_product(a:hi, b:lo)
+  return fixed_bits(a:typ, low, high)
+}
+
+fn fixed_shift(a FixedConstant, count int, left bool) FixedConstant {
+  if count == 0 { return a }
+  if left {
+    if count >= 32 { return fixed_bits(a:typ, 0, a:lo << (count - 32)) }
+    return fixed_bits(a:typ, a:lo << count, (a:hi << count) | (a:lo >> (32 - count)))
+  }
+  # Arithmetic right shift on a signed high limb supplies the sign bits.
+  val high = if a:negative() then a:hi - 0x1_0000_0000 else a:hi
+  if count >= 32 { return fixed_bits(a:typ, high >> (count - 32), high >> 32) }
+  return fixed_bits(a:typ, (a:lo >> count) | (a:hi << (32 - count)), high >> count)
+}
+
+# Unsigned long division. Before each step the remainder is bounded by
+# the prefix already consumed, so doubling it fits in two limbs.
+fn unsigned_division(a FixedConstant, b FixedConstant, remainder bool) FixedConstant {
+  if a:hi == 0 and b:hi == 0 {
+    return fixed_bits(u64_type, if remainder then a:lo % b:lo else a:lo // b:lo, 0)
+  }
+  var q = fixed_bits(u64_type, 0, 0)
+  var r = q
+  for i in 64 {
+    val bit = if i < 32 then (a:hi >> (31 - i)) else (a:lo >> (63 - i))
+    r = fixed_bits(u64_type, (r:lo << 1) | (bit & 1), (r:hi << 1) | (r:lo >> 31))
+    q = fixed_shift(q, 1, true)
+    if r:hi > b:hi or (r:hi == b:hi and r:lo >= b:lo) {
+      r = fixed_sub(u64_type, r, b)
+      q = fixed_bits(u64_type, q:lo | 1, q:hi)
+    }
+  }
+  return if remainder then r else q
+}
+
+fn fixed_division(a FixedConstant, b FixedConstant, remainder bool) FixedConstant {
+  if b:zero() { return no_constant }
+  # Both operators panic on MIN / -1, even though the remainder is zero.
+  if a:negative() and b:lo == limb_mask and b:hi == limb_mask {
+    if a:typ == i32_type and a:lo == 0x8000_0000 { return no_constant }
+    if a:typ == integer and a:hi == 0x8000_0000 and a:lo == 0 { return no_constant }
+  }
+  val x = if a:negative() then fixed_negate(u64_type, a) else a
+  val y = if b:negative() then fixed_negate(u64_type, b) else b
+  # With unlike signs floor(-x/y) = -1 - ((x-1) // y) for x > 0.
+  # The remainder magnitude is y-1 - ((x-1) % y).
+  val adjust = a:negative() != b:negative() and not x:zero()
+  val one = fixed_bits(u64_type, 1, 0)
+  val dividend = if adjust then fixed_sub(u64_type, x, one) else x
+  var n = unsigned_division(dividend, y, remainder)
+  if adjust {
+    if not remainder { return fixed_bits(a:typ, ~n:lo, ~n:hi) }
+    n = fixed_sub(u64_type, fixed_sub(u64_type, y, one), n)
+  }
+  if remainder and b:negative() { return fixed_negate(a:typ, n) }
+  return fixed_bits(a:typ, n:lo, n:hi)
+}
+
+fn fixed_operation(op TokenKind, a FixedConstant, b FixedConstant, width int) FixedConstant {
+  if not a:known or not b:known { return no_constant }
+  if op == TokenKind::ShiftLeft or op == TokenKind::ShiftRight {
+    if b:typ != integer or b:hi != 0 or b:lo >= width { return no_constant }
+    return fixed_shift(a, b:lo, op == TokenKind::ShiftLeft)
+  }
+  if a:typ != b:typ { return no_constant }
+  return match op {
+    when TokenKind::Plus -> fixed_add(a:typ, a, b)
+    when TokenKind::Minus -> fixed_sub(a:typ, a, b)
+    when TokenKind::Star -> fixed_product(a, b)
+    when TokenKind::BitAnd -> fixed_bits(a:typ, a:lo & b:lo, a:hi & b:hi)
+    when TokenKind::BitOr -> fixed_bits(a:typ, a:lo | b:lo, a:hi | b:hi)
+    when TokenKind::BitXor -> fixed_bits(a:typ, a:lo ^ b:lo, a:hi ^ b:hi)
+    when TokenKind::SlashSlash, TokenKind::Percent -> fixed_division(a, b, op == TokenKind::Percent)
+    else -> no_constant
+  }
+}
+
+fn fixed_value(c State, id int, typ int) FixedConstant {
+  val e = c:a:exprs[id]
+  val values = c:fixed_exprs[c:file]
+  match e:kind {
+    when ExprKind::Literal {
+      val bits = parse_u64_literal(c:words[e:first]) or { return no_constant }
+      return fixed_bits(typ, bits:lo, bits:hi)
+    }
+    when ExprKind::Name, ExprKind::StaticMember {
+      val sym = c:resolved[id]
+      if sym in c:fixed_vals { return c:fixed_vals[sym] }
+    }
+    when ExprKind::Group { return values[e:left] }
+    when ExprKind::Call {
+      val sym = c:resolved[e:left]
+      if sym < 0 or c:symbols[sym]:kind != Binding::Builtin or e:items:count != 1 { return no_constant }
+      val name = c:symbols[sym]:name
+      if name != "int" and name != "byte" and fixed_constructor(c, sym) != typ { return no_constant }
+      val src = values[c:a:args[e:items:start]:value]
+      if src:known { return fixed_bits(typ, src:lo, src:hi) }
+    }
+    when ExprKind::Unary {
+      val src = values[e:left]
+      if not src:known { return no_constant }
+      val op = c:a:tokens[e:token]:kind
+      if op == TokenKind::BitNot { return fixed_bits(typ, ~src:lo, ~src:hi) }
+      if op == TokenKind::Minus { return fixed_negate(typ, src) }
+    }
+    when ExprKind::Binary {
+      return fixed_operation(c:a:tokens[e:token]:kind, values[e:left], values[e:right], c:types:numeric_bit_width(typ))
+    }
+    else {}
+  }
+  return no_constant
+}
+
+# Called after type checking, including each node on the iterative binary
+# spine. The legacy vector-size checks still consume small nonnegative ints.
+fn fold_fixed(mut c State, id int, typ int) {
+  if typ == decimal { c:constants[id] = fold(c, id) return }
+  if typ != integer and typ != octet and not c:types:is_fixed_int(typ) { return }
+  val n = fixed_value(c, id, typ)
+  if not n:known { return }
+  c:fixed_exprs[c:file][id] = n
+  if (typ == integer or typ == octet) and n:hi == 0 and n:lo <= 1000000000 { c:constants[id] = n:lo }
+}
+
+fn remember_fixed_val(mut c State, sym int, id int) {
+  val n = c:fixed_exprs[c:file][id]
+  if n:known and n:typ == c:symbols[sym]:typ { c:fixed_vals[sym] = n }
+}
+
+fn check_fixed_divisor(mut c State, e Expr, op TokenKind) {
+  if op != TokenKind::SlashSlash and op != TokenKind::Percent { return }
+  if c:fixed_exprs[c:file][e:right]:zero() { c:error(e:token, "PN3501", "Division by Zero.") }
+}

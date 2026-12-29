@@ -19,7 +19,8 @@ fn eval_operand(mut c State, id int, hint int, context Magnitude) int {
   val typ = check_expr(mut c, id, e, hint, context)
   c:level -= 1
   c:expr_types[id] = typ
-  if typ == integer or typ == decimal or typ == octet { c:constants[id] = fold(c, id) }
+  if c:allow_fixed { fold_fixed(mut c, id, typ) }
+  else if typ == integer or typ == decimal or typ == octet { c:constants[id] = fold(c, id) }
   return typ
 }
 
@@ -200,7 +201,8 @@ fn check_binary(mut c State, e Expr) int {
     val right = eval(mut c, node:right, left)
     left = check_combine(mut c, node, left, right)
     c:expr_types[id] = left
-    c:constants[id] = fold(c, id)
+    if c:allow_fixed { fold_fixed(mut c, id, left) }
+    else { c:constants[id] = fold(c, id) }
   }
   val right = eval(mut c, e:right, left)
   if e:kind != ExprKind::Assign { return check_combine(mut c, e, left, right) }
@@ -233,7 +235,9 @@ fn check_combine(mut c State, e Expr, left int, right int) int {
     return c:types:vector(integer)
   }
   if op != TokenKind::InKeyword and op != TokenKind::Not and (c:types:is_fixed_numeric(left) or c:types:is_fixed_numeric(right)) {
-    return fixed_binary(mut c, e:token, op, left, right)
+    val result = fixed_binary(mut c, e:token, op, left, right)
+    if c:types:is_fixed_int(result) { check_fixed_divisor(mut c, e, op) }
+    return result
   }
   val shift = op == TokenKind::ShiftLeft or op == TokenKind::ShiftRight
   if shift or op == TokenKind::BitAnd or op == TokenKind::BitOr or op == TokenKind::BitXor {
@@ -279,7 +283,7 @@ fn check_combine(mut c State, e Expr, left int, right int) int {
     return boolean
   }
   if op == TokenKind::Slash or op == TokenKind::SlashSlash or op == TokenKind::Percent {
-    if c:constants[e:right] == 0 { c:error(e:token, "PN3501", "Division by zero.") }
+    if c:constants[e:right] == 0 { c:error(e:token, "PN3501", if c:allow_fixed then "Division by Zero." else "Division by zero.") }
   }
   if left == unknown or right == unknown { return unknown }
   if op == TokenKind::Plus and ((left == text_type and (right == text_type or right == character)) or (left == character and right == text_type)) { return text_type }
