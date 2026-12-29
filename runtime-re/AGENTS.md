@@ -29,6 +29,9 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
   - `numeric/convert.inc` packs unsigned significands with ties-to-even rounding, checks truncated integer ranges, and implements binary32 division, remainder and map keys.
   - `numeric/half.inc` widens binary16 encodings, rounds binary32 and binary64 directly to binary16, and canonicalizes binary16 map keys.
   - `numeric/format.inc` writes unsigned decimal pairs and shortest TYPE-20 binary16 and binary32 decimals into NUL-terminated buffers or inline ASCII strings.
+- `pino_sqlite.h` / `pino_sqlite.c` expose the optional SQLite provider with `-DPINO_SQLITE`. Disabled builds emit no code or data.
+  - `sqlite/provider.inc` checks the typed ABI, SQLite 3.51.3 minimum, thread support and the kit's `OMIT_LOAD_EXTENSION` option. Define `PINO_SQLITE_STATIC` to link the matching archive. The first successful engine stays resident. Drop owned statuses with `pino_sqlite_status_drop`.
+  - `sqlite/win32.inc` loads the private `pino_sqlite3.dll` beside the executable or a caller-trusted absolute drive path. Use `pino_sqlite_provider_init_n` for UTF-8 spans to reject embedded NULs. DLL dependencies resolve only in the DLL directory and System32.
 - `pino_threads.h` / `pino_threads.c` implement D-198 OS tasks and bounded FIFO channels. Define `PINO_THREADS` consistently for every translation unit and use `-pthread` on POSIX. Enable the stress suite with `PINO_TEST_THREADS`.
 - `pino_net.h` / `pino_net.c` implement blocking IPv4 TCP with opaque RC handles and monotonic deadlines (thread-safe tri-state `InterlockedCompareExchange` Win32 init for `WSAStartup` and TCC `GetTickCount64` under `PINO_THREADS`). Enable the loopback suite with `-DPINO_TEST_NET`.
 - `pino_tls.h` / `pino_tls.c`: opt-in (`-DPINO_TLS`; empty ISO C99 TU when undefined) TLS 1.2/1.3 client over a retained `PinoTcpStream*` (supports `pino_tls_connect`, StartTLS `pino_tls_upgrade_tcp`, deadline-aware read/receive/write, and idempotent `close_notify`). Zero changes to `pino_net.{h,c}`.
@@ -56,6 +59,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 ### Test Suite Map (`runtime-re/tests/`)
 - `test_harness.h`: shared `CHECK`/`LIT` macros, `str_is`, `run_child`, `contains`, `expect_panic`.
 - `test_optional.inc` registers optional suites for the test hub. With `PINO_NUMERIC` and `PINO_TEST_NUMERIC`, `test_half.inc` checks every binary16 encoding and finite midpoint, direct rounding, checked casts, binary32 arithmetic and map keys.
+- `test_sqlite_provider.inc` (`PINO_SQLITE`) checks each required export, fake engine validation, owned diagnostics and Windows loader failures offline. Keep test overrides alive until all users finish, then restore the provider with `pino_sqlite_provider_set_test_override(NULL)`.
 - `test_numeric_format.inc` checks exact rounding intervals, minimality and nearest decimal selection for every finite binary16 and sampled binary32 values, plus special values, unsigned boundaries and allocation-free strings.
 - `test_alloc.inc`: layout, RC, slab freelist/reclaim, panics, `-DPINO_DEBUG_RC`, and `-DPINO_STATS` tests.
 - `test_str_1.inc`: core `PinoString`, UTF-8 SWAR boundary, and owned-append tests.
@@ -106,7 +110,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - **ASan/UBSan (Linux CI)**: automatically disables the slab free list (`PINO_HAS_ASAN`) so ASan keeps per-object redzones and checks.
 
 ## Verification
-Run the full C runtime matrix (encoding/LF, GCC 6-mode syntax checks, TCC `-c`, and all 4 `test_runtime.c` modes with `allocs == frees`):
+Run the full C runtime matrix (encoding/LF, GCC 7-mode syntax checks, TCC `-c`, and all 4 `test_runtime.c` modes with `allocs == frees`):
 ```powershell
 .\tools\verify.ps1 -CRuntime
 ```

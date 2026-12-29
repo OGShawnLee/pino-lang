@@ -17,7 +17,7 @@ if (-not ($CRuntime -or ($CRuntimeFilter -ne '') -or $Format -or $Gate -or $Quic
   Write-Host 'Usage: .\tools\verify.ps1 [-CRuntime] [-CRuntimeFilter <pattern>] [-Format [-ChangedOnly]] [-Gate [-ChangedOnly]] [-Quick [-Filter <pattern>]] [-All]'
   Write-Host ''
   Write-Host 'Switches:'
-  Write-Host '  -CRuntime            Check runtime-re/ encoding/LF, GCC 6-mode syntax, TCC -c, and parallel 4x test_runtime.c modes.'
+  Write-Host '  -CRuntime            Check runtime-re/ encoding/LF, GCC 7-mode syntax, TCC -c, and parallel 4x test_runtime.c modes.'
   Write-Host '  -CRuntimeFilter <p>  Fast C runtime iteration: syntax-check matching runtime-re/*.c files and run TCC default test_runtime only.'
   Write-Host '  -Format              Run dotnet format whitespace --verify-no-changes on pino-csharp-re/Pino.sln.'
   Write-Host '  -ChangedOnly         Scope -Format (or -Gate format step) to changed/untracked *.cs files under pino-csharp-re/.'
@@ -284,7 +284,8 @@ try {
         @{ Name = '-DPINO_STATS'; Flag = '-DPINO_STATS' },
         @{ Name = '-DPINO_THREADS'; Flag = '-DPINO_THREADS' },
         @{ Name = '-DPINO_TLS'; Flag = '-DPINO_TLS' },
-        @{ Name = '-DPINO_NUMERIC'; Flag = '-DPINO_NUMERIC' }
+        @{ Name = '-DPINO_NUMERIC'; Flag = '-DPINO_NUMERIC' },
+        @{ Name = '-DPINO_SQLITE'; Flag = '-DPINO_SQLITE' }
       )
       $compileJobs = New-Object 'System.Collections.Generic.List[object]'
       foreach ($mode in $modes) {
@@ -308,12 +309,13 @@ try {
           Arguments = "-Iruntime-re -c `"$relC`" -o `"$objOut`""
           Description = "TCC compile check: $relC"
         })
-        if ($cf.Name -eq 'pino_numeric.c') {
-          $numericOut = Join-Path $tmpDir 'tcc_numeric_enabled.o'
+        if ($cf.Name -in @('pino_numeric.c', 'pino_sqlite.c')) {
+          $featureFlag = '-D' + $cf.BaseName.ToUpperInvariant()
+          $featureOut = Join-Path $tmpDir "tcc_$($cf.BaseName)_enabled.o"
           [void]$compileJobs.Add([pscustomobject]@{
             FileName = $tcc
-            Arguments = "-DPINO_NUMERIC -Iruntime-re -c `"$relC`" -o `"$numericOut`""
-            Description = "TCC compile check (-DPINO_NUMERIC): $relC"
+            Arguments = "$featureFlag -Iruntime-re -c `"$relC`" -o `"$featureOut`""
+            Description = "TCC compile check ($featureFlag): $relC"
           })
         }
       }
@@ -342,6 +344,7 @@ try {
       if (Test-Path 'runtime-re\pino_http.c') { $testFlags += '-DPINO_TEST_HTTP ' }
       if (Test-Path 'runtime-re\pino_tls.c') { $testFlags += '-DPINO_TLS -DPINO_TEST_TLS ' }
       if (Test-Path 'runtime-re\pino_numeric.c') { $testFlags += '-DPINO_NUMERIC -DPINO_TEST_NUMERIC ' }
+      if (Test-Path 'runtime-re\pino_sqlite.c') { $testFlags += '-DPINO_SQLITE ' }
       $tccLink = ''
       $gccLink = ''
       if (Test-Path 'runtime-re\pino_net.c') {
