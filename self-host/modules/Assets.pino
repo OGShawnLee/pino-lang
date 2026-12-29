@@ -1,0 +1,274 @@
+module Assets
+
+import Workspace
+
+# Sorted file records double as a dependency manifest. Each blob ID is
+# local to the pack and identifies the first copy of those exact bytes.
+pub struct AssetFile {
+  pub path string
+  pub mime string
+  pub blob int
+  pub digest string
+}
+
+pub struct AssetPack {
+  pub mut files []AssetFile
+  pub blobs [][]byte
+  pub has_index bool
+  pub total_bytes int
+}
+
+fn component(name string) bool {
+  if name == "" or name:starts_with(".") or name:ends_with(".") { return false }
+  for i in name:byte_len {
+    val b = int(name:byte_at(i))
+    if b >= 65 and b <= 90 or b >= 97 and b <= 122 or b >= 48 and b <= 57 { continue }
+    if b != 45 and b != 46 and b != 95 { return false }
+  }
+  val base = name:split(".")[0]:lower()
+  if base in ["con", "prn", "aux", "nul"] { return false }
+  if base:byte_len == 4 and (base:starts_with("com") or base:starts_with("lpt")) {
+    val b = int(base:byte_at(3))
+    if b >= 49 and b <= 57 { return false }
+  }
+  return true
+}
+
+fn portable(path string) bool {
+  if path == "" or path:byte_len > 240 or path:starts_with("/") or path:ends_with("/") or path:contains("//") { return false }
+  val parts = path:split("/")
+  if parts:len > 32 { return false }
+  for part in parts { if not component(part) { return false } }
+  return true
+}
+
+# Pure lexical checks for editor buffers. The helper pins the full directory
+# chain and checks handles on a trusted local build.
+pub fn resolve(project Workspace::Project, source string, literal string) Result[string, string] {
+  if source == "" or source == "-" or source:starts_with("<") or source:contains("://") or source:contains(str(rune(0))) {
+    return Result::Failure("embed_dir needs a source file with a package root.")
+  }
+  val path = if literal:ends_with("/") then literal:byte_slice(0, literal:byte_len - 1) else literal
+  if not portable(path) { return Result::Failure("Use a portable relative directory path in embed_dir.") }
+  val file = Workspace::absolute(source)
+  val owner = project:owner(file)
+  val root = if owner != "" then project:packages[owner]:dir else if project:root != "" then project:root else path_dir(file)
+  val dir = Workspace::absolute(path_join(path_dir(file), path))
+  val prefix = if root:ends_with("/") then root else root + "/"
+  if root == "" or not file:starts_with(prefix) or not dir:starts_with(prefix) or project:owner(dir + "/") != owner {
+    return Result::Failure("The embedded directory must be inside the declaring file's package.")
+  }
+  return Result::Success(dir)
+}
+
+fn mime(path string) string {
+  val dot = path:last_index_of(".")
+  if dot < 0 { return "" }
+  return match path:substring(dot + 1, path:len - dot - 1):lower() {
+    when "htm", "html" -> "text/html"
+    when "css" -> "text/css"
+    when "js", "mjs" -> "text/javascript"
+    when "json" -> "application/json"
+    when "svg" -> "image/svg+xml"
+    when "png" -> "image/png"
+    when "jpeg", "jpg" -> "image/jpeg"
+    when "webp" -> "image/webp"
+    when "ico" -> "image/x-icon"
+    when "woff2" -> "font/woff2"
+    when "wasm" -> "application/wasm"
+    else -> ""
+  }
+}
+
+pub fn valid(pack AssetPack) bool {
+  if pack:files:len > 4096 or pack:blobs:len > pack:files:len { return false }
+  var previous = ""
+  var total = 0
+  var index = false
+  var names = map[string, string]
+  for f in pack:files {
+    val path = f:path
+    if path:byte_len > 240 or not path:starts_with("/") { return false }
+    val relative = path:byte_slice(1, path:byte_len)
+    if not portable(relative) { return false }
+    if not Workspace::less_utf8(previous, path) or f:mime == "" or mime(path) != f:mime { return false }
+    var prefix = ""
+    for part in relative:split("/") {
+      prefix += "/" + part
+      val key = prefix:lower()
+      if key in names and names[key] != prefix { return false }
+      names[key] = prefix
+    }
+    if f:blob < 0 or f:blob >= pack:blobs:len { return false }
+    val size = pack:blobs[f:blob]:len
+    if size > 16777216 { return false }
+    total += size
+    if path == "/index.html" { index = true }
+    previous = path
+  }
+  return index and pack:has_index and total == pack:total_bytes and total <= 33554432
+}
+
+val invalid = "Invalid pino-asset-pack output."
+
+# 226a emits data as 16-byte hex rows followed by a manifest. Never compile
+# or evaluate that text. Bound input chunks and partial lines independently.
+struct Reader {
+  input File
+  mut lines []string
+  mut pos int
+  mut tail string
+
+  mut fn line() Result[string, string] {
+    for pos == lines:len {
+      val chunk = input:read(65536) or { return Result::Failure(invalid) }
+      if chunk:len == 0 { return Result::Failure(invalid) }
+      val text = bytes_to_string(chunk) or { return Result::Failure(invalid) }
+      val joined = tail + text
+      lines = joined:split("\n")
+      pos = 0
+      tail = lines[lines:len - 1]
+      lines:pop()
+      if tail:byte_len > 400 { return Result::Failure(invalid) }
+    }
+    val row = lines[pos]
+    if row:byte_len > 400 { return Result::Failure(invalid) }
+    pos += 1
+    return Result::Success(row)
+  }
+
+  mut fn expect_line(expected string) Result[void, string] {
+    val row = self:line()?
+    if row != expected { return Result::Failure(invalid) }
+    return Result::Success
+  }
+
+  mut fn data(left int) Result[[]byte, string] {
+    var bytes = []byte
+    for {
+      val row = self:line()?
+      val done = row:ends_with("};")
+      val n = row:byte_len - (if done then 2 else 0)
+      if n < 5 or n > 80 or n % 5 != 0 or not done and n != 80 { return Result::Failure(invalid) }
+      if bytes:len + (n // 5) > min(left, 16777216) { return Result::Failure("Embedded assets exceed the size limit.") }
+      for i in (n // 5) {
+        val j = i * 5
+        val hi = digit(int(row:byte_at(j + 2)))
+        val lo = digit(int(row:byte_at(j + 3)))
+        if int(row:byte_at(j)) != 48 or int(row:byte_at(j + 1)) != 120 or int(row:byte_at(j + 4)) != 44 or hi < 0 or lo < 0 {
+          return Result::Failure(invalid)
+        }
+        bytes:push(byte(hi * 16 + lo))
+      }
+      if done { break }
+    }
+    return Result::Success(bytes)
+  }
+}
+
+fn digit(b int) int {
+  if b >= 48 and b <= 57 { return b - 48 }
+  if b >= 97 and b <= 102 { return b - 87 }
+  return -1
+}
+
+fn decode(mut r Reader) Result[AssetPack, string] {
+  r:expect_line("#include <stddef.h>")?
+  r:expect_line("#include <stdint.h>")?
+  r:expect_line("")?
+  var blobs = [][]byte
+  var ids = []int
+  var digests = []string
+  var by_hash = map[string, []int]
+  var total = 0
+  for {
+    val line = r:line()?
+    if line == "" { break }
+    val head = "static const uint8_t pino_assets_v1_data_$(ids:len)[] = {"
+    if ids:len >= 4096 or line != head and line != head + " 0 };" { return Result::Failure(invalid) }
+    var data = []byte
+    if line == head { data = r:data(33554432 - total)? }
+    total += data:len
+    val hash = sha256(data)
+    if hash not in by_hash { by_hash[hash] = []int }
+    var id = blobs:len
+    for candidate in by_hash[hash] {
+      if blobs[candidate] == data { id = candidate break }
+    }
+    if id == blobs:len {
+      blobs:push(data)
+      by_hash[hash]:push(id)
+    }
+    ids:push(id)
+    digests:push(hash)
+  }
+  r:expect_line("typedef struct { const char *path; const char *mime; const uint8_t *data; size_t size; } pino_assets_v1_entry;")?
+  r:expect_line("const pino_assets_v1_entry pino_assets_v1_entries[] = {")?
+  var files = []AssetFile
+  var index = false
+  for i, id in ids {
+    val line = r:line()?
+    val parts = line:split("\"")
+    if parts:len != 5 { return Result::Failure(invalid) }
+    val path = parts[1]
+    val kind = mime(path)
+    if kind == "" { return Result::Failure("Unsupported embedded asset type '$path'.") }
+    if line != "    {\"$path\", \"$kind\", pino_assets_v1_data_$i, $(blobs[id]:len)}," { return Result::Failure(invalid) }
+    files:push(AssetFile { path, mime: kind, blob: id, digest: digests[i] })
+    if path == "/index.html" { index = true }
+  }
+  r:expect_line("};")?
+  r:expect_line("const size_t pino_assets_v1_count = $(ids:len);")?
+  val extra = r:input:read(1) or { return Result::Failure(invalid) }
+  val pack = AssetPack { files, blobs, has_index: index, total_bytes: total }
+  if r:pos != r:lines:len or r:tail != "" or extra:len != 0 or not valid(pack) { return Result::Failure(invalid) }
+  return Result::Success(pack)
+}
+
+@@Testable fn read_pack(path string) Result[AssetPack, string] {
+  val input = file_open(path, "r") or { return Result::Failure("Cannot read the packed assets.") }
+  var reader = Reader { input, lines: []string, pos: 0, tail: "" }
+  val result = decode(mut reader)
+  input:close()
+  return result
+}
+
+fn invoke(helper string, dir string, output string) Result[AssetPack, string] {
+  val run = exec_process(helper, [dir, output, "--prefix", "pino_assets_v1", "--max-files", "4096", "--max-bytes", "33554432"]) or {
+    return Result::Failure("Cannot start pino-asset-pack. Check your Pino installation.")
+  }
+  if run:exit_code != 0 { return Result::Failure("Cannot embed assets. $(run:stderr:trim())") }
+  return read_pack(output)
+}
+
+pub fn pack(helper string, dir string) Result[AssetPack, string] {
+  if helper == "" {
+    return Result::Failure("Install pino-asset-pack beside the Pino compiler or in your Pino tooling directory.")
+  }
+  val nonce = random_bytes(16) or { return Result::Failure("Cannot reserve a private asset file.") }
+  val token = hex_encode(nonce)
+  val os = env("OS") or { yield "" }
+  val windows = os == "Windows_NT" or temp_dir():contains("\\")
+  val problem = "Cannot prepare a private temporary directory for assets."
+  var base = "/tmp/pino-assets-$token"
+  if windows {
+    # Inherit the user's private profile ACL. File names are unique across
+    # concurrent invocations, and only the empty cache directory persists.
+    val user = env("USERPROFILE") or { return Result::Failure(problem) }
+    base = "$user/.pino/tmp/assets"
+    for path in ["$user/.pino", "$user/.pino/tmp", base] {
+      if not is_dir(path) { make_dir(path) or { if not is_dir(path) { return Result::Failure(problem) } } }
+    }
+  } else {
+    val made = exec_process("/bin/mkdir", ["-m", "700", base]) or { return Result::Failure(problem) }
+    if made:exit_code != 0 { return Result::Failure(problem) }
+  }
+  val output = "$base/$token.pack"
+  val result = invoke(helper, dir, output)
+  if file_exists(output) { remove_file(output) or { return Result::Failure("Cannot remove temporary asset data.") } }
+  if not windows {
+    val removed = exec_process("/bin/rmdir", [base]) or { return Result::Failure(problem) }
+    if removed:exit_code != 0 { return Result::Failure("Cannot remove the temporary asset directory.") }
+  }
+  return result
+}

@@ -67,8 +67,13 @@ fn json_options(mut c State, mods Modifiers, field int) string {
 
 fn check_wire_names(mut c State, token int) {
   var seen = set[string]
+  val owner = c:lookup(c:words[token])
+  val annotated = owner >= 0 and c:symbols[owner]:mods:json_args:len > 0
   for _, member in c:scopes[c:scope]:names {
     val s = c:symbols[member]
+    if s:kind == Binding::Field and (annotated or s:mods:json_args:len > 0) {
+      c:codecs:push(CodecUse { typ: s:typ, operation: "@@JSON", file: c:file, span: c:a:span(token, token + 1) })
+    }
     if s:kind != Binding::Field or s:skip { continue }
     if s:wire in seen { c:error(token, "PN3102", "Duplicate JSON field '$(s:wire)'.") }
     seen:add(s:wire)
@@ -164,7 +169,9 @@ fn json_eligible(mut c State, typ int) bool {
 
 fn validate_codecs(mut c State) {
   for use in c:codecs {
-    if json_eligible(mut c, use:typ) { continue }
+    if use:operation == "@@JSON" {
+      if not blocked_storage(c, use:typ, false, true) { continue }
+    } else if json_eligible(mut c, use:typ) { continue }
     val message = "Cannot use '$(type_name(c:types, use:typ))' with $(use:operation)."
     c:diagnostics:push(Diagnostic { code: "PN3102", severity: Severity::Error, message: message, span: use:span })
     c:diagnostic_files:push(use:file)

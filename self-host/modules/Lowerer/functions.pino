@@ -303,6 +303,7 @@ fn lower_function(mut b Builder, j Job) {
 # Binary spines and function discovery, which can be unbounded, are iterative.
 pub fn lower(unit CompiledUnit, checked CheckResult) IRModule {
   val module_ir = IRModule {
+    assets: checked:assets,
     types: checked:types, defs: []IRTypeDef, paths: []string, globals: []IRSlot,
     funcs: []IRFunc, initializers: []int, shutdown: []int, http_factories: []int, entry: -1, tests: []int, rc: false
   }

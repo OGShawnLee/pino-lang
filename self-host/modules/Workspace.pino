@@ -52,7 +52,7 @@ pub fn absolute(raw string) string {
   return root + parts:join("/")
 }
 
-fn less_utf8(a string, b string) bool {
+pub fn less_utf8(a string, b string) bool {
   val n = if a:byte_len < b:byte_len then a:byte_len else b:byte_len
   for i in n {
     val x = int(a:byte_at(i))

@@ -3,7 +3,7 @@ module Driver
 from Source import SourceFile, Severity
 import Workspace
 from Modules import load, load_project, dir_module_of, CompiledUnit
-from Checker import check_unit, CheckResult
+from Checker import check_unit, check_local, CheckResult
 from Lowerer import lower
 from IR import verify_module, IRModule, print_module
 from RCPasses import run_passes
@@ -190,8 +190,21 @@ fn diagnostics(unit CompiledUnit, checked CheckResult) string {
   return lines:join("\n")
 }
 
-fn generate_ir(unit CompiledUnit, pre_rc bool) Result[IRModule, string] {
-  val checked = check_unit(unit)
+# Never search the input project, cwd or PATH for an executable to run
+# during type checking. Only the installed compiler and user kit are trusted.
+fn asset_helper() string {
+  val name = "pino-asset-pack" + suffix()
+  for root in [path_dir(executable_path()), home()] {
+    if root == "" or root == "." or root == "/.pino" { continue }
+    for path in ["$root/$name", "$root/tooling/$name", "$root/tools/asset-pack/$name"] {
+      if file_exists(path) { return path }
+    }
+  }
+  return ""
+}
+
+fn generate_ir(unit CompiledUnit, pre_rc bool, trusted bool) Result[IRModule, string] {
+  val checked = if trusted then check_local(unit, asset_helper()) else check_unit(unit)
   val problems = diagnostics(unit, checked)
   if problems != "" { return Result::Failure(problems) }
   var m = lower(unit, checked)
@@ -205,7 +218,7 @@ fn generate_ir(unit CompiledUnit, pre_rc bool) Result[IRModule, string] {
 }
 
 pub fn generate(unit CompiledUnit) Result[IRModule, string] {
-  return generate_ir(unit, false)
+  return generate_ir(unit, false, false)
 }
 
 fn basename(path string) string {
@@ -302,17 +315,42 @@ pub fn execute(m IRModule, action string, options Options) Output {
 }
 
 pub fn file(action string, path string, options Options) Output {
-  if action == "check" and options:json {
-    val payload = MCP::check_path(path)
-    return Output { code: if payload:ok then 0 else 1, stdout: payload:text, stderr: "" }
+  val source = read_file(path) or {
+    if action == "check" and options:json {
+      val data = JSON::Object(map[string, JSON] { "ok" -> JSON::Bool(false), "error" -> JSON::String("Pino could not read '$path'.") })
+      return Output { code: 1, stdout: json_stringify(data), stderr: "" }
+    }
+    return error("Cannot read '$path'. $(str(err))")
   }
-  val source = read_file(path) or { return error("Cannot read '$path'. $(str(err))") }
   return process_unit(action, path, options, load(SourceFile::new(path, source)))
+}
+
+# Preserve the MCP diagnostic schema while keeping the trusted entry point
+# separate from MCP's file and buffer checks.
+fn check_json(unit CompiledUnit, checked CheckResult) Output {
+  var items = []JSON
+  var errors = 0
+  for i, d in checked:diagnostics {
+    val file = checked:diagnostic_files[i]
+    val path = if file < 0 then "<prelude>" else unit:files[file]:tree:arena:source:path
+    val bad = d:severity == Severity::Error
+    if bad { errors += 1 }
+    items:push(JSON::Object(map[string, JSON] {
+      "code" -> JSON::String(d:code), "severity" -> JSON::String(if bad then "error" else "hint"),
+      "message" -> JSON::String(d:message), "file" -> JSON::String(path),
+      "line" -> JSON::Number(float(d:span:line)), "col" -> JSON::Number(float(d:span:col))
+    }))
+  }
+  val data = JSON::Object(map[string, JSON] {
+    "diagnostics" -> JSON::Array(items), "errorCount" -> JSON::Number(float(errors)), "ok" -> JSON::Bool(errors == 0)
+  })
+  return Output { code: if errors == 0 then 0 else 1, stdout: json_stringify(data), stderr: "" }
 }
 
 fn process_unit(action string, path string, options Options, unit CompiledUnit) Output {
   if action == "check" {
-    val result = check_unit(unit)
+    val result = check_local(unit, asset_helper())
+    if options:json { return check_json(unit, result) }
     val problems = diagnostics(unit, result)
     if problems != "" { return error(problems) }
     return ok("Checked $(unit:files:len) file(s).")
@@ -326,7 +364,7 @@ fn process_unit(action string, path string, options Options, unit CompiledUnit) 
   if opts:emit_path != "" and (opts:emit_path == path or opts:emit_path == opts:output) {
     return error("Use a different file for C output.")
   }
-  val m = generate_ir(unit, action == "ir" and opts:pre_rc) or { return error(err) }
+  val m = generate_ir(unit, action == "ir" and opts:pre_rc, true) or { return error(err) }
   if action == "ir" { return ok(print_module(m)) }
   return execute(m, action, opts)
 }

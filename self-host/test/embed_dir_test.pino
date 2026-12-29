@@ -1,0 +1,302 @@
+import Assets
+import Workspace
+from Source import SourceFile, Severity
+from Modules import load, load_project, load_with
+from Checker import check, check_unit, check_local, CheckResult
+from Types import TypeTable, TypeTag, embedded_dir_type, is_refcounted
+from Lowerer import lower
+from IR import verify_module, Op, inst
+from RCPasses import run_passes
+
+fn errors(result CheckResult) string {
+  var lines = []string
+  for d in result:diagnostics {
+    if d:severity == Severity::Error { lines:push("$(d:code) $(d:message)") }
+  }
+  return lines:join("\n")
+}
+
+fn rejects(text string, code string) {
+  val message = errors(check(SourceFile::new("app/main.pino", text)))
+  if not message:contains(code) { panic("Expected $code for '$text', got '$message'.") }
+}
+
+fn bad(path string) { rejects("val x = embed_dir(\"$path\")", "PN3110") }
+
+test "EmbeddedDir follows the fixed primitives and has no payload or lifetime management" {
+  val table = TypeTable::new()
+  assert embedded_dir_type == 20 and table:types[19]:name == "f16"
+  val info = table:types[embedded_dir_type]
+  assert info:name == "EmbeddedDir" and info:kind == TypeTag::Resource and info:count == 0
+  assert not is_refcounted(table, embedded_dir_type)
+  rejects("fn f(d EmbeddedDir[int]) {}", "PN3110")
+  rejects("val fake = EmbeddedDir", "PN3102")
+  rejects("fn f(d EmbeddedDir) { d:close() }", "PN3208")
+}
+
+test "only an ordinary literal in a direct call is accepted" {
+  rejects("val dir = \"web\" val x = embed_dir(dir)", "PN3110")
+  rejects("val dir = \"web\" val x = embed_dir(\"\$dir/\")", "PN3110")
+  for arg in ["", "r\"web\"", "(\"web\")", "\"we\" + \"b\"", "\"one\", \"two\"", "1"] {
+    rejects("val x = embed_dir($arg)", "PN3110")
+  }
+  rejects("val x = embed_dir[string](\"web\")", "PN3110")
+  rejects("val f = embed_dir val x = f(\"web\")", "PN3110")
+  rejects("val x = (embed_dir)(\"web\")", "PN3110")
+}
+
+test "a user function named embed_dir is resolved normally" {
+  val unit = load(SourceFile::new("app/main.pino", "fn embed_dir(n int) int { return n } val x = embed_dir(42)"))
+  val result = check_local(unit, "")
+  assert errors(result) == "" and result:assets:len == 0
+  assert verify_module(lower(unit, result)):len == 0
+}
+
+test "paths reject absolute, drive, UNC, backslash and NUL" {
+  for path in ["", "/web", "C:web", "D:/web", "//server/share", "\\\\server\\web", "a\\b", "we" + str(rune(0)) + "b"] {
+    assert Assets::resolve(Workspace::empty_project(), "app.pino", path) is Result::Failure
+    if path:contains(str(rune(0))) { rejects("val x = embed_dir(\"$path\")", "PN1016") }
+    else { bad(path:replace("\\", "\\\\")) }
+  }
+}
+
+test "paths reject traversal, hidden and empty segments and nonportable names" {
+  for path in [".", "..", "a/../b", "./web", "a/./b", "web//", "a//b", ".env", "web/.git", "dir.", "a b", "a?b", "a:b", "caf" + str(rune(233))] { bad(path) }
+  var deep = "a"
+  var long = "z"
+  for i in 32 { deep += "/a" }
+  for i in 240 { long += "z" }
+  bad(deep)
+  bad(long)
+}
+
+test "reserved device basenames are checked case insensitively before extensions" {
+  for name in ["CON", "prn", "Aux", "nul.txt", "a/CoM1.js", "lPt9", "COM9", "LPT1.foo.bar"] { bad(name) }
+  val proj = Workspace::empty_project()
+  assert Assets::resolve(proj, "app.pino", "CONSOLE/lpt10/assets-x_2.3/"):unwrap() == Workspace::absolute("CONSOLE/lpt10/assets-x_2.3")
+}
+
+test "stdin and virtual buffers without a source root are rejected" {
+  for path in ["", "-", "<stdin>", "<mcp>", "untitled://scratch"] {
+    val unit = load_project(SourceFile::new(path, "val x = embed_dir(\"web\")"), []SourceFile, Workspace::empty_project())
+    assert errors(check_unit(unit)):contains("source file")
+  }
+}
+
+test "source files cannot escape the workspace or cross into another package" {
+  val base = Workspace::absolute("project")
+  var project = Workspace::Project { root: base, packages: map[string, Workspace::Package] }
+  project:packages["Nested"] = Workspace::Package { name: "Nested", dir: "$base/nested", modules: "$base/nested/modules", entry: "" }
+  assert Assets::resolve(project, "$(base)2/app.pino", "web") is Result::Failure
+  assert Assets::resolve(project, "$base/app.pino", "nested/web") is Result::Failure
+  assert Assets::resolve(project, "$base/nested/src/file.pino", "web/"):unwrap() == "$base/nested/src/web"
+}
+
+test "overlay checks validate paths without resolving helpers or reading assets" {
+  val path = Workspace::absolute("virtual/app.pino")
+  val source = SourceFile::new(path, "val x EmbeddedDir = embed_dir(\"does-not-exist/\")")
+  val unit = load_with(source, [source])
+  val checked = check_unit(unit)
+  assert errors(checked) == "" and checked:assets:len == 0
+  assert errors(check_local(unit, "")):contains("Install pino-asset-pack")
+  val bad_source = SourceFile::new(path, "val x = embed_dir(\"../web\")")
+  assert errors(check_unit(load_with(bad_source, [bad_source]))):contains("relative")
+}
+
+test "asset handles cannot enter JSON codecs or annotated records" {
+  rejects("fn f(d EmbeddedDir) { json_encode(d) }", "PN3102")
+  rejects("val v = json_decode[EmbeddedDir](\"{}\")", "PN3102")
+  rejects("@@JSON(rename_all = \"camelCase\") struct Payload { data []EmbeddedDir }", "PN3102")
+  rejects("struct Payload { @@JSON(\"dir\") data EmbeddedDir }", "PN3102")
+}
+
+test "asset handles cannot enter channels or spawn captures" {
+  rejects("val q = channel[EmbeddedDir](1)", "PN3606")
+  rejects("fn f(c Channel[EmbeddedDir]) {}", "PN3606")
+  rejects("fn f(d EmbeddedDir) { val t = spawn fn { return d } t:join() }", "PN3606")
+  rejects("fn f(d EmbeddedDir) { val t = spawn fn { return type(d) } t:join() }", "PN3606")
+}
+
+test "asset equality and hashing are rejected even in stored fields" {
+  rejects("fn f(x EmbeddedDir) { assert x == x }", "PN3203")
+  rejects("struct Box { x EmbeddedDir } fn f(b Box) { assert b != b }", "PN3203")
+  rejects("fn f(d map[EmbeddedDir, int]) {}", "PN3102")
+}
+
+fn windows() bool {
+  val os = env("OS") or { yield "" }
+  return os == "Windows_NT" or temp_dir():contains("\\")
+}
+
+fn temp() string {
+  if windows() { return Workspace::absolute(env("TEMP"):unwrap()) }
+  return Workspace::absolute(temp_dir())
+}
+
+fn fixture() string {
+  val root = "$(temp())/pino assets $(hex_encode(random_bytes(12):unwrap()))"
+  make_dir(root):unwrap()
+  make_dir("$root/web"):unwrap()
+  write_file("$root/web/index.html", "html"):unwrap()
+  write_file("$root/web/app.js", "app"):unwrap()
+  write_file("$root/web/copy.js", "app"):unwrap()
+  write_file("$root/web/style.css", ""):unwrap()
+  val file = file_open("$root/web/Logo.PNG", "w"):unwrap()
+  file:write([byte(0), byte(255), byte(13), byte(10), byte(0)]):unwrap()
+  file:close()
+  val cc = if windows() then "gcc.exe" else "cc"
+  val built = exec_process(cc, ["-std=c99", "tools/asset-pack/main.c", "-o", "$root/pack.exe"]):unwrap()
+  if built:exit_code != 0 { panic(built:stderr) }
+  return root
+}
+
+fn quote(path string) string { return "'" + path:replace("'", "''") + "'" }
+
+fn cleanup(root string) {
+  assert path_dir(root) == temp() and path_base(root):starts_with("pino assets ")
+  if windows() {
+    val run = exec_process("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Remove-Item", "-LiteralPath", quote(root), "-Recurse"]):unwrap()
+    assert run:exit_code == 0
+  } else {
+    for name in list_dir("$root/web"):unwrap() { remove_file("$root/web/$name"):unwrap() }
+    remove_file("$root/pack.exe"):unwrap()
+    assert exec_process("rmdir", ["$root/web", root]):unwrap():exit_code == 0
+  }
+  assert not is_dir(root)
+}
+
+fn snapshot(root string) Assets::AssetPack {
+  return Assets::pack("$root/pack.exe", "$root/web") or { panic(err) }
+}
+
+test "real packs are byte sorted, deterministic, exact and deduplicated" {
+  val root = fixture()
+  val pack = snapshot(root)
+  assert pack == snapshot(root)
+  assert pack:files:len == 5 and pack:blobs:len == 4 and pack:has_index and pack:total_bytes == 15
+  val paths = ["/Logo.PNG", "/app.js", "/copy.js", "/index.html", "/style.css"]
+  val kinds = ["image/png", "text/javascript", "text/javascript", "text/html", "text/css"]
+  for i, f in pack:files {
+    assert f:path == paths[i] and f:mime == kinds[i]
+    assert f:digest == sha256(pack:blobs[f:blob])
+  }
+  assert pack:blobs[pack:files[0]:blob] == [byte(0), byte(255), byte(13), byte(10), byte(0)]
+  assert pack:blobs[pack:files[4]:blob]:len == 0
+  assert pack:files[1]:blob == pack:files[2]:blob
+  cleanup(root)
+}
+
+test "rechecking identical source tracks additions, removals and same-size content edits" {
+  val root = fixture()
+  val source = SourceFile::new("$root/main.pino", "val d = embed_dir(\"web\")")
+  val unit = load(source)
+  val helper = "$root/pack.exe"
+  val original = check_local(unit, helper):assets
+  assert original:len == 1
+  write_file("$root/web/new.mjs", "x"):unwrap()
+  assert check_local(unit, helper):assets[0]:files:len == 6
+  remove_file("$root/web/new.mjs"):unwrap()
+  assert check_local(unit, helper):assets == original
+  write_file("$root/web/app.js", "APP"):unwrap()
+  assert check_local(unit, helper):assets != original
+  cleanup(root)
+}
+
+test "imported calls resolve relative to the declaring file and cross chunk boundaries" {
+  val root = fixture()
+  val file = file_open("$root/web/large.wasm", "w"):unwrap()
+  val bytes = []byte { len: 65537, init: byte(128) }
+  file:write(bytes):unwrap()
+  file:close()
+  val entry = SourceFile::new("$root/child/src/main.pino", "import Site val x = Site::site()")
+  var project = Workspace::Project { root, packages: map[string, Workspace::Package] }
+  project:packages["Local"] = Workspace::Package { name: "Local", dir: root, modules: root, entry: "" }
+  write_file("$root/Site.pino", "module Site pub fn site() EmbeddedDir { return embed_dir(\"web\") }"):unwrap()
+  val unit = load_project(entry, []SourceFile, project)
+  remove_file("$root/Site.pino"):unwrap()
+  val checked = check_local(unit, "$root/pack.exe")
+  if errors(checked) != "" { panic(errors(checked)) }
+  assert checked:assets:len == 1
+  val pack = checked:assets[0]
+  assert pack:files[4]:mime == "application/wasm" and pack:blobs[pack:files[4]:blob] == bytes
+  assert verify_module(lower(unit, checked)):len == 0
+  cleanup(root)
+}
+
+test "a damaged helper manifest cannot supply data or aliases to the IR" {
+  val root = fixture()
+  val path = "$root/output"
+  assert exec_process("$root/pack.exe", ["$root/web", path, "--prefix", "pino_assets_v1"]):unwrap():exit_code == 0
+  val original = read_file(path):unwrap()
+  assert Assets::read_pack(path) is Result::Success
+  for damaged in [
+    original + "extra", original:replace("0xff,", "0xzz,"), original:replace("data_0, 5", "data_0, 4"),
+    original:replace("text/css", "text/html"), original:replace("/copy.js", "/APP.js"),
+    original:replace("/copy.js", "/app.JS"), original:replace("/app.js", "/../app.js"),
+    original:replace("v1_count = 5", "v1_count = 6"), original:byte_slice(0, 128)
+  ] {
+    assert damaged != original
+    write_file(path, damaged):unwrap()
+    assert Assets::read_pack(path) is Result::Failure
+  }
+  remove_file(path):unwrap()
+  cleanup(root)
+}
+
+test "unknown MIME and helper-only extensions fail and a root index is required" {
+  val root = fixture()
+  for name in ["bad.bin", "hello.txt", "a.gif", "font.woff", "test.xml", "noext"] {
+    write_file("$root/web/$name", "bad"):unwrap()
+    assert Assets::pack("$root/pack.exe", "$root/web") is Result::Failure
+    remove_file("$root/web/$name"):unwrap()
+  }
+  remove_file("$root/web/index.html"):unwrap()
+  assert Assets::pack("$root/pack.exe", "$root/web") is Result::Failure
+  cleanup(root)
+}
+
+test "the helper refuses directory junctions and symbolic links" {
+  val root = fixture()
+  val link = "$root/web/link"
+  if windows() {
+    val create = exec_process("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "New-Item", "-ItemType", "Junction", "-Path", quote(link), "-Target", quote(root)]):unwrap()
+    if create:exit_code != 0 { panic(create:stderr) }
+  } else { assert exec_process("ln", ["-s", root, link]):unwrap():exit_code == 0 }
+  val result = Assets::pack("$root/pack.exe", "$root/web")
+  if windows() {
+    assert exec_process("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "[IO.Directory]::Delete($(quote(link)))"]):unwrap():exit_code == 0
+  } else { remove_file(link):unwrap() }
+  assert result is Result::Failure
+  cleanup(root)
+}
+
+test "verified PIR uses one static pack for equivalent paths before and after RC" {
+  val root = fixture()
+  val unit = load(SourceFile::new("$root/main.pino", "val a = embed_dir(\"web/\") val b = embed_dir(\"web\")"))
+  val checked = check_local(unit, "$root/pack.exe")
+  assert errors(checked) == ""
+  var m = lower(unit, checked)
+  cleanup(root)
+  assert m:assets:len == 1 and verify_module(m):len == 0
+  var found = 0
+  for i, f in m:funcs {
+    for j, x in f:insts {
+      if x:op != Op::Intrinsic or x:text != "embed_dir" { continue }
+      found += 1
+      assert x:typ == embedded_dir_type and x:aux == 0 and x:args:len == 0
+      for aux in [-1, 1] {
+        var bad = m
+        bad:funcs[i]:insts[j] = inst(x:op, x:typ, x:text, aux, []int, x:line)
+        assert verify_module(bad):len > 0
+      }
+      var wrong = m
+      wrong:funcs[i]:insts[j] = inst(x:op, 3, x:text, 0, []int, x:line)
+      assert verify_module(wrong):join(""):contains("Invalid embedded directory")
+    }
+  }
+  assert found == 2
+  run_passes(mut m)
+  assert verify_module(m):len == 0
+  m:assets[0]:files:swap(0, 1)
+  assert verify_module(m):len > 0
+}

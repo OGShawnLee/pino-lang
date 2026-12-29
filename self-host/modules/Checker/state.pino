@@ -5,6 +5,8 @@ from Tokens import TokenKind
 from AST import ASTArena, Decl, DeclKind, Modifiers, modifiers
 from Parser import parse, ParseResult
 from Modules import load, CompiledUnit
+import Workspace
+import Assets
 from Types import TypeTable, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type
 
 pub enum Binding { Module Type Parameter Function Variable Argument Self Field Variant Builtin }
@@ -43,6 +45,8 @@ pub struct CheckedFile {
 }
 
 pub struct CheckResult {
+  pub assets []Assets::AssetPack
+  pub asset_ids map[string, int]
   pub types TypeTable
   pub symbols []Symbol
   pub scopes []Scope
@@ -125,6 +129,7 @@ fn frame() Frame {
 fn make_seed() State {
   val base = prelude()
   var c = State {
+    project: Workspace::empty_project(), requests: []AssetRequest,
     a: base:arena, file: -1, scope: 0, global: 0, mod_scope: 0, program_mode: false, allow_fixed: false,
     types: TypeTable::new(), symbols: []Symbol, scopes: []Scope, files: []CheckedFile,
     file_modules: []int, file_slots: map[int, int], file_states: []FileCheckState,
@@ -152,15 +157,22 @@ fn make_seed() State {
 val seed = make_seed()
 
 pub fn check_unit(unit CompiledUnit) CheckResult {
-  return check_with_options(unit, false)
+  return check_with_options(unit, false, false, "")
+}
+
+# Only the local driver can opt in. Editor and MCP loads, including those
+# with plausible absolute file names, never acquire a packing capability.
+pub fn check_local(unit CompiledUnit, helper string) CheckResult {
+  return check_with_options(unit, false, true, helper)
 }
 
 @@Testable fn check_fixed_unit(unit CompiledUnit) CheckResult {
-  return check_with_options(unit, true)
+  return check_with_options(unit, true, false, "")
 }
 
-fn check_with_options(unit CompiledUnit, allow_fixed bool) CheckResult {
+fn check_with_options(unit CompiledUnit, allow_fixed bool, trusted bool, helper string) CheckResult {
   var c = seed
+  c:project = unit:project
   if allow_fixed {
     c:allow_fixed = true
     define_fixed_builtins(mut c)
@@ -179,7 +191,15 @@ fn check_with_options(unit CompiledUnit, allow_fixed bool) CheckResult {
   validate_codecs(mut c)
   validate_http_pools(mut c, unit)
   validate_concurrency(mut c, unit)
+  var assets = []Assets::AssetPack
+  var ids = map[string, int]
+  if trusted and c:requests:len > 0 {
+    var clean = true
+    for d in c:diagnostics { if d:severity == Severity::Error { clean = false break } }
+    if clean { collect_assets(mut c, unit, helper, mut assets, mut ids) }
+  }
   return CheckResult {
+    assets, asset_ids: ids,
     types: c:types, scopes: c:scopes, symbols: c:symbols, files: c:files,
     expr_types: c:files[0]:expr_types, resolved_syms: c:files[0]:resolved_syms,
     http_factories: c:http_factories,
@@ -246,6 +266,8 @@ struct Comparison {
 }
 
 struct State {
+  mut project Workspace::Project
+  mut requests []AssetRequest
   mut a ASTArena
   mut file int
   mut scope int

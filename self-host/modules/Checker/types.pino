@@ -2,7 +2,7 @@ module Checker
 
 from Source import Diagnostic, Severity
 from AST import Slice, TypeKind
-from Types import TypeTag, type_name, substitute_type_params, unknown, unit_type, never, integer, decimal, regex_type
+from Types import TypeTag, type_name, substitute_type_params, unknown, unit_type, never, integer, decimal, regex_type, embedded_dir_type
 
 fn required_type(mut c State, index int) int {
   val typ = check_annotation(mut c, index)
@@ -143,6 +143,10 @@ fn contains_resource(c State, typ int) bool { return blocked_type(c, typ, false)
 # Comparability and snapshot transfer both depend on stored fields, not
 # method signatures. Snapshot transfer additionally excludes opaque values.
 fn blocked_type(c State, typ int, snapshot bool) bool {
+  return blocked_storage(c, typ, snapshot, false)
+}
+
+fn blocked_storage(c State, typ int, snapshot bool, assets_only bool) bool {
   var pending = [typ]
   var seen = set[int]
   var arguments = map[int, []int]
@@ -158,7 +162,7 @@ fn blocked_type(c State, typ int, snapshot bool) bool {
       if info:kind == TypeTag::Parameter and id not in arguments and id not in c:instances { return true }
     }
     match info:kind {
-      when TypeTag::Resource { return true }
+      when TypeTag::Resource { if not assets_only or id == embedded_dir_type { return true } }
       when TypeTag::Parameter {
         if id in arguments { for actual in arguments[id] { pending:push(actual) } }
         else if id in c:instances { for actual in c:instances[id] { pending:push(actual) } }

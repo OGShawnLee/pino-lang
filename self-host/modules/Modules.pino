@@ -23,6 +23,7 @@ pub struct ModuleFile {
 }
 
 pub struct CompiledUnit {
+  pub project Workspace::Project
   pub mut files []ModuleFile
   pub mut modules []LogicalModule
   pub mut order []int
@@ -309,6 +310,7 @@ pub fn load_project(source SourceFile, sources []SourceFile, project Workspace::
     overlay[path] = file
   }
   var unit = CompiledUnit {
+    project: project,
     files: []ModuleFile, modules: []LogicalModule, order: []int, module_order: []int,
     diagnostics: []Diagnostic, diagnostic_files: []int
   }

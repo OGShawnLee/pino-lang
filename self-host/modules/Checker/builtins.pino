@@ -1,11 +1,11 @@
 module Checker
 
-from Types import TypeTable, TypeTag, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, tcp_listener, tcp_stream, tls_stream, file_type, string_builder_type
+from Types import TypeTable, TypeTag, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, tcp_listener, tcp_stream, tls_stream, file_type, string_builder_type, embedded_dir_type
 
 fn define_builtins(mut c State) {
   for name in [
     "json_decode", "json_encode", "url_encode", "url_decode", "uuid_v4", "format_iso8601", "parse_iso8601",
-    "channel", "print", "println", "eprintln", "readline", "str", "type", "len", "byte", "int", "float", "bool", "rune",
+    "embed_dir", "channel", "print", "println", "eprintln", "readline", "str", "type", "len", "byte", "int", "float", "bool", "rune",
     "min", "max", "abs", "floor", "ceil", "sqrt", "round", "sin", "cos", "pow", "log", "rand", "rand_int", "rand_seed",
     "time", "sleep", "now_unix_ms", "monotonic_ms", "sleep_ms", "clear", "panic", "regex", "json_parse", "json_stringify", "read_file", "write_file", "append_file",
     "file_exists", "make_dir", "remove_file", "is_dir", "args", "env", "exit", "cwd", "temp_dir", "list_dir", "exec_process",
@@ -61,6 +61,7 @@ fn check_builtin(mut c State, name string, count int, first int, second int) int
   match name {
     when "println", "print", "eprintln" { return builtin_signature(mut c, side(count, unknown), unit_type) }
     when "channel" { return builtin_signature(mut c, [integer], unknown) }
+    when "embed_dir" { return builtin_signature(mut c, [text_type], embedded_dir_type) }
     when "len" { return builtin_signature(mut c, [unknown], integer) }
     when "str", "type" { return builtin_signature(mut c, [unknown], text_type) }
     when "bool" { return builtin_signature(mut c, [unknown], boolean) }
@@ -225,6 +226,7 @@ fn check_string_member(mut c State, name string) int {
 }
 
 fn check_method(mut c State, typ int, name string, arity int) int {
+  if typ == embedded_dir_type { return unknown }
   if c:types:types[typ]:kind == TypeTag::Resource {
     val item = c:types:arg(typ, 0)
     if c:types:types[typ]:name == "Task" {

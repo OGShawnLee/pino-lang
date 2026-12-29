@@ -1,7 +1,10 @@
 module Checker
 
 from AST import Expr, ExprKind
-from Types import TypeTag, type_name, substitute_type_params, unknown, unit_type, never, integer, text_type, u64_type
+from Modules import CompiledUnit
+from Tokens import TokenKind
+from Types import TypeTag, type_name, substitute_type_params, unknown, unit_type, never, integer, text_type, u64_type, embedded_dir_type
+import Assets
 
 fn check_identifier(mut c State, id int) int {
   val token = c:a:exprs[id]:token
@@ -15,7 +18,10 @@ fn check_identifier(mut c State, id int) int {
   }
   c:resolved[id] = sym
   val s = c:symbols[sym]
-  if s:kind == Binding::Builtin and (name == "json_decode" or name == "json_encode" or name == "http_serve_pool" or name == "http_serve_pool_with" or fixed_constructor(c, sym) != unknown) {
+  if s:kind == Binding::Type and s:typ == embedded_dir_type {
+    c:error(token, "PN3102", "Use embed_dir to obtain an EmbeddedDir value.")
+  }
+  if s:kind == Binding::Builtin and (name == "embed_dir" or name == "json_decode" or name == "json_encode" or name == "http_serve_pool" or name == "http_serve_pool_with" or fixed_constructor(c, sym) != unknown) {
     c:error(token, "PN3110", "Call '$name' directly.")
   }
   if s:kind == Binding::Builtin and name == "channel" { c:error(token, "PN3110", "Call channel with an explicit element type.") }
@@ -153,6 +159,54 @@ fn overlaps(c State, left int, right int) bool {
   return false
 }
 
+struct AssetRequest {
+  dir string
+  file int
+  token int
+}
+
+fn check_embed(mut c State, e Expr, target Expr) {
+  val message = "Call embed_dir with one ordinary string literal."
+  if e:items:count != 1 or c:a:exprs[e:left]:kind != ExprKind::Name {
+    c:error(target:token, "PN3110", message)
+    return
+  }
+  val arg = c:a:exprs[c:a:args[e:items:start]:value]
+  if arg:kind != ExprKind::Literal or c:a:tokens[arg:token]:kind != TokenKind::StringLit {
+    c:error(arg:first, "PN3110", message)
+    return
+  }
+  val raw = c:a:spelling(arg:token)
+  if raw:byte_len < 2 or raw:starts_with("\"\"\"") or raw:contains("\\") {
+    c:error(arg:first, "PN3110", "Use a plain directory name with forward slashes in embed_dir.")
+    return
+  }
+  val dir = Assets::resolve(c:project, c:a:source:path, raw:byte_slice(1, raw:byte_len - 1)) or {
+    c:error(arg:first, "PN3110", err)
+    return
+  }
+  c:requests:push(AssetRequest { dir, file: c:file, token: target:token })
+}
+
+fn collect_assets(mut c State, unit CompiledUnit, helper string, mut packs []Assets::AssetPack, mut ids map[string, int]) {
+  # Repack once per directory per compilation, including when source files
+  # haven't changed. Keep all host paths in this short-lived lookup.
+  var seen = map[string, int]
+  for req in c:requests {
+    if req:dir not in seen {
+      val pack = Assets::pack(helper, req:dir) or {
+        c:file = req:file
+        c:a = unit:files[req:file]:tree:arena
+        c:error(req:token, "PN3110", err)
+        return
+      }
+      seen[req:dir] = packs:len
+      packs:push(pack)
+    }
+    ids["$(req:file)/$(req:token)"] = seen[req:dir]
+  }
+}
+
 fn check_call(mut c State, e Expr, hint int) int {
   var callee = e:left
   var explicit = []int
@@ -186,6 +240,9 @@ fn check_call(mut c State, e Expr, hint int) int {
         if explicit:len > 0 { c:error(e:first, "PN3110", "'$name' does not accept type arguments.") }
         sig = c:symbols[sym]:typ
         builtin = name
+      } else if name == "embed_dir" {
+        check_embed(mut c, e, target)
+        sig = c:symbols[sym]:typ
       } else if name == "json_decode" or name == "json_encode" {
         codec = name
         if explicit:len > 1 or (name == "json_decode" and explicit:len == 0) {

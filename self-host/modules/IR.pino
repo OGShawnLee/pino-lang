@@ -1,7 +1,8 @@
 module IR
 
-from Types import TypeTag, TypeTable, is_refcounted, boolean, unit_type, never, integer, octet, decimal, i32_type, u32_type, u64_type, f32_type
+from Types import TypeTag, TypeTable, is_refcounted, boolean, unit_type, never, integer, octet, decimal, i32_type, u32_type, u64_type, f32_type, embedded_dir_type
 from Tokens import u64_magnitude
+from Assets import AssetPack, valid as valid_pack
 
 # Types and functions are module-relative. All other IDs are relative to a
 # function, except Global and GlobalAddr. An instruction ID is also its SSA
@@ -50,7 +51,7 @@ pub fn slot(name string, typ int, role Role) IRSlot {
   return IRSlot { name: name, typ: typ, role: role, borrowed: role == Role::Capture or role == Role::Inout, cell: false }
 }
 
-# aux is a slot, global or function ID as selected by op. text is a
+# aux selects a slot, global, function or embedded asset pack. text is a
 # literal spelling, operator, member or intrinsic name. labels are in
 # operand order. Address recipes defer CoW and pointer formation until
 # their consuming write or call, after argument evaluation.
@@ -111,6 +112,7 @@ pub fn function(name string, file int, symbol int, result int) IRFunc {
 }
 
 pub struct IRModule {
+  pub mut assets []AssetPack
   pub mut types TypeTable
   pub mut defs []IRTypeDef
   pub mut paths []string
@@ -259,6 +261,9 @@ fn shape(m IRModule, f IRFunc, x IRInst) string {
   val op = x:op
   val n = x:args:len
   if x:typ <= 0 or not valid(x:typ, m:defs:len) { return "Invalid result type" }
+  if op == Op::Intrinsic and x:text == "embed_dir" {
+    if n != 0 or x:typ != embedded_dir_type or not valid(x:aux, m:assets:len) { return "Invalid embedded directory" }
+  }
   for arg in x:args {
     if not valid(f:insts[arg]:typ, m:defs:len) { return "Invalid operand type" }
     if (op == Op::Convert or op == Op::Unary or op == Op::Binary) and address(f:insts[arg]:op) { return "Expected a value" }
@@ -532,6 +537,7 @@ fn verify_func(m IRModule, f IRFunc) string {
 
 pub fn verify_module(m IRModule) []string {
   if m:defs:len != m:types:types:len { return ["Missing type descriptors"] }
+  for pack in m:assets { if not valid_pack(pack) { return ["Invalid embedded asset table"] } }
   var errors = []string
   if m:types:args:len != m:types:labels:len { return ["Invalid type labels"] }
   for arg in m:types:args { if not valid(arg, m:defs:len) { return ["Invalid type argument"] } }

@@ -93,6 +93,11 @@ fn lower_call(mut b Builder, e Expr, typ int) int {
   if sym >= 0 and b:checked:symbols[sym]:kind == Binding::Variant { op = Op::Variant }
   else if sym >= 0 and b:checked:symbols[sym]:kind == Binding::Builtin {
     op = Op::Intrinsic
+    if name == "embed_dir" {
+      val key = "$(b:file)/$(target:token)"
+      val index = if key in b:checked:asset_ids then b:checked:asset_ids[key] else -1
+      return b:emit(op, typ, name, index, []int)
+    }
     if typ == u64_type and name == "u64" and e:items:count == 1 {
       val magnitude = decimal_magnitude(b, b:a:args[e:items:start]:value)
       if magnitude != "" { return b:emit(Op::Literal, u64_type, magnitude, 0, []int) }
