@@ -8,17 +8,15 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Perf Opportunities (Open — Active Native Pino)
 
-- **Ticket `222c` — Windows high-resolution `QueryPerformanceCounter` in `runtime-re/io/io_paths_os.inc::pino_monotonic_ms`** (eliminates 15.6 ms `GetTickCount64` quantum where fast sub-tick batches measure `0 ms`), plus single-probe `group_ids` & direct column appends in `STD::DataFrame`.
+- **Ticket `221c` — Sizing scan for fixed-width `pino_regex_replace` (`runtime-re/regex/re_api.inc`)** & **Ticket `224c.2` — bounded integer fast path in `json_target_float` (`runtime-re/json/json_target.inc`)**.
+- **Ticket `224-p1` — Lazy compiler probing in `Driver.pino::native_plan` (skip absent Clang/unused PATH scans) & remove `template_body` directive filter in `CEmitter/emitter.pino`**.
+- **Ticket `222c` — Single-probe `group_ids` & direct column appends in `STD::DataFrame`** (Windows QPC `pino_monotonic_ms` resolved in `221c`!).
 - **Ticket `224-p2` — Dense runtime `sh_types` descriptor index in `CEmitter/metadata.pino`** (saves ~31 KB of sparse zero entries per REST binary) & lazy reachability-driven lowering in `Lowerer/functions.pino::prepare_jobs`.
 - **Ticket `224-design` — Bulk raw-vector `Channel` snapshots for `int`/`f32`/`f16`, direct scalar `sh_find`/`sh_eq` loops, `TypeTable.intern` hash mix, single-pass `parser_parse_number` span callback, and `SQL/pull` pre-sorted order vector**.
 - **Ticket `163` / `181` / `213` — Workspace parse cache, shared LSP project snapshot (`LSP/{imports,server}.pino`), once-per-source path normalization (`Modules.pino`) & mtime-aware directory export cache**: avoid reparsing shared dependencies and repeated workspace manifest walks per LSP edit.
 - **Ticket `206b` — Zero-extra-copy `sh_tls_text` (`CEmitter/tls.pino`)**: saves 1 buffer copy per full TLS text read.
 - **Ticket `202e` — Separate flat-JSON cursor/error frame in `json_flat.pino` (`self-host/modules/CEmitter/`)**: shrinks flat decoder stack in mixed flat+nested programs.
-- **Ticket `218c` — Zero-copy UTF-8 validation predicate for `STD::WS` `send_text`** (`STD::Redis` `RespReader:payload` per-block `reserve` resolved in `223b`).
-- **Ticket `221b` — Count prepass for dense `ReAsciiRun` `find_all` (`re_api.inc`) & non-overlapping prepass for multi-byte `pino_str_split` (`str_format.inc`)**.
-- **Ticket `201o` — Zero-copy `tls_posix_fill()` BIO (`tls_posix.inc`)**: remaining POSIX TLS optimization.
 - **Ticket `221a` (`self-host/modules/CEmitter/`):** propagate element bounds in `range.pino:find_nonneg_vals` across permutation-only functions (eliminating remaining signed-modulo correction in `sort`), index slot uses per function in `snapshot.pino:plan_snapshot_items`, and consider mixed literal+int runtime append helper for `strings.pino:emit_append_parts`.
-- **Ticket `224b.1` (`runtime-re/numeric/convert.inc`):** fast `>= 65520` overflow early-return in `pino_u64_to_f16` (skipping 6-step leading-bit search).
 
 ## Open (Active Native Pino)
 
@@ -31,6 +29,11 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 - **Ticket `159`:** FTLC 0.4.26 on Windows returns `ENOSYS` from POSIX `fork()` in `pino_io.c`; worked around in `self-host` FTLC unity output via `posix_spawnp`.
 
 ## Resolved (recent — 0.6 Sprint)
+
+- **Pure-Pino Full-Stack Web Pack (`STD::Template` Auto-Escaping HTML/Text Engine & `STD::Validate` 422 Validator)** → `227c` (`0a33a2f1`, `stdlib/{Template,Validate}/`, max `169` LOC, `15/15` FTLC/TCC/strict GCC `0` warnings/leaks, `~/.pino/stdlib/` synced — **27 `STD::` modules**).
+- **Centralized `NativeDeps.pino` Target, Feature & Link Planner (98,304 Matrix, 47/47 Bootstrap Suites)** → `224-p1` (`bc3a95f6`, `self-host/`, `188` LOC, `47/47` suites byte-identical, Stage 0 promoted).
+
+- **Runtime C99 Perf Pass 32 (Win32 QPC `1 ms` `pino_monotonic_ms`, Zero-Realloc `ReAsciiRun find_all` `-36.7%` & Multi-Byte `split` `-26.8%`, Zero-Copy `tls_posix_fill` BIO & `4.4×` `u64->f16` Overflow)** → `221c` (`9253622c`, `runtime-re/`, `77` files UTF-8/LF, `80/80` checks, `10,248,385` checks, `allocs=58,092 == frees=58,092`, `~/.pino/runtime-re/` synced).
 
 - **`STD::TUI` (Monad — 100% Pure-Pino ANSI Styling, Panels, Tables, Sparklines & Terminal Markdown)** → `227b` (`0bcd7abc`, `stdlib/TUI/`, max `161` LOC, `10/10` FTLC/TCC/strict GCC `0` warnings/leaks, `~/.pino/stdlib/TUI/` synced — **25 `STD::` modules**).
 
