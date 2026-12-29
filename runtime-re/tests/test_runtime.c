@@ -46,6 +46,7 @@
 #include "test_regex.inc"
 #include "test_io.inc"
 #include "test_io_streams.inc"
+#include "test_optional.inc"
 #ifdef PINO_TEST_ENCODING
 #include "test_encoding.inc"
 #endif
@@ -206,6 +207,7 @@ int main(int argc, char** argv) {
 #endif
 #endif
   test_math();
+  test_optional_features();
   test_system();
   test_os();
   test_process_and_temp();
