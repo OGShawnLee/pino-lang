@@ -14,7 +14,7 @@ Audited by Gemini Helium High (`229a`–`229d`, 141 files / 31,981 LOC), verifie
 - **Pruned Confirmed Open P2 Medium (16 confirmed + 1 new in `229j`; 4 overstated deferred: `A-11`, `B-07`, `C-08`, `D-10`):**
   - `runtime-re/` Core: `AEGIS-A-06` & `A-07` (`alloc_debug.inc` debug size/magic checks), `AEGIS-A-09` (`str_core.inc` `PINO_STR_MAX_BYTES`), `AEGIS-A-10` (`str_format.inc` `sb_extend`/`pino_vec_string`).
   - `runtime-re/` Net/Parsers/Crypto: `AEGIS-B-06` (SChannel `in_buf`/renegotiation caps — high priority), `AEGIS-B-08` (`re_out_append`/`pino_regex_replace` overflow), `AEGIS-B-09` (OpenSSL IP literal SNI/SAN interop), plus `229j` `re_parse_1.inc:145` (`set_error_reason` truncation on long patterns).
-  - `stdlib/`: `AEGIS-C-07` (`Template` `max_steps`/nesting — high priority), `AEGIS-C-09` (`URL::resolve` `checked(r)` at `types.pino:49-53`, `%00`/`%31` host escapes, `normalize_path("a/..")`), `AEGIS-C-10` (`WS` `max_fragments_per_message` — high priority), `AEGIS-C-11` (`REST` encoded CTLs & `safe_segment`), `AEGIS-C-12` (`MySQL` SHA-1 opt-in & read timeout — high priority), `AEGIS-C-13` (`Cache/ratelimit` expired-first eviction), `AEGIS-C-14` (`YAML`/`TOML`/`CSV` bounds).
+  - `stdlib/`: `AEGIS-C-07` (`Template` `max_steps`/nesting — high priority), `AEGIS-C-09` (`URL::resolve` `checked(r)` at `types.pino:49-53`, `%00`/`%31` host escapes, `normalize_path("a/..")`), `AEGIS-C-10` (`WS` `max_fragments_per_message` — high priority), `AEGIS-C-11` (`REST` encoded CTLs & `safe_segment`), `AEGIS-C-12` (`MySQL` SHA-1 opt-in & read timeout — high priority), `AEGIS-C-13` (`Cache/ratelimit` expired-first eviction), `AEGIS-C-14` (`YAML`/`TOML`/`CSV` bounds), plus unverified new candidate: `stdlib/SSE/types.pino:30` (`bytes_to_string(self:partial):unwrap()` on remote stream bytes — verify in next Neon High batch audit!).
   - `self-host/`: `AEGIS-D-06` (bounded recursion in `sh_hash`/`sh_eq`/`sh_show`/unions), `AEGIS-D-08` (`Driver::temporary` `0700` dir + CSPRNG).
   - Linux CI check needed: `tls_posix.inc` OpenSSL >= 1.2 & `close_notify`, and `-D_FORTIFY_SOURCE=2` on distros predefining `_FORTIFY_SOURCE=3`.
 - **Remaining P3 Low:** 20 from Phase 1 (`audit-229{a,b,c,d}-*.md`) + minor `229i`/`229j`/`229k`/`229l` notes (`loop_hoist.pino:61` `exit:no in blocks` guard, `str_search.inc:514` POSIX spin `sched_yield()`, `Redis::scan` `max_scan_keys`, `io_process.inc` 1024-char path cap, `RtlGenRandom` → `BCryptGenRandom`).
@@ -36,9 +36,14 @@ Curated from [neon-perf-verification-report.md](../.tickets/229-aegis/neon-perf-
   - `parser_parse_number` short-int fast path + single-pass `@@JSON` number span (`json_parse.inc:332-430`, `CEmitter/json_flat.pino:60-67`).
   - Win32 `run_process` 15.6 ms poll (`io_process.inc:480`), wire `pino_str_append_lit_i64_lit` (`CEmitter/strings.pino:448`), sizing prepass for unequal-width `pino_str_replace` (`str_search.inc`), native `[]byte:extend` + `Postgres/query.pino:125` direct cell decode, `ObjCache.pino` memoize compiler version probe / native rename builtin (`228a`).
   - Compiler/LSP: lazy reachability-driven lowering (`Lowerer/functions.pino:258-271`), dense `sh_types` descriptor index (`CEmitter/metadata.pino`), workspace parse cache (`Modules.pino:32-42`, `LSP/{imports,server}.pino`), and `range.pino:find_nonneg_vals` propagation across permutation functions.
+- **New Unaudited Candidates (accumulate for next Astra High perf audit):**
+  - `runtime-re/sqlite/connection.inc` (`225c`): add `sqlite3_db_readonly` to `PINO_SQLITE_EXPORTS` table to avoid per-open `GetModuleHandleExW`/`GetProcAddress` on Windows.
+  - `runtime-re/sqlite/statement.inc` (`225d`): stack-backed wrapper for one-shot `pino_sqlite_db_exec`/`query` to avoid 1 alloc+free per one-shot call.
 
 ## Open Friction (Active Native Pino)
 
+- **Ticket `226h`:** Official `WebView2.h` uses MSVC pragmas & initialized extern IIDs; pass `-isystem <sdk_dir>` to GCC 16 so Pino adapter code stays strict `-Wall -Wextra -Werror`.
+- **Ticket `225c`:** GCC 16.1 at `-O3 -DPINO_STATS` warns on inlined `str_is` inside `test_regex.inc:452`; `test_optional.inc` keeps `str_is` out-of-line on GCC 16 stats builds only.
 - **Ticket `228a`:** Pino has no built-in atomic `rename_file`, so `ObjCache.pino` uses one PowerShell call per cold Windows batch (warm builds unaffected).
 - **Ticket `227c`:** Passing a bare literal `[1]` directly to a generic parameter `[]T` (`non_empty_list([1])`) emits `PN3102` (expected `T`, found `int`); binding the list first succeeds.
 - **Ticket `205`:** `Checker/http_pool.pino` rejects `Channel:recv`/`try_recv` inside HTTP pool workers (`PN3605`).
