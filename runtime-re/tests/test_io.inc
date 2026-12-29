@@ -474,8 +474,8 @@ static void test_clocks_paths(void) {
   int64_t start = pino_monotonic_ms();
   pino_sleep_ms(-1);
   pino_sleep_ms(0);
-  pino_sleep_ms(32);
-  CHECK(pino_monotonic_ms() > start);
+  pino_sleep_ms(5);
+  CHECK(pino_monotonic_ms() - start >= 1);
   check_owned_string(pino_path_join(LIT(""), LIT("a")), "a");
   check_owned_string(pino_path_join(LIT("a"), LIT("")), "a");
   check_owned_string(pino_path_join(LIT("a"), LIT("b")), "a/b");

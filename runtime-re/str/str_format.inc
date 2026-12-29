@@ -379,18 +379,23 @@ PinoVec_string* pino_str_split(PinoString s, PinoString sep) {
     }
     return v;
   }
-  PinoVec_string* v = pino_vec_string_new(4);
   const char* sepdata = pino_str_data(&sep);
+  const char* end = base + slen;
   const char* cur = base;
-  int64_t rem = slen;
-  for (;;) {
-    const char* pos = find_bytes(cur, rem, sepdata, seplen);
-    if (pos == NULL) break;
-    pino_vec_string_push(&v, pino_str_slice_from(&s, cur - base, pos - cur));
-    int64_t adv = (pos - cur) + seplen;
-    cur += adv;
-    rem -= adv;
+  const char* pos;
+  int64_t pieces = 1;
+  while ((pos = find_bytes(cur, end - cur, sepdata, seplen)) != NULL) {
+    pieces++;
+    cur = pos + seplen;
   }
-  pino_vec_string_push(&v, pino_str_slice_from(&s, cur - base, rem));
+  if ((uint64_t)pieces > SIZE_MAX / sizeof(PinoString)) pino_panic_cstr_at("The vector is too long.", PINO_HERE);
+  PinoVec_string* v = pino_vec_string_new(pieces);
+  cur = base;
+  for (int64_t i = 0; i < pieces; i++) {
+    pos = i + 1 == pieces ? end : find_bytes(cur, end - cur, sepdata, seplen);
+    v->data[i] = pino_str_slice_from(&s, cur - base, pos - cur);
+    if (pos != end) cur = pos + seplen;
+  }
+  v->len = pieces;
   return v;
 }

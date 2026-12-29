@@ -75,7 +75,61 @@ static void check_ascii_run(PinoString pattern) {
   pino_regex_release(ref);
 }
 
+/* A run of identifiers separated by "::" exercises both exact vector sizes. */
+static void test_identifier_vectors(void) {
+  enum { MATCHES = 10000, PIECES = 50000 };
+  PinoStrBuf* buf = pino_strbuf_alloc(5 * PIECES);
+  for (int i = 0; i < PIECES; i++) {
+    memcpy(buf->data + 5 * i, "id0::", 5);
+    buf->data[5 * i + 2] = (char)('0' + i % 10);
+  }
+  PinoString text = pino_strbuf_seal_ascii(buf, 5 * PIECES - 2);
+  PinoString prefix = pino_str_slice_from(&text, 0, 5 * MATCHES - 2);
+  PinoRegex* ident = pino_regex_compile(LIT("[A-Za-z_][A-Za-z0-9_]*"), PINO_HERE);
+  PinoRegex* ref = pino_regex_compile(LIT("(?:){2}[A-Za-z_][A-Za-z0-9_]*"), PINO_HERE);
+  uint64_t allocs = pino_stat_alloc_count;
+  PinoVec_string* none = pino_regex_find_all(ident, LIT("123::456"));
+  CHECK(none == &pino_vec_string_empty && pino_stat_alloc_count == allocs);
+  pino_vec_string_release(none);
+#ifdef PINO_STATS
+  uint64_t reallocs = pino_stat_realloc_count;
+#endif
+  PinoVec_string* all = pino_regex_find_all(ident, prefix);
+  PinoVec_string* parts = pino_str_split(text, LIT("::"));
+#ifdef PINO_STATS
+  CHECK(pino_stat_realloc_count == reallocs);
+#endif
+  PinoVec_string* expected = pino_regex_find_all(ref, prefix);
+  CHECK(all->len == MATCHES && all->cap == MATCHES && expected->len == MATCHES);
+  CHECK(parts->len == PIECES && parts->cap == PIECES);
+  for (int64_t i = 0; i < all->len && i < expected->len; i++) {
+    CHECK(pino_str_eq(all->data[i], expected->data[i]));
+  }
+  for (int64_t i = 0; i < parts->len; i++) {
+    CHECK(i % MATCHES < expected->len && pino_str_eq(parts->data[i], expected->data[i % MATCHES]));
+  }
+  pino_vec_string_release(expected);
+  pino_vec_string_release(parts);
+  pino_vec_string_release(all);
+  pino_regex_release(ref);
+  pino_regex_release(ident);
+  pino_str_release(prefix);
+  pino_str_release(text);
+
+  parts = pino_str_split(LIT("aaa"), LIT("aa"));
+  CHECK(parts->len == 2 && parts->cap == 2 && str_is(parts->data[0], "") && str_is(parts->data[1], "a"));
+  pino_vec_string_release(parts);
+  parts = pino_str_split(LIT("a::::"), LIT("::"));
+  CHECK(parts->len == 3 && parts->cap == 3 && str_is(parts->data[0], "a") &&
+        str_is(parts->data[1], "") && str_is(parts->data[2], ""));
+  pino_vec_string_release(parts);
+  parts = pino_str_split(LIT("abxaby"), LIT("abc"));
+  CHECK(parts->len == 1 && parts->cap == 1 && str_is(parts->data[0], "abxaby"));
+  pino_vec_string_release(parts);
+}
+
 static void test_regex_count(void) {
+  test_identifier_vectors();
   check_ascii_run(LIT("[A-Za-z_][A-Za-z0-9_]*"));
   check_ascii_run(LIT("\\w+"));
   check_ascii_run(LIT("\\d+"));
@@ -154,8 +208,7 @@ static void test_regex_count(void) {
   check_regex_matches(LIT("(?:a?){25}a{25}"), LIT("aaaaaaaaaaaaaaaaaaaaaaaaa"), 1,
                       "aaaaaaaaaaaaaaaaaaaaaaaaa");
 
-  /* Cold DFA transitions may allocate. Once warm, even long slices and
-   * multiple vector growth boundaries must cost count no allocations. */
+  /* Counting must not allocate or retain long slices. Only find_all owns them. */
   PinoRegex* ident = pino_regex_compile(LIT("[A-Za-z_][A-Za-z0-9_]*"), PINO_HERE);
   PinoString text = pino_str_concat(LIT("99!_123456789012345678901 a1234567890123456789012 "),
                                     LIT("a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F"));
@@ -164,7 +217,7 @@ static void test_regex_count(void) {
   CHECK(pino_regex_count(ident, text) == 34);
   CHECK(pino_stat_alloc_count == allocs && text.u.heap.owner->hdr.rc == 1);
   PinoVec_string* all = pino_regex_find_all(ident, text);
-  CHECK(all->len == 34 && all->cap == 64);
+  CHECK(all->len == 34 && all->cap == 34);
   CHECK(pino_str_is_inline(&all->data[0]) && str_is(all->data[0], "_123456789012345678901"));
   CHECK(!pino_str_is_inline(&all->data[1]) && all->data[1].u.heap.owner == text.u.heap.owner);
   pino_str_release(text);

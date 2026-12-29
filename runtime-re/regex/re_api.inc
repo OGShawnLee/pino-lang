@@ -419,7 +419,24 @@ int64_t pino_regex_count(PinoRegex* re, PinoString text) {
 
 PinoVec_string* pino_regex_find_all(const PinoRegex* r, PinoString text) {
   PinoVec_string* v = &pino_vec_string_empty;
-  regex_scan_all(r, &text, &v);
+  const ReAsciiRun* run = r->prog->ascii_run;
+  if (!run) {
+    regex_scan_all(r, &text, &v);
+    return v;
+  }
+  const char* data = pino_str_data(&text);
+  size_t len = (size_t)pino_str_len(&text);
+  int64_t count = re_ascii_run_count(run, data, len);
+  if (count == 0) return v;
+  if ((uint64_t)count > SIZE_MAX / sizeof(PinoString)) pino_panic_cstr_at("The vector is too long.", PINO_HERE);
+  v = pino_vec_string_new(count);
+  size_t start, end = 0;
+  while (v->len < count && find_ascii_run(run, data, len, end, false, &start, &end)) {
+    size_t n = end - start;
+    v->data[v->len++] = n <= PINO_STR_INLINE_MAX
+        ? pino_str_make_inline_ascii(data + start, n)
+        : pino_str_slice_from(&text, (int64_t)start, (int64_t)n);
+  }
   return v;
 }
 

@@ -13,7 +13,7 @@ struct PinoTlsStream {
   PinoRcHeader hdr;
   PinoTcpStream* tcp;
   SSL* ssl;
-  BIO* rbio;
+  BIO* input; /* Network side of the BIO pair. SSL owns the reader. */
   BIO* wbio;
   bool eof;
   bool closed;
@@ -101,21 +101,19 @@ static PinoNetResult tls_posix_flush(PinoTlsStream* s, int64_t deadline_ms) {
 }
 
 static PinoNetResult tls_posix_fill(PinoTlsStream* s, int64_t deadline_ms, bool* got_eof) {
-  uint8_t tmp[TLS_WIRE_CHUNK];
+  char* dst = NULL;
   size_t got = 0;
   *got_eof = false;
-  PinoNetResult rr = pino_tcp_stream_receive(s->tcp, tmp, sizeof tmp, deadline_ms, &got);
+  /* Borrow contiguous space without advancing the write cursor until recv succeeds. */
+  int avail = BIO_nwrite0(s->input, &dst);
+  if (avail <= 0) return tls_fail("Could not buffer TLS network data.");
+  PinoNetResult rr = pino_tcp_stream_receive(s->tcp, (uint8_t*)dst, (size_t)avail, deadline_ms, &got);
   if (rr.err_kind != 0) return rr;
   if (got == 0u) {
     *got_eof = true;
     return tls_ok();
   }
-  size_t off = 0;
-  while (off < got) {
-    int w = BIO_write(s->rbio, tmp + off, (int)(got - off));
-    if (w <= 0) return tls_fail("Could not buffer TLS network data.");
-    off += (size_t)w;
-  }
+  if (BIO_nwrite(s->input, &dst, (int)got) != (int)got) return tls_fail("Could not buffer TLS network data.");
   return tls_ok();
 }
 
@@ -128,16 +126,15 @@ static PinoNetResult tls_backend_open(PinoTlsStream* s, const char* host, int64_
   }
   s->ssl = SSL_new(ctx);
   if (s->ssl == NULL) return tls_ssl_fail("Could not create TLS session");
-  s->rbio = BIO_new(BIO_s_mem());
+  BIO* reader = NULL;
   s->wbio = BIO_new(BIO_s_mem());
-  if (s->rbio == NULL || s->wbio == NULL) {
-    if (s->rbio != NULL) BIO_free(s->rbio);
-    if (s->wbio != NULL) BIO_free(s->wbio);
-    s->rbio = NULL;
+  /* Only the network side writes to the pair. Outbound records use wbio. */
+  if (s->wbio == NULL || BIO_new_bio_pair(&reader, 1, &s->input, TLS_WIRE_CHUNK) != 1) {
+    BIO_free(s->wbio);
     s->wbio = NULL;
     return tls_fail("Could not allocate TLS BIO buffers.");
   }
-  SSL_set_bio(s->ssl, s->rbio, s->wbio);
+  SSL_set_bio(s->ssl, reader, s->wbio);
   SSL_set_connect_state(s->ssl);
   if (!SSL_set_tlsext_host_name(s->ssl, host)) {
     return tls_ssl_fail("Could not set TLS SNI server name");
@@ -236,8 +233,9 @@ static void tls_backend_close(PinoTlsStream* s, bool notify) {
   }
   if (s->ssl != NULL) {
     SSL_free(s->ssl);
+    BIO_free(s->input);
     s->ssl = NULL;
-    s->rbio = NULL;
+    s->input = NULL;
     s->wbio = NULL;
   }
 }

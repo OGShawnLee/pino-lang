@@ -60,6 +60,7 @@ static uint64_t pino_num_pack_integer(uint64_t v, int fraction, int bias) {
 }
 
 uint16_t pino_u64_to_f16(uint64_t v) {
+  if (v >= 65520ULL) return 0x7C00u;
   return (uint16_t)pino_num_pack_integer(v, 10, 15);
 }
 

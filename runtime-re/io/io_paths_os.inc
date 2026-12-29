@@ -189,6 +189,7 @@ PinoString pino_path_ext(PinoString p) {
 #ifdef _WIN32
 typedef void(WINAPI* PinoGetPreciseTimeFn)(LPFILETIME);
 static PinoGetPreciseTimeFn g_get_precise_time = NULL;
+static int64_t g_qpc_freq;
 #ifdef __TINYC__
 typedef ULONGLONG (WINAPI *PinoTickFn)(void);
 static PinoTickFn io_get_tick_count;
@@ -200,6 +201,8 @@ static bool g_precise_time_init = false;
 #endif
 
 static void io_win32_time_init_body(void) {
+  LARGE_INTEGER freq;
+  if (QueryPerformanceFrequency(&freq)) g_qpc_freq = freq.QuadPart;
   HMODULE k32 = GetModuleHandleA("kernel32.dll");
   if (k32 != NULL) {
 #ifdef __TINYC__
@@ -272,8 +275,16 @@ int64_t pino_now_unix_ms(void) {
 
 int64_t pino_monotonic_ms(void) {
 #ifdef _WIN32
-#ifdef __TINYC__
   io_win32_time_init();
+  if (g_qpc_freq > 0) {
+    LARGE_INTEGER counter;
+    if (!QueryPerformanceCounter(&counter)) pino_panic_cstr_at("The monotonic clock is unavailable.", PINO_HERE);
+    /* Scale only the subsecond remainder to avoid overflowing ticks * 1000. */
+    int64_t seconds = counter.QuadPart / g_qpc_freq;
+    int64_t remainder = counter.QuadPart % g_qpc_freq;
+    return seconds * 1000 + (remainder * 1000) / g_qpc_freq;
+  }
+#ifdef __TINYC__
   if (!io_get_tick_count) pino_panic_cstr_at("The monotonic clock is unavailable.", PINO_HERE);
   return (int64_t)io_get_tick_count();
 #else
