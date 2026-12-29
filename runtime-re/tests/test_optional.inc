@@ -1,7 +1,14 @@
 /* Register optional suites here to keep test_runtime.c small. */
 #ifdef PINO_SQLITE
+#if defined(__GNUC__) && __GNUC__ == 16 && defined(PINO_STATS)
+/* With the SQLite suites in this TU, GCC 16 -O3 inlines str_is into
+ * test_regex and treats a nonempty string as the empty fallback buffer.
+ * Keep the harness comparison out of line without disabling bounds checks. */
+static bool str_is(PinoString, const char*) __attribute__((noinline));
+#endif
 #include "../pino_sqlite.h"
 #include "test_sqlite_provider.inc"
+#include "test_sqlite_open.inc"
 #endif
 #ifdef PINO_TEST_NUMERIC
 #include "../pino_numeric.h"
@@ -15,6 +22,7 @@
 static void test_optional_features(void) {
 #ifdef PINO_SQLITE
   test_sqlite_provider();
+  test_sqlite_open();
 #endif
 #ifdef PINO_TEST_NUMERIC
   test_numeric_half_and_convert();

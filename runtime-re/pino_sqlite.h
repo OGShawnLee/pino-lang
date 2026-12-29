@@ -50,6 +50,16 @@ typedef struct PinoSQLiteStatus {
 PinoSQLiteStatus pino_sqlite_status_ok(void);
 void pino_sqlite_status_drop(PinoSQLiteStatus* s);
 
+/* Handles stay on their creating worker. Open borrows path and returns one
+ * reference on success. Close affects every alias but consumes no references.
+ * Drop the returned status after inspecting it, including on errors. */
+PinoSQLiteOptions pino_sqlite_default_options(void);
+PinoSQLiteStatus pino_sqlite_open(PinoString path, PinoSQLiteOptions opts, PinoSQLiteDB** out_db);
+void pino_sqlite_db_retain(PinoSQLiteDB* db);
+void pino_sqlite_db_release(PinoSQLiteDB* db);
+PinoSQLiteStatus pino_sqlite_close(PinoSQLiteDB* db);
+bool pino_sqlite_db_is_closed(const PinoSQLiteDB* db);
+
 /* Raw engine types are distinct from the owner-local Pino wrappers. SQLite's
  * default sqlite3_int64 is long long, including on LP64 platforms. */
 struct sqlite3;
