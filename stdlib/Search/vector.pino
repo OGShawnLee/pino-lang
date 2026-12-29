@@ -1,0 +1,92 @@
+module Search
+
+struct Embedding {
+  raw []float
+  values []float
+  metadata map[string, string]
+}
+
+# Scale before squaring so tiny and large vectors normalize reliably.
+fn unit(xs []float, scale float) []float {
+  if scale == 0.0 { return xs }
+  var sum = 0.0
+  for x in xs {
+    val y = x / scale
+    sum += y * y
+  }
+  val norm = sqrt(sum)
+  var out = []float
+  for x in xs { out:push((x / scale) / norm) }
+  return out
+}
+
+fn similarity(a []float, b []float, metric Metric) float {
+  var sum = 0.0
+  if metric != Metric::L2 {
+    for i, x in a { sum += x * b[i] }
+    return sum
+  }
+  var scale = 0.0
+  for i, x in a {
+    val d = abs(x - b[i])
+    if d > scale {
+      val ratio = scale / d
+      sum = 1.0 + sum * ratio * ratio
+      scale = d
+    } else if d > 0.0 {
+      val ratio = d / scale
+      sum += ratio * ratio
+    }
+  }
+  return -scale * sqrt(sum)
+}
+
+pub struct VectorIndex {
+  dims int
+  metric Metric
+  mut entries map[string, Embedding] = map[string, Embedding]
+
+  pub static fn new(dims int, metric Metric) Result[VectorIndex, string] {
+    if dims <= 0 { return Result::Failure("Expected a positive vector dimension.") }
+    return Result::Success(VectorIndex { dims: dims, metric: metric })
+  }
+
+  fn prepare(xs []float) Result[[]float, string] {
+    if xs:len != self:dims { return Result::Failure("Vector dimension does not match the index.") }
+    var scale = 0.0
+    for x in xs {
+      if not finite(x) { return Result::Failure("Expected finite vector components.") }
+      if abs(x) > scale { scale = abs(x) }
+    }
+    if self:metric == Metric::Cosine { return Result::Success(unit(xs, scale)) }
+    return Result::Success(xs)
+  }
+
+  pub mut fn upsert(id string, vec []float, metadata map[string, string]) Result[void, string] {
+    if id == "" { return Result::Failure("Expected a nonempty document ID.") }
+    val values = self:prepare(vec)?
+    self:entries[id] = Embedding { raw: vec, values: values, metadata: metadata }
+    return Result::Success
+  }
+
+  pub mut fn remove(id string) bool { return self:entries:remove(id) is Option::Some }
+
+  pub fn len() int { return self:entries:len }
+
+  pub fn search(query []float, top_k int) Result[[]Hit, string] {
+    return self:search_filtered(query, top_k, map[string, string])
+  }
+
+  pub fn search_filtered(query []float, top_k int, filter map[string, string]) Result[[]Hit, string] {
+    val values = self:prepare(query)?
+    var ranked = Ranking { limit: top_k }
+    if top_k > 0 {
+      for id, entry in self:entries {
+        if not matches_filter(entry:metadata, filter) { continue }
+        val score = similarity(values, entry:values, self:metric)
+        ranked:offer(Hit { id: id, score: score, metadata: entry:metadata })
+      }
+    }
+    return Result::Success(ranked:finish())
+  }
+}

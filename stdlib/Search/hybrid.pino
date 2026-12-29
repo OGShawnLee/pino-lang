@@ -1,0 +1,119 @@
+module Search
+
+fn add_ranks(mut merged map[string, Hit], hits []Hit, k int, weight float) {
+  var seen = set[string]
+  for i, hit in hits {
+    if hit:id in seen { continue }
+    seen:add(hit:id)
+    var score = weight / (float(k) + float(i + 1))
+    var meta = hit:metadata
+    if hit:id in merged {
+      score += merged[hit:id]:score
+      meta = merged[hit:id]:metadata
+    }
+    merged[hit:id] = Hit { id: hit:id, score: score, metadata: meta }
+  }
+}
+
+pub fn fuse_rrf(text_hits []Hit, vec_hits []Hit, cfg HybridConfig, top_k int) []Hit {
+  if top_k <= 0 { return []Hit }
+  var merged = map[string, Hit]
+  add_ranks(mut merged, text_hits, cfg:rrf_k, cfg:text_weight)
+  add_ranks(mut merged, vec_hits, cfg:rrf_k, cfg:vec_weight)
+  var ranked = Ranking { limit: top_k }
+  for id, hit in merged { ranked:offer(hit) }
+  return ranked:finish()
+}
+
+struct Row {
+  id string
+  text string
+  vec []float
+  metadata map[string, string]
+}
+
+struct Snapshot {
+  dims int
+  metric string
+  docs []Row
+}
+
+fn metric_name(metric Metric) string {
+  return match metric {
+    when Metric::Cosine { yield "cosine" }
+    when Metric::Dot { yield "dot" }
+    when Metric::L2 { yield "l2" }
+  }
+}
+
+# Reuse the ID tie-breaker to canonicalize document and metadata order.
+fn sorted_keys(keys []string) []string {
+  var ranked = Ranking { limit: keys:len }
+  for key in keys { ranked:offer(Hit { id: key, score: 0.0, metadata: map[string, string] }) }
+  var out = []string
+  for hit in ranked:finish() { out:push(hit:id) }
+  return out
+}
+
+pub struct HybridIndex {
+  mut lexical BM25Index
+  mut dense VectorIndex
+
+  pub static fn new(dims int, metric Metric) Result[HybridIndex, string] {
+    val dense = VectorIndex::new(dims, metric)?
+    return Result::Success(HybridIndex { lexical: BM25Index::new(), dense: dense })
+  }
+
+  pub mut fn upsert(id string, text string, vec []float, metadata map[string, string]) Result[void, string] {
+    # The dense index checks both ID and vector before either index changes.
+    self:dense:upsert(id, vec, metadata)?
+    return self:lexical:upsert(id, text, metadata)
+  }
+
+  pub mut fn remove(id string) bool {
+    if not self:dense:remove(id) { return false }
+    return self:lexical:remove(id)
+  }
+
+  pub fn len() int { return self:dense:len() }
+
+  pub fn search(query_text string, query_vec []float, top_k int, cfg HybridConfig) Result[[]Hit, string] {
+    return self:search_filtered(query_text, query_vec, top_k, cfg, map[string, string])
+  }
+
+  pub fn search_filtered(query_text string, query_vec []float, top_k int, cfg HybridConfig, filter map[string, string]) Result[[]Hit, string] {
+    var count = self:len()
+    if top_k <= 0 { count = 0 }
+    val vectors = self:dense:search_filtered(query_vec, count, filter)?
+    val words = self:lexical:search_filtered(query_text, count, filter)
+    return Result::Success(fuse_rrf(words, vectors, cfg, top_k))
+  }
+
+  pub fn to_json() string {
+    var rows = []Row
+    for id in sorted_keys(self:lexical:docs:keys()) {
+      val doc = self:lexical:docs[id]
+      var meta = map[string, string]
+      for k in sorted_keys(doc:metadata:keys()) { meta[k] = doc:metadata[k] }
+      rows:push(Row { id: id, text: doc:text, vec: self:dense:entries[id]:raw, metadata: meta })
+    }
+    return json_encode(Snapshot { dims: self:dense:dims, metric: metric_name(self:dense:metric), docs: rows })
+  }
+
+  pub static fn from_json(raw string) Result[HybridIndex, string] {
+    val snapshot = json_decode[Snapshot](raw)?
+    var metric = Metric::Cosine
+    match snapshot:metric {
+      when "dot" { metric = Metric::Dot }
+      when "l2" { metric = Metric::L2 }
+      when "cosine" {}
+      else { return Result::Failure("Unknown vector metric.") }
+    }
+    var index = HybridIndex::new(snapshot:dims, metric)?
+    for row in snapshot:docs {
+      if row:id in index:dense:entries { return Result::Failure("Duplicate document ID.") }
+      index:upsert(row:id, row:text, row:vec, row:metadata)?
+    }
+    return Result::Success(index)
+  }
+}

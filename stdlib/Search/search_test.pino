@@ -1,0 +1,153 @@
+from STD::Search import BM25Index, BM25Config, VectorIndex, HybridIndex, HybridConfig, Metric, Hit, tokenize, fuse_rrf
+
+fn near(a float, b float) bool { return abs(a - b) < 0.0000000001 }
+
+test "ASCII folds while UTF-8 words survive" {
+  assert tokenize("  PINO_42!Hello...café ÉCOLE 東京") == ["pino", "42", "hello", "café", "École", "東京"]
+  assert tokenize(""):len == 0 and tokenize(" \t\n--"):len == 0
+}
+
+test "BM25 saturation, length normalization and replacement" {
+  var idx = BM25Index::new()
+  val m = map[string, string]
+  assert idx:upsert("", "x", m) is Result::Failure
+  idx:upsert("a", "x x", m):unwrap()
+  idx:upsert("b", "x", m):unwrap()
+  idx:upsert("c", "x y z", m):unwrap()
+  val hits = idx:search("X", 10)
+  assert hits:len == 3 and hits[0]:id == "a" and hits[1]:id == "b"
+  assert near(hits[0]:score, log(1.0 + 0.5 / 3.5) * 5.0 / 3.5)
+  assert idx:search("x y", 1)[0]:id == "c"
+  idx:upsert("c", "new", m):unwrap()
+  assert idx:len() == 3 and idx:search("y", 1):len == 0
+  assert idx:remove("a") and not idx:remove("a")
+  assert near(idx:search("x", 1)[0]:score, log(2.0))
+}
+
+test "snapshot rebuild preserves cosine and metadata" {
+  var idx = HybridIndex::new(2, Metric::Cosine):unwrap()
+  idx:upsert("z", "a long document with punctuation and \"quotes\"", [0.1234567890123456, 3.2], map[string, string] { "z" -> "café", "a" -> "1" }):unwrap()
+  idx:upsert("a", "b", [0.0, 0.0], map[string, string]):unwrap()
+  val raw = idx:to_json()
+  val copy = HybridIndex::from_json(raw):unwrap()
+  assert copy:to_json() == raw
+  assert copy:search("b", [1.0, 0.0], 2, HybridConfig {}):unwrap() == idx:search("b", [1.0, 0.0], 2, HybridConfig {}):unwrap()
+  assert HybridIndex::from_json("{") is Result::Failure
+}
+
+test "BM25 configuration and empty documents" {
+  assert BM25Index::with_config(BM25Config { k1: -1.0 }) is Result::Failure
+  assert BM25Index::with_config(BM25Config { b: -0.1 }) is Result::Failure
+  assert BM25Index::with_config(BM25Config { b: 1.1 }) is Result::Failure
+  var idx = BM25Index::with_config(BM25Config { b: 0.0, k1: 0.0 }):unwrap()
+  val m = map[string, string]
+  idx:upsert("empty", "", m):unwrap()
+  assert idx:search("a", 2):len == 0
+  idx:upsert("z", "a a a", m):unwrap()
+  idx:upsert("a", "a", m):unwrap()
+  assert idx:search("a", 1)[0]:id == "a"
+  assert idx:search("a", 0):len == 0
+}
+
+test "cosine normalizes both sides and keeps zero vectors" {
+  var idx = VectorIndex::new(2, Metric::Cosine):unwrap()
+  val m = map[string, string]
+  idx:upsert("zero", [0.0, 0.0], m):unwrap()
+  idx:upsert("unit", [3.0, 4.0], m):unwrap()
+  idx:upsert("neg", [-1.0, 0.0], m):unwrap()
+  val hits = idx:search([2.0, 0.0], 4):unwrap()
+  assert near(hits[0]:score, 0.6) and hits[1]:score == 0.0 and hits[2]:score == -1.0
+  assert idx:search([0.0, 0.0], 1):unwrap()[0]:id == "neg"
+  idx:upsert("unit", [0.0, 3.0], m):unwrap()
+  assert idx:remove("neg") and not idx:remove("neg")
+  assert idx:len() == 2 and idx:search([0.0, 2.0], 1):unwrap()[0]:score == 1.0
+}
+
+test "dot and negative Euclidean distance have distinct rankings" {
+  val m = map[string, string]
+  for metric in [Metric::Dot, Metric::L2] {
+    var idx = VectorIndex::new(2, metric):unwrap()
+    idx:upsert("far", [4.0, 4.0], m):unwrap()
+    idx:upsert("exact", [1.0, 0.0], m):unwrap()
+    val hits = idx:search([1.0, 0.0], 2):unwrap()
+    if metric == Metric::Dot {
+      assert hits[0]:id == "far" and hits[0]:score == 4.0
+    } else {
+      assert hits[0]:id == "exact" and hits[0]:score == 0.0 and hits[1]:score == -5.0
+    }
+  }
+}
+
+test "vector validation rejects invalid input before mutation" {
+  assert VectorIndex::new(0, Metric::Dot) is Result::Failure
+  var idx = VectorIndex::new(1, Metric::Dot):unwrap()
+  val m = map[string, string]
+  assert idx:upsert("", [1.0], m) is Result::Failure
+  assert idx:upsert("a", []float, m) is Result::Failure
+  assert idx:search([1.0, 2.0], 0) is Result::Failure
+  for bad in [sqrt(-1.0), log(0.0)] {
+    assert idx:upsert("a", [bad], m) is Result::Failure
+    assert idx:search([bad], 1) is Result::Failure
+  }
+  assert idx:len() == 0
+}
+
+test "filters require every key before truncation" {
+  var bm = BM25Index::new()
+  var vec = VectorIndex::new(1, Metric::Dot):unwrap()
+  var both = HybridIndex::new(1, Metric::Dot):unwrap()
+  val filter = map[string, string] { "team" -> "red", "tag" -> "" }
+  for id in ["a", "b", "c"] {
+    var m = map[string, string] { "team" -> "red" }
+    if id != "a" { m["tag"] = "" }
+    if id == "b" { m["team"] = "blue" }
+    bm:upsert(id, "find", m):unwrap()
+    vec:upsert(id, [1.0], m):unwrap()
+    both:upsert(id, "find", [1.0], m):unwrap()
+  }
+  assert bm:search_filtered("find", 1, filter)[0]:id == "c"
+  assert vec:search_filtered([1.0], 1, filter):unwrap()[0]:id == "c"
+  val hits = both:search_filtered("find", [1.0], 1, HybridConfig {}, filter):unwrap()
+  assert hits[0]:id == "c" and near(hits[0]:score, 2.0 / 61.0)
+}
+
+fn hit(id string) Hit { return Hit { id: id, score: 99.0, metadata: map[string, string] } }
+
+test "RRF uses one-based ranks, weights and lexical ties" {
+  val text = [hit("b"), hit("x")]
+  val vec = [hit("a"), hit("x")]
+  val hits = fuse_rrf(text, vec, HybridConfig {}, 3)
+  assert hits[0]:id == "x" and near(hits[0]:score, 2.0 / 62.0)
+  assert hits[1]:id == "a" and hits[2]:id == "b"
+  val weighted = fuse_rrf(text, vec, HybridConfig { rrf_k: 0, text_weight: 3.0 }, 2)
+  assert weighted[0]:id == "b" and weighted[0]:score == 3.0 and weighted[1]:score == 2.0
+}
+
+test "hybrid winner is second in each ranking" {
+  var idx = HybridIndex::new(1, Metric::Dot):unwrap()
+  val m = map[string, string]
+  idx:upsert("keyword", "cat cat", [0.0], m):unwrap()
+  idx:upsert("semantic", "kitten", [1.0], m):unwrap()
+  idx:upsert("both", "cat food", [0.9], m):unwrap()
+  idx:upsert("related", "pet care", [0.4], m):unwrap()
+  assert idx:upsert("both", "dog", []float, m) is Result::Failure
+  val best = idx:search("cat", [1.0], 1, HybridConfig {}):unwrap()
+  assert best[0]:id == "both"
+  assert idx:remove("both") and not idx:remove("both") and idx:len() == 3
+  assert idx:search("cat", [1.0], 1, HybridConfig {}):unwrap()[0]:id == "keyword"
+}
+
+test "200 documents with 16 components" {
+  var idx = HybridIndex::new(16, Metric::L2):unwrap()
+  for i in 200 {
+    var xs = []float
+    for j in 16 { xs:push(float(i + j)) }
+    idx:upsert("doc$i", "sample $i", xs, map[string, string]):unwrap()
+  }
+  val copy = HybridIndex::from_json(idx:to_json()):unwrap()
+  var q = []float
+  for j in 16 { q:push(float(135 + j)) }
+  val hits = copy:search("135", q, 10, HybridConfig {}):unwrap()
+  assert copy:len() == 200 and hits:len == 10 and hits[0]:id == "doc135"
+  assert hits[1]:id == "doc134" and hits[2]:id == "doc136"
+}

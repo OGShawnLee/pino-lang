@@ -1,0 +1,103 @@
+module Search
+
+pub fn tokenize(text string) []string {
+  var words = []string
+  var word = []byte
+  for i in text:byte_len {
+    val b = int(text:byte_at(i))
+    if 65 <= b and b <= 90 {
+      word:push(byte(b + 32))
+    } else if b >= 128 or (48 <= b and b <= 57) or (97 <= b and b <= 122) {
+      word:push(byte(b))
+    } else if word:len > 0 {
+      words:push(bytes_to_string(word):unwrap())
+      word:clear()
+    }
+  }
+  if word:len > 0 { words:push(bytes_to_string(word):unwrap()) }
+  return words
+}
+
+struct Document {
+  text string
+  metadata map[string, string]
+  length int
+  terms []string
+}
+
+pub struct BM25Index {
+  cfg BM25Config = BM25Config {}
+  mut docs map[string, Document] = map[string, Document]
+  mut postings map[string, map[string, int]] = map[string, map[string, int]]
+  mut total int = 0
+
+  pub static fn new() BM25Index { return BM25Index {} }
+
+  pub static fn with_config(cfg BM25Config) Result[BM25Index, string] {
+    if not finite(cfg:k1) or not finite(cfg:b) or cfg:k1 < 0.0 or cfg:b < 0.0 or cfg:b > 1.0 {
+      return Result::Failure("Expected finite k1 >= 0 and b between 0 and 1.")
+    }
+    return Result::Success(BM25Index { cfg: cfg })
+  }
+
+  pub fn len() int { return self:docs:len }
+
+  pub mut fn remove(id string) bool {
+    val doc = self:docs:remove(id) or { return false }
+    self:total -= doc:length
+    for term in doc:terms {
+      self:postings[term]:remove(id)
+      if self:postings[term]:len == 0 { self:postings:remove(term) }
+    }
+    return true
+  }
+
+  pub mut fn upsert(id string, text string, metadata map[string, string]) Result[void, string] {
+    if id == "" { return Result::Failure("Expected a nonempty document ID.") }
+    self:remove(id)
+    val words = tokenize(text)
+    var counts = map[string, int]
+    for word in words {
+      if word in counts { counts[word] += 1 } else { counts[word] = 1 }
+    }
+    for term, count in counts {
+      if not (term in self:postings) { self:postings[term] = map[string, int] }
+      self:postings[term][id] = count
+    }
+    self:docs[id] = Document { text: text, metadata: metadata, length: words:len, terms: counts:keys() }
+    self:total += words:len
+    return Result::Success
+  }
+
+  pub fn search(query string, top_k int) []Hit {
+    return self:search_filtered(query, top_k, map[string, string])
+  }
+
+  pub fn search_filtered(query string, top_k int, filter map[string, string]) []Hit {
+    if top_k <= 0 or self:total == 0 { return []Hit }
+    val n = float(self:len())
+    val avg = float(self:total) / n
+    val k = self:cfg:k1
+    val b = self:cfg:b
+    var scores = map[string, float]
+    for term in tokenize(query) {
+      if not (term in self:postings) { continue }
+      val posting = self:postings[term]
+      val df = float(posting:len)
+      val idf = log(1.0 + (n - df + 0.5) / (df + 0.5))
+      for id, count in posting {
+        val doc = self:docs[id]
+        if not matches_filter(doc:metadata, filter) { continue }
+        val tf = float(count)
+        val norm = k * (1.0 - b + b * float(doc:length) / avg)
+        val score = idf * tf * (k + 1.0) / (tf + norm)
+        if id in scores { scores[id] += score } else { scores[id] = score }
+      }
+    }
+    var ranked = Ranking { limit: top_k }
+    for id, score in scores {
+      ranked:offer(Hit { id: id, score: score, metadata: self:docs[id]:metadata })
+    }
+    return ranked:finish()
+  }
+}

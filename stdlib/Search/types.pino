@@ -1,0 +1,89 @@
+module Search
+
+pub enum Metric { Cosine Dot L2 }
+
+pub struct Hit {
+  pub id string
+  pub score float
+  pub metadata map[string, string]
+}
+
+pub struct BM25Config {
+  pub k1 float = 1.5
+  pub b float = 0.75
+}
+
+pub struct HybridConfig {
+  pub rrf_k int = 60
+  pub text_weight float = 1.0
+  pub vec_weight float = 1.0
+}
+
+fn finite(x float) bool { return x - x == 0.0 }
+
+fn matches_filter(meta map[string, string], filter map[string, string]) bool {
+  for k, v in filter {
+    if not (k in meta) or meta[k] != v { return false }
+  }
+  return true
+}
+
+fn earlier(a string, b string) bool {
+  for i in min(a:byte_len, b:byte_len) {
+    val x = int(a:byte_at(i))
+    val y = int(b:byte_at(i))
+    if x != y { return x < y }
+  }
+  return a:byte_len < b:byte_len
+}
+
+fn better(a Hit, b Hit) bool {
+  if a:score == b:score { return earlier(a:id, b:id) }
+  return a:score > b:score
+}
+
+# The worst retained hit sits at the root, so most candidates cost one comparison.
+struct Ranking {
+  limit int
+  mut hits []Hit = []Hit
+
+  mut fn sink(end int) {
+    var i = 0
+    for 2 * i + 1 < end {
+      var j = 2 * i + 1
+      if j + 1 < end and better(self:hits[j], self:hits[j + 1]) { j += 1 }
+      if not better(self:hits[i], self:hits[j]) { break }
+      self:hits:swap(i, j)
+      i = j
+    }
+  }
+
+  mut fn offer(hit Hit) {
+    if self:limit <= 0 { return }
+    var i = self:hits:len
+    if i == self:limit {
+      if better(hit, self:hits[0]) {
+        self:hits[0] = hit
+        self:sink(i)
+      }
+      return
+    }
+    self:hits:push(hit)
+    for i > 0 {
+      val parent = (i - 1) // 2
+      if not better(self:hits[parent], hit) { break }
+      self:hits:swap(parent, i)
+      i = parent
+    }
+  }
+
+  mut fn finish() []Hit {
+    var end = self:hits:len
+    for end > 1 {
+      end -= 1
+      self:hits:swap(0, end)
+      self:sink(end)
+    }
+    return self:hits
+  }
+}
