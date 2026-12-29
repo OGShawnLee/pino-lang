@@ -1,0 +1,128 @@
+module ObjCache
+
+from NativeDeps import BuildPlan, CompilerKind, HostOS, compiler_name, compile_obj_args
+
+# A cache failure always leaves the driver's original split build available.
+pub fn cache_dir(plan BuildPlan, home string, custom string, disabled string) string {
+  if plan:unity or plan:effective == CompilerKind::FTLC or disabled == "1" { return "" }
+  if custom != "" { return custom }
+  if home == "" or home == "/.pino" { return "" }
+  return "$home/cache/obj"
+}
+
+fn ensure_dir(dir string) bool {
+  if is_dir(dir) { return true }
+  val parent = path_dir(dir)
+  if parent == dir or not ensure_dir(parent) { return false }
+  # A concurrent build may have created the same directory.
+  make_dir(dir) or { return is_dir(dir) }
+  return true
+}
+
+# list_dir is sorted. Include the relative names as well as the contents so
+# moving a header changes the key even when the bytes are unchanged.
+pub fn header_hash(rt string) string {
+  val entries = list_dir(rt) or { return "" }
+  var files = []string
+  for name in entries {
+    if name:ends_with(".h") or name:ends_with(".inc") {
+      files:push(name)
+    } else if name != "tests" and is_dir(path_join(rt, name)) {
+      val children = list_dir(path_join(rt, name)) or { return "" }
+      for child in children {
+        if child:ends_with(".inc") or child:ends_with(".h") { files:push("$name/$child") }
+      }
+    }
+  }
+  var parts = []string
+  for file in files {
+    val content = read_file(path_join(rt, file)) or { return "" }
+    parts:push(file)
+    parts:push(sha256_str(content))
+  }
+  return sha256_str(parts:join(str(rune(0))))
+}
+
+pub fn build_key(plan BuildPlan, opt string, rt string, cc string, version string, headers string) string {
+  var parts = [str(plan:target), compiler_name(plan:effective), cc, version, opt, headers]
+  # Use the actual object recipe, including target flags and defines.
+  for flag in compile_obj_args(plan, opt, rt, "", "") { parts:push(flag) }
+  return sha256_str(parts:join(str(rune(0))))
+}
+
+pub fn object_key(build string, name string, content string) string {
+  return sha256_str(build + name + sha256_str(content))
+}
+
+fn cleanup(paths []string) {
+  for path in paths {
+    if file_exists(path) { match remove_file(path) { else {} } }
+  }
+}
+
+# No rename builtin yet. Publish within one directory, never by writing to a
+# live object. A competing writer winning the same name is also a success.
+fn publish(target HostOS, pending []string, suffix string) bool {
+  if target == HostOS::Windows {
+    val root = env("SystemRoot") or { return false }
+    val shell = "$root/System32/WindowsPowerShell/v1.0/powershell.exe"
+    # Batch all misses in one process. Only base64 data and a random hex
+    # suffix enter the command, even for paths containing shell characters.
+    var encoded = []string
+    for path in pending { encoded:push("'$(base64_encode(path:bytes()))'") }
+    val script = "foreach (\$item in $(encoded:join(","))) { \$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\$item)); try { [IO.File]::Move(\$p + '$suffix', \$p) } catch [IO.IOException] {} }"
+    exec_process(shell, ["-NoProfile", "-NonInteractive", "-Command", script]) or { return false }
+  } else {
+    for path in pending {
+      exec_process("/bin/mv", ["-n", "--", path + suffix, path]) or { return false }
+    }
+  }
+  for path in pending {
+    if not file_exists(path) { return false }
+  }
+  return true
+}
+
+pub fn ensure_objects(plan BuildPlan, opt string, rt string, cc string, objects []string) bool {
+  var pending = []string
+  var temps = []string
+  var suffix = ""
+  for i, path in objects {
+    if file_exists(path) { continue }
+    if suffix == "" {
+      val nonce = random_bytes(16) or { return false }
+      suffix = ".tmp.$(hex_encode(nonce))"
+    }
+    val tmp = path + suffix
+    temps:push(tmp)
+    val args = compile_obj_args(plan, opt, rt, "$rt/$(plan:runtime_c[i])", tmp)
+    val result = exec_process(cc, args) or { cleanup(temps) return false }
+    if result:exit_code != 0 { cleanup(temps) return false }
+    pending:push(path)
+  }
+  if pending:len == 0 { return true }
+  val ok = publish(plan:target, pending, suffix)
+  cleanup(temps)
+  return ok
+}
+
+pub fn runtime_objects(plan BuildPlan, opt string, rt string, cc string, home string) []string {
+  val disabled = env("PINO_NO_OBJ_CACHE") or { yield "" }
+  val custom = env("PINO_CACHE_DIR") or { yield "" }
+  val dir = cache_dir(plan, home, custom, disabled)
+  if dir == "" or not ensure_dir(dir) { return []string }
+  val flag = if plan:effective == CompilerKind::TCC then "-v" else "--version"
+  val info = exec_process(cc, [flag]) or { return []string }
+  val version = (info:stdout + info:stderr):trim()
+  if info:exit_code != 0 or version == "" { return []string }
+  val headers = header_hash(rt)
+  if headers == "" { return []string }
+  val build = build_key(plan, opt, rt, cc, version, headers)
+  var objects = []string
+  for name in plan:runtime_c {
+    val source = read_file("$rt/$name") or { return []string }
+    objects:push(path_join(dir, "$(object_key(build, name, source)).o"))
+  }
+  if not ensure_objects(plan, opt, rt, cc, objects) { return []string }
+  return objects
+}

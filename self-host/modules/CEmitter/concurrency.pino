@@ -102,9 +102,12 @@ static SV sh_pack_edge(ShPacker *w,SV v) {
     return v;
   }
   if (sh_kind(v.t)<SH_VECTOR) return v;
-""" + u_nil + """  if (p->count==p->cap) sh_packet_grow(w);
-  size_t k=sh_memo_slot(w,v);
+""" + u_nil + """  size_t k=sh_memo_slot(w,v);
   if (!w->slots[k]) {
+    if (p->count==p->cap) {
+      sh_packet_grow(w);
+      k=sh_memo_slot(w,v);
+    }
     ShNode *node=&p->nodes[p->count++];
     node->t=v.t; node->local=v;
     node->raw=NULL; node->raw_bytes=0;

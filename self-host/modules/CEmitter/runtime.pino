@@ -334,21 +334,24 @@ bool sh_eq(SV a,SV b);
 /* The entries vector owns keys and fixes iteration order. Buckets contain
  * offsets plus one. Appends (including JSON) are indexed on the next lookup.
  * Copies start cold and compaction invalidates all offsets. */
+/* Match mixed numeric equality, including signed zero and integers
+ * that round to the same double above the exact-integer range. */
+static inline uint64_t sh_hash_double(double d) {
+  if (d>=-9007199254740992.0 && d<=9007199254740992.0 && d==(double)(int64_t)d)
+    return sh_mix((uint64_t)(int64_t)d);
+  uint64_t bits;
+  memcpy(&bits,&d,sizeof bits);
+  return sh_mix(bits);
+}
+static inline uint64_t sh_hash_int(int64_t n) {
+  if (n>=-9007199254740992LL && n<=9007199254740992LL) return sh_mix((uint64_t)n);
+  return sh_hash_double((double)n);
+}
 uint64_t sh_hash(SV v) {
   if (v.t==8) return sh_mix(pino_str_hash(v.u.s));
   if (v.t==9) return sh_mix(pino_str_hash(v.u.re->pattern));
-  if (v.t==3 && v.u.i>=-9007199254740992LL && v.u.i<=9007199254740992LL)
-    return sh_mix((uint64_t)v.u.i);
-  if (v.t==3 || v.t==4) {
-    /* Match mixed numeric equality, including signed zero and integers
-     * that round to the same double above the exact-integer range. */
-    double d=sh_num(v);
-    if (d>=-9007199254740992.0 && d<=9007199254740992.0 && d==(double)(int64_t)d)
-      return sh_mix((uint64_t)(int64_t)d);
-    uint64_t bits;
-    memcpy(&bits,&d,sizeof bits);
-    return sh_mix(bits);
-  }
+  if (v.t==3) return sh_hash_int(v.u.i);
+  if (v.t==4) return sh_hash_double(v.u.d);
   int k=sh_kind(v.t);
 """ + u_hash + """
   if (k==SH_HANDLE) return sh_mix(((uint64_t)v.u.h.gen<<32)|v.u.h.index);
@@ -356,6 +359,16 @@ uint64_t sh_hash(SV v) {
   if (k==SH_FUNCTION) return sh_mix((uintptr_t)v.u.o);
   ShObj *o=v.u.o;
   uint64_t hash=k==SH_MAP ? 0 : (uint64_t)o->tag;
+  if (k==SH_VECTOR && o->elem==3) {
+    const int64_t *items=(const int64_t *)o->a;
+    for (int64_t i=0;i<o->len;i++) hash=sh_mix(hash+sh_hash_int(items[i]));
+    return hash;
+  }
+  if (k==SH_VECTOR && o->elem==6) {
+    const uint8_t *items=(const uint8_t *)o->a;
+    for (int64_t i=0;i<o->len;i++) hash=sh_mix(hash+sh_mix(items[i]));
+    return hash;
+  }
   for (int64_t i=0;i<o->len;i++) {
     if (k==SH_MAP && sh_dead(o,i)) { i++; continue; }
     SV item=sh_get(o,i);

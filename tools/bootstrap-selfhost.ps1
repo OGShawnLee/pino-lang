@@ -53,6 +53,7 @@ function Invoke-Stage2Suites {
   param([string]$Compiler, [string[]]$NativeFlags)
 
   $suites = 'lexer', 'parser', 'checker', 'ir', 'codegen', 'codegen_cli', 'codegen_runtime', 'dirmod', 'formatter', 'mcp', 'lsp', 'stdlib06', 'concurrency', 'crypto_chan', 'bytes', 'json_serde', 'http_pool', 'rest', 'rest_middleware', 'mysql', 'redis', 'ws', 'jwt', 'env', 'log', 'cache', 'bitwise_tcp', 'sql_cli', 'tls', 'toml', 'csv', 's3', 'cli', 'metrics', 'webhook', 'workspace', 'postgres', 'sse', 'ai', 'jobs', 'gzip', 'math', 'stats', 'dataframe', 'tensor', 'optional_prune', 'native_deps'
+  $suites += 'search', 'tui', 'template', 'validate', 'time', 'yaml', 'url', 'diff', 'obj_cache'
   $heavy = 'codegen_runtime', 'checker', 'codegen', 'dirmod', 'codegen_cli', 'sql_cli', 'ir', 'bitwise_tcp', 'concurrency', 'mysql', 'tls', 's3'
   $queue = $heavy + @($suites | Where-Object { $_ -notin $heavy })
   $limit = [Math]::Min([Math]::Max([Environment]::ProcessorCount, 1), 4)
@@ -99,6 +100,14 @@ function Invoke-Stage2Suites {
           'stats' { 'stdlib/Stats/stats_test.pino' }
           'dataframe' { 'stdlib/DataFrame/dataframe_test.pino' }
           'tensor' { 'stdlib/Tensor/tensor_test.pino' }
+          'search' { 'stdlib/Search/search_test.pino' }
+          'tui' { 'stdlib/TUI/tui_test.pino' }
+          'template' { 'stdlib/Template/template_test.pino' }
+          'validate' { 'stdlib/Validate/validate_test.pino' }
+          'time' { 'stdlib/Time/time_test.pino' }
+          'yaml' { 'stdlib/YAML/yaml_test.pino' }
+          'url' { 'stdlib/URL/url_test.pino' }
+          'diff' { 'stdlib/Diff/diff_test.pino' }
           default { "self-host/test/$($suite)_test.pino" }
         }
         $proc.StartInfo.Arguments = (@('test', $testPath, '--strict') + $NativeFlags) -join ' '

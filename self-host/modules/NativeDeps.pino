@@ -147,7 +147,7 @@ pub fn plan_build(os HostOS, requested CompilerKind, avail_tcc bool, avail_gcc b
   })
 }
 
-pub fn compile_args(plan BuildPlan, opt string, rt string, source string, exe string) []string {
+fn native_flags(plan BuildPlan, opt string, rt string, linking bool) []string {
   val cc = plan:effective
   var flags = ["-I", rt]
   if cc == CompilerKind::GCC or cc == CompilerKind::Clang {
@@ -158,32 +158,56 @@ pub fn compile_args(plan BuildPlan, opt string, rt string, source string, exe st
     if opt != "low" and (plan:target == HostOS::Linux or plan:target == HostOS::MacOS) {
       flags:push("-D_FORTIFY_SOURCE=2")
     }
-    if plan:target == HostOS::Linux {
+    if linking and plan:target == HostOS::Linux {
       flags:push("-Wl,-z,relro,-z,now")
     }
     if opt == "high" {
       flags:push("-O3")
-      flags:push("-flto")
-      # Avoid serial LTRANS warnings when invoked without a make jobserver.
-      if cc == CompilerKind::GCC { flags:push("-flto-partition=one") }
+      # Finish optimizing cached runtime objects once. LTO would otherwise
+      # recompile their intermediate code on every warm link.
+      if linking {
+        flags:push("-flto")
+        # Avoid serial LTRANS warnings when invoked without a make jobserver.
+        if cc == CompilerKind::GCC { flags:push("-flto-partition=one") }
+      }
     } else { flags:push(if opt == "medium" then "-O2" else "-O0") }
   }
   if cc == CompilerKind::FTLC { flags:push(if opt == "low" then "-O0" else "-O3") }
   if "-lpthread" in plan:link_libs { flags:push("-pthread") }
-  # A single invocation applies every definition to every translation unit.
+  # Split builds must use the same definitions for every translation unit.
   if not plan:unity {
     for name in plan:defines { flags:push("-D$name") }
   }
+  return flags
+}
+
+pub fn compile_obj_args(plan BuildPlan, opt string, rt string, source string, obj string) []string {
+  var flags = native_flags(plan, opt, rt, false)
+  flags:push("-c")
   flags:push(source)
-  if not plan:unity {
-    for name in plan:runtime_c { flags:push("$rt/$name") }
-  }
+  flags:push("-o")
+  flags:push(obj)
+  return flags
+}
+
+pub fn link_obj_args(plan BuildPlan, opt string, rt string, source string, exe string, inputs []string) []string {
+  var flags = native_flags(plan, opt, rt, true)
+  flags:push(source)
+  for input in inputs { flags:push(input) }
   for lib in plan:link_libs {
     flags:push(if lib:ends_with(".def") then "$rt/$lib" else lib)
   }
   flags:push("-o")
   flags:push(exe)
   return flags
+}
+
+pub fn compile_args(plan BuildPlan, opt string, rt string, source string, exe string) []string {
+  var inputs = []string
+  if not plan:unity {
+    for name in plan:runtime_c { inputs:push("$rt/$name") }
+  }
+  return link_obj_args(plan, opt, rt, source, exe, inputs)
 }
 
 pub fn format_link_recipe(plan BuildPlan) string {

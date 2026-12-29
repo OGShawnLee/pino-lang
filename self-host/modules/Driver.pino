@@ -8,7 +8,8 @@ from Lowerer import lower
 from IR import verify_module, IRModule, print_module
 from RCPasses import run_passes
 from CEmitter import program_features, emit_with_features
-from NativeDeps import HostOS, CompilerKind, BuildPlan, FeatureSet, needs_fallback, compiler_kind, compiler_name, plan_build, compile_args
+from NativeDeps import HostOS, CompilerKind, BuildPlan, FeatureSet, needs_fallback, compiler_kind, compiler_name, plan_build, compile_args, link_obj_args
+import ObjCache
 import Formatter
 import MCP
 import LSP
@@ -62,9 +63,27 @@ fn home() string {
   return "$user/.pino"
 }
 
-fn runtime() string {
+pub fn kit_roots(root string, exe string, user string) []string {
+  var dirs = [root]
+  val path = exe:replace("\\", "/")
+  if path:contains("/") {
+    val dir = path_dir(path)
+    if dir not in dirs { dirs:push(dir) }
+  }
+  if user != "/.pino" and user not in dirs { dirs:push(user) }
+  return dirs
+}
+
+fn installations() []string {
   val root = cwd() or { yield "." }
-  for dir in ["$root/runtime-re", "$(home())/runtime-re"] {
+  return kit_roots(root, executable_path(), home())
+}
+
+fn runtime() string {
+  val custom = env("PINO_RUNTIME") or { yield "" }
+  if custom != "" and file_exists("$custom/pino_rt.h") { return custom }
+  for root in installations() {
+    val dir = path_join(root, "runtime-re")
     if file_exists("$dir/pino_rt.h") { return dir }
   }
   return ""
@@ -78,23 +97,25 @@ fn compiler(name string) string {
 }
 
 fn locate_compiler(name string) string {
+  val ext = suffix()
   if name == "tcc" or name == "ftlc" {
-    val root = cwd() or { yield "." }
-    for dir in [root, home()] {
-      val nested = "$dir/tooling/$name/$name$(suffix())"
+    for dir in installations() {
+      val nested = "$dir/tooling/$name/$name$ext"
       if file_exists(nested) { return nested }
-      val flat = "$dir/tooling/$name$(suffix())"
+      val flat = "$dir/tooling/$name$ext"
       if name == "ftlc" and file_exists(flat) { return flat }
     }
   }
   val path = env("PATH") or { yield env("Path") or { yield "" } }
-  val dirs = path:split(if windows() then ";" else ":")
-  var names = ["$name$(suffix())"]
+  var dirs = []string
+  for dir in path:split(if windows() then ";" else ":") {
+    val base = dir:replace("\"", "")
+    if base != "" { dirs:push(base) }
+  }
+  var names = ["$name$ext"]
   if name == "ftlc" { names = ["ftlc-x64-windows.exe", "ftlc.exe", "ftlc"] }
   for exe in names {
-    for dir in dirs {
-      if dir == "" { continue }
-      val base = dir:replace("\"", "")
+    for base in dirs {
       val candidate = "$base/$exe"
       if file_exists(candidate) { return candidate }
     }
@@ -151,8 +172,11 @@ fn native_plan(action string, options Options, feat FeatureSet) Result[BuildPlan
 
 fn compile_c(source string, exe string, opt string, plan BuildPlan) Output {
   val rt = runtime()
-  if rt == "" { return error("Cannot find runtime-re in the working directory or user installation.") }
-  return invoke(compiler(compiler_name(plan:effective)), compile_args(plan, opt, rt, source, exe))
+  if rt == "" { return error("Cannot find runtime-re in the working directory, beside the compiler, or in the user installation.") }
+  val cc = compiler(compiler_name(plan:effective))
+  val objects = ObjCache::runtime_objects(plan, opt, rt, cc, home())
+  if objects:len > 0 { return invoke(cc, link_obj_args(plan, opt, rt, source, exe, objects)) }
+  return invoke(cc, compile_args(plan, opt, rt, source, exe))
 }
 
 fn diagnostics(unit CompiledUnit, checked CheckResult) string {

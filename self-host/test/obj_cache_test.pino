@@ -1,0 +1,95 @@
+from Driver import kit_roots
+from NativeDeps import HostOS, CompilerKind, FeatureSet, BuildPlan, plan_build, compile_obj_args, link_obj_args
+import ObjCache
+
+fn plan(cc CompilerKind, unity bool, debug bool) BuildPlan {
+  return plan_build(HostOS::Linux, cc, true, true, true, true, unity, debug, false, FeatureSet {}):unwrap()
+}
+
+test "kit lookup prefers the checkout then the executable then the user installation" {
+  val dirs = kit_roots("work", "C:\\offline kit\\pino.exe", "user")
+  assert dirs:join("|") == "work|C:/offline kit|user"
+  assert kit_roots("work", "/kit/pino", "user"):join("|") == "work|/kit|user"
+  assert kit_roots("work", "", "user"):join("|") == "work|user"
+  assert kit_roots("work", "work/pino", "/.pino"):join("|") == "work"
+}
+
+test "PINO_NO_OBJ_CACHE=1 bypasses even a custom cache and unity never caches objects" {
+  for cc in [CompilerKind::TCC, CompilerKind::GCC, CompilerKind::Clang] {
+    val p = plan(cc, false, false)
+    assert ObjCache::cache_dir(p, "home", "", "") == "home/cache/obj"
+    assert ObjCache::cache_dir(p, "home", "custom", "0") == "custom"
+    assert ObjCache::cache_dir(p, "home", "custom", "1") == ""
+    assert ObjCache::cache_dir(p, "/.pino", "", "") == ""
+    assert ObjCache::cache_dir(plan(cc, true, false), "home", "", "") == ""
+  }
+  assert ObjCache::cache_dir(plan(CompilerKind::FTLC, false, false), "home", "", "") == ""
+}
+
+test "object identity includes compiler version and path, options, defines, headers and source bytes" {
+  val gcc = plan(CompilerKind::GCC, false, false)
+  val debug = plan(CompilerKind::GCC, false, true)
+  val key = ObjCache::build_key(gcc, "high", "rt", "gcc", "v1", "headers")
+  assert key:len == 64
+  assert key == ObjCache::build_key(gcc, "high", "rt", "gcc", "v1", "headers")
+  assert key != ObjCache::build_key(gcc, "medium", "rt", "gcc", "v1", "headers")
+  assert key != ObjCache::build_key(gcc, "high", "rt", "gcc", "v2", "headers")
+  assert key != ObjCache::build_key(gcc, "high", "rt", "other/gcc", "v1", "headers")
+  assert key != ObjCache::build_key(debug, "high", "rt", "gcc", "v1", "headers")
+  assert key != ObjCache::build_key(gcc, "high", "rt", "gcc", "v1", "changed")
+  val obj = ObjCache::object_key(key, "a.c", "int a;")
+  assert obj == ObjCache::object_key(key, "a.c", "int a;")
+  assert obj != ObjCache::object_key(key, "a.c", "int b;")
+  assert obj != ObjCache::object_key(key, "b.c", "int a;")
+}
+
+test "the shared digest tracks headers and included fragments independently of C sources" {
+  val root = "pino-obj-$(uuid_v4())"
+  make_dir(root):unwrap()
+  make_dir("$root/str"):unwrap()
+  write_file("$root/api.h", "a"):unwrap()
+  write_file("$root/str/core.inc", "b"):unwrap()
+  val before = ObjCache::header_hash(root)
+  write_file("$root/alloc.c", "c"):unwrap()
+  val added = ObjCache::header_hash(root)
+  write_file("$root/str/core.inc", "x"):unwrap()
+  val fragment = ObjCache::header_hash(root)
+  write_file("$root/api.h", "y"):unwrap()
+  val header = ObjCache::header_hash(root)
+  for path in ["alloc.c", "api.h", "str/core.inc"] { remove_file("$root/$path"):unwrap() }
+  val os = env("OS") or { yield "" }
+  if os == "Windows_NT" {
+    val script = "[IO.Directory]::Delete('$root/str'); [IO.Directory]::Delete('$root')"
+    assert exec_process("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]):unwrap():exit_code == 0
+  } else { assert exec_process("rmdir", ["$root/str", root]):unwrap():exit_code == 0 }
+  assert before:len == 64 and before == added
+  assert fragment != before and header != fragment
+}
+
+test "runtime compilation shares flags with the program and leaves libraries to the linker" {
+  for cc in [CompilerKind::GCC, CompilerKind::Clang] {
+    val p = plan(cc, false, true)
+    val obj = compile_obj_args(p, "high", "rt", "rt/a.c", "a.o")
+    val link = link_obj_args(p, "high", "rt", "main.c", "app", ["a.o", "b.o"])
+    for flag in ["-O3", "-DPINO_DEBUG_RC", "-Werror", "-fstack-protector-strong"] {
+      assert flag in obj and flag in link
+    }
+    assert "-flto" in link and "-flto" not in obj and "-flto-partition=one" not in obj
+    assert "-Wl,-z,relro,-z,now" not in obj and "-lm" not in obj
+    assert obj:join(" "):ends_with("-c rt/a.c -o a.o")
+    assert link:join(" "):ends_with("main.c a.o b.o -lm -o app")
+    assert "-c" not in link and "rt/pino_alloc.c" not in link
+  }
+}
+
+test "an object hit reuses the published file without starting a compiler" {
+  val p = plan(CompilerKind::TCC, false, false)
+  val path = path_join(temp_dir(), "pino-cache-$(uuid_v4()).o")
+  write_file(path, "published"):unwrap()
+  val hit = ObjCache::ensure_objects(p, "low", "missing", "missing-compiler", [path])
+  val content = read_file(path):unwrap()
+  remove_file(path):unwrap()
+  assert hit and content == "published"
+  assert not ObjCache::ensure_objects(p, "low", "missing", "missing-compiler", [path])
+  assert not file_exists(path)
+}
