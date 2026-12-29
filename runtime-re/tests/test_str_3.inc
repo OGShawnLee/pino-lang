@@ -67,6 +67,85 @@ static void test_split_ascii_runes(void) {
   pino_str_release(src);
 }
 
+static void test_split_utf8_runes(void) {
+  PinoStrBuf* buf = pino_strbuf_alloc(100000);
+  for (int i = 0; i < 100000; i += 2) memcpy(buf->data + i, "\xc3\xa9", 2);
+  PinoString src = pino_strbuf_seal(buf, 100000);
+  uint64_t before = pino_stat_alloc_count;
+#ifdef PINO_STATS
+  uint64_t grows = pino_stat_realloc_count;
+#endif
+  PinoVec_string* chars = pino_str_split(src, PINO_STR_EMPTY);
+  CHECK(pino_stat_alloc_count == before + 2);
+#ifdef PINO_STATS
+  CHECK(pino_stat_realloc_count == grows);
+#endif
+  pino_str_release(src);
+  CHECK(chars->len == 50000 && chars->cap == chars->len);
+  for (int64_t i = 0; i < chars->len; i++) {
+    PinoString* c = &chars->data[i];
+    CHECK(pino_str_is_inline(c) && !pino_str_is_ascii(c) && str_is(*c, "\xc3\xa9") && !pino_str_data(c)[2]);
+  }
+  pino_vec_string_release(chars);
+
+  /* A byte view beginning inside a rune still needs a leading slot. */
+  chars = pino_str_split(LIT("\x80\x81\0\xe2\x82\xac" "a"), PINO_STR_EMPTY);
+  CHECK(chars->len == 4 && chars->cap == 4 && str_is(chars->data[0], "\x80\x81") &&
+        pino_str_eq(chars->data[1], LIT("\0")) && str_is(chars->data[2], "\xe2\x82\xac") &&
+        str_is(chars->data[3], "a"));
+  pino_vec_string_release(chars);
+}
+
+static void test_append_i64(void) {
+  uint64_t before = pino_stat_alloc_count;
+  PinoString a = pino_str_append_i64(PINO_STR_EMPTY, 0);
+  CHECK(pino_str_is_inline(&a) && pino_str_is_ascii(&a) && str_is(a, "0"));
+  a = pino_str_append_i64(a, -7);
+  a = pino_str_append_i64(a, INT64_MAX);
+  CHECK(pino_str_is_inline(&a) && pino_str_is_ascii(&a) && str_is(a, "0-79223372036854775807"));
+  CHECK(!pino_str_data(&a)[22] && pino_stat_alloc_count == before);
+  a = pino_str_append_i64(a, 9);
+  CHECK(!pino_str_is_inline(&a) && pino_str_is_ascii(&a) && pino_stat_alloc_count == before + 1);
+  a = pino_str_append_i64(a, INT64_MIN);
+  CHECK(str_is(a, "0-792233720368547758079-9223372036854775808"));
+  PinoStrBuf* owner = a.u.heap.owner;
+  before = pino_stat_alloc_count;
+  a = pino_str_append_i64(a, 10);
+  CHECK(a.u.heap.owner == owner && owner->used == 45 && !owner->data[45] && pino_stat_alloc_count == before);
+  PinoString shared = pino_str_retain(a);
+  a = pino_str_append_i64(a, 0); /* Even with room for the digit, shared storage must detach. */
+  CHECK(a.u.heap.owner != owner && owner->hdr.rc == 1 && pino_stat_alloc_count == before + 1);
+  check_owned_string(shared, "0-792233720368547758079-922337203685477580810");
+  check_owned_string(a, "0-792233720368547758079-9223372036854775808100");
+
+  a = pino_str_append_i64(LIT("\xc3\xa9"), INT64_MIN);
+  CHECK(pino_str_is_inline(&a) && !pino_str_is_ascii(&a) && str_is(a, "\xc3\xa9-9223372036854775808"));
+  a = pino_str_append_i64(a, 10000);
+  CHECK(!pino_str_is_inline(&a) && !pino_str_is_ascii(&a));
+  a = pino_str_append_i64(a, -99);
+  CHECK(!pino_str_is_ascii(&a));
+  check_owned_string(a, "\xc3\xa9-922337203685477580810000-99");
+  a = pino_str_to_owned(LIT("\xc3\xa9" "abcdefghijklmnopqrstuvwx!"));
+  PinoString slice = pino_str_slice_from(&a, 2, 24);
+  owner = a.u.heap.owner;
+  pino_str_release(a);
+  a = pino_str_append_i64(slice, 123);
+  CHECK(a.u.heap.owner == owner && pino_str_data(&a) == owner->data && pino_str_is_ascii(&a));
+  check_owned_string(a, "abcdefghijklmnopqrstuvwx123");
+
+  for (int64_t power = 1; ; power *= 10) {
+    for (int delta = -1; delta <= 1; delta++) {
+      int64_t v = power + delta;
+      char expected[32];
+      snprintf(expected, sizeof expected, "n=%lld", (long long)v);
+      check_owned_string(pino_str_append_i64(LIT("n="), v), expected);
+      snprintf(expected, sizeof expected, "n=%lld", (long long)-v);
+      check_owned_string(pino_str_append_i64(LIT("n="), -v), expected);
+    }
+    if (power > INT64_MAX / 10) break;
+  }
+}
+
 static void test_append_owned_n(void) {
   PinoString base = LIT("abcdefghijklmnopqrstuvwx");
   PinoString parts[3] = {LIT("a"), PINO_STR_EMPTY, LIT("bc")};
@@ -140,6 +219,8 @@ static void test_append_owned_n(void) {
 
 static void test_split_join(void) {
   test_split_ascii_runes();
+  test_split_utf8_runes();
+  test_append_i64();
   test_append_owned_n();
   char buf[64] = {0};
   for (size_t n = 0; n <= sizeof buf; n++) {

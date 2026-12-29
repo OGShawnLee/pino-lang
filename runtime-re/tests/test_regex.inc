@@ -23,11 +23,16 @@ static void check_ascii_run(PinoString pattern) {
   PinoRegex* fast = pino_regex_compile(pattern, PINO_HERE);
   PinoRegex* ref = pino_regex_compile(ref_pattern, PINO_HERE);
   pino_str_release(ref_pattern);
-  PinoString texts[10] = {
+  char ascii[128];
+  for (size_t i = 0; i < sizeof ascii; i++) ascii[i] = (char)i;
+  PinoString texts[16] = {
     PINO_STR_EMPTY, LIT("!!!"), LIT("a"), LIT("aa1a23a4a"), LIT("123_abc !A1a_0 99 _ zz"),
     LIT("a\0b\0\0abc"), LIT("abcdefghijklmnopqrstuvwxyz0123456789_"),
     LIT("\xc3\xa9" "abc12\xf0\x9f\x98\x80_3\xc3\xa9" "a"),
-    LIT("a\xc3\xa9" "12__a3"), LIT("\xf0\x9f\x98\x80\xc3\xa9")
+    LIT("a\xc3\xa9" "12__a3"), LIT("\xf0\x9f\x98\x80\xc3\xa9"),
+    PINO_STR_STATIC(ascii, sizeof ascii), LIT("\0"), LIT("aaaaaaaaab1b2aaaa"),
+    LIT("aaaaaaaa        a1        b2"), LIT("        a\0a\0        a"),
+    LIT("aaaaaaa1\xf0\x9f\x98\x80\xc3\xa9\xc3\xa9" "ab12\0a")
   };
   for (size_t i = 0; i < sizeof texts / sizeof texts[0]; i++) {
     PinoString text = texts[i];
@@ -79,6 +84,9 @@ static void test_regex_count(void) {
   check_ascii_run(LIT("a[ab]*"));
   check_ascii_run(LIT("[\\x00a]+"));
   check_ascii_run(LIT("[a-z]{1,}"));
+  check_ascii_run(LIT("a[a ]*")); /* space extends but cannot start */
+  check_ascii_run(LIT("[ a]b*")); /* every space starts another match */
+  check_ascii_run(LIT("[ab][bc]*")); /* a new start can also be a continuation */
   check_regex_matches(LIT("[a-z]+?"), LIT("abc"), 3, "a");
   check_regex_matches(LIT("[a-z]{1,2}"), LIT("abc"), 2, "ab");
   check_regex_matches(LIT("[a-z][0-9]*$"), LIT("a1 b22"), 1, "b22");

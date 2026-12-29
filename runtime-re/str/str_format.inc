@@ -5,10 +5,25 @@
 /* Formatting and parsing                                                     */
 /* ------------------------------------------------------------------------- */
 
+static uint64_t str_i64_magnitude(int64_t v) {
+  return v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+}
+
+/* Reserve exactly the bytes needed by the backwards digit writer. */
+static int str_i64_width(int64_t v) {
+  uint64_t u = str_i64_magnitude(v);
+  int width = v < 0 ? 2 : 1;
+  while (u >= 10000u) {
+    u /= 10000u;
+    width += 4;
+  }
+  return width + (u >= 10u) + (u >= 100u) + (u >= 1000u);
+}
+
 /* Write backwards into caller storage, including the sign of INT64_MIN (2 digits/iter via LUT). */
 static char* str_write_i64(char* end, int64_t v) {
   char* p = end;
-  uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+  uint64_t u = str_i64_magnitude(v);
   while (u >= 100u) {
     uint64_t q = u / 100u;
     uint32_t c = (uint32_t)(u - q * 100u) * 2u;
@@ -33,6 +48,31 @@ PinoString pino_i64_to_str(int64_t v) {
   char* end = buf + sizeof buf;
   char* p = str_write_i64(end, v);
   return pino_str_from_bytes(p, end - p);
+}
+
+PinoString pino_str_append_i64(PinoString a, int64_t v) {
+  PinoStrBuf* owner = pino_str_is_inline(&a) ? NULL : a.u.heap.owner;
+  if (owner) PINO_DEBUG_CHECK(&owner->hdr, "pino_str_append_i64");
+  int64_t alen = pino_str_len(&a);
+  int width = str_i64_width(v);
+  if (alen > PINO_STR_MAX_BYTES - width) pino_panic_cstr_at("The string is too long.", PINO_HERE);
+  int64_t total = alen + width;
+  bool ascii = str_part_ascii(&a, alen);
+  if ((uint64_t)total <= PINO_STR_INLINE_MAX) {
+    PinoString result = PINO_STR_STATIC_INIT(NULL, 0);
+    if (alen) memcpy(result.u.inl.buf, pino_str_data(&a), (size_t)alen);
+    str_write_i64(result.u.inl.buf + total, v);
+    result.u.inl.buf[total] = '\0';
+    result.u.inl.tag = (uint8_t)(PINO_STR_TAG_INLINE | (ascii ? PINO_STR_TAG_ASCII : 0u) | (uint8_t)total);
+    pino_str_release(a);
+    return result;
+  }
+  bool reuse = owner && owner->hdr.rc == 1;
+  PinoStrBuf* buf = str_append_heap(&a, alen, total, ascii, reuse);
+  str_write_i64(buf->data + total, v);
+  buf->data[total] = '\0';
+  if (!reuse) pino_str_release(a);
+  return pino_str_make_heap(buf, buf->data, total);
 }
 
 struct PinoStringBuilder {
@@ -100,8 +140,7 @@ void pino_sb_write_byte(PinoStringBuilder* sb, uint8_t byte) {
 }
 
 void pino_sb_write_int(PinoStringBuilder* sb, int64_t value) {
-  int width = value < 0 ? 2 : 1;
-  for (int64_t n = value; n <= -10 || n >= 10; n /= 10) width++;
+  int width = str_i64_width(value);
   str_write_i64(sb_extend(sb, width) + width, value);
 }
 
@@ -322,19 +361,25 @@ PinoVec_string* pino_str_split(PinoString s, PinoString sep) {
     result->len = slen;
     return result;
   }
-  PinoVec_string* v = pino_vec_string_new(4);
   if (seplen == 0) { /* one slice per rune (1..4 bytes -> always inline SSO) */
+    int64_t pieces = count_runes(base, slen);
+    /* A raw byte view can start with orphan continuation bytes. The
+     * slicing loop groups these into one extra leading piece. */
+    if (((unsigned char)base[0] & 0xC0u) == 0x80u) pieces++;
+    if ((uint64_t)pieces > SIZE_MAX / sizeof(PinoString)) pino_panic_cstr_at("The vector is too long.", PINO_HERE);
+    PinoVec_string* v = pino_vec_string_new(pieces);
     int64_t i = 0;
     while (i < slen) {
       int64_t next = i + 1;
       while (next < slen && (((unsigned char)base[next]) & 0xC0u) == 0x80u) {
         next++;
       }
-      pino_vec_string_push(&v, pino_str_make_inline(base + i, (size_t)(next - i)));
+      v->data[v->len++] = pino_str_slice_from(&s, i, next - i);
       i = next;
     }
     return v;
   }
+  PinoVec_string* v = pino_vec_string_new(4);
   const char* sepdata = pino_str_data(&sep);
   const char* cur = base;
   int64_t rem = slen;

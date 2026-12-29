@@ -264,6 +264,35 @@ bool pino_re_find_from(PinoReProg* prog, const char* text, size_t text_len, size
 }
 #endif
 
+/* Keep the DFA ownership check tied to the calling thread for the entire
+ * scan. Immutable ASCII runs don't need thread-local state at all. */
+typedef struct ReScan {
+  PinoReProg* prog;
+#ifdef PINO_THREADS
+  const PinoThreadState* ts;
+#endif
+} ReScan;
+
+static ReScan re_scan_init(PinoReProg* prog) {
+  ReScan scan;
+  scan.prog = prog;
+#ifdef PINO_THREADS
+  scan.ts = prog->ascii_run ? NULL : pino_thread_state();
+#endif
+  return scan;
+}
+
+static inline bool re_scan_find(const ReScan* scan, const char* text, size_t len, size_t pos,
+                                size_t* start, size_t* end) {
+#ifdef PINO_THREADS
+  const ReAsciiRun* run = scan->prog->ascii_run;
+  if (run) return find_ascii_run(run, text, len, pos, false, start, end);
+  return re_find_from_ts(scan->prog, text, len, pos, start, end, scan->ts);
+#else
+  return pino_re_find_from(scan->prog, text, len, pos, start, end);
+#endif
+}
+
 /* ------------------------------------------------------------------------- */
 /* Pino runtime entry points (pino_rt.h)                                      */
 /* ------------------------------------------------------------------------- */
@@ -324,6 +353,7 @@ PinoString pino_regex_find(const PinoRegex* r, PinoString text) {
 }
 
 static int64_t regex_scan_all(const PinoRegex* r, const PinoString* text, PinoVec_string** out) {
+  ReScan scan = re_scan_init(r->prog);
   const char* text_data = pino_str_data(text);
   size_t text_len = (size_t)pino_str_len(text);
   int64_t count = 0;
@@ -333,7 +363,7 @@ static int64_t regex_scan_all(const PinoRegex* r, const PinoString* text, PinoVe
   while (pos <= text_len) {
     size_t m_start = 0;
     size_t m_end = 0;
-    if (!pino_re_find_from(r->prog, text_data, text_len, pos, &m_start, &m_end)) {
+    if (!re_scan_find(&scan, text_data, text_len, pos, &m_start, &m_end)) {
       break;
     }
     if (m_start == m_end && count != 0 && m_start == prev_match_end) {
@@ -384,11 +414,7 @@ static int64_t regex_scan_all(const PinoRegex* r, const PinoString* text, PinoVe
 int64_t pino_regex_count(PinoRegex* re, PinoString text) {
   const ReAsciiRun* run = re->prog->ascii_run;
   if (!run) return regex_scan_all(re, &text, NULL);
-  const char* data = pino_str_data(&text);
-  size_t len = (size_t)pino_str_len(&text), pos = 0;
-  int64_t count = 0;
-  while (find_ascii_run(run, data, len, pos, false, NULL, &pos)) count++;
-  return count;
+  return re_ascii_run_count(run, pino_str_data(&text), (size_t)pino_str_len(&text));
 }
 
 PinoVec_string* pino_regex_find_all(const PinoRegex* r, PinoString text) {
@@ -472,6 +498,7 @@ static void re_out_append(ReOutBuf* b, const char* p, int64_t n, bool src_ascii)
 }
 
 PinoString pino_regex_replace(const PinoRegex* r, PinoString text, PinoString repl) {
+  ReScan scan = re_scan_init(r->prog);
   const char* text_data = pino_str_data(&text);
   int64_t text_byte_len = pino_str_len(&text);
   size_t text_len = (size_t)text_byte_len;
@@ -493,7 +520,7 @@ PinoString pino_regex_replace(const PinoRegex* r, PinoString text, PinoString re
   while (pos <= text_len) {
     size_t m_start = 0;
     size_t m_end = 0;
-    if (!pino_re_find_from(r->prog, text_data, text_len, pos, &m_start, &m_end)) {
+    if (!re_scan_find(&scan, text_data, text_len, pos, &m_start, &m_end)) {
       break;
     }
     if (m_start == m_end && has_prev_end && m_start == prev_match_end) {

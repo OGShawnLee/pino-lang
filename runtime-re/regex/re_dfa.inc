@@ -397,6 +397,49 @@ static inline bool find_ascii_run(const ReAsciiRun* run, const char* text, size_
   return false;
 }
 
+/* C+ and F C*: both tables hold 0/1. A greedy continuation wins
+ * over a new start, including when the two classes only partly overlap. */
+static inline unsigned re_ascii_run_step(const ReAsciiRun* run, unsigned c, unsigned* active) {
+  unsigned continued = *active & run->cont_lut[c];
+  *active = continued | run->first_lut[c];
+  return *active - continued;
+}
+
+static int64_t re_ascii_run_count(const ReAsciiRun* run, const char* text, size_t len) {
+  const unsigned char* bytes = (const unsigned char*)text;
+  const uint8_t* first = run->first_lut;
+  const uint8_t* cont = run->cont_lut;
+  size_t pos = 0;
+  int64_t count = 0;
+  if (run->need_cont) {
+    /* F C+ needs a second byte. A failed lookahead consumes only F. */
+    while (len - pos >= 2) {
+      if (!first[bytes[pos++]] || !cont[bytes[pos]]) continue;
+      count++;
+      do { pos++; } while (pos < len && cont[bytes[pos]]);
+    }
+    return count;
+  }
+
+  unsigned active = 0;
+  while (len - pos >= 8) {
+    uint64_t word;
+    memcpy(&word, bytes + pos, 8);
+    /* High bytes cannot match. Spaces can only be skipped if they
+     * cannot start a run, and may still extend the previous one. */
+    if ((word & 0x8080808080808080ull) == 0x8080808080808080ull) {
+      active = 0;
+    } else if (word == 0x2020202020202020ull && !first[' ']) {
+      active &= cont[' '];
+    } else {
+      for (size_t i = pos; i < pos + 8; i++) count += re_ascii_run_step(run, bytes[i], &active);
+    }
+    pos += 8;
+  }
+  for (; pos < len; pos++) count += re_ascii_run_step(run, bytes[pos], &active);
+  return count;
+}
+
 /* Lazy transitions can resize the cache and retain allocations. Only the
  * compiling thread may use its local heap for these. Other callers use Pike. */
 #ifdef PINO_THREADS

@@ -359,6 +359,25 @@ static bool str_part_ascii(const PinoString* s, int64_t len) {
   return (!owner || len != owner->used) && bytes_are_ascii(pino_str_data(s), len);
 }
 
+/* The caller keeps a alive until any borrowed suffixes have been copied.
+ * When reuse is true the unique buffer transfers directly to the result. */
+static PinoStrBuf* str_append_heap(const PinoString* a, int64_t alen, int64_t total, bool ascii, bool reuse) {
+  PinoStrBuf* buf;
+  if (reuse) {
+    /* Reclaim a slice's unused prefix before growth can move the buffer. */
+    PinoStrBuf* owner = a->u.heap.owner;
+    if (a->u.heap.ptr != owner->data) memmove(owner->data, a->u.heap.ptr, (size_t)alen);
+    buf = strbuf_grow(owner, total);
+  } else {
+    buf = pino_strbuf_alloc(total);
+    if (alen) memcpy(buf->data, pino_str_data(a), (size_t)alen);
+  }
+  buf->used = total;
+  if (ascii) buf->hdr.flags |= PINO_FLAG_ASCII;
+  else buf->hdr.flags &= (uint16_t)~PINO_FLAG_ASCII;
+  return buf;
+}
+
 PinoString pino_str_append_owned_n(PinoString a, const PinoString* parts, int64_t count) {
   if (count <= 0) return a;
   PinoStrBuf* owner = pino_str_is_inline(&a) ? NULL : a.u.heap.owner;
@@ -385,28 +404,17 @@ PinoString pino_str_append_owned_n(PinoString a, const PinoString* parts, int64_
   if (total == alen) return a;
 
   PinoString result = PINO_STR_STATIC_INIT(NULL, 0);
-  PinoStrBuf* buf = NULL;
   char* dst;
   if ((uint64_t)total <= PINO_STR_INLINE_MAX) {
     reuse = false;
     dst = result.u.inl.buf;
+    if (alen) memcpy(dst, pino_str_data(&a), (size_t)alen);
     result.u.inl.tag = (uint8_t)(PINO_STR_TAG_INLINE | (ascii ? PINO_STR_TAG_ASCII : 0u) | (uint8_t)total);
   } else {
-    if (reuse) {
-      /* The last reference can be a slice. Reclaim any unused prefix
-       * before growing, while a still points into the original buffer. */
-      if (pino_str_data(&a) != owner->data) memmove(owner->data, pino_str_data(&a), (size_t)alen);
-      buf = strbuf_grow(owner, total);
-    } else {
-      buf = pino_strbuf_alloc(total);
-    }
+    PinoStrBuf* buf = str_append_heap(&a, alen, total, ascii, reuse);
     dst = buf->data;
-    buf->used = total;
-    if (ascii) buf->hdr.flags |= PINO_FLAG_ASCII;
-    else buf->hdr.flags &= (uint16_t)~PINO_FLAG_ASCII;
     result = pino_str_make_heap(buf, dst, total);
   }
-  if (!reuse && alen) memcpy(dst, pino_str_data(&a), (size_t)alen);
   dst += alen;
   for (int64_t i = 0; i < count; i++) {
     int64_t len = pino_str_len(&parts[i]);
