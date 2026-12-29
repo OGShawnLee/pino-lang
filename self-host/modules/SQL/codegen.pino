@@ -183,6 +183,12 @@ fn generate(root string, checksums string) Result[map[string, string], string] {
 }
 
 fn offline(root string, check bool) Result[string, string] {
+  val schema_dir = "$root/db/schema"
+  for file in files(schema_dir, ".sql")? {
+    if read("$schema_dir/$file")?:starts_with("-- pino:dialect sqlite") {
+      return Result::Failure("SQLite query generation is not available yet.")
+    }
+  }
   val outputs = generate(root, migration_manifest(root)?)?
   val dir = "$root/modules/DB"
   if not check {

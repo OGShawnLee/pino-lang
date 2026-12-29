@@ -1,0 +1,134 @@
+module SQL
+
+# Keep the wire checks in sync with tools/sqlite-pull/modules/Projection.pino.
+pub struct PullReply {
+  pub ok bool
+  pub payload string
+}
+
+fn valid_utf8(s string) bool {
+  var i = 0
+  for i < s:byte_len {
+    val b = int(s:byte_at(i))
+    i += 1
+    if b < 128 { continue }
+    if b < 0xC2 or b > 0xF4 { return false }
+    val n = if b < 0xE0 then 1 else if b < 0xF0 then 2 else 3
+    if s:byte_len - i < n { return false }
+    val c = int(s:byte_at(i))
+    if b == 0xE0 and c < 0xA0 or b == 0xED and c >= 0xA0 { return false }
+    if b == 0xF0 and c < 0x90 or b == 0xF4 and c >= 0x90 { return false }
+    for _ in n {
+      val next = int(s:byte_at(i))
+      if next < 128 or next > 191 { return false }
+      i += 1
+    }
+  }
+  return true
+}
+
+fn sqlite_header(ok bool, size int) string {
+  val status = if ok then "OK" else "ERR"
+  return "PINO-SQLITE-PULL/1 $status $size\n"
+}
+
+pub fn sqlite_reply(raw string) Result[PullReply, string] {
+  val limit = sqlite_header(false, 16777216):byte_len
+  if raw:byte_len > limit + 16777216 { return Result::Failure("SQLite reply exceeds 16 MiB.") }
+  if not valid_utf8(raw) { return Result::Failure("Invalid UTF-8 in SQLite reply.") }
+  var i = 0
+  for i < min(limit, raw:byte_len) and int(raw:byte_at(i)) != 10 { i += 1 }
+  if i == limit or i == raw:byte_len { return Result::Failure("Missing SQLite reply header.") }
+  val start = i + 1
+  val size = raw:byte_len - start
+  # Compare the canonical header with the actual size. Never parse untrusted integers.
+  val line = raw:byte_slice(0, start)
+  val ok = line == sqlite_header(true, size)
+  if size > 16777216 or (not ok and line != sqlite_header(false, size)) {
+    return Result::Failure("Invalid SQLite reply version, status or length.")
+  }
+  val payload = raw:byte_slice(start, raw:byte_len)
+  return Result::Success(PullReply { ok: ok, payload: payload })
+}
+
+fn drive(path string) bool {
+  val b = at(path, 0)
+  return (upper(b) or (b >= 97 and b <= 122)) and at(path, 1) == 58 and at(path, 2) == 47
+}
+
+fn device_name(part string) bool {
+  val base = part:split(".")[0]:trim():upper()
+  if base in ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"] { return true }
+  if not (base:starts_with("COM") or base:starts_with("LPT")) { return false }
+  val suffix = base:byte_slice(3, base:byte_len)
+  return (suffix:byte_len == 1 and digit(at(suffix, 0))) or suffix in [str(rune(185)), str(rune(178)), str(rune(179))]
+}
+
+pub fn sqlite_path(url string) Result[string, string] {
+  val invalid = "Expected a local SQLite database file."
+  if not url:starts_with("sqlite://") or url:contains("?") or url:contains("#") { return Result::Failure(invalid) }
+  val raw = url:byte_slice(9, url:byte_len)
+  val relative = raw:starts_with("./")
+  if not relative and not raw:starts_with("/") { return Result::Failure(invalid) }
+  val path = url_decode(raw) or { return Result::Failure("Invalid escape in the SQLite URL.") }
+  if not valid_utf8(path) or path:contains(str(rune(0))) or path:contains("\\") or path:ends_with("/") {
+    return Result::Failure(invalid)
+  }
+  val tail = path:byte_slice(if relative then 2 else 1, path:byte_len)
+  if tail:starts_with("/") { return Result::Failure(invalid) }
+  val windows_drive = not relative and drive(tail)
+  val rest = if windows_drive then tail:byte_slice(3, tail:byte_len) else tail
+  if rest:contains(":") or rest:starts_with("/") { return Result::Failure(invalid) }
+  for part in rest:split("/") {
+    if device_name(part) { return Result::Failure(invalid) }
+  }
+  if not relative { return Result::Success(if windows_drive then tail else path) }
+  val dir = cwd() or { return Result::Failure("Cannot resolve the current directory.") }
+  return Result::Success(path_join(dir, tail))
+}
+
+fn sql_windows() bool {
+  return temp_dir():contains("\\") or (env("OS") or { yield "" }) == "Windows_NT"
+}
+
+fn sql_home() string {
+  return env(if sql_windows() then "USERPROFILE" else "HOME") or { yield "" }
+}
+
+fn absolute_dir(dir string) bool {
+  if sql_windows() { return drive(dir) }
+  return dir:starts_with("/") and not dir:starts_with("//")
+}
+
+# Only a programmatic test fixture can override discovery. No project or PATH lookup.
+fn sql_tool(name string, kit string) string {
+  val suffix = if sql_windows() then ".exe" else ""
+  var dirs = [kit]
+  if kit == "" {
+    val exe = path_dir(executable_path():replace("\\", "/"))
+    dirs = [exe, "$exe/tooling"]
+    val home = sql_home()
+    if home != "" { dirs:push("$home/.pino/tooling") }
+  }
+  for dir in dirs {
+    val base = dir:replace("\\", "/")
+    val path = "$base/$name$suffix"
+    if absolute_dir(base) and file_exists(path) and not is_dir(path) { return path }
+  }
+  return ""
+}
+
+fn sqlite_pull(url string, kit string) Result[string, string] {
+  val path = sqlite_path(url)?
+  if not file_exists(path) or is_dir(path) { return Result::Failure("Cannot find SQLite database '$path'.") }
+  val tool = sql_tool("pino-sqlite-pull", kit)
+  if tool == "" { return Result::Failure("Cannot find pino-sqlite-pull in the Pino kit.") }
+  val result = exec_process(tool, [path]) or { return Result::Failure("Cannot start pino-sqlite-pull. $(str(err))") }
+  val reply = sqlite_reply(result:stdout) or {
+    if result:exit_code != 0 and result:stderr != "" { return Result::Failure(result:stderr) }
+    return Result::Failure(err)
+  }
+  if not reply:ok { return Result::Failure(if reply:payload == "" then "SQLite pull failed." else reply:payload) }
+  if result:exit_code != 0 { return Result::Failure("SQLite pull failed. $(result:stderr)") }
+  return Result::Success(reply:payload)
+}

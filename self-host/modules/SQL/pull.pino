@@ -55,13 +55,55 @@ fn introspect(conn Connection) Result[string, string] {
   return Result::Success(ddl:join("\n"))
 }
 
-fn save_schema(root string, ddl string) Result[string, string] {
-  val path = "$root/db/schema/schema.sql"
-  # Ensure the offline parser can consume the snapshot before replacing it.
+fn collect_tables(path string, ddl string, mut names set[string]) Result[void, string] {
   var p = scan(path, ddl, "schema")?
-  for p:text() != "" { table(mut p)? }
+  for p:text() != "" {
+    val t = table(mut p)?
+    val id = t:name:lower()
+    if id in names { return Result::Failure("Duplicate table '$(t:name)' in '$path'.") }
+    names:add(id)
+  }
+  return Result::Success
+}
+
+fn replace_schema(tool string, path string, ddl string) Result[void, string] {
+  # Stage the input in the user's kit. The helper creates its own exclusive
+  # sibling file in the destination directory and commits it with a rename.
+  val home = sql_home():replace("\\", "/")
+  if not absolute_dir(home) { return Result::Failure("Cannot locate the user directory.") }
+  ensure("$home/.pino")?
+  ensure("$home/.pino/tmp")?
+  val src = "$home/.pino/tmp/schema-$(uuid_v4()).tmp"
+  write(src, ddl) or {
+    remove_file(src) or {}
+    return Result::Failure(err)
+  }
+  val result = exec_process(tool, [path, src, str(ddl:byte_len)])
+  remove_file(src) or {}
+  val output = result or { return Result::Failure("Cannot start pino-atomic-replace. $(str(err))") }
+  if output:exit_code != 0 { return Result::Failure("Cannot replace '$path'. $(output:stderr)") }
+  return Result::Success
+}
+
+fn save_schema(root string, ddl string, sqlite bool, kit string) Result[string, string] {
+  val dir = "$root/db/schema"
+  val path = "$dir/schema.sql"
+  if sqlite and (not ddl:starts_with("-- pino:dialect sqlite\n") or ddl:contains(str(rune(0)))) {
+    return Result::Failure("Expected a marked SQLite schema.")
+  }
+  var names = set[string]
+  collect_tables(path, ddl, mut names)?
+  if is_dir(dir) {
+    for file in files(dir, ".sql")? {
+      if file == "schema.sql" or (sql_windows() and file:lower() == "schema.sql") { continue }
+      collect_tables("$dir/$file", read("$dir/$file")?, mut names)?
+    }
+  }
+  val tool = sql_tool("pino-atomic-replace", kit)
+  if sqlite and tool == "" { return Result::Failure("Cannot find pino-atomic-replace in the Pino kit.") }
   ensure("$root/db")?
-  ensure("$root/db/schema")?
-  write(path, ddl)?
+  ensure(dir)?
+  if tool == "" { write(path, ddl)? }
+  else { replace_schema(tool, path, ddl)? }
   return Result::Success(path)
 }

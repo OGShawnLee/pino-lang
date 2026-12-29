@@ -1,0 +1,186 @@
+import SQL
+
+fn reject_url(path string) {
+  assert SQL::sqlite_path("sqlite://$path") is Result::Failure
+}
+
+test "relative database resolves from the invocation directory" {
+  assert SQL::sqlite_path("sqlite://./data/app.db"):unwrap() == path_join(cwd():unwrap(), "data/app.db")
+}
+
+test "absolute POSIX and drive paths" {
+  assert SQL::sqlite_path("sqlite:///var/db/app.db"):unwrap() == "/var/db/app.db"
+  assert SQL::sqlite_path("sqlite:///C:/data/app.db"):unwrap() == "C:/data/app.db"
+}
+
+test "decode once with literal plus" {
+  assert SQL::sqlite_path("sqlite:///db/a+b%20%2520.db"):unwrap() == "/db/a+b %20.db"
+}
+
+test "no authority, userinfo, query or fragment" {
+  for path in ["host/db", "user@./db", "/file?x", "./file#x", "", "/", "./"] { reject_url(path) }
+}
+
+test "invalid escapes, NUL and invalid UTF-8" {
+  for path in ["/%zz", "/%", "/%00", "/%80", "/%ED%A0%80", "/%C0%80", "/%F4%90%80%80"] { reject_url(path) }
+}
+
+test "reject network, memory and stream paths" {
+  for path in ["//server/share", "/%2fhost/db", "\\\\host\\db", "./%5c%5chost", ":memory:", "/:memory:", "./a:b", "/1:/db"] {
+    reject_url(path)
+  }
+}
+
+test "reserved device names even with extensions" {
+  for name in ["CON", "Nul.db", "aux", "prn.txt", "COM1", "LPT7", "conout%24", "COM%C2%B9.db"] { reject_url("/$name") }
+}
+
+test "missing database fails before helper discovery" {
+  val url = "sqlite://./missing-$(uuid_v4()).db"
+  assert failure(SQL::run(["sql", "pull", url])):contains("Cannot find SQLite database")
+}
+
+test "reply length counts UTF-8 bytes" {
+  val payload = str(rune(233))
+  val reply = SQL::sqlite_reply("PINO-SQLITE-PULL/1 OK 2\n$payload"):unwrap()
+  assert reply:ok and reply:payload == payload
+}
+
+test "reply preserves framed errors" {
+  val reply = SQL::sqlite_reply("PINO-SQLITE-PULL/1 ERR 4\noops"):unwrap()
+  assert not reply:ok and reply:payload == "oops"
+}
+
+test "reject wrong version, length, truncation and trailing data" {
+  for raw in ["2 OK 0\n", "1 OK 1\n", "1 ERR 0\nx", "1 OK 16777217\n", "1 OK 00\n", "1 OK 0", "1 BAD 0\n"] {
+    assert SQL::sqlite_reply("PINO-SQLITE-PULL/$raw") is Result::Failure
+  }
+}
+
+test "reject malformed UTF-8 in framed payload" {
+  val buf = string_builder(1)
+  buf:write_byte(byte(255))
+  assert SQL::sqlite_reply("PINO-SQLITE-PULL/1 OK 1\n$(buf:to_string())") is Result::Failure
+}
+
+fn failure(result Result[string, string]) string {
+  result or { return err }
+  panic("Expected a failure.")
+}
+
+test "SQLite migration URLs fail before migration discovery" {
+  for action in ["up", "down", "status"] {
+    assert failure(SQL::run(["sql", "migrate", action, "sqlite://./a.db"])) == "SQLite migrations are not available yet."
+  }
+}
+
+fn windows() bool { return temp_dir():contains("\\") or (env("OS") or { yield "" }) == "Windows_NT" }
+
+fn fixture() string {
+  val dir = "sqlite_fixture_$(uuid_v4())"
+  make_dir(dir):unwrap()
+  return dir
+}
+
+fn cleanup(dir string) {
+  if windows() {
+    assert dir:starts_with("sqlite_fixture_") and dir:split("/"):len == 1
+    val r = exec_process("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Remove-Item", "-Recurse", "-LiteralPath", dir]):unwrap()
+    assert r:exit_code == 0 and not is_dir(dir)
+    return
+  }
+  for name in list_dir(dir):unwrap() {
+    val path = "$dir/$name"
+    if is_dir(path) { cleanup(path) }
+    else { remove_file(path):unwrap() }
+  }
+  assert exec_process("rmdir", [dir]):unwrap():exit_code == 0
+}
+
+test "gen and check stop on a marked sibling before parsing other SQL" {
+  val dir = fixture()
+  make_dir("$dir/db"):unwrap()
+  make_dir("$dir/db/schema"):unwrap()
+  write_file("$dir/db/schema/a.sql", "bad SQL"):unwrap()
+  write_file("$dir/db/schema/z.sql", "-- pino:dialect sqlite\n"):unwrap()
+  for action in ["gen", "check"] {
+    assert failure(SQL::run(["sql", action, "--dir", dir])) == "SQLite query generation is not available yet."
+  }
+  assert not is_dir("$dir/modules")
+  cleanup(dir)
+}
+
+fn compile(src string, dest string) {
+  val result = exec_process("gcc", ["-std=c99", src, "-o", dest]):unwrap()
+  if result:exit_code != 0 { panic(result:stderr) }
+}
+
+fn pull(dir string) Result[string, string] {
+  val kit = path_join(cwd():unwrap(), "$dir/test kit")
+  val plan = SQL::prepare_in_kit(["sql", "pull", "sqlite://./$dir/a+%20b.db", "--dir", dir], kit)?
+  return plan:finish(plan:exchange()?)
+}
+
+fn frame(ddl string) string { return "PINO-SQLITE-PULL/1 OK $(ddl:byte_len)\n$ddl" }
+
+test "kit argv, real atomic publication, replay and rollback on failure" {
+  val dir = fixture()
+  val kit = "$dir/test kit"
+  make_dir(kit):unwrap()
+  val db = "$dir/a+ b.db"
+  val dest = "$dir/db/schema/schema.sql"
+  val suffix = if windows() then ".exe" else ""
+  val helper = "$kit/pino-sqlite-pull$suffix"
+  val replace = "$kit/pino-atomic-replace$suffix"
+  val ddl = "-- pino:dialect sqlite\nCREATE TABLE items (id INTEGER NOT NULL, PRIMARY KEY (id));\n"
+  write_file(db, frame(ddl)):unwrap()
+  assert failure(pull(dir)):contains("pino-sqlite-pull")
+  # Echo the fixture file as a binary frame. Stderr is never protocol data.
+  write_file("$dir/mock.c", """
+#include <stdio.h>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#endif
+int main(int argc, char **argv) {
+  FILE *file;
+  int c;
+  if (argc != 2 || !(file = fopen(argv[1], "rb"))) return 2;
+#ifdef _WIN32
+  _setmode(_fileno(stdout), _O_BINARY);
+#endif
+  fputs("separate diagnostic", stderr);
+  while ((c = fgetc(file)) != EOF) putchar(c);
+  fclose(file);
+  return 0;
+}
+"""):unwrap()
+  compile("$dir/mock.c", helper)
+  assert failure(pull(dir)):contains("pino-atomic-replace")
+  assert not file_exists(dest)
+  compile("tools/sqlite-pull/replace.c", replace)
+  for _ in 2 {
+    assert pull(dir):unwrap() == dest
+    assert read_file(dest):unwrap() == ddl
+  }
+  for raw in ["PINO-SQLITE-PULL/1 ERR 4\noops", frame(ddl) + "x", frame("CREATE TABLE t (i INT);"), frame(ddl + "broken"), frame(ddl + "CREATE TABLE Items (i INT);")] {
+    write_file(db, raw):unwrap()
+    assert pull(dir) is Result::Failure
+    assert read_file(dest):unwrap() == ddl
+  }
+  val next = "-- pino:dialect sqlite\nCREATE TABLE other (id INTEGER);\n"
+  write_file(db, frame(next)):unwrap()
+  val sibling = "$dir/db/schema/other.sql"
+  write_file(sibling, "CREATE TABLE OTHER (id INTEGER);"):unwrap()
+  assert failure(pull(dir)):contains("Duplicate table")
+  assert read_file(dest):unwrap() == ddl
+  remove_file(sibling):unwrap()
+  write_file("$dir/fail.c", "int main(void) { return 1; }"):unwrap()
+  compile("$dir/fail.c", replace)
+  assert failure(pull(dir)):contains("Cannot replace")
+  assert read_file(dest):unwrap() == ddl
+  compile("$dir/fail.c", helper)
+  assert pull(dir) is Result::Failure
+  assert read_file(dest):unwrap() == ddl
+  cleanup(dir)
+}
