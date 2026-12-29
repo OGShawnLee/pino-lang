@@ -33,6 +33,27 @@ typedef enum PinoSQLiteValKind {
   PINO_SQLITE_VAL_TEXT, PINO_SQLITE_VAL_BLOB
 } PinoSQLiteValKind;
 
+/* Parameters borrow their payloads. Query cells own their payloads. */
+typedef struct PinoSQLiteValue {
+  PinoSQLiteValKind kind;
+  int64_t i;
+  double r;
+  PinoString text;
+  const uint8_t* blob;
+  size_t blob_len;
+} PinoSQLiteValue;
+
+typedef struct PinoSQLiteChange {
+  int64_t changes, last_insert_rowid;
+} PinoSQLiteChange;
+
+typedef struct PinoSQLiteRows {
+  PinoString* columns;
+  size_t col_count;
+  PinoSQLiteValue* cells; /* row-major, indexed by row * col_count + column */
+  size_t row_count, row_cap;
+} PinoSQLiteRows;
+
 typedef struct PinoSQLiteOptions {
   PinoSQLiteMode mode;
   PinoSQLiteJournal journal;
@@ -59,6 +80,25 @@ void pino_sqlite_db_retain(PinoSQLiteDB* db);
 void pino_sqlite_db_release(PinoSQLiteDB* db);
 PinoSQLiteStatus pino_sqlite_close(PinoSQLiteDB* db);
 bool pino_sqlite_db_is_closed(const PinoSQLiteDB* db);
+
+/* Prepare pins db until close or final release. Pass fresh outputs. Drop
+ * owned rows before reusing the output or changing the worker allocator.
+ * value_drop clears an owned cell and leaves it safe for rows_drop. */
+void pino_sqlite_value_drop(PinoSQLiteValue* value);
+void pino_sqlite_rows_drop(PinoSQLiteRows* rows);
+PinoSQLiteStatus pino_sqlite_prepare(PinoSQLiteDB* db, PinoString sql, PinoSQLiteStmt** out_stmt);
+void pino_sqlite_stmt_retain(PinoSQLiteStmt* stmt);
+void pino_sqlite_stmt_release(PinoSQLiteStmt* stmt);
+PinoSQLiteStatus pino_sqlite_stmt_close(PinoSQLiteStmt* stmt);
+bool pino_sqlite_stmt_is_closed(const PinoSQLiteStmt* stmt);
+PinoSQLiteStatus pino_sqlite_stmt_exec(PinoSQLiteStmt* stmt, const PinoSQLiteValue* params,
+                                       size_t param_count, PinoSQLiteChange* out_change);
+PinoSQLiteStatus pino_sqlite_stmt_query(PinoSQLiteStmt* stmt, const PinoSQLiteValue* params,
+                                        size_t param_count, PinoSQLiteRows* out_rows);
+PinoSQLiteStatus pino_sqlite_db_exec(PinoSQLiteDB* db, PinoString sql, const PinoSQLiteValue* params,
+                                     size_t param_count, PinoSQLiteChange* out_change);
+PinoSQLiteStatus pino_sqlite_db_query(PinoSQLiteDB* db, PinoString sql, const PinoSQLiteValue* params,
+                                      size_t param_count, PinoSQLiteRows* out_rows);
 
 /* Raw engine types are distinct from the owner-local Pino wrappers. SQLite's
  * default sqlite3_int64 is long long, including on LP64 platforms. */

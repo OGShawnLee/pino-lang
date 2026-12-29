@@ -9,6 +9,7 @@ static bool str_is(PinoString, const char*) __attribute__((noinline));
 #include "../pino_sqlite.h"
 #include "test_sqlite_provider.inc"
 #include "test_sqlite_open.inc"
+#include "test_sqlite_stmt.inc"
 #endif
 #ifdef PINO_TEST_NUMERIC
 #include "../pino_numeric.h"
@@ -23,6 +24,7 @@ static void test_optional_features(void) {
 #ifdef PINO_SQLITE
   test_sqlite_provider();
   test_sqlite_open();
+  test_sqlite_stmt_all();
 #endif
 #ifdef PINO_TEST_NUMERIC
   test_numeric_half_and_convert();
