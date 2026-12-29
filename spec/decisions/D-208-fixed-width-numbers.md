@@ -1,8 +1,8 @@
 # D-208: Fixed-width numbers (Daedalus)
 
-Status: open
+Status: accepted
 Raised by: 224-design
-Feature: spec/features/types.md, spec/features/lexical.md, spec/features/equality.md, spec/features/loops.md, spec/stdlib/json.md, spec/stdlib/concurrency.md
+Feature: spec/features/numeric.md, spec/features/types.md, spec/features/lexical.md, spec/features/equality.md, spec/features/loops.md, spec/stdlib/json.md, spec/stdlib/concurrency.md
 
 ## Question
 
@@ -31,4 +31,6 @@ Extending implicit promotion would shorten mixed expressions but could silently 
 
 ## Decision
 
-Pending owner decision.
+Adopt the recommended default and the canonical key option. The [numeric rules](../features/numeric.md) define the five independent types, explicit conversions, arithmetic, storage, text and typed JSON. Fixed-width integers use `//` and `%` directly and require conversion to floating point for `/`. Native builds opt into `PINO_NUMERIC` only when used.
+
+For each of `f16` and `f32`, all NaN encodings form one key and both zero signs form one key. Equivalent keys hash alike, including inside composite map keys and set elements. Ordinary IEEE equality still gives `NaN != NaN`, including when comparing fields or vector elements.

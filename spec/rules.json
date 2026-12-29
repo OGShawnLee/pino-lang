@@ -1,5 +1,5 @@
 {
-  "ruleCount": 786,
+  "ruleCount": 814,
   "rules": [
     {
       "id": "IF-1",
@@ -202,7 +202,7 @@
       "file": "spec/features/equality.md",
       "line": 10,
       "section": "Rules",
-      "summary": "`==` on two primitive values (`int`, `float`, `bool`, `rune`, `string`) is `true` when the values are equal. [src: LANGUAGE_REFERENCE.md §3 \"Structural Equality vs. Reference Identity Operators\"; ArithmeticTests.TestBooleanLogic; ArithmeticTests.TestRuneComparisons]"
+      "summary": "`==` on two primitive values (TYPE-1, NUM-10) is `true` when the values are equal. [src: LANGUAGE_REFERENCE.md §3 \"Structural Equality vs. Reference Identity Operators\"; ArithmeticTests.TestBooleanLogic; ArithmeticTests.TestRuneComparisons]"
     },
     {
       "id": "EQ-2",
@@ -265,7 +265,7 @@
       "file": "spec/features/equality.md",
       "line": 19,
       "section": "Rules",
-      "summary": "Because structs, vectors, maps, sets, and unions have value semantics (D-177), `val b = a` produces a logically independent value equal to `a` under `==` (`a == b` is `true`). [src: spec/decisions/D-177-value-semantics-cow-and-mut.md; spec/decisions/D-178-remove-identity-operators.md]"
+      "summary": "Because structs, vectors, maps, sets, and unions have value semantics (D-177), `val b = a` produces a logically independent value that compares equal to `a` whenever `a == a` holds (see NUM-10 for NaN and NUM-11 for keys). [src: spec/decisions/D-208-fixed-width-numbers.md; spec/decisions/D-177-value-semantics-cow-and-mut.md; spec/decisions/D-178-remove-identity-operators.md]"
     },
     {
       "id": "EQ-14",
@@ -1822,6 +1822,202 @@
       "summary": "Reject any spelling of the `STD::` prefix other than uppercase, including `std::`, in both import forms. Reject missing standard modules, directories without qualifying sources and file/directory ambiguity in the same root. [src: spec/decisions/D-203-stdlib-modules.md] [no-case: native 0.6 feature outside the frozen C# suite]"
     },
     {
+      "id": "NUM-1",
+      "file": "spec/features/numeric.md",
+      "line": 10,
+      "section": "Rules",
+      "summary": "`i32` (signed 32-bit two's complement), `u32` and `u64` (unsigned integers of the indicated widths), `f32` (IEEE binary32) and `f16` (IEEE binary16) are distinct, zero-initialized, pointer-free primitive values copied by value, each with its lowercase spelling as its `type` name. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-2",
+      "file": "spec/features/numeric.md",
+      "line": 11,
+      "section": "Rules",
+      "summary": "Decimal literals retain their `int` or `float` type except that the builtin `u64` accepts a direct, optionally parenthesized decimal integer magnitude through `18446744073709551615` exactly, ignoring digit separators and leading zeros. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-3",
+      "file": "spec/features/numeric.md",
+      "line": 12,
+      "section": "Rules",
+      "summary": "Explicit integer casts among `byte`, `int`, `i32`, `u32` and `u64` reduce the mathematical value modulo two raised to the destination width, interpreting signed results as two's complement. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-4",
+      "file": "spec/features/numeric.md",
+      "line": 13,
+      "section": "Rules",
+      "summary": "Converting an integer or floating value to `float`, `f32` or `f16` when the source or destination is one of the five types in NUM-1 rounds directly to the destination precision (nearest, ties to even), with gradual underflow, signed zero, signed infinity on overflow, preserved infinity signs and a positive quiet NaN for converted NaNs, while same-type casts preserve all bits. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-5",
+      "file": "spec/features/numeric.md",
+      "line": 14,
+      "section": "Rules",
+      "summary": "Casts from `float`, `f32` or `f16` to a fixed-width integer and from `f32` or `f16` to `int` truncate finite values toward zero before checking the destination range (so `u32(-0.5)` is zero). [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-6",
+      "file": "spec/features/numeric.md",
+      "line": 15,
+      "section": "Rules",
+      "summary": "Like fixed-width integers compare in their signed or unsigned domain, wrap `+`, `-`, `*` and signed unary negation at operand width, and return the operand type for floor division `//` and modulo `%` with the divisor's sign (TYPE-14). [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-7",
+      "file": "spec/features/numeric.md",
+      "line": 16,
+      "section": "Rules",
+      "summary": "Fixed-width integer `&`, `|`, `^`, `~`, `<<` and `>>` preserve the data operand type and follow TYPE-27 precedence, with left shifts discarding high bits and filling with zeros and right shifts sign-filling only for `i32`. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-8",
+      "file": "spec/features/numeric.md",
+      "line": 17,
+      "section": "Rules",
+      "summary": "Unary minus and like-type binary `+`, `-`, `*`, `/`, `//` and `%` on `f32` or `f16` produce `f32`, expanding half operands first and rounding each binary32 step independently to nearest with ties to even, preserving subnormals and IEEE exceptional results except for NUM-E5. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-9",
+      "file": "spec/features/numeric.md",
+      "line": 18,
+      "section": "Rules",
+      "summary": "Floating `//` floors the rounded binary32 quotient and `%` computes the truncating remainder of the binary32 inputs, adds the divisor once in binary32 if the nonzero remainder has the opposite sign, and gives a zero remainder the divisor's sign. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-10",
+      "file": "spec/features/numeric.md",
+      "line": 19,
+      "section": "Rules",
+      "summary": "Ordinary `f16` and `f32` comparisons return `bool` under IEEE rules (both zeros equal, ordered comparisons and `==` false for NaN, `NaN != NaN` true), including element comparisons in structural equality and vector membership even for shared storage. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-11",
+      "file": "spec/features/numeric.md",
+      "line": 20,
+      "section": "Rules",
+      "summary": "Map and set insertion, lookup, membership and key matching in collection equality recursively treat all same-width `f16` or `f32` NaNs as one key and both zero signs as one key with identical hashes within each class, leaving ordinary map value comparisons under NUM-10. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-12",
+      "file": "spec/features/numeric.md",
+      "line": 21,
+      "section": "Rules",
+      "summary": "`str`, printing and interpolation render fixed-width integers in exact decimal and finite `f32` and `f16` with the shortest decimal digits that round-trip at source precision (at most nine and five significant digits respectively), choosing the nearest candidate and an even last digit on ties. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-13",
+      "file": "spec/features/numeric.md",
+      "line": 22,
+      "section": "Rules",
+      "summary": "Following TYPE-20, the shortest decimal's scientific exponent selects fixed form from -4 through 16 (whole values end in `.0`) and uppercase `E` with explicit sign and two exponent digits otherwise, with special spellings `0.0`, `-0.0`, `NaN`, `Infinity` and `-Infinity`. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-14",
+      "file": "spec/features/numeric.md",
+      "line": 23,
+      "section": "Rules",
+      "summary": "Native vectors store contiguous elements of four bytes for `[]i32`, `[]u32` and `[]f32`, eight for `[]u64` and two for `[]f16` (raw binary16 bits), and snapshots transfer these scalars and copy only live vector payload bytes without per-element reference counting, preserving observable capacity locally (CONC-6 and CONC-7). [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-15",
+      "file": "spec/features/numeric.md",
+      "line": 24,
+      "section": "Rules",
+      "summary": "Typed `@@JSON` decoding (JSON-12) reads fixed-width integers directly from in-range decimal integer tokens without fractions or exponents, rejecting any minus sign for unsigned destinations, including `-0`. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-16",
+      "file": "spec/features/numeric.md",
+      "line": 25,
+      "section": "Rules",
+      "summary": "Typed `f16` and `f32` decoding rounds the exact JSON number token directly to target precision with ties to even, accepting signed underflow and rejecting overflow to infinity, while dynamic `JSON::Number` retains binary64. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-17",
+      "file": "spec/features/numeric.md",
+      "line": 26,
+      "section": "Rules",
+      "summary": "Typed JSON encoding uses NUM-12 and NUM-13 for finite values including all 20 digits of the maximum `u64`, rejects non-finite output under JSON-E5 and retains numeric zero under `omit_empty`. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-18",
+      "file": "spec/features/numeric.md",
+      "line": 27,
+      "section": "Rules",
+      "summary": "Native builds opt into numeric runtime helpers with `PINO_NUMERIC` only when needed, so unused support adds zero bytes of code or data, no imports and no initialization. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-19",
+      "file": "spec/features/numeric.md",
+      "line": 28,
+      "section": "Rules",
+      "summary": "Compound assignments evaluate the target path once left-to-right and require the operator result to match the target type, so a half sum must be stored explicitly as `h = f16(h + k)`. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-20",
+      "file": "spec/features/numeric.md",
+      "line": 29,
+      "section": "Rules",
+      "summary": "The constructors `i32(x)`, `u32(x)`, `u64(x)`, `f32(x)` and `f16(x)` accept one numeric argument under NUM-2 through NUM-5, with no new overloads for `abs`, `min`, `max`, transcendental or random functions. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-E1",
+      "file": "spec/features/numeric.md",
+      "line": 32,
+      "section": "Errors",
+      "summary": "Except for the results and count operands specified above, the checker requires exact type matches and rejects literal suffixes, contextual literal typing and implicit conversions involving these types in bindings, calls, returns, branch joins, generic substitutions, collections, patterns, comparisons and arithmetic, including `u32(1) + 1`, `i32(1) == u32(1)` and half `h += k`. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-E2",
+      "file": "spec/features/numeric.md",
+      "line": 33,
+      "section": "Errors",
+      "summary": "Decimal magnitudes above the NUM-2 bound or outside the ordinary signed range in any other expression are rejected, preserving `-9223372036854775808` and the existing binary and hexadecimal bit patterns. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-E3",
+      "file": "spec/features/numeric.md",
+      "line": 34,
+      "section": "Errors",
+      "summary": "A non-finite input or out-of-range truncated result in NUM-5 is a compile-time error for a known constant and otherwise panics with exit code 101. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-E4",
+      "file": "spec/features/numeric.md",
+      "line": 35,
+      "section": "Errors",
+      "summary": "The checker rejects unsigned unary minus, `/` on fixed-width integers (convert both operands to floating point first), direct floating-to-`byte` casts and casts between these types and `bool`, `rune` or `string` (text rendering uses `str`). [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-E5",
+      "file": "spec/features/numeric.md",
+      "line": 36,
+      "section": "Errors",
+      "summary": "For supported `/`, `//` and `%`, either sign of zero as divisor is a checker error under TYPE-E1 when constant (including primitive casts, wrapping and underflow) and otherwise panics with exit code 101 and a message containing \"divide by zero\" under TYPE-E4. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-E6",
+      "file": "spec/features/numeric.md",
+      "line": 37,
+      "section": "Errors",
+      "summary": "Both `i32(-2147483648) // i32(-1)` and `i32(-2147483648) % i32(-1)` panic with exit code 101 for that operand pair. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-E7",
+      "file": "spec/features/numeric.md",
+      "line": 38,
+      "section": "Errors",
+      "summary": "Lengths, indices, capacities, range endpoints, iteration and repeat counts and shift counts require `int`, and a negative shift count or one at least the left operand width (32 or 64) panics before shifting even for literal counts and compound shifts. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
+      "id": "NUM-E8",
+      "file": "spec/features/numeric.md",
+      "line": 39,
+      "section": "Errors",
+      "summary": "Invalid numeric tokens and out-of-range typed JSON inputs fail decoding under JSON-E4 without wrapping. [src: spec/decisions/D-208-fixed-width-numbers.md] [no-case: native feature outside the frozen C# suite]"
+    },
+    {
       "id": "POOL-1",
       "file": "spec/features/pools.md",
       "line": 10,
@@ -2694,7 +2890,7 @@
       "file": "spec/features/types.md",
       "line": 10,
       "section": "Rules",
-      "summary": "The primitive types are `bool`, `byte`, `int`, `float`, `rune` and `string`, and `type(v)` returns the name of the type of `v` as a string: `\"bool\"`, `\"byte\"`, `\"int\"`, `\"float\"`, `\"rune\"` or `\"string\"`. [src: LANGUAGE_REFERENCE.md §3 \"Primitive Types\"; LANGUAGE_REFERENCE.md §9 \"`type(val)`\"; StdlibTests.TestTypeFunction; ArithmeticTests.TestRuneConversionsAndUtilities]"
+      "summary": "The primitive types are `bool`, `byte`, `int`, `float`, `rune` and `string` plus the five types in NUM-1, and `type(v)` returns the type name as a string. [src: spec/decisions/D-208-fixed-width-numbers.md; LANGUAGE_REFERENCE.md §3 \"Primitive Types\"; LANGUAGE_REFERENCE.md §9 \"`type(val)`\"; StdlibTests.TestTypeFunction; ArithmeticTests.TestRuneConversionsAndUtilities]"
     },
     {
       "id": "TYPE-2",
@@ -2750,7 +2946,7 @@
       "file": "spec/features/types.md",
       "line": 18,
       "section": "Rules",
-      "summary": "`int` widens implicitly to `float` in arithmetic and comparison (`1 + 2.5` is `3.5`; `1 == 1.0` is `true`), and `/` always returns a `float` (`5 / 2` is `2.5`). [src: spec/decisions/D-019-int-float-mixing-and-division.md]"
+      "summary": "`int` widens implicitly to `float` in arithmetic and comparison (`1 + 2.5` is `3.5`; `1 == 1.0` is `true`), and `/` on combinations of `int` and `float` returns a `float` (`5 / 2` is `2.5`). [src: spec/decisions/D-019-int-float-mixing-and-division.md]"
     },
     {
       "id": "TYPE-10",
@@ -2862,7 +3058,7 @@
       "file": "spec/features/types.md",
       "line": 36,
       "section": "Rules",
-      "summary": "Bitwise AND (`&`), OR (`|`) and XOR (`^`) require two `int` operands or two `byte` operands without implicit widening. Unary `~` complements all bits. Each result retains the operand type and width (64-bit two's-complement `int` or unsigned 8-bit `byte`). [src: spec/decisions/D-204-bitwise-and-binary-tcp.md] [no-case: native 0.6 feature outside the frozen C# suite]"
+      "summary": "Bitwise AND (`&`), OR (`|`) and XOR (`^`) on `int` and `byte` require two operands of the same type without implicit widening. Unary `~` complements all bits. Each result retains the operand type and width (64-bit two's-complement `int` or unsigned 8-bit `byte`). [src: spec/decisions/D-204-bitwise-and-binary-tcp.md] [no-case: native 0.6 feature outside the frozen C# suite]"
     },
     {
       "id": "TYPE-26",
@@ -2925,7 +3121,7 @@
       "file": "spec/features/types.md",
       "line": 47,
       "section": "Errors",
-      "summary": "`INT64_MIN // -1` and `INT64_MIN % -1` (where `INT64_MIN` is `-9223372036854775808`, computed at run time) panic: they end the program with exit code 101 and a message containing \"Integer division overflowed\" (`Integer division overflowed: the smallest 64-bit integer cannot be divided by -1.`). Other integer overflow stays unspecified until sized integer types are decided (`OQ-6`). [src: spec/decisions/D-186-print-forms-and-ir-prereqs.md; ERR-3; ERR-5]"
+      "summary": "`INT64_MIN // -1` and `INT64_MIN % -1` (where `INT64_MIN` is `-9223372036854775808`, computed at run time) panic: they end the program with exit code 101 and a message containing \"Integer division overflowed\" (`Integer division overflowed: the smallest 64-bit integer cannot be divided by -1.`). Other `int` overflow stays unspecified. [src: spec/decisions/D-186-print-forms-and-ir-prereqs.md; ERR-3; ERR-5]"
     },
     {
       "id": "TYPE-E7",
@@ -4010,7 +4206,7 @@
       "file": "spec/stdlib/concurrency.md",
       "line": 23,
       "section": "Rules",
-      "summary": "Task captures, channel messages, and task results are restricted to the structural snapshot transfer whitelist: scalars, enums, strings, tuples, structs, unions, vectors, maps, and sets composed recursively from transferable types (memoized for recursive types). [src: spec/decisions/D-198-snapshot-tasks-and-bounded-channels.md, runtime-re/pino_threads.h, ticket 170] [no-case: native runtime contract pending compiler integration in ticket 174]"
+      "summary": "Task captures, channel messages, and task results are restricted to the structural snapshot transfer whitelist: scalars (including [fixed-width numbers](../features/numeric.md), NUM-14), enums, strings, tuples, structs, unions, vectors, maps, and sets composed recursively from transferable types (memoized for recursive types). [src: spec/decisions/D-198-snapshot-tasks-and-bounded-channels.md, runtime-re/pino_threads.h, ticket 170] [no-case: native runtime contract pending compiler integration in ticket 174]"
     },
     {
       "id": "CONC-7",
@@ -4535,7 +4731,7 @@
       "file": "spec/stdlib/json.md",
       "line": 37,
       "section": "Rules",
-      "summary": "Recursively eligible types `T` are `int`, `float`, `bool`, `string`, `byte` (JSON integer `0..255`), `JSON` (pass-through dynamic subtree), `[]E`, `map[string, V]`, `Option[E]`, and user-defined structs whose non-skipped fields are recursively eligible. [src: spec/decisions/D-201-typed-json-serde.md, runtime-re/pino_json.h] [no-case: compile-time typed JSON contract pending implementation in ticket 182]"
+      "summary": "Recursively eligible types `T` are `int`, `float`, `i32`, `u32`, `u64`, `f32`, `f16` ([NUM-15 to NUM-17](../features/numeric.md)), `bool`, `string`, `byte` (JSON integer `0..255`), `JSON` (pass-through dynamic subtree), `[]E`, `map[string, V]`, `Option[E]`, and user-defined structs whose non-skipped fields are recursively eligible. [src: spec/decisions/D-208-fixed-width-numbers.md; spec/decisions/D-201-typed-json-serde.md, runtime-re/pino_json.h] [no-case: native typed JSON outside the frozen C# suite]"
     },
     {
       "id": "JSON-13",

@@ -16,11 +16,14 @@ Decisions live in [`decisions/`](decisions/README.md) and are made only by the p
 
 ## Features
 
+Alongside signed 64-bit `int` and binary64 `float`, Daedalus adds three integer types (`i32`, `u32`, `u64`) and two floating-point types (`f32`, `f16`) with explicit conversions.
+
 | Feature | File | Rule prefix | Owner ticket | State |
 | :--- | :--- | :--- | :--- | :--- |
 | Lexical structure (comments, identifiers, naming, literals, optional commas) | `features/lexical.md` | `LEX` | 005 | migrated |
 | Variables and constants | `features/variables.md` | `VAR` | 005 | migrated |
 | Primitive types and conversions | `features/types.md` | `TYPE` | 005 | migrated |
+| [Fixed-width numbers](features/numeric.md) ([D-208](decisions/D-208-fixed-width-numbers.md)) | `features/numeric.md` | `NUM` | 224-1 | accepted |
 | Runes | `features/runes.md` | `RUNE` | 005 | migrated |
 | Strings and interpolation | `features/strings.md` | `STR` | 005 | migrated |
 | Equality and identity | `features/equality.md` | `EQ` | 005 | migrated |

@@ -2,7 +2,7 @@
 
 Status: [Conformance results](../../conformance/STATUS.md)
 
-Global built-ins are available in every Pino source file without an import. There is no grammar section for them: they are ordinary function calls.
+Global built-ins are available in every Pino source file without an import. They use ordinary function calls. See [NUM-2 through NUM-5 and NUM-20](../features/numeric.md) for fixed-width constructors and conversions.
 
 ## Signatures
 
@@ -22,7 +22,7 @@ Global built-ins are available in every Pino source file without an import. Ther
 | `panic` | `panic(message string)` | `any` |
 | `println` | `println(args...)` | `void` |
 | `readline` | `readline(prompt string?)` | `Result[string, string]` |
-| `byte` | `byte(x int)`, `byte(x rune)` | `byte` |
+| `byte` | `byte(x int)`, `byte(x rune)`, `byte(x i32)`, `byte(x u32)`, `byte(x u64)` | `byte` |
 | `int` | `int(val)` | `int` for numeric or `byte` arguments, `Result[int, string]` for `string` arguments |
 | `float` | `float(val)` | `float` for numeric arguments, `Result[float, string]` for `string` arguments |
 | `rand` | `rand(limit int?)` | `float` without `limit`, `int` with `limit` |

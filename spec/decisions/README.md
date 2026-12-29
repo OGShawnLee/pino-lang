@@ -29,9 +29,14 @@ Allowed `Status:` values: `open`, `accepted`, `rejected`.
 
 | Decision | Status | Summary |
 | :--- | :--- | :--- |
-| [`D-208`](D-208-fixed-width-numbers.md) | `open` | Daedalus fixed-width numbers, conversions and NaN keys. |
 | [`D-209`](D-209-embedded-sqlite.md) | `open` | Opt-in `STD::SQLite`, engine packaging and isolated schema pulls. |
 | [`D-210`](D-210-desktop.md) | `open` | Romdeau desktop webviews, embedded assets, typed IPC and cost targets. |
+
+## Accepted decisions since Pino 0.6
+
+| Decision | Status | Summary |
+| :--- | :--- | :--- |
+| [`D-208`](D-208-fixed-width-numbers.md) | `accepted` | Daedalus fixed-width numbers, conversions and NaN keys. |
 
 ## Pino 0.6 accepted decisions
 

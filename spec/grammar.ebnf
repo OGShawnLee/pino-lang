@@ -71,7 +71,7 @@ assign_op       = "=" | "+=" | "-=" | "*=" | "/=" | "//=" | "%=" ;       (* D-16
    return types; compound type forms (vectors, maps, functions, generics) belong to later sections.
    D-162: `void` is written as a function return type, a function type's return type and the success type of
    `Result`; it is a checker error as a parameter, variable, field or collection element type. *)
-primitive_type  = "bool" | "int" | "float" | "rune" | "string" ;
+primitive_type  = "bool" | "byte" | "int" | "float" | "i32" | "u32" | "u64" | "f32" | "f16" | "rune" | "string" ;
 type_expr       = primitive_type
                 | "void"                                 (* D-162: only where the checker allows it *)
                 | IDENT [ "[" , type_arg_list , "]" ] ;  (* struct, interface, enum or union name, with type arguments: `Person[string]`; other forms: later sections *)
