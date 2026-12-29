@@ -225,6 +225,7 @@ fn check_block(mut c State, id int) bool {
 
 fn check_loop(mut c State, s Stmt) bool {
   val base = eval(mut c, s:value, unknown)
+  if c:types:is_fixed_numeric(base) { c:error(s:first, "PN3102", "A repeat count must be an int.") }
   val info = c:types:types[base]
   val outer = c:scope
   c:open(outer)

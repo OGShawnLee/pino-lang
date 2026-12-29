@@ -1,7 +1,7 @@
 module Checker
 
 from AST import Expr, ExprKind
-from Types import TypeTag, type_name, substitute_type_params, unknown, unit_type, never, integer, octet, character, text_type
+from Types import TypeTag, type_name, substitute_type_params, unknown, unit_type, never, integer, text_type, u64_type
 
 fn check_identifier(mut c State, id int) int {
   val token = c:a:exprs[id]:token
@@ -15,7 +15,9 @@ fn check_identifier(mut c State, id int) int {
   }
   c:resolved[id] = sym
   val s = c:symbols[sym]
-  if s:kind == Binding::Builtin and (name == "json_decode" or name == "json_encode" or name == "http_serve_pool" or name == "http_serve_pool_with") { c:error(token, "PN3110", "Call '$name' directly.") }
+  if s:kind == Binding::Builtin and (name == "json_decode" or name == "json_encode" or name == "http_serve_pool" or name == "http_serve_pool_with" or fixed_constructor(c, sym) != unknown) {
+    c:error(token, "PN3110", "Call '$name' directly.")
+  }
   if s:kind == Binding::Builtin and name == "channel" { c:error(token, "PN3110", "Call channel with an explicit element type.") }
   if s:kind == Binding::Variable and not s:ready { c:error(token, "PN3001", "'$name' has not been initialized yet.") }
   if s:kind == Binding::Argument and s:mods:mutable and c:ctx:boundary > s:scope {
@@ -162,6 +164,7 @@ fn check_call(mut c State, e Expr, hint int) int {
   val count = e:items:count
   var sig = unknown
   var builtin = ""
+  var cast = unknown
   var codec = ""
   var pool = ""
   var mapping = false
@@ -178,7 +181,12 @@ fn check_call(mut c State, e Expr, hint int) int {
     val sym = c:lookup(name)
     if sym >= 0 and c:symbols[sym]:kind == Binding::Builtin {
       c:resolved[callee] = sym
-      if name == "json_decode" or name == "json_encode" {
+      cast = fixed_constructor(c, sym)
+      if cast != unknown {
+        if explicit:len > 0 { c:error(e:first, "PN3110", "'$name' does not accept type arguments.") }
+        sig = c:symbols[sym]:typ
+        builtin = name
+      } else if name == "json_decode" or name == "json_encode" {
         codec = name
         if explicit:len > 1 or (name == "json_decode" and explicit:len == 0) {
           c:error(e:first, "PN3110", "Specify one JSON type.")
@@ -254,7 +262,7 @@ fn check_call(mut c State, e Expr, hint int) int {
     val token = c:a:exprs[arg:value]:first
     val formal = if i < required then c:types:arg(sig, i) else unknown
     val expected = substitute_type_params(mut c:types, formal, replacements)
-    val actual = check_argument(mut c, arg:value, expected)
+    val actual = if cast == u64_type and count == 1 then eval_operand(mut c, arg:value, unknown, Magnitude::Unsigned) else check_argument(mut c, arg:value, expected)
     if i == 0 { first = actual }
     if i == 1 { second = actual }
     if template != unknown and c:types:types[template]:count > 0 and explicit:len == 0 {
@@ -306,18 +314,12 @@ fn check_call(mut c State, e Expr, hint int) int {
     }
   }
   if builtin != "" {
-    sig = check_builtin(mut c, builtin, count, first, second)
-    if first != unknown {
-      var valid = true
-      match builtin {
-        when "byte" { valid = first == integer or first == character }
-        when "rune" { valid = first == integer or first == octet or first == text_type }
-        when "int" { valid = numeric(first) or first == octet or first == text_type }
-        when "float" { valid = numeric(first) or first == text_type }
-        else {}
-      }
-      if not valid { c:error(e:first, "PN3102", "Cannot convert $(type_name(c:types, first)) to $builtin.") }
+    if cast == unknown { sig = check_builtin(mut c, builtin, count, first, second) }
+    if first != unknown and not valid_conversion(c:types, builtin, cast, first) {
+      c:error(e:first, "PN3102", "Cannot convert $(type_name(c:types, first)) to $builtin.")
     }
+  } else if c:types:is_fixed_numeric(first) and not accepts_fixed_argument(c:types, sig, first) {
+    c:error(e:first, "PN3102", "Cannot convert $(type_name(c:types, first)) to $(type_name(c:types, c:types:result(sig))).")
   }
   if sym >= 0 and c:symbols[sym]:kind == Binding::Variant {
     for i in c:types:types[template]:count {

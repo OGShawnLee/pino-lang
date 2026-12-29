@@ -1,0 +1,245 @@
+from Checker import check, check_fixed_unit, CheckResult, Binding
+from Modules import load
+from Source import SourceFile, Severity
+from Types import type_name
+
+val fixed_names = ["i32", "u32", "u64", "f32", "f16"]
+
+fn analyze(text string) CheckResult {
+  return check_fixed_unit(load(SourceFile::new("fixed.pino", text)))
+}
+
+fn good(text string) CheckResult {
+  val result = analyze(text)
+  for d in result:diagnostics {
+    if d:severity == Severity::Error { panic("$text\n$(d:code) $(d:message)") }
+  }
+  return result
+}
+
+fn rejects(text string, code string, message string) {
+  val result = analyze(text)
+  for d in result:diagnostics {
+    if d:severity != Severity::Error { continue }
+    if d:code == code and (message == "" or d:message == message) { return }
+    panic("$text\nExpected $code $message, found $(d:code) $(d:message)")
+  }
+  panic("Expected $code for $text")
+}
+
+fn inferred(expr string, expected string) {
+  val result = good("val sample = $expr")
+  val id = result:scopes[result:files[0]:scope]:names["sample"]
+  val name = type_name(result:types, result:symbols[id]:typ)
+  if name != expected { panic("Expected $expected for $expr, found $name") }
+}
+
+test "opt-in seed is isolated across checks and constructor names stay private" {
+  for name in fixed_names {
+    val result = good("val x $name = $name(1)")
+    val id = result:scopes[0]:names[name]
+    assert result:symbols[id]:kind == Binding::Builtin
+    val ordinary = check(SourceFile::new("ordinary.pino", "val x $name = $name(1)"))
+    assert name not in ordinary:scopes[0]:names
+    assert ordinary:diagnostics[0]:code == "PN3003"
+    assert ordinary:diagnostics[1]:code == "PN3001"
+  }
+}
+
+test "constructors accept all numeric sources and return the exact destination" {
+  for dest in fixed_names {
+    for src in ["1", "1.5", "byte(2)", "i32(3)", "u32(4)", "u64(5)", "f32(6)", "f16(7)"] {
+      inferred("$dest($src)", dest)
+    }
+    inferred("int($dest(1))", "int")
+    inferred("float($dest(1))", "float")
+    inferred("type($dest(1))", "string")
+    inferred("str($dest(1))", "string")
+  }
+  for src in ["i32", "u32", "u64"] { inferred("byte($src(1))", "byte") }
+  good("val x = f16(1) print(x) println(x, \"\$x\")")
+}
+
+test "constructors require one direct numeric argument" {
+  for name in fixed_names {
+    rejects("val x = $name()", "PN3205", "")
+    rejects("val x = $name(1, 2)", "PN3205", "")
+    rejects("val x = $name", "PN3110", "Call '$name' directly.")
+    rejects("val x = $name[int](1)", "PN3110", "")
+    rejects("val x $name[int] = $name(1)", "PN3110", "")
+    for src in ["true", "'a'", "\"1\"", "[1]"] { rejects("val x = $name($src)", "PN3102", "") }
+    for dest in ["bool", "rune"] { rejects("val x = $dest($name(1))", "PN3102", "") }
+  }
+  for src in ["1.0", "f32(1)", "f16(1)"] { rejects("val x = byte($src)", "PN3102", "") }
+}
+
+test "legacy cast aliases cannot bypass the fixed conversion rules" {
+  rejects("val b = bool val x = b(u32(1))", "PN3102", "")
+  rejects("val r = rune val x = r(i32(1))", "PN3102", "")
+  rejects("val b fn(f16) -> byte = byte", "PN3102", "")
+  good("val b = byte val x byte = b(i32(1))")
+  good("fn test_bit(x u32) bool { return x == u32(1) } val b = test_bit val y = b(u32(1))")
+}
+
+test "u64 accepts only a direct or grouped large magnitude" {
+  for literal in ["18446744073709551615", "((000_18_446_744_073_709_551_615))", "0xffff_ffff_ffff_ffff", "-1"] {
+    inferred("u64($literal)", "u64")
+  }
+  inferred("-9223372036854775808", "int")
+  inferred("0xffff_ffff_ffff_ffff", "int")
+  rejects("val x = u64(18446744073709551616)", "PN3102", "This integer is too large for u64.")
+  for expr in ["9223372036854775808", "-9223372036854775809", "i32(9223372036854775808)",
+    "u64(18446744073709551615 + 1)", "u64(1 + 9223372036854775808)", "u64(-18446744073709551615)",
+    "u64(if true then 9223372036854775808 else 1)", "u64(int(9223372036854775808))"] {
+      rejects("val x = $expr", "PN3102", "This integer is too large for int.")
+    }
+}
+
+test "shadowed functions and locals never acquire builtin cast semantics" {
+  val shadow = "fn u64(x int) bool { return true } "
+  good(shadow + "val ok bool = u64(1)")
+  rejects(shadow + "val big = u64((18446744073709551615))", "PN3102", "This integer is too large for int.")
+  good("fn f() bool { val u32 = fn (x string) -> true return u32(\"ok\") }")
+  rejects("fn f { val u64 = fn (x int) -> x val n = u64(9223372036854775808) }", "PN3102", "This integer is too large for int.")
+}
+
+test "fixed integer operators preserve width and reject true division" {
+  for name in ["i32", "u32", "u64"] {
+    for op in ["+", "-", "*", "//", "%", "&", "|", "^"] { inferred("$name(5) $op $name(2)", name) }
+    inferred("~$name(1)", name)
+    rejects("val x = $name(2) / $name(1)", "PN3203", "Convert both operands to float before dividing.")
+  }
+  inferred("-i32(1)", "i32")
+  for name in ["u32", "u64"] { rejects("val x = -$name(1)", "PN3203", "") }
+}
+
+test "shift counts require int and out-of-width int counts stay runtime checks" {
+  for name in ["i32", "u32", "u64"] {
+    inferred("$name(5) << 64", name)
+    inferred("$name(5) >> -1", name)
+    for count in ["u32(1)", "byte(1)", "f16(1)", "true"] {
+      rejects("val x = $name(1) << $count", "PN3203", "A shift count must be an int.")
+    }
+  }
+  rejects("val x = 1 >> i32(1)", "PN3203", "A shift count must be an int.")
+}
+
+test "both floating widths compute in f32 and reject bitwise operations" {
+  for name in ["f16", "f32"] {
+    for op in ["+", "-", "*", "/", "//", "%"] { inferred("$name(4) $op $name(2)", "f32") }
+    inferred("-$name(1)", "f32")
+    for op in ["&", "|", "^"] { rejects("val x = $name(2) $op $name(1)", "PN3203", "") }
+    for op in ["<<", ">>"] { rejects("val x = $name(2) $op 1", "PN3203", "") }
+    rejects("val x = ~$name(1)", "PN3203", "")
+  }
+}
+
+test "comparisons and arithmetic require identical operand types" {
+  for name in fixed_names {
+    for op in ["==", "!=", "<", ">", "<=", ">="] { inferred("$name(2) $op $name(1)", "bool") }
+    for other in fixed_names {
+      if other == name { continue }
+      rejects("val x = $name(1) == $other(1)", "PN3203", "This operator cannot combine $name and $other.")
+    }
+    rejects("val x = $name(1) + 1", "PN3203", "This operator cannot combine $name and int.")
+    rejects("val x = 1.0 * $name(1)", "PN3203", "This operator cannot combine float and $name.")
+  }
+}
+
+test "compound assignments check the computed type against the place" {
+  good("var n = u32(1) n <<= 2 n |= u32(3) n += u32(1) var f = f32(1) f /= f32(2)")
+  good("var h = [f16(1)] h[0] = f16(h[0] + f16(2))")
+  rejects("var h = [f16(1)] h[0] += f16(2)", "PN3102", "Expected f16, found f32.")
+  rejects("var n = u64(1) n >>= u64(1)", "PN3203", "A shift count must be an int.")
+  rejects("var n = i32(1) n += 1", "PN3203", "This operator cannot combine i32 and int.")
+}
+
+test "bindings, calls, generic substitution, returns and joins stay exact" {
+  inferred("if true then 1 else 2.0", "float")
+  inferred("[1, 2.0]", "[]float")
+  inferred("if true then f16(1) else f16(2)", "f16")
+  rejects("val x f32 = 1.0", "PN3102", "")
+  rejects("val x float = f32(1)", "PN3102", "")
+  rejects("fn f(n u32) {} f(1)", "PN3102", "")
+  rejects("@@Generic[T] fn f(x T, y T) {} f(u64(1), i32(2))", "PN3106", "")
+  rejects("fn f() i32 { return 1 }", "PN3411", "")
+  rejects("val x = if true then i32(1) else int(2)", "PN3103", "")
+  rejects("val x = if u32(1) then 1 else 2", "PN3112", "")
+  rejects("val x = match true { when true -> i32(1) else -> u32(1) }", "PN3103", "")
+}
+
+test "range endpoints, iteration counts, indices and capacities require int" {
+  for expr in ["0 .. u64(2)", "i32(0) ..= 1", "f16(1) .. f16(2)"] {
+    rejects("for i in $expr {}", "PN3203", "Range endpoints must be int values.")
+  }
+  rejects("for i in u32(3) {}", "PN3102", "")
+  rejects("for u64(3) {}", "PN3102", "")
+  rejects("val v = [1] val x = v[u32(0)]", "PN3211", "")
+  rejects("val v = []u32 { len: u32(1), init: u32(0) }", "PN3102", "")
+  rejects("val v = []int { cap: u32(1) }", "PN3102", "")
+  rejects("val q = channel[u64](u32(2))", "PN3102", "")
+  good("for i in 0 .. int(u32(3)) { val v = [i] val n = v[int(u32(0))] }")
+}
+
+test "fixed values in aggregates, collections and typed membership" {
+  good("""
+struct Pair { a i32 b f16 }
+union Value { Word(u32) PairValue(Pair) }
+val p = Pair { a: i32(1), b: f16(2) }
+val v = Value::PairValue(p)
+val opt Option[u64] = Option::Some(u64(1))
+val r Result[f32, string] = Result::Success(f32(2))
+val m = map[u32, f16] { u32(1) -> p:b }
+val s = set[f32] { f32(1) }
+val xs = [p:a, i32(2)]
+val elem f16 = m[u32(1)]
+assert u32(1) in m and f32(2) not in s and i32(1) in xs
+""")
+  rejects("val v = [i32(1), 2]", "PN3102", "")
+  rejects("val v = [1, u32(2)]", "PN3102", "")
+  rejects("val v = map[u32, int] { 1 -> 2 }", "PN3102", "")
+  rejects("val v = set[f16] { f32(1) }", "PN3102", "")
+  rejects("val v = 1 in [i32(1)]", "PN3203", "")
+  rejects("val v Option[u64] = Option::Some(1)", "PN3102", "")
+}
+
+test "fixed matches bind only through guards and reject literal patterns" {
+  inferred("match u32(1) { when x if x == u32(1) -> x else -> u32(0) }", "u32")
+  rejects("val r = match u32(1) { when 1 -> true else -> false }", "PN3307", "")
+  rejects("val r = match f32(1) { when 1.0 -> true else -> false }", "PN3307", "")
+  rejects("val r = match u32(1) { when x -> true else -> false }", "PN3314", "")
+}
+
+test "math builtins retain their int and float signatures" {
+  for name in fixed_names {
+    for fn_name in ["abs", "sqrt", "sin", "rand_int"] { rejects("val x = $fn_name($name(1))", "PN3102", "") }
+    for fn_name in ["min", "max"] { rejects("val x = $fn_name(1, $name(1))", "PN3102", "") }
+  }
+}
+
+test "worker-safe casts, channel payloads, captures and task results" {
+  good("""
+fn main {
+  val x = u32(1)
+  val ch = channel[f16](2)
+  val t Task[u64] = spawn fn {
+    ch:send(f16(f32(i32(x))))
+    return u64(u32(3))
+  }
+  val answer u64 = t:join()
+  ch:close()
+}
+""")
+  rejects("fn u64(n int) int { print(n) return n } fn main { val t = spawn fn { return u64(1) } t:join() }", "PN3605", "")
+}
+
+test "HTTP pool workers can call fixed constructors" {
+  good("""
+fn handler(req HTTPRequest) HTTPResponse {
+  val n = u64(u32(i32(f16(f32(1)))))
+  return HTTPResponse { status: 200, headers: []HTTPHeader, body: str(n) }
+}
+fn make() Result[fn (HTTPRequest) -> HTTPResponse, IOError] { return Result::Success(handler) }
+fn main() Result[void, IOError] { return http_serve_pool(":0", HTTPServerOptions {}, make) }
+""")
+}

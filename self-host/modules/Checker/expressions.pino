@@ -5,6 +5,10 @@ from AST import Expr, ExprKind
 from Types import TypeTag, type_name, substitute_type_params, unknown, never, integer, decimal, boolean, octet, character, text_type, regex_type
 
 fn eval(mut c State, id int, hint int) int {
+  return eval_operand(mut c, id, hint, Magnitude::Ordinary)
+}
+
+fn eval_operand(mut c State, id int, hint int, context Magnitude) int {
   if id < 0 { return unknown }
   val e = c:a:exprs[id]
   if c:level >= 32 {
@@ -12,19 +16,19 @@ fn eval(mut c State, id int, hint int) int {
     return unknown
   }
   c:level += 1
-  val typ = check_expr(mut c, id, e, hint)
+  val typ = check_expr(mut c, id, e, hint, context)
   c:level -= 1
   c:expr_types[id] = typ
   if typ == integer or typ == decimal or typ == octet { c:constants[id] = fold(c, id) }
   return typ
 }
 
-fn check_expr(mut c State, id int, e Expr, hint int) int {
+fn check_expr(mut c State, id int, e Expr, hint int, context Magnitude) int {
   match e:kind {
     when ExprKind::Name { return check_identifier(mut c, id) }
     when ExprKind::Literal {
       return match c:a:tokens[e:first]:kind {
-        when TokenKind::IntLit -> integer
+        when TokenKind::IntLit -> if c:allow_fixed then integer_literal_type(mut c, e:first, context) else integer
         when TokenKind::FloatLit -> decimal
         when TokenKind::RuneLit -> character
         when TokenKind::BoolTrue, TokenKind::BoolFalse -> boolean
@@ -36,14 +40,16 @@ fn check_expr(mut c State, id int, e Expr, hint int) int {
       for i in e:items:count { eval(mut c, c:a:int_lists[e:items:start + i], unknown) }
       return text_type
     }
-    when ExprKind::Group { return eval(mut c, e:left, hint) }
+    when ExprKind::Group { return eval_operand(mut c, e:left, hint, context) }
     when ExprKind::Unary {
-      val value = eval(mut c, e:left, hint)
-      if c:a:tokens[e:token]:kind == TokenKind::Not {
+      val op = c:a:tokens[e:token]:kind
+      val value = eval_operand(mut c, e:left, hint, if op == TokenKind::Minus then Magnitude::Negated else Magnitude::Ordinary)
+      if c:types:is_fixed_numeric(value) { return fixed_unary(mut c, e:token, op, value) }
+      if op == TokenKind::Not {
         expect(mut c, e:token, boolean, value, "PN3203")
         return boolean
       }
-      if c:a:tokens[e:token]:kind == TokenKind::BitNot {
+      if op == TokenKind::BitNot {
         if value != unknown and value != integer and value != octet { c:error(e:token, "PN3203", "Expected an int or byte after '~'.") }
         return value
       }
@@ -70,6 +76,7 @@ fn check_expr(mut c State, id int, e Expr, hint int) int {
     }
     when ExprKind::If {
       val cond = eval(mut c, e:left, unknown)
+      if c:types:is_fixed_numeric(cond) { expect(mut c, e:first, boolean, cond, "PN3112") }
       val yes = eval(mut c, e:right, hint)
       val no = eval(mut c, e:third, hint)
       return join_types(mut c, e:first, yes, no, "PN3103")
@@ -219,6 +226,15 @@ fn check_combine(mut c State, e Expr, left int, right int) int {
     when TokenKind::ShiftRightAssign -> TokenKind::ShiftRight
     else -> c:a:tokens[e:token]:kind
   }
+  if op == TokenKind::Range or op == TokenKind::RangeInclusive {
+    if c:allow_fixed and ((left != integer and left != unknown) or (right != integer and right != unknown)) {
+      c:error(e:token, "PN3203", "Range endpoints must be int values.")
+    }
+    return c:types:vector(integer)
+  }
+  if op != TokenKind::InKeyword and op != TokenKind::Not and (c:types:is_fixed_numeric(left) or c:types:is_fixed_numeric(right)) {
+    return fixed_binary(mut c, e:token, op, left, right)
+  }
   val shift = op == TokenKind::ShiftLeft or op == TokenKind::ShiftRight
   if shift or op == TokenKind::BitAnd or op == TokenKind::BitOr or op == TokenKind::BitXor {
     if left == unknown or right == unknown { return unknown }
@@ -262,7 +278,6 @@ fn check_combine(mut c State, e Expr, left int, right int) int {
     }
     return boolean
   }
-  if op == TokenKind::Range or op == TokenKind::RangeInclusive { return c:types:vector(integer) }
   if op == TokenKind::Slash or op == TokenKind::SlashSlash or op == TokenKind::Percent {
     if c:constants[e:right] == 0 { c:error(e:token, "PN3501", "Division by zero.") }
   }

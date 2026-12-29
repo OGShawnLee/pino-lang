@@ -65,7 +65,15 @@ fn check_annotation(mut c State, index int) int {
     if tag == TypeTag::Resource and args:len == 1 { transfer(mut c, args[0], t:name) }
     return c:types:intern(tag, name, -1, args, []string)
   }
-  if primitive(name) != unknown { return primitive(name) }
+  val basic = primitive(name)
+  if basic != unknown { return basic }
+  if c:allow_fixed and t:qualifier < 0 {
+    val fixed = fixed_primitive_id(c:types, name)
+    if fixed != unknown {
+      if args:len > 0 { c:error(t:name, "PN3110", "'$name' does not accept type arguments.") }
+      return fixed
+    }
+  }
   var sym = c:lookup(name)
   if t:qualifier >= 0 {
     val mod = c:lookup(c:words[t:qualifier])
@@ -120,7 +128,7 @@ fn check_specialized(mut c State, typ int, member int) int {
 # every module so forward fields and inferred type arguments are known.
 fn check_comparison(mut c State, typ int, operation string, first int, end int) {
   val kind = c:types:types[typ]:kind
-  if typ <= regex_type or kind == TypeTag::Enum or kind == TypeTag::Handle { return }
+  if typ <= regex_type or c:types:is_fixed_numeric(typ) or kind == TypeTag::Enum or kind == TypeTag::Handle { return }
   c:comparisons:push(Comparison { typ: typ, operation: operation, file: c:file, span: c:a:span(first, end) })
 }
 
@@ -232,6 +240,10 @@ fn compatible(mut c State, expected int, actual int) bool {
     return true
   }
   if lhs:kind != rhs:kind or lhs:owner != rhs:owner or lhs:count != rhs:count or lhs:count == 0 { return false }
+  if lhs:kind == TypeTag::Function and lhs:count == 2 {
+    val source = c:types:arg(expected, 0)
+    if c:types:is_fixed_numeric(source) and not accepts_fixed_argument(c:types, actual, source) { return false }
+  }
   if lhs:kind == TypeTag::Tuple {
     for i in lhs:count {
       val name = c:types:label(expected, i)

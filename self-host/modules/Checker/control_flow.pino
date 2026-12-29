@@ -37,10 +37,10 @@ fn check_recover(mut c State, e Expr) int {
   return actual
 }
 
-fn check_pattern(mut c State, id int, subject int, nested bool) string {
+fn check_pattern(mut c State, id int, subject int, allow_binding bool) string {
   val p = c:a:patterns[id]
   if p:kind == PatternKind::Binding or p:kind == PatternKind::Label {
-    if not nested { c:error(p:first, "PN3314", "Use a literal or a qualified variant pattern.") }
+    if not allow_binding { c:error(p:first, "PN3314", "Use a literal or a qualified variant pattern.") }
     else { c:define(c:words[p:name], Binding::Variable, p:name, subject) }
     return ""
   }
@@ -112,7 +112,9 @@ fn check_match_body(mut c State, e Expr, hint int, statement bool) int {
     if arm:fallback { complete = true }
     for j in arm:patterns:count {
       val pattern = c:a:int_lists[arm:patterns:start + j]
-      val key = check_pattern(mut c, pattern, subject, false)
+      # A fixed-width match can bind its subject for a typed guard.
+      val guarded = arm:guard >= 0 and arm:patterns:count == 1 and c:types:is_fixed_numeric(subject)
+      val key = check_pattern(mut c, pattern, subject, guarded)
       if arm:guard < 0 { covered:add(key) }
     }
     if arm:guard >= 0 {

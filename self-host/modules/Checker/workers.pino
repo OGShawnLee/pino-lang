@@ -12,6 +12,7 @@ fn spawn_builtin(name string) bool {
 
 fn worker_builtin(name string) bool {
   return match name {
+    when "i32", "u32", "u64", "f32", "f16" -> true
     when "channel", "len", "str", "type", "byte", "int", "float", "bool", "rune", "panic",
     "min", "max", "abs", "floor", "ceil", "sqrt", "round", "sin", "cos", "pow", "log",
     "regex", "json_parse", "json_stringify", "string_builder", "bytes_to_string", "path_join", "path_dir",

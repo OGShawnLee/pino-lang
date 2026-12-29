@@ -1,7 +1,7 @@
 module Checker
 
-from Types import TypeTable, unknown, i32_type, f16_type
-from Tokens import U64Limbs, u64_magnitude
+from Types import TypeTable, type_name, unknown, integer, boolean, octet, character, i32_type, u64_type, f32_type, f16_type
+from Tokens import TokenKind, U64Limbs, u64_magnitude
 
 @@Testable fn fixed_primitive_id(types TypeTable, name string) int {
   for id in i32_type .. (f16_type + 1) {
@@ -30,4 +30,86 @@ struct FixedCastTarget {
 
 @@Testable fn parse_u64_literal(text string) Option[U64Limbs] {
   return u64_magnitude(text)
+}
+
+fn define_fixed_builtins(mut c State) {
+  for id in i32_type .. (f16_type + 1) {
+    val name = c:types:types[id]:name
+    val sig = builtin_signature(mut c, [unknown], id)
+    c:define(name, Binding::Builtin, -1, sig)
+  }
+}
+
+# Inspect the resolved symbol so shadows follow normal calls.
+fn fixed_constructor(c State, sym int) int {
+  if not c:allow_fixed or c:symbols[sym]:kind != Binding::Builtin { return unknown }
+  return fixed_primitive_id(c:types, c:symbols[sym]:name)
+}
+
+# A first-class legacy cast keeps its wildcard parameter when aliased.
+# Constrain that wildcard both on invocation and on assignment to a
+# concrete function type. User-defined functions have typed parameters.
+fn accepts_fixed_argument(types TypeTable, sig int, source int) bool {
+  if types:types[sig]:count != 2 or types:arg(sig, 0) != unknown { return true }
+  val target = types:result(sig)
+  if target == octet { return types:is_fixed_int(source) }
+  return target != boolean and target != character
+}
+
+# Only grouping preserves a literal exception. An ordinary argument, a
+# binary operand or a nested call starts a fresh context.
+enum Magnitude { Ordinary Negated Unsigned }
+
+fn integer_literal_type(mut c State, token int, context Magnitude) int {
+  val text = c:words[token]
+  # Short decimals always fit. The lexer already checks based bit patterns.
+  if text:byte_len < 19 or text:starts_with("0x") or text:starts_with("0X") or text:starts_with("0b") or text:starts_with("0B") { return integer }
+  val wide = context == Magnitude::Unsigned
+  val n = parse_u64_literal(text) or {
+    val target = if wide then "u64" else "int"
+    c:error(token, "PN3102", "This integer is too large for $target.")
+    return unknown
+  }
+  if n:hi < 0x8000_0000 { return integer }
+  if wide { return u64_type }
+  if context == Magnitude::Negated and n:hi == 0x8000_0000 and n:lo == 0 { return integer }
+  c:error(token, "PN3102", "This integer is too large for int.")
+  return unknown
+}
+
+fn fixed_unary(mut c State, token int, op TokenKind, value int) int {
+  if op == TokenKind::BitNot and c:types:is_fixed_int(value) { return value }
+  if op == TokenKind::Minus {
+    if value == i32_type { return value }
+    if c:types:is_fixed_float(value) { return f32_type }
+  }
+  c:error(token, "PN3203", "This operator cannot be applied to $(type_name(c:types, value)).")
+  return unknown
+}
+
+fn fixed_binary(mut c State, token int, op TokenKind, left int, right int) int {
+  if left == unknown or right == unknown { return unknown }
+  if op == TokenKind::ShiftLeft or op == TokenKind::ShiftRight {
+    if right != integer {
+      c:error(token, "PN3203", "A shift count must be an int.")
+      return unknown
+    }
+    if c:types:is_fixed_int(left) { return left }
+  } else if left == right {
+    match op {
+      when TokenKind::EqualEqual, TokenKind::BangEqual, TokenKind::Less, TokenKind::Greater, TokenKind::LessEqual, TokenKind::GreaterEqual { return boolean }
+      when TokenKind::BitAnd, TokenKind::BitOr, TokenKind::BitXor {
+        if c:types:is_fixed_int(left) { return left }
+      }
+      when TokenKind::Plus, TokenKind::Minus, TokenKind::Star, TokenKind::Slash, TokenKind::SlashSlash, TokenKind::Percent {
+        if c:types:is_fixed_float(left) { return f32_type }
+        if op != TokenKind::Slash { return left }
+        c:error(token, "PN3203", "Convert both operands to float before dividing.")
+        return unknown
+      }
+      else {}
+    }
+  }
+  c:error(token, "PN3203", "This operator cannot combine $(type_name(c:types, left)) and $(type_name(c:types, right)).")
+  return unknown
 }

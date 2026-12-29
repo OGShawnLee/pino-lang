@@ -125,7 +125,7 @@ fn frame() Frame {
 fn make_seed() State {
   val base = prelude()
   var c = State {
-    a: base:arena, file: -1, scope: 0, global: 0, mod_scope: 0, program_mode: false,
+    a: base:arena, file: -1, scope: 0, global: 0, mod_scope: 0, program_mode: false, allow_fixed: false,
     types: TypeTable::new(), symbols: []Symbol, scopes: []Scope, files: []CheckedFile,
     file_modules: []int, file_slots: map[int, int], file_states: []FileCheckState,
     words: []string, constants: []int, expr_types: []int, resolved: []int, declarations: []int,
@@ -151,7 +151,19 @@ fn make_seed() State {
 val seed = make_seed()
 
 pub fn check_unit(unit CompiledUnit) CheckResult {
+  return check_with_options(unit, false)
+}
+
+@@Testable fn check_fixed_unit(unit CompiledUnit) CheckResult {
+  return check_with_options(unit, true)
+}
+
+fn check_with_options(unit CompiledUnit, allow_fixed bool) CheckResult {
   var c = seed
+  if allow_fixed {
+    c:allow_fixed = true
+    define_fixed_builtins(mut c)
+  }
   c:diagnostics = unit:diagnostics
   c:diagnostic_files = unit:diagnostic_files
   for i, m in unit:files {
@@ -238,6 +250,7 @@ struct State {
   mut global int
   mut mod_scope int
   mut program_mode bool
+  mut allow_fixed bool
   mut types TypeTable
   mut symbols []Symbol
   mut scopes []Scope

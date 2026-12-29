@@ -1,6 +1,6 @@
 module Checker
 
-from Types import TypeTag, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, tcp_listener, tcp_stream, tls_stream, file_type, string_builder_type
+from Types import TypeTable, TypeTag, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, tcp_listener, tcp_stream, tls_stream, file_type, string_builder_type
 
 fn define_builtins(mut c State) {
   for name in [
@@ -39,6 +39,18 @@ fn result_type(mut c State, item int, err_type int) int {
 
 fn builtin_signature(mut c State, params []int, ret int) int {
   return c:types:function(params, []string, ret)
+}
+
+fn valid_conversion(types TypeTable, name string, cast int, source int) bool {
+  if cast != unknown { return types:numeric_bit_width(source) != 0 }
+  return match name {
+    when "byte" -> source == integer or source == character or types:is_fixed_int(source)
+    when "bool" -> not types:is_fixed_numeric(source)
+    when "rune" -> source == integer or source == octet or source == text_type
+    when "int" -> numeric(source) or source == octet or source == text_type or types:is_fixed_numeric(source)
+    when "float" -> numeric(source) or source == text_type or types:is_fixed_numeric(source)
+    else -> true
+  }
 }
 
 # Use the same interned signatures for first-class builtins and calls.
