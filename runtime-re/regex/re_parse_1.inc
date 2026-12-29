@@ -21,6 +21,8 @@ typedef struct AstNode {
   int32_t val;   /* rune / class_idx / min / child_start */
   int32_t val2;  /* max / child_count */
   int32_t child; /* repeat child node id */
+  uint32_t est_insts;   /* upper bound on compiled NFA instructions */
+  uint32_t est_classes; /* upper bound on copied character classes */
 } AstNode;
 
 typedef struct AstPool {
@@ -35,6 +37,8 @@ typedef struct AstPool {
   ReCharClass* classes;
   size_t class_len;
   size_t class_cap;
+
+  int32_t depth; /* parser group nesting depth */
 } AstPool;
 
 static void ast_init(AstPool* a) {
@@ -58,6 +62,9 @@ static void ast_free(AstPool* a) {
 }
 
 static int32_t ast_new_node(AstPool* a, AstNode node) {
+  if (a->node_len >= (size_t)INT32_MAX) {
+    pino_panic_cstr_at("Regex AST exceeds size limit.", PINO_HERE);
+  }
   if (a->node_len == a->node_cap) {
     size_t old_cap = a->node_cap;
     size_t new_cap = old_cap == 0 ? 32 : old_cap * 2;
@@ -75,6 +82,9 @@ static int32_t ast_new_node(AstPool* a, AstNode node) {
 }
 
 static int32_t ast_add_class(AstPool* a, ReCharClass cc) {
+  if (a->class_len >= (size_t)INT32_MAX) {
+    pino_panic_cstr_at("Regex AST exceeds class limit.", PINO_HERE);
+  }
   if (a->class_len == a->class_cap) {
     size_t old_cap = a->class_cap;
     size_t new_cap = old_cap == 0 ? 8 : old_cap * 2;
@@ -92,6 +102,9 @@ static int32_t ast_add_class(AstPool* a, ReCharClass cc) {
 }
 
 static int32_t ast_alloc_children(AstPool* a, const int32_t* items, size_t count) {
+  if (count > (size_t)INT32_MAX || a->child_len > (size_t)INT32_MAX - count) {
+    pino_panic_cstr_at("Regex AST exceeds child limit.", PINO_HERE);
+  }
   if (a->child_len + count > a->child_cap) {
     size_t old_cap = a->child_cap;
     size_t new_cap = old_cap == 0 ? 32 : old_cap * 2;
@@ -295,7 +308,7 @@ static int32_t parse_char_class(ReParser* p, uint32_t flags) {
       ReCharClass cc = cc_build(&ranges, negate);
       rv_free(&ranges);
       int32_t cid = ast_add_class(p->ast, cc);
-      AstNode n = {AST_CLASS, 0, cid, 0, -1};
+      AstNode n = {AST_CLASS, 0, cid, 0, -1, 1u, 1u};
       return ast_new_node(p->ast, n);
     }
     first = false;
@@ -449,8 +462,14 @@ static int32_t parse_group(ReParser* p, uint32_t* flags) {
     return -1;
   }
   if (p->src[p->pos] != '?') {
+    if (p->ast->depth >= PINO_RE_MAX_DEPTH) {
+      set_error_reason(p, "pattern nesting depth above %d", PINO_RE_MAX_DEPTH);
+      return -1;
+    }
     uint32_t saved = *flags;
+    p->ast->depth++;
     int32_t inner = parse_alt(p, flags, true);
+    p->ast->depth--;
     if (p->has_err) {
       return -1;
     }
@@ -491,9 +510,15 @@ static int32_t parse_group(ReParser* p, uint32_t* flags) {
   }
 
   if (next == ':') {
+    if (p->ast->depth >= PINO_RE_MAX_DEPTH) {
+      set_error_reason(p, "pattern nesting depth above %d", PINO_RE_MAX_DEPTH);
+      return -1;
+    }
     p->pos++;
     uint32_t saved = *flags;
+    p->ast->depth++;
     int32_t inner = parse_alt(p, flags, true);
+    p->ast->depth--;
     if (p->has_err) {
       return -1;
     }
@@ -527,9 +552,15 @@ static int32_t parse_group(ReParser* p, uint32_t* flags) {
         set_error_reason(p, "unknown flag ':'");
         return -1;
       }
+      if (p->ast->depth >= PINO_RE_MAX_DEPTH) {
+        set_error_reason(p, "pattern nesting depth above %d", PINO_RE_MAX_DEPTH);
+        return -1;
+      }
       uint32_t saved = *flags;
       *flags = (*flags | add) & ~clear;
+      p->ast->depth++;
       int32_t inner = parse_alt(p, flags, true);
+      p->ast->depth--;
       if (p->has_err) {
         return -1;
       }
@@ -593,7 +624,7 @@ static int32_t parse_escape_atom(ReParser* p, uint32_t flags) {
                  : (r == 'B') ? RE_ASSERT_NOT_WORD_BOUNDARY
                  : (r == 'A') ? RE_ASSERT_TEXT_START
                               : RE_ASSERT_TEXT_END;
-    AstNode n = {AST_ASSERT, ak, 0, 0, -1};
+    AstNode n = {AST_ASSERT, ak, 0, 0, -1, 1u, 0u};
     return ast_new_node(p->ast, n);
   }
   if (r == 'd' || r == 'D' || r == 'w' || r == 'W' || r == 's' || r == 'S') {
@@ -602,7 +633,7 @@ static int32_t parse_escape_atom(ReParser* p, uint32_t flags) {
     ReCharClass cc = cc_build(&rv, false);
     rv_free(&rv);
     int32_t cid = ast_add_class(p->ast, cc);
-    AstNode n = {AST_CLASS, 0, cid, 0, -1};
+    AstNode n = {AST_CLASS, 0, cid, 0, -1, 1u, 1u};
     return ast_new_node(p->ast, n);
   }
   int32_t esc = parse_single_escape_rune(p, r);
@@ -610,6 +641,6 @@ static int32_t parse_escape_atom(ReParser* p, uint32_t flags) {
     return -1;
   }
   bool fold = (flags & RE_FLAG_I) != 0;
-  AstNode n = {AST_LITERAL, fold ? 1u : 0u, fold ? pino_casefold_canonical(esc) : esc, 0, -1};
+  AstNode n = {AST_LITERAL, fold ? 1u : 0u, fold ? pino_casefold_canonical(esc) : esc, 0, -1, 1u, 0u};
   return ast_new_node(p->ast, n);
 }

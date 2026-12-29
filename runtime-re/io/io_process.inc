@@ -234,7 +234,67 @@ static PinoString finish_proc_buf(PinoProcBuf* pb) {
   return s;
 }
 
+static bool add_size_checked(size_t a, size_t b, size_t* out) {
+  if (a > SIZE_MAX - b) return false;
+  *out = a + b;
+  return true;
+}
+
+static bool mul_size_checked(size_t a, size_t b, size_t* out) {
+  if (b != 0u && a > SIZE_MAX / b) return false;
+  *out = a * b;
+  return true;
+}
+
 #ifdef _WIN32
+static bool is_batch_ext_ascii(char c0, char c1, char c2, char c3) {
+  if (c0 != '.') return false;
+  if (c1 >= 'A' && c1 <= 'Z') c1 = (char)(c1 + 32);
+  if (c2 >= 'A' && c2 <= 'Z') c2 = (char)(c2 + 32);
+  if (c3 >= 'A' && c3 <= 'Z') c3 = (char)(c3 + 32);
+  return (c1 == 'b' && c2 == 'a' && c3 == 't') || (c1 == 'c' && c2 == 'm' && c3 == 'd');
+}
+
+static bool is_batch_path_a(const char* s, size_t len) {
+  while (len > 0u && (s[len - 1u] == ' ' || s[len - 1u] == '.')) len--;
+  if (len < 4u) return false;
+  return is_batch_ext_ascii(s[len - 4u], s[len - 3u], s[len - 2u], s[len - 1u]);
+}
+
+static bool is_batch_path_w(const WCHAR* s, size_t len) {
+  while (len > 0u && (s[len - 1u] == L' ' || s[len - 1u] == L'.')) len--;
+  if (len < 4u) return false;
+  WCHAR c0 = s[len - 4u], c1 = s[len - 3u], c2 = s[len - 2u], c3 = s[len - 1u];
+  if (c0 != L'.' || c1 > 127 || c2 > 127 || c3 > 127) return false;
+  return is_batch_ext_ascii((char)c0, (char)c1, (char)c2, (char)c3);
+}
+
+#ifdef PINO_THREADS
+static CRITICAL_SECTION g_proc_spawn_cs;
+static volatile long g_proc_spawn_state = 0;
+
+static void proc_spawn_lock(void) {
+  for (;;) {
+    long cur = InterlockedCompareExchange(&g_proc_spawn_state, 0, 0);
+    if (cur == 2) break;
+    if (cur == 0 && InterlockedCompareExchange(&g_proc_spawn_state, 1, 0) == 0) {
+      InitializeCriticalSection(&g_proc_spawn_cs);
+      InterlockedExchange(&g_proc_spawn_state, 2);
+      break;
+    }
+    Sleep(0);
+  }
+  EnterCriticalSection(&g_proc_spawn_cs);
+}
+
+static void proc_spawn_unlock(void) {
+  LeaveCriticalSection(&g_proc_spawn_cs);
+}
+#else
+static void proc_spawn_lock(void) {}
+static void proc_spawn_unlock(void) {}
+#endif
+
 /* Always quote, including empty arguments. Double backslashes before the
  * closing quote and double them plus one before a literal quote. */
 static char* quote_argument(char* dst, PinoString arg) {
@@ -257,9 +317,27 @@ static char* quote_argument(char* dst, PinoString arg) {
 }
 
 static int run_process(PinoString cmd, const PinoVec_string* args, PinoProcessResult* out) {
-  if (memchr(pino_str_data(&cmd), '"', (size_t)pino_str_len(&cmd))) return EINVAL;
-  size_t cap = 2 * (size_t)pino_str_len(&cmd) + 3;
-  for (int64_t i = 0; i < args->len; i++) cap += 2 * (size_t)pino_str_len(&args->data[i]) + 3;
+  const char* cmd_ptr = pino_str_data(&cmd);
+  int64_t cmd_len = pino_str_len(&cmd);
+  if (cmd_len < 0 || args->len < 0) return EINVAL;
+  if (memchr(cmd_ptr, '"', (size_t)cmd_len) || memchr(cmd_ptr, '\r', (size_t)cmd_len) ||
+      memchr(cmd_ptr, '\n', (size_t)cmd_len)) {
+    return EINVAL;
+  }
+  /* Refuse implicit cmd.exe batch parsing (BatBadBut, CVE-2024-24576). */
+  if (is_batch_path_a(cmd_ptr, (size_t)cmd_len)) return EINVAL;
+
+  size_t cmd_sz = (size_t)cmd_len;
+  size_t cap = 0, part = 0;
+  if (!mul_size_checked(cmd_sz, 2u, &part) || !add_size_checked(part, 3u, &cap)) return E2BIG;
+  for (int64_t i = 0; i < args->len; i++) {
+    int64_t alen = pino_str_len(&args->data[i]);
+    if (alen < 0) return EINVAL;
+    if (!mul_size_checked((size_t)alen, 2u, &part) || !add_size_checked(part, 3u, &part) ||
+        !add_size_checked(cap, part, &cap)) {
+      return E2BIG;
+    }
+  }
   char* line = (char*)PINO_ALLOC(pino_cur_alloc, cap, "process command line");
   char* end = quote_argument(line, cmd);
   for (int64_t i = 0; i < args->len; i++) {
@@ -267,15 +345,68 @@ static int run_process(PinoString cmd, const PinoVec_string* args, PinoProcessRe
     end = quote_argument(end, args->data[i]);
   }
   *end = '\0';
+  if ((size_t)(end - line) >= 32767u) {
+    pino_dealloc(pino_cur_alloc, line, cap);
+    return E2BIG;
+  }
 
   SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
   STARTUPINFOA si = {0};
   PROCESS_INFORMATION pi = {0};
   HANDLE reads[2] = {NULL, NULL}, writes[2] = {NULL, NULL};
   PinoProcBuf bufs[2] = {{NULL, 0, {0}}, {NULL, 0, {0}}};
-  HANDLE input = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  HANDLE input = INVALID_HANDLE_VALUE;
   int err = EIO;
+  bool locked = false;
+
+  /* The ANSI API is lossless for ASCII only. Pass UTF-8 command lines
+   * through the wide entry point to preserve non-ASCII characters. */
+  bool ascii = true;
+  for (char* p = line; p < end; p++) {
+    if ((unsigned char)*p >= 128) { ascii = false; break; }
+  }
+  char cmd_a[1024];
+  char resolved_a[1024];
+  WCHAR cmd_w[1024];
+  WCHAR resolved_w[1024];
+  const char* app_a = NULL;
+  const WCHAR* app_w = NULL;
+  if (ascii) {
+    if (cmd_sz >= sizeof cmd_a) { err = ENAMETOOLONG; goto cleanup; }
+    memcpy(cmd_a, cmd_ptr, cmd_sz);
+    cmd_a[cmd_sz] = '\0';
+    DWORD rlen = SearchPathA(NULL, cmd_a, ".exe", (DWORD)(sizeof resolved_a / sizeof resolved_a[0]),
+                             resolved_a, NULL);
+    if (rlen >= (DWORD)(sizeof resolved_a / sizeof resolved_a[0])) { err = ENAMETOOLONG; goto cleanup; }
+    if (rlen > 0u) {
+      if (is_batch_path_a(resolved_a, (size_t)rlen)) { err = EINVAL; goto cleanup; }
+      app_a = resolved_a;
+    } else {
+      app_a = cmd_a;
+    }
+  } else {
+    if (cmd_sz >= sizeof cmd_a) { err = ENAMETOOLONG; goto cleanup; }
+    memcpy(cmd_a, cmd_ptr, cmd_sz);
+    cmd_a[cmd_sz] = '\0';
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, cmd_a, -1, cmd_w, (int)(sizeof cmd_w / sizeof cmd_w[0]));
+    if (wlen <= 0) { err = EINVAL; goto cleanup; }
+    DWORD rlen = SearchPathW(NULL, cmd_w, L".exe", (DWORD)(sizeof resolved_w / sizeof resolved_w[0]),
+                             resolved_w, NULL);
+    if (rlen >= (DWORD)(sizeof resolved_w / sizeof resolved_w[0])) { err = ENAMETOOLONG; goto cleanup; }
+    if (rlen > 0u) {
+      if (is_batch_path_w(resolved_w, (size_t)rlen)) { err = EINVAL; goto cleanup; }
+      app_w = resolved_w;
+    } else {
+      app_w = cmd_w;
+    }
+  }
+
+  /* Serialize inheritable pipe creation through CreateProcess so concurrent
+   * spawns under PINO_THREADS never leak each other's write handles. */
+  proc_spawn_lock();
+  locked = true;
+  input = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
   if (input == INVALID_HANDLE_VALUE) goto cleanup;
   for (int i = 0; i < 2; i++) {
     if (!CreatePipe(&reads[i], &writes[i], &sa, 0)
@@ -286,20 +417,14 @@ static int run_process(PinoString cmd, const PinoVec_string* args, PinoProcessRe
   si.hStdInput = input;
   si.hStdOutput = writes[0];
   si.hStdError = writes[1];
-  /* The ANSI API is lossless for ASCII only. Pass UTF-8 command lines
-   * through the wide entry point to preserve non-ASCII characters. */
-  bool ascii = true;
-  for (char* p = line; p < end; p++) {
-    if ((unsigned char)*p >= 128) { ascii = false; break; }
-  }
   if (ascii) {
-    if (!CreateProcessA(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    if (!CreateProcessA(app_a, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
       err = windows_file_error(GetLastError());
       goto cleanup;
     }
   } else {
     int count = MultiByteToWideChar(CP_UTF8, 0, line, -1, NULL, 0);
-    if (!count) goto cleanup;
+    if (count <= 0 || (size_t)count > SIZE_MAX / sizeof(WCHAR)) goto cleanup;
     size_t bytes = (size_t)count * sizeof(WCHAR);
     WCHAR* wide = (WCHAR*)PINO_ALLOC(pino_cur_alloc, bytes, "wide command line");
     STARTUPINFOW info = {0};
@@ -309,16 +434,20 @@ static int run_process(PinoString cmd, const PinoVec_string* args, PinoProcessRe
     info.hStdOutput = writes[0];
     info.hStdError = writes[1];
     BOOL started = MultiByteToWideChar(CP_UTF8, 0, line, -1, wide, count)
-        && CreateProcessW(NULL, wide, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &info, &pi);
+        && CreateProcessW(app_w, wide, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &info, &pi);
     if (!started) err = windows_file_error(GetLastError());
     pino_dealloc(pino_cur_alloc, wide, bytes);
     if (!started) goto cleanup;
   }
   CloseHandle(pi.hThread);
+  CloseHandle(input);
+  input = INVALID_HANDLE_VALUE;
   for (int i = 0; i < 2; i++) {
     CloseHandle(writes[i]);
     writes[i] = NULL;
   }
+  proc_spawn_unlock();
+  locked = false;
 
   /* Service one chunk from each stream per turn. Never wait for the child
    * while it may be blocked on a full pipe. Drain after exit as well. */
@@ -363,8 +492,11 @@ static int run_process(PinoString cmd, const PinoVec_string* args, PinoProcessRe
 cleanup:
   if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
   for (int i = 0; i < 2; i++) {
-    if (reads[i]) CloseHandle(reads[i]);
     if (writes[i]) CloseHandle(writes[i]);
+  }
+  if (locked) proc_spawn_unlock();
+  for (int i = 0; i < 2; i++) {
+    if (reads[i]) CloseHandle(reads[i]);
   }
   if (err) {
     drop_output_buf(&bufs[0]);
@@ -435,10 +567,22 @@ static int capture_pipes(int output, int errors, PinoProcessResult* out) {
 }
 
 static int run_process(PinoString cmd, const PinoVec_string* args, PinoProcessResult* out) {
-  size_t bytes = (size_t)pino_str_len(&cmd) + 1;
-  for (int64_t i = 0; i < args->len; i++) bytes += (size_t)pino_str_len(&args->data[i]) + 1;
-  size_t ptrs = ((size_t)args->len + 2) * sizeof(char*);
-  char** argv = (char**)PINO_ALLOC(pino_cur_alloc, ptrs + bytes, "process arguments");
+  int64_t cmd_len = pino_str_len(&cmd);
+  if (cmd_len < 0 || args->len < 0) return EINVAL;
+  size_t bytes = 0, ptrs = 0, total = 0;
+  if (!add_size_checked((size_t)cmd_len, 1u, &bytes)) return E2BIG;
+  for (int64_t i = 0; i < args->len; i++) {
+    int64_t alen = pino_str_len(&args->data[i]);
+    if (alen < 0) return EINVAL;
+    size_t part = 0;
+    if (!add_size_checked((size_t)alen, 1u, &part) || !add_size_checked(bytes, part, &bytes)) return E2BIG;
+  }
+  if ((uint64_t)args->len > SIZE_MAX / sizeof(char*) - 2u) return E2BIG;
+  if (!mul_size_checked((size_t)args->len + 2u, sizeof(char*), &ptrs) ||
+      !add_size_checked(ptrs, bytes, &total)) {
+    return E2BIG;
+  }
+  char** argv = (char**)PINO_ALLOC(pino_cur_alloc, total, "process arguments");
   char* cursor = (char*)argv + ptrs;
   for (int64_t i = 0; i <= args->len; i++) {
     const PinoString* s = i ? &args->data[i - 1] : &cmd;

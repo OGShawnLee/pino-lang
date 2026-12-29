@@ -232,13 +232,17 @@ static int popcount64(uint64_t x) {
 }
 
 static void test_string_hash(void) {
-  /* 1. Determinism and empty-string representation parity ({0}, PINO_STR_EMPTY, inline empty, heap empty). */
+  /* 1. Determinism, keyed per-process seed, and empty-string representation parity. */
+  uint64_t hseed = pino_str_hash_seed();
+  CHECK(hseed != 0u);
+  CHECK(pino_str_hash_seed() == hseed);
   PinoString z = {0};
   PinoString inl0 = pino_str_make_inline("", 0);
   PinoString inl0_ascii = pino_str_make_inline_ascii("", 0);
   PinoStrBuf* hbuf0 = pino_strbuf_alloc(0);
   PinoString heap0 = pino_strbuf_seal(hbuf0, 0);
   uint64_t empty_h = pino_str_hash(PINO_STR_EMPTY);
+  CHECK(empty_h != 0x243F6A8885A308D3ull);
   CHECK(pino_str_hash(z) == empty_h);
   CHECK(pino_str_hash(inl0) == empty_h);
   CHECK(pino_str_hash(inl0_ascii) == empty_h);

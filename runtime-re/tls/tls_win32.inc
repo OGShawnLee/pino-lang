@@ -78,10 +78,18 @@ typedef struct PinoSchannelCred {
    PINO_ISC_REQ_CONFIDENTIALITY | PINO_ISC_REQ_ALLOCATE_MEMORY | \
    PINO_ISC_REQ_EXTENDED_ERROR | PINO_ISC_REQ_STREAM)
 
-#define PINO_SCHANNEL_CRED_VERSION     0x00000004u
-#define PINO_SCH_CRED_NO_DEFAULT_CREDS 0x00000010u
-#define PINO_SCH_CRED_AUTO_VALIDATION  0x00000020u
-#define PINO_SCHANNEL_SHUTDOWN         1u
+#define PINO_SCHANNEL_CRED_VERSION                     0x00000004u
+#define PINO_SCH_CRED_NO_DEFAULT_CREDS                 0x00000010u
+#define PINO_SCH_CRED_AUTO_VALIDATION                  0x00000020u
+#define PINO_SCH_CRED_REVOCATION_CHECK_CHAIN_EXCL_ROOT 0x00000400u
+#define PINO_SCH_CRED_IGNORE_NO_REVOCATION_CHECK       0x00000800u
+#define PINO_SCH_CRED_IGNORE_REVOCATION_OFFLINE        0x00001000u
+#define PINO_SP_PROT_TLS1_2_CLIENT                     0x00000800u
+#define PINO_SP_PROT_TLS1_3_CLIENT                     0x00002000u
+#define PINO_SCHANNEL_SHUTDOWN                         1u
+#ifndef PINO_LOAD_LIBRARY_SEARCH_SYSTEM32
+#define PINO_LOAD_LIBRARY_SEARCH_SYSTEM32              0x00000800u
+#endif
 
 typedef PINO_SEC_STATUS (WINAPI *PinoAcquireCredFn)(
     char*, char*, unsigned long, void*, void*, void*, void*, PinoSecHandle*, LARGE_INTEGER*);
@@ -120,7 +128,7 @@ static bool tls_load_sym(HMODULE mod, const char* name, void* out_fn) {
 }
 
 static bool tls_sspi_load(PinoSspiApi* api) {
-  HMODULE mod = LoadLibraryA("secur32.dll");
+  HMODULE mod = LoadLibraryExA("secur32.dll", NULL, PINO_LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (mod == NULL) return false;
   return tls_load_sym(mod, "AcquireCredentialsHandleA", &api->acquire_cred) &&
          tls_load_sym(mod, "InitializeSecurityContextA", &api->init_ctx) &&
@@ -334,11 +342,22 @@ static bool tls_win32_acquire_shared_cred(const PinoSspiApi* api, PinoSecHandle*
   PinoSchannelCred cred_cfg;
   memset(&cred_cfg, 0, sizeof cred_cfg);
   cred_cfg.dwVersion = PINO_SCHANNEL_CRED_VERSION;
-  cred_cfg.dwFlags = PINO_SCH_CRED_NO_DEFAULT_CREDS | PINO_SCH_CRED_AUTO_VALIDATION;
+  /* Explicitly pin minimum TLS 1.2 (no SSLv3/TLS 1.0/TLS 1.1) and enable
+   * revocation checks while tolerating offline CRLs/certs without CDP. */
+  cred_cfg.grbitEnabledProtocols = PINO_SP_PROT_TLS1_2_CLIENT | PINO_SP_PROT_TLS1_3_CLIENT;
+  cred_cfg.dwFlags = PINO_SCH_CRED_NO_DEFAULT_CREDS | PINO_SCH_CRED_AUTO_VALIDATION |
+                     PINO_SCH_CRED_REVOCATION_CHECK_CHAIN_EXCL_ROOT |
+                     PINO_SCH_CRED_IGNORE_NO_REVOCATION_CHECK |
+                     PINO_SCH_CRED_IGNORE_REVOCATION_OFFLINE;
   LARGE_INTEGER expiry;
   char pkg[] = "Microsoft Unified Security Protocol Provider";
   PINO_SEC_STATUS st = api->acquire_cred(NULL, pkg, PINO_SECPKG_CRED_OUTBOUND, NULL,
                                          &cred_cfg, NULL, NULL, out_cred, &expiry);
+  if (st != PINO_SEC_E_OK) {
+    cred_cfg.grbitEnabledProtocols = PINO_SP_PROT_TLS1_2_CLIENT;
+    st = api->acquire_cred(NULL, pkg, PINO_SECPKG_CRED_OUTBOUND, NULL,
+                           &cred_cfg, NULL, NULL, out_cred, &expiry);
+  }
   *out_st = st;
   return st == PINO_SEC_E_OK;
 }
@@ -520,9 +539,7 @@ static PinoNetResult tls_backend_receive(PinoTlsStream* s, uint8_t* data, size_t
     if (rr.err_kind != 0) return rr;
     if (got == 0u) {
       if (s->in_buf.len > s->in_pos) return tls_fail("Unexpected EOF in TLS record.");
-      s->eof = true;
-      *count = 0u;
-      return tls_ok();
+      return tls_fail("Unexpected EOF before TLS close_notify.");
     }
     need_more = false;
   }

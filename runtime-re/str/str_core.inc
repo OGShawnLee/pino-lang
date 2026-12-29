@@ -496,6 +496,14 @@ PinoString pino_str_append_owned(PinoString a, PinoString b) {
     return a;
   }
   if (alen <= 0) {
+    bool b_views_a = !a_inline && a.u.heap.owner != NULL && !b_inline && b.u.heap.owner == NULL &&
+                     (uintptr_t)pino_str_data(&b) - (uintptr_t)a.u.heap.owner->data <=
+                         (uintptr_t)a.u.heap.owner->cap;
+    if (b_views_a) {
+      PinoString copy = pino_str_from_bytes(pino_str_data(&b), blen);
+      pino_str_release(a);
+      return copy;
+    }
     pino_str_release(a);
     return pino_str_retain(b);
   }
@@ -523,7 +531,9 @@ PinoString pino_str_append_owned(PinoString a, PinoString b) {
 
   PinoStrBuf* a_owner = a_inline ? NULL : a.u.heap.owner;
   PinoStrBuf* b_owner = b_inline ? NULL : b.u.heap.owner;
-  if (a_owner != NULL && a_owner != b_owner && a_owner->hdr.rc == 1) {
+  bool b_views_a = a_owner != NULL && !b_inline && b_owner == NULL &&
+                   (uintptr_t)bdata - (uintptr_t)a_owner->data <= (uintptr_t)a_owner->cap;
+  if (a_owner != NULL && a_owner != b_owner && !b_views_a && a_owner->hdr.rc == 1) {
     PinoStrBuf* buf = a_owner;
     int64_t prefix = adata - buf->data;
     if (prefix >= 0 && prefix + alen == buf->used) {

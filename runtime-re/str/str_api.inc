@@ -95,6 +95,22 @@ int64_t pino_str_index_of(PinoString s, PinoString sub);       /* rune index or 
 int64_t pino_str_last_index_of(PinoString s, PinoString sub);  /* rune index or -1 */
 PinoString pino_str_replace(PinoString s, PinoString old_sub, PinoString new_sub);
 
+/* Per-process 64-bit random hash seed initialized once from OS CSPRNG (AEGIS-D-05). */
+extern uint64_t pino_str_hash_seed_val;
+uint64_t pino_str_hash_init_seed(void);
+
+static inline uint64_t pino_str_hash_seed(void) {
+#if defined(__GNUC__) || defined(__clang__)
+  uint64_t s = __atomic_load_n(&pino_str_hash_seed_val, __ATOMIC_ACQUIRE);
+  return s != 0u ? s : pino_str_hash_init_seed();
+#elif defined(PINO_THREADS)
+  return pino_str_hash_init_seed();
+#else
+  uint64_t s = pino_str_hash_seed_val;
+  return s != 0u ? s : pino_str_hash_init_seed();
+#endif
+}
+
 /* Slow-path 64-bit hash for strings longer than 24 bytes (defined in pino_str.c). */
 uint64_t pino_str_hash_long(const char* p, size_t len);
 
@@ -128,11 +144,12 @@ static inline uint64_t pino_str_fmix64(uint64_t x) {
   return x ^ (x >> 31);
 }
 
-/* Word-at-a-time 64-bit hash for strings of length 0..24 bytes (covers all SSO strings
+/* Word-at-a-time keyed 64-bit hash for strings of length 0..24 bytes (covers all SSO strings
  * as well as short heap/static literals identically). */
 static inline uint64_t pino_str_hash_bytes_short(const char* p, size_t len) {
+  uint64_t seed = pino_str_hash_seed();
   if (len == 0) {
-    return 0x243F6A8885A308D3ull;
+    return pino_str_fmix64(0x243F6A8885A308D3ull ^ seed);
   }
   if (len <= 8u) {
     uint64_t w;
@@ -145,18 +162,18 @@ static inline uint64_t pino_str_hash_bytes_short(const char* p, size_t len) {
           ((uint64_t)(unsigned char)p[len >> 1] << 8) |
           (uint64_t)(unsigned char)p[len - 1u];
     }
-    return pino_str_fmix64(w ^ ((uint64_t)len * 0x9E3779B97F4A7C15ull));
+    return pino_str_fmix64(w ^ seed ^ ((uint64_t)len * 0x9E3779B97F4A7C15ull));
   }
   if (len <= 16u) {
     uint64_t w0 = pino_read_u64_le(p);
     uint64_t w1 = pino_read_u64_le(p + len - 8u);
-    uint64_t h = (w0 ^ ((uint64_t)len * 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
+    uint64_t h = (w0 ^ seed ^ ((uint64_t)len * 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
     return pino_str_fmix64((h ^ (h >> 31)) ^ w1);
   }
   uint64_t w0 = pino_read_u64_le(p);
   uint64_t w1 = pino_read_u64_le(p + 8u);
   uint64_t w2 = pino_read_u64_le(p + len - 8u);
-  uint64_t h = (w0 ^ ((uint64_t)len * 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
+  uint64_t h = (w0 ^ seed ^ ((uint64_t)len * 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
   h = ((h ^ (h >> 31)) ^ w1) * 0x94D049BB133111EBull;
   return pino_str_fmix64((h ^ (h >> 31)) ^ w2);
 }
@@ -168,7 +185,7 @@ static inline uint64_t pino_str_hash_ptr(const PinoString* s) {
   }
   int64_t len = s->u.heap.byte_len;
   if (len <= 0) {
-    return 0x243F6A8885A308D3ull;
+    return pino_str_hash_bytes_short("", 0);
   }
   const char* p = s->u.heap.ptr != NULL ? s->u.heap.ptr : "";
   if ((uint64_t)len <= 24u) {

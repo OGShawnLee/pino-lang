@@ -435,10 +435,119 @@ int32_t pino_str_cmp(PinoString a, PinoString b) {
   return la < lb ? -1 : 1;
 }
 
-/* Word-at-a-time 64-bit hash for strings longer than 24 bytes (called by inline pino_str_hash). */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#ifndef PINO_LOAD_LIBRARY_SEARCH_SYSTEM32
+#define PINO_LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800u
+#endif
+#else
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <fcntl.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
+uint64_t pino_str_hash_seed_val = 0;
+
+static uint64_t str_hash_os_seed(void) {
+  uint64_t seed = 0;
+#ifdef _WIN32
+  typedef BOOLEAN (WINAPI *PinoHashRtlGenRandomFn)(PVOID, ULONG);
+  HMODULE mod = LoadLibraryExA("advapi32.dll", NULL, PINO_LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (mod != NULL) {
+    FARPROC proc = GetProcAddress(mod, "SystemFunction036");
+    if (proc != NULL) {
+      PinoHashRtlGenRandomFn fn = NULL;
+      memcpy(&fn, &proc, sizeof fn);
+      if (fn(&seed, (ULONG)sizeof seed) == 0) seed = 0;
+    }
+    FreeLibrary(mod);
+  }
+  if (seed == 0u) {
+    seed = (uint64_t)GetTickCount() ^ ((uint64_t)GetCurrentProcessId() << 32) ^
+           (uint64_t)(uintptr_t)&pino_str_hash_seed_val;
+  }
+#else
+  int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+  flags |= O_CLOEXEC;
+#endif
+  int fd = open("/dev/urandom", flags);
+  if (fd >= 0) {
+    size_t got = 0;
+    uint8_t* dst = (uint8_t*)&seed;
+    while (got < sizeof seed) {
+      ssize_t r = read(fd, dst + got, sizeof seed - got);
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        seed = 0;
+        break;
+      }
+      if (r == 0) {
+        seed = 0;
+        break;
+      }
+      got += (size_t)r;
+    }
+    close(fd);
+  }
+  if (seed == 0u) {
+    seed = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^
+           (uint64_t)(uintptr_t)&pino_str_hash_seed_val;
+  }
+#endif
+  seed = pino_str_fmix64(seed);
+  return seed != 0u ? seed : 0x9E3779B97F4A7C15ull;
+}
+
+uint64_t pino_str_hash_init_seed(void) {
+#if defined(__GNUC__) || defined(__clang__)
+  static int state = 0;
+  for (;;) {
+    int cur = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (cur == 2) return __atomic_load_n(&pino_str_hash_seed_val, __ATOMIC_ACQUIRE);
+    int expected = 0;
+    if (cur == 0 && __atomic_compare_exchange_n(&state, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      uint64_t s = str_hash_os_seed();
+      __atomic_store_n(&pino_str_hash_seed_val, s, __ATOMIC_RELEASE);
+      __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+      return s;
+    }
+#ifdef _WIN32
+    Sleep(0);
+#endif
+  }
+#elif defined(__TINYC__) && defined(PINO_THREADS)
+  static volatile long state = 0;
+  for (;;) {
+    long cur = InterlockedCompareExchange(&state, 0, 0);
+    if (cur == 2) return pino_str_hash_seed_val;
+    if (cur == 0 && InterlockedCompareExchange(&state, 1, 0) == 0) {
+      uint64_t s = str_hash_os_seed();
+      pino_str_hash_seed_val = s;
+      InterlockedExchange(&state, 2);
+      return s;
+    }
+    Sleep(0);
+  }
+#else
+  if (pino_str_hash_seed_val == 0u) {
+    pino_str_hash_seed_val = str_hash_os_seed();
+  }
+  return pino_str_hash_seed_val;
+#endif
+}
+
+/* Word-at-a-time keyed 64-bit hash for strings longer than 24 bytes (called by inline pino_str_hash). */
 uint64_t pino_str_hash_long(const char* p, size_t len) {
-  uint64_t h0 = ((uint64_t)len * 0x9E3779B97F4A7C15ull) ^ 0x243F6A8885A308D3ull;
-  uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ ((uint64_t)len * 0x94D049BB133111EBull);
+  uint64_t seed = pino_str_hash_seed();
+  uint64_t h0 = ((uint64_t)len * 0x9E3779B97F4A7C15ull) ^ 0x243F6A8885A308D3ull ^ seed;
+  uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ ((uint64_t)len * 0x94D049BB133111EBull) ^ pino_str_fmix64(seed);
   size_t i = 0;
   while (i + 16u <= len) {
     uint64_t w0 = pino_read_u64_le(p + i);

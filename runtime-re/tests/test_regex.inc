@@ -589,4 +589,49 @@ static void test_regex(void) {
     }
     pino_regex_release(rx_swar);
   }
+
+  /* AEGIS-B-01: reject nested quantifier expansion and excessive group nesting depth. */
+  {
+    char err_buf[512];
+    PinoReProg* p_bad1 = pino_re_compile("((a{100}){100}){100}", 20, err_buf, sizeof err_buf);
+    CHECK(p_bad1 == NULL && contains(err_buf, "compiled size limit"));
+
+    PinoReProg* p_bad2 = pino_re_compile("([a-z]{100}){100}", 17, err_buf, sizeof err_buf);
+    CHECK(p_bad2 == NULL && contains(err_buf, "character class limit"));
+
+    /* 25 nested x2 quantifiers would blow up an unmemoized cost checker (2^25). */
+    char exp_pat[256];
+    size_t ep = 0;
+    for (int i = 0; i < 25; i++) exp_pat[ep++] = '(';
+    exp_pat[ep++] = 'a';
+    for (int i = 0; i < 25; i++) {
+      memcpy(exp_pat + ep, "){2}", 4);
+      ep += 4;
+    }
+    exp_pat[ep] = '\0';
+    PinoReProg* p_bad3 = pino_re_compile(exp_pat, ep, err_buf, sizeof err_buf);
+    CHECK(p_bad3 == NULL && contains(err_buf, "compiled size limit"));
+
+    /* Valid nested quantifier within budget (1000 instructions). */
+    PinoReProg* p_ok = pino_re_compile("((a{10}){10}){10}", 17, err_buf, sizeof err_buf);
+    CHECK(p_ok != NULL);
+    if (p_ok != NULL) pino_re_free(p_ok);
+
+    /* Nesting depth boundary: 128 compiles, 129 rejected. */
+    char deep[320];
+    for (int i = 0; i < 128; i++) deep[i] = '(';
+    deep[128] = 'a';
+    for (int i = 0; i < 128; i++) deep[129 + i] = ')';
+    deep[257] = '\0';
+    PinoReProg* p_d128 = pino_re_compile(deep, 257, err_buf, sizeof err_buf);
+    CHECK(p_d128 != NULL && pino_re_has_match(p_d128, "a", 1));
+    if (p_d128 != NULL) pino_re_free(p_d128);
+
+    for (int i = 0; i < 129; i++) deep[i] = '(';
+    deep[129] = 'a';
+    for (int i = 0; i < 129; i++) deep[130 + i] = ')';
+    deep[259] = '\0';
+    PinoReProg* p_d129 = pino_re_compile(deep, 259, err_buf, sizeof err_buf);
+    CHECK(p_d129 == NULL && contains(err_buf, "nesting depth"));
+  }
 }

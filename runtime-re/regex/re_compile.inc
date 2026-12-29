@@ -24,13 +24,13 @@ static int32_t ast_simplify(AstPool* a, int32_t id) {
     }
     int32_t res;
     if (flat.len == 0) {
-      AstNode e = {AST_EMPTY, 0, 0, 0, -1};
+      AstNode e = {AST_EMPTY, 0, 0, 0, -1, 0u, 0u};
       res = ast_new_node(a, e);
     } else if (flat.len == 1) {
       res = flat.data[0];
     } else {
       int32_t st = ast_alloc_children(a, flat.data, flat.len);
-      AstNode cat = {AST_CONCAT, 0, st, (int32_t)flat.len, -1};
+      AstNode cat = {AST_CONCAT, 0, st, (int32_t)flat.len, -1, 0u, 0u};
       res = ast_new_node(a, cat);
     }
     iv_free(&flat);
@@ -54,7 +54,7 @@ static int32_t ast_simplify(AstPool* a, int32_t id) {
       res = flat.data[0];
     } else {
       int32_t st = ast_alloc_children(a, flat.data, flat.len);
-      AstNode alt = {AST_ALT, 0, st, (int32_t)flat.len, -1};
+      AstNode alt = {AST_ALT, 0, st, (int32_t)flat.len, -1, 0u, 0u};
       res = ast_new_node(a, alt);
     }
     iv_free(&flat);
@@ -63,13 +63,13 @@ static int32_t ast_simplify(AstPool* a, int32_t id) {
   if (n.kind == AST_REPEAT) {
     int32_t ch = ast_simplify(a, n.child);
     if (n.val2 == 0) {
-      AstNode e = {AST_EMPTY, 0, 0, 0, -1};
+      AstNode e = {AST_EMPTY, 0, 0, 0, -1, 0u, 0u};
       return ast_new_node(a, e);
     }
     if (n.val == 1 && n.val2 == 1) {
       return ch;
     }
-    AstNode rep = {AST_REPEAT, n.flag, n.val, n.val2, ch};
+    AstNode rep = {AST_REPEAT, n.flag, n.val, n.val2, ch, n.est_insts, n.est_classes};
     return ast_new_node(a, rep);
   }
   return id;
@@ -407,6 +407,9 @@ static void extract_literal_prefix(const AstPool* a, int32_t root, PinoReProg* p
 /* ------------------------------------------------------------------------- */
 
 static int32_t prog_emit(PinoReProg* prog, ReInst inst) {
+  if (prog->inst_len >= (size_t)PINO_RE_MAX_INSTS) {
+    pino_panic_cstr_at("Regex program exceeds size limit.", PINO_HERE);
+  }
   if (prog->inst_len == prog->inst_cap) {
     size_t old_cap = prog->inst_cap;
     size_t new_cap = old_cap == 0 ? 32 : old_cap * 2;
@@ -424,6 +427,9 @@ static int32_t prog_emit(PinoReProg* prog, ReInst inst) {
 }
 
 static int32_t prog_add_class_copy(PinoReProg* prog, const ReCharClass* src) {
+  if (prog->class_len >= (size_t)PINO_RE_MAX_CLASSES) {
+    pino_panic_cstr_at("Regex program exceeds class limit.", PINO_HERE);
+  }
   if (prog->class_len == prog->class_cap) {
     size_t old_cap = prog->class_cap;
     size_t new_cap = old_cap == 0 ? 8 : old_cap * 2;

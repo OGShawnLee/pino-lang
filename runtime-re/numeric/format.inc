@@ -205,13 +205,20 @@ size_t pino_format_f16_buf(uint16_t h, char buf[32]) {
 PinoString pino_u64_to_str(uint64_t v) {
   char digits[20];
   char* start = pino_num_digits(v, digits + 20);
-  return pino_str_make_inline_ascii(start, (size_t)(digits + 20 - start));
+  size_t len = (size_t)(digits + 20 - start);
+  if (len <= PINO_STR_INLINE_MAX) return pino_str_make_inline_ascii(start, len);
+  PinoStrBuf* b = pino_strbuf_alloc((int64_t)len);
+  memcpy(b->data, start, len);
+  return pino_strbuf_seal_ascii(b, (int64_t)len);
 }
 
 PinoString pino_f32_to_str(float x) {
   char buf[32];
   size_t len = pino_format_f32_buf(x, buf);
-  return pino_str_make_inline_ascii(buf, len);
+  if (len <= PINO_STR_INLINE_MAX) return pino_str_make_inline_ascii(buf, len);
+  PinoStrBuf* b = pino_strbuf_alloc((int64_t)len);
+  memcpy(b->data, buf, len);
+  return pino_strbuf_seal_ascii(b, (int64_t)len);
 }
 
 PinoString pino_f16_to_str(uint16_t h) {

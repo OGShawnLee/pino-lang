@@ -258,6 +258,33 @@ static void test_os(void) {
   CHECK(pino_stat_alloc_count - cwd_a0 == pino_stat_dealloc_count - cwd_f0);
 }
 
+#if defined(PINO_THREADS) && defined(PINO_TEST_THREADS)
+static void proc_concurrent_worker(void* ctx, void* result, PinoString* panic) {
+  (void)panic;
+  PinoString command = pino_unpack_string((PinoStringPacket*)ctx);
+  PinoVec_string* args = pino_vec_string_new(1);
+  pino_vec_string_push(&args, LIT("--process-tiny"));
+  bool ok = true;
+  for (int i = 0; i < 4; i++) {
+    PinoProcessResult pr;
+    PinoFileResult st = pino_exec_process(command, args, &pr);
+    if (!st.ok || pr.exit_code != 19 || pino_str_len(&pr.out_text) != 5 ||
+        memcmp(pino_str_data(&pr.out_text), "a\0b\xc3\xa9", 5) != 0 ||
+        !str_is(pr.err_text, "tiny-err-22-bytes-ok!!")) {
+      ok = false;
+    }
+    if (st.ok) {
+      pino_str_release(pr.out_text);
+      pino_str_release(pr.err_text);
+    }
+    pino_str_release(st.value);
+  }
+  pino_vec_string_release(args);
+  pino_str_release(command);
+  *(bool*)result = ok;
+}
+#endif
+
 static void test_process_and_temp(void) {
   PinoString dir = pino_temp_dir();
   CHECK(pino_str_len(&dir) > 0 && pino_is_dir(dir));
@@ -294,6 +321,31 @@ static void test_process_and_temp(void) {
   status = pino_exec_process(LIT("bad\0command"), args, &result);
   CHECK(!status.ok && status.err_tag == PINO_IOERR_GREMLIN);
   pino_str_release(status.value);
+#ifdef _WIN32
+  /* AEGIS-A-01: refuse direct .bat/.cmd batch targets (BatBadBut, CVE-2024-24576). */
+  {
+    const char* bad_cmds[] = {"test.bat", "TEST.BAT", "script.cmd", "C:\\tmp\\a.Cmd",
+                              "script.bat.", "script.cmd ", "bad\rcmd", "bad\ncmd"};
+    for (size_t i = 0; i < sizeof bad_cmds / sizeof bad_cmds[0]; i++) {
+      PinoString bc = PINO_STR_STATIC(bad_cmds[i], (int64_t)strlen(bad_cmds[i]));
+      status = pino_exec_process(bc, args, &result);
+      CHECK(!status.ok && status.err_tag == PINO_IOERR_GREMLIN);
+      pino_str_release(status.value);
+    }
+  }
+  /* AEGIS-A-03: command lines >= 32767 bytes fail cleanly with E2BIG/Gremlin. */
+  {
+    PinoStrBuf* big_sb = pino_strbuf_alloc(33000);
+    memset(big_sb->data, 'x', 33000);
+    PinoString big_arg = pino_strbuf_seal_ascii(big_sb, 33000);
+    PinoVec_string* big_args = pino_vec_string_new(1);
+    pino_vec_string_push(&big_args, big_arg);
+    status = pino_exec_process(command, big_args, &result);
+    CHECK(!status.ok && status.err_tag == PINO_IOERR_GREMLIN);
+    pino_str_release(status.value);
+    pino_vec_string_release(big_args);
+  }
+#endif
   pino_vec_string_push(&args, LIT("bad\0arg"));
   status = pino_exec_process(command, args, &result);
   CHECK(!status.ok && status.err_tag == PINO_IOERR_GREMLIN);
@@ -329,6 +381,19 @@ static void test_process_and_temp(void) {
   CHECK(pino_stat_alloc_count - tiny_allocs == pino_stat_dealloc_count - tiny_frees);
   pino_str_release(status.value);
   pino_vec_string_release(tiny_args);
+
+#if defined(PINO_THREADS) && defined(PINO_TEST_THREADS)
+  /* AEGIS-A-04: concurrent subprocess spawns serialize inheritable pipe handles. */
+  {
+    PinoTask* t1 = pino_task_spawn(proc_concurrent_worker, pino_pack_string(command), sizeof(bool), NULL);
+    PinoTask* t2 = pino_task_spawn(proc_concurrent_worker, pino_pack_string(command), sizeof(bool), NULL);
+    bool ok1 = false, ok2 = false;
+    CHECK(pino_task_join(t1, &ok1, NULL) && ok1);
+    CHECK(pino_task_join(t2, &ok2, NULL) && ok2);
+    pino_task_release(t1);
+    pino_task_release(t2);
+  }
+#endif
 
   pino_str_release(command);
 }
@@ -402,6 +467,15 @@ static void test_files(void) {
   CHECK(r.ok && str_is(r.value, "line one\nh\xC3\xA9llo \xF0\x9F\x8C\xB2\n"));
   CHECK(pino_str_rune_len(r.value) == 17);
   pino_str_release(r.value);
+
+  /* AEGIS-A-05: pino_read_file must reject embedded NUL bytes instead of truncating. */
+  {
+    PinoString nul_path = pino_str_concat(p, LIT("\0.safe"));
+    PinoFileResult nr = pino_read_file(nul_path);
+    CHECK(!nr.ok && nr.err_tag == PINO_IOERR_GREMLIN);
+    pino_str_release(nr.value);
+    pino_str_release(nul_path);
+  }
 
   /* Perf pass 5: zero-alloc read_file for 0 B and 22 B; exact pre-sized alloc for 23 B and multi-KiB. */
   {

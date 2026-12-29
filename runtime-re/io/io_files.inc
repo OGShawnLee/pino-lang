@@ -393,6 +393,7 @@ PinoFileResult pino_file_flush(PinoFile* f) {
 }
 
 PinoFileResult pino_read_file(PinoString path) {
+  if (contains_nul(path)) return file_failure(EINVAL, path);
   PinoString cpath = pino_str_to_cstring(path);
   FILE* f = fopen(pino_str_data(&cpath), "rb");
   if (f == NULL) {

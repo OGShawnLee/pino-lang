@@ -6,6 +6,9 @@
 
 #define PINO_RE_MAX_RUNE 0x10FFFF
 #define PINO_RE_MAX_REPEAT 1000
+#define PINO_RE_MAX_DEPTH 128
+#define PINO_RE_MAX_INSTS 65536
+#define PINO_RE_MAX_CLASSES 4096
 #define PINO_DFA_MAX_STATES 1024
 #define PINO_DFA_HASH_INIT_CAP 64u /* power of two; doubles when load > 50% */
 #define PINO_DFA_UNKNOWN (-1)

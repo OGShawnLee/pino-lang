@@ -650,4 +650,31 @@ static void test_string_append_owned(void) {
   CHECK(str_is(tail, "hello world from a long tail!!!_0123456789012345678901234567890123456789"));
   CHECK(pino_str_data(&tail)[pino_str_len(&tail)] == '\0' && tail.u.heap.owner->hdr.rc == 1);
   pino_str_release(tail);
+
+  /* 9. AEGIS-A-08: ownerless byte view aliasing uniquely owned destination buffer. */
+  {
+    PinoStrBuf* vbuf = pino_strbuf_alloc(32);
+    memcpy(vbuf->data, "abcdefghijklmnopqrstuvwxyz012345", 32);
+    PinoString dst = pino_strbuf_seal_ascii(vbuf, 32);
+    PinoString view = PINO_STR_STATIC(pino_str_data(&dst), 32);
+    CHECK(!pino_str_is_inline(&view) && view.u.heap.owner == NULL);
+    /* Appending 32 bytes forces strbuf_grow reallocation past cap == 32. */
+    dst = pino_str_append_owned(dst, view);
+    CHECK(str_is(dst, "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345"));
+    CHECK(pino_str_is_ascii(&dst) && dst.u.heap.owner->hdr.rc == 1);
+    pino_str_release(dst);
+
+    /* Empty slice retaining a heap owner with ownerless view pointing into that owner. */
+    PinoStrBuf* ebuf = pino_strbuf_alloc(28);
+    memcpy(ebuf->data, "0123456789ABCDEFGHIJKLMNOPQR", 28);
+    PinoString efull = pino_strbuf_seal_ascii(ebuf, 28);
+    PinoString eempty = pino_str_make_heap(ebuf, ebuf->data, 0);
+    pino_rc_inc(&ebuf->hdr);
+    pino_str_release(efull);
+    PinoString eview = PINO_STR_STATIC(ebuf->data, 28);
+    PinoString eres = pino_str_append_owned(eempty, eview);
+    CHECK(str_is(eres, "0123456789ABCDEFGHIJKLMNOPQR"));
+    CHECK(!pino_str_is_inline(&eres) && eres.u.heap.owner != NULL && eres.u.heap.owner != ebuf);
+    pino_str_release(eres);
+  }
 }

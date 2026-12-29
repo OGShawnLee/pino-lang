@@ -216,12 +216,18 @@ bool pino_constant_time_eq(const uint8_t* a, int64_t a_len,
   if (a_len < 0 || b_len < 0) return false;
   if ((!a && a_len > 0) || (!b && b_len > 0)) return false;
   int64_t n = a_len < b_len ? a_len : b_len;
-  uint8_t diff = 0;
+  volatile uint8_t diff = 0;
   for (int64_t i = 0; i < n; i++) {
-    diff |= (uint8_t)(a[i] ^ b[i]);
+    diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
   }
+#if defined(__GNUC__) || defined(__clang__)
+  uint8_t out_diff = diff;
+  __asm__ __volatile__("" : "+r"(out_diff));
+#else
+  uint8_t out_diff = diff;
+#endif
   uint64_t len_diff = (uint64_t)a_len ^ (uint64_t)b_len;
-  return ((uint64_t)diff | len_diff) == 0u;
+  return ((uint64_t)out_diff | len_diff) == 0u;
 }
 
 
@@ -233,8 +239,12 @@ bool pino_constant_time_eq(const uint8_t* a, int64_t a_len,
 typedef BOOLEAN (WINAPI *PinoRtlGenRandomFn)(PVOID, ULONG);
 typedef char pino_assert_rtlgenrandom_size[(sizeof(FARPROC) == sizeof(PinoRtlGenRandomFn)) ? 1 : -1];
 
+#ifndef PINO_LOAD_LIBRARY_SEARCH_SYSTEM32
+#define PINO_LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800u
+#endif
+
 static PinoRtlGenRandomFn enc_load_rtl_gen_random(void) {
-  HMODULE mod = LoadLibraryA("advapi32.dll");
+  HMODULE mod = LoadLibraryExA("advapi32.dll", NULL, PINO_LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (mod == NULL) return NULL;
   FARPROC proc = GetProcAddress(mod, "SystemFunction036");
   if (proc == NULL) return NULL;

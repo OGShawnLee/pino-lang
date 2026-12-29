@@ -497,6 +497,14 @@ static void test_encoding(void) {
     y[7] ^= 0x80u;
     y[15] ^= 0x01u;
     CHECK(!pino_constant_time_eq(x, 16, y, 16));
+    /* AEGIS-B-05: 32-byte digest comparison (diff at first, middle, last byte). */
+    uint8_t d1[32], d2[32];
+    for (int i = 0; i < 32; i++) d1[i] = d2[i] = (uint8_t)(i * 7 + 3);
+    CHECK(pino_constant_time_eq(d1, 32, d2, 32));
+    d2[0] ^= 0x01u; CHECK(!pino_constant_time_eq(d1, 32, d2, 32)); d2[0] ^= 0x01u;
+    d2[15] ^= 0x40u; CHECK(!pino_constant_time_eq(d1, 32, d2, 32)); d2[15] ^= 0x40u;
+    d2[31] ^= 0x80u; CHECK(!pino_constant_time_eq(d1, 32, d2, 32)); d2[31] ^= 0x80u;
+    CHECK(!pino_constant_time_eq(d1, 31, d2, 32));
   }
   CHECK(pino_stat_alloc_count - allocs == pino_stat_dealloc_count - frees);
 }

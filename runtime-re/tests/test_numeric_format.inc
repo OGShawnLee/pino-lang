@@ -3,7 +3,8 @@
 #include <float.h>
 
 static void test_format_inline(PinoString s, const char* text) {
-  CHECK(pino_str_is_inline(&s));
+  if ((uint64_t)pino_str_len(&s) <= PINO_STR_INLINE_MAX) CHECK(pino_str_is_inline(&s));
+  else CHECK(!pino_str_is_inline(&s));
   CHECK(pino_str_is_ascii(&s));
   CHECK(str_is(s, text));
   CHECK(pino_str_data(&s)[pino_str_len(&s)] == '\0');
@@ -17,7 +18,8 @@ static void test_format_unsigned(void) {
   } cases[] = {
     {0, "0"}, {1, "1"}, {9, "9"}, {10, "10"}, {99, "99"}, {100, "100"},
     {101, "101"}, {10000, "10000"}, {4294967295ULL, "4294967295"},
-    {4294967296ULL, "4294967296"}, {9223372036854775807ULL, "9223372036854775807"},
+    {4294967296ULL, "4294967296"}, {100000000000000ULL, "100000000000000"}, /* AEGIS-A-02: 15 bytes */
+    {9223372036854775807ULL, "9223372036854775807"},
     {9223372036854775808ULL, "9223372036854775808"},
     {10000000000000000000ULL, "10000000000000000000"},
     {UINT64_MAX, "18446744073709551615"}
@@ -271,6 +273,7 @@ static void test_format_singles(void) {
   test_format_single(test_f32_bits(1e-5f), "1E-05");
   test_format_single(test_f32_bits(1e15f), "1000000000000000.0");
   test_format_single(test_f32_bits(1e16f), "10000000000000000.0");
+  test_format_single(test_f32_bits(-1e16f), "-10000000000000000.0"); /* AEGIS-A-02: 20 bytes */
   test_format_single(test_f32_bits(1e17f), "1E+17");
   test_format_single(1, "1E-45");
   test_format_single(2, "3E-45");

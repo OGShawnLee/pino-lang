@@ -44,6 +44,15 @@ static void tls_posix_init_shared_ctx(void) {
     SSL_CTX_free(ctx);
     return;
   }
+  if (!SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION)) {
+    tls_posix_record_err("Could not enforce minimum TLS 1.2");
+    SSL_CTX_free(ctx);
+    return;
+  }
+  SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION);
+#ifdef SSL_OP_NO_RENEGOTIATION
+  SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
+#endif
   SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
   g_tls_shared_ctx = ctx;
 }
@@ -186,9 +195,7 @@ static PinoNetResult tls_backend_receive(PinoTlsStream* s, uint8_t* data, size_t
       PinoNetResult rr = tls_posix_fill(s, deadline_ms, &got_eof);
       if (rr.err_kind != 0) return rr;
       if (got_eof) {
-        s->eof = true;
-        *count = 0u;
-        return tls_ok();
+        return tls_fail("Unexpected EOF before TLS close_notify.");
       }
       continue;
     }
