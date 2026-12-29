@@ -43,6 +43,7 @@ Use this exact structure:
    - files touched, verification outputs, warnings observed, and any blockers (stop and log instead of guessing),
    - a **`## Friction (max 6)`** section: complain about at most the **6 worst things** that slowed the worker down (flaky tests, broken scripts, stale docs, confusing APIs, slow build/test steps). For each complaint, state **what happened**, **how to reproduce it**, and **what it cost** — and **do NOT fix out-of-scope friction inside the ticket**. Write `None` if nothing slowed the worker down.
    - a **`## Perf Opportunities (max 12)`** section: report up to **12 concrete optimization opportunities** spotted while inspecting IR, emitted C, VM, or `runtime-re/` (exact file/pass/function, what redundant work or allocation happens, how to verify/repro it, and estimated speedup/memory gain) — and **do NOT implement out-of-scope optimizations inside the ticket**. Write `None` if none stood out.
+   - a **`## Security Findings (max 12)`** section: report up to **12 concrete defensive security findings** spotted while inspecting code (memory safety, UB, integer overflow, parser DoS/OOM, auth/crypto weakness, path/command injection: exact `file:line`, CWE/class, minimal trigger/repro, severity `P0 Critical` / `P1 High` / `P2 Medium` / `P3 Low`) — and **do NOT silently patch out-of-scope security findings inside the ticket**. Write `None` if none stood out.
 
 ## `spec.md`
 

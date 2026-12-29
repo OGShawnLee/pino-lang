@@ -6,7 +6,7 @@ Central routing directory for all agents. Read this first.
 - [spec/SPEC.md](../spec/SPEC.md) & [spec/rules.json](../spec/rules.json): the normative language spec (features, rule IDs, grammar, decisions) and machine-readable rule index (auto-enforced by `SpecLintTests`).
 - [conformance/](../conformance/): executable proof of the spec.
 - [PROGRESS.md](PROGRESS.md): where we are, what's next, open decisions. History is in [archive/](archive/).
-- [FRICTION.md](FRICTION.md): rolling worker friction & perf log (`## Friction (max 6)` / `## Perf Opportunities (max 12)` in ticket changelogs).
+- [FRICTION.md](FRICTION.md): rolling worker friction, perf & security log (`## Friction (max 6)` / `## Perf Opportunities (max 12)` / `## Security Findings (max 12)` in ticket changelogs).
 - [docs/guide/](../docs/guide/): the user guide (`values-and-mutation.md`, `surprises.md`, `testing.md`).
 - Scoped subsystem maps: `pino-csharp-re/Pino.Compiler/IR/AGENTS.md`, `CodeGen/C/AGENTS.md`, `runtime-re/AGENTS.md`.
 - `docs/archive/LANGUAGE_REFERENCE.md` and `docs/archive/ARCHITECTURE.md` are **archived/stale**. Defer to `spec/` and `-re`.

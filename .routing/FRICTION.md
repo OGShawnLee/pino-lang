@@ -1,10 +1,17 @@
 # FRICTION
 
-Rolling log of workflow, tooling, test, and doc friction (`## Friction (max 6)`) plus compiler/runtime performance opportunities (`## Perf Opportunities (max 12)`) reported by workers in ticket `changelog.md` files.
+Rolling log of workflow, tooling, test, and doc friction (`## Friction (max 6)`), compiler/runtime performance opportunities (`## Perf Opportunities (max 12)`), and defensive security findings (`## Security Findings (max 12)`) reported by workers in ticket `changelog.md` files.
 
 Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are archived in [archive/FRICTION-2026-v05-csharp-frozen.md](archive/FRICTION-2026-v05-csharp-frozen.md).
 
-**Rule:** Workers report at most 6 workflow complaints and up to 12 concrete perf opportunities per ticket and do **not** fix out-of-scope items inside their ticket. The router logs real/high-leverage items here and batches them into dedicated cleanup or optimization tickets.
+**Rule:** Workers report at most 6 workflow complaints, up to 12 concrete perf opportunities, and up to 12 concrete security findings per ticket and do **not** fix out-of-scope items inside their ticket. The router logs real/high-leverage items here and batches them into dedicated cleanup, optimization, or security hardening tickets.
+
+## Security Findings (Open — Active Native Pino)
+
+- **Operation Aegis (`229e` planned) — Deterministic `sh_hash` / `pino_str_hash_long` (CWE-407 HashDoS):** `CEmitter/runtime.pino::sh_hash` and `runtime-re/str/str_search.inc::pino_str_hash_long` lack a per-process CSPRNG seed, allowing crafted key collisions on public HTTP/JSON/YAML maps.
+- **Operation Aegis (`229f` planned) — Signed `int64_t` overflow UB & missing binary hardening flags (`NativeDeps.pino`):** GCC `-O3` assumes no signed overflow without `-fwrapv`; production builds also need `-fstack-protector-strong`, `_FORTIFY_SOURCE=2`, and PIE/RELRO/NX/ASLR checks.
+- **Operation Aegis (`229e`/`229g` planned) — Win32 `LoadLibraryA` DLL search order (`tls_win32.inc`, `enc_crypto_time.inc`) & explicit TLS >= 1.2 minimum pin + adversarial cert/downgrade tests (`runtime-re/tls/`):** switch system DLL loads to `LoadLibraryExA(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` and add `volatile` barrier to `pino_constant_time_eq`.
+- **Operation Aegis (`229a`–`229d` in flight) — Line-by-line defensive audits** across `runtime-re/` (`16.8k` prod LOC), `stdlib/` (`31` pure-Pino modules), and `self-host/modules/CEmitter/` (FBIP/BCE/aliasing soundness).
 
 ## Perf Opportunities (Open — Active Native Pino)
 

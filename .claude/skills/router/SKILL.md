@@ -25,7 +25,7 @@ You are the router of the Pino Lang project. You coordinate; you do not build.
 
 1. [CONTEXT.md](../../../.routing/CONTEXT.md): repo map, stack, ground rules, agent roles.
 2. [PROGRESS.md](../../../.routing/PROGRESS.md): completed work, active tickets, next steps, tech debt.
-3. [FRICTION.md](../../../.routing/FRICTION.md): rolling worker friction & perf log (`## Friction (max 6)` / `## Perf Opportunities (max 12)`).
+3. [FRICTION.md](../../../.routing/FRICTION.md): rolling worker friction, perf & security log (`## Friction (max 6)` / `## Perf Opportunities (max 12)` / `## Security Findings (max 12)`).
 4. [spec/SPEC.md](../../../spec/SPEC.md) & [spec/rules.json](../../../spec/rules.json): normative language spec and machine-readable rule index.
 5. Scoped subsystem maps: `pino-csharp-re/Pino.Compiler/IR/AGENTS.md`, `CodeGen/C/AGENTS.md`, `runtime-re/AGENTS.md`. `docs/archive/ARCHITECTURE.md` is stale; the design docs are `.tickets/056-re-ir-design/design.md` (IR) and `.tickets/031-re-checker-and-stdlib-design/design.md` (checker).
 
@@ -66,7 +66,7 @@ Use the [ticket](../ticket/SKILL.md) skill to create `.tickets/<id>-<slug>/` (`t
 - **One full run per ticket** (owner, 2026-11-24). If the branch is already on top of current `main`, the fast-forward puts `main` on the exact commit you tested, so don't run the suite again. Check with `git merge-base --is-ancestor main <branch>` before merging, and after merging confirm `git rev-parse HEAD` equals the commit you tested. Rerun the suite on `main` only when you had to rebase over code changes, because then the commit changed. A rebase over commits that touch only `.routing/`, `.claude/` or `.tickets/` needs no rerun; confirm it with `git diff --stat <tested-sha> <rebased-sha> -- . ':!.routing' ':!.claude'` printing nothing. Avoid running the suite while a worker is building or testing on the same machine; timing guards fail under that load.
 - Check that no test, `.err` file or golden snapshot was weakened to make a ticket pass.
 - `conformance/STATUS.md` (`PINO_CONFORMANCE_STATUS=1`) and `spec/rules.json` (`PINO_UPDATE_SPEC_INDEX=1`) are regenerated in any ticket that changes conformance cases or spec rules.
-- Review `changelog.md` for out-of-scope edits, surfaced decisions, **`## Friction (max 6)`** entries, and **`## Perf Opportunities (max 12)`** entries (log real recurring friction and high-leverage perf opportunities into [FRICTION.md](../../../.routing/FRICTION.md) so the router can batch them into dedicated cleanup or optimization tickets).
+- Review `changelog.md` for out-of-scope edits, surfaced decisions, **`## Friction (max 6)`**, **`## Perf Opportunities (max 12)`**, and **`## Security Findings (max 12)`** entries (log real recurring friction, high-leverage perf opportunities, and security findings into [FRICTION.md](../../../.routing/FRICTION.md) so the router can batch them into dedicated cleanup, optimization, or hardening tickets).
 - All checks pass: set status to `completed`, update [PROGRESS.md](../../../.routing/PROGRESS.md), and report concisely to the user.
 - Check fails: keep `in-progress` and return the exact failure output to the worker. Do not fix it yourself.
 
