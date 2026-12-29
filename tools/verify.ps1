@@ -17,7 +17,7 @@ if (-not ($CRuntime -or ($CRuntimeFilter -ne '') -or $Format -or $Gate -or $Quic
   Write-Host 'Usage: .\tools\verify.ps1 [-CRuntime] [-CRuntimeFilter <pattern>] [-Format [-ChangedOnly]] [-Gate [-ChangedOnly]] [-Quick [-Filter <pattern>]] [-All]'
   Write-Host ''
   Write-Host 'Switches:'
-  Write-Host '  -CRuntime            Check runtime-re/ encoding/LF, GCC 7-mode syntax, TCC -c, and parallel 4x test_runtime.c modes.'
+  Write-Host '  -CRuntime            Check runtime-re/ encoding/LF, GCC 8-mode syntax, TCC -c, and parallel 4x test_runtime.c modes.'
   Write-Host '  -CRuntimeFilter <p>  Fast C runtime iteration: syntax-check matching runtime-re/*.c files and run TCC default test_runtime only.'
   Write-Host '  -Format              Run dotnet format whitespace --verify-no-changes on pino-csharp-re/Pino.sln.'
   Write-Host '  -ChangedOnly         Scope -Format (or -Gate format step) to changed/untracked *.cs files under pino-csharp-re/.'
@@ -285,7 +285,8 @@ try {
         @{ Name = '-DPINO_THREADS'; Flag = '-DPINO_THREADS' },
         @{ Name = '-DPINO_TLS'; Flag = '-DPINO_TLS' },
         @{ Name = '-DPINO_NUMERIC'; Flag = '-DPINO_NUMERIC' },
-        @{ Name = '-DPINO_SQLITE'; Flag = '-DPINO_SQLITE' }
+        @{ Name = '-DPINO_SQLITE'; Flag = '-DPINO_SQLITE' },
+        @{ Name = '-DPINO_WEBVIEW'; Flag = '-DPINO_WEBVIEW' }
       )
       $compileJobs = New-Object 'System.Collections.Generic.List[object]'
       foreach ($mode in $modes) {
@@ -309,7 +310,7 @@ try {
           Arguments = "-Iruntime-re -c `"$relC`" -o `"$objOut`""
           Description = "TCC compile check: $relC"
         })
-        if ($cf.Name -in @('pino_numeric.c', 'pino_sqlite.c')) {
+        if ($cf.Name -in @('pino_numeric.c', 'pino_sqlite.c', 'pino_webview.c')) {
           $featureFlag = '-D' + $cf.BaseName.ToUpperInvariant()
           $featureOut = Join-Path $tmpDir "tcc_$($cf.BaseName)_enabled.o"
           [void]$compileJobs.Add([pscustomobject]@{
@@ -345,6 +346,7 @@ try {
       if (Test-Path 'runtime-re\pino_tls.c') { $testFlags += '-DPINO_TLS -DPINO_TEST_TLS ' }
       if (Test-Path 'runtime-re\pino_numeric.c') { $testFlags += '-DPINO_NUMERIC -DPINO_TEST_NUMERIC ' }
       if (Test-Path 'runtime-re\pino_sqlite.c') { $testFlags += '-DPINO_SQLITE ' }
+      if (Test-Path 'runtime-re\pino_webview.c') { $testFlags += '-DPINO_WEBVIEW ' }
       $tccLink = ''
       $gccLink = ''
       if (Test-Path 'runtime-re\pino_net.c') {
@@ -367,6 +369,7 @@ try {
           [pscustomobject]@{
             FileName = $exe1
             Arguments = ''
+            EnvVars = @{ PINO_FAIL_ON_LEAK = '1' }
             Description = 'Run test_runtime (TCC default, fast)'
           }
         )
@@ -406,6 +409,7 @@ try {
         [pscustomobject]@{
           FileName = $exe1
           Arguments = ''
+          EnvVars = @{ PINO_FAIL_ON_LEAK = '1' }
           Description = 'Run test_runtime (TCC default)'
         },
         [pscustomobject]@{
@@ -423,6 +427,7 @@ try {
         [pscustomobject]@{
           FileName = $exe4
           Arguments = ''
+          EnvVars = @{ PINO_FAIL_ON_LEAK = '1' }
           Description = 'Run test_runtime (GCC -O3 -DPINO_STATS, assert allocs == frees)'
         }
       )

@@ -12,6 +12,11 @@ static bool str_is(PinoString, const char*) __attribute__((noinline));
 #include "test_sqlite_stmt.inc"
 #include "test_sqlite_scope.inc"
 #endif
+#ifdef PINO_WEBVIEW
+#include "../pino_webview.h"
+#include "test_webview.inc"
+#include "test_webview_ipc.inc"
+#endif
 #ifdef PINO_TEST_NUMERIC
 #include "../pino_numeric.h"
 #include "test_half.inc"
@@ -27,6 +32,10 @@ static void test_optional_features(void) {
   test_sqlite_open();
   test_sqlite_stmt_all();
   test_sqlite_scope_all();
+#endif
+#ifdef PINO_WEBVIEW
+  test_webview_all();
+  test_webview_ipc_all();
 #endif
 #ifdef PINO_TEST_NUMERIC
   test_numeric_half_and_convert();
