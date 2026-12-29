@@ -1,0 +1,16 @@
+{
+  "version": "3.55.0",
+  "version_number": 3055000,
+  "source_id": "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985",
+  "url": "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip",
+  "sha256": "c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782",
+  "compile_defines": [
+    "SQLITE_THREADSAFE=1",
+    "SQLITE_OMIT_LOAD_EXTENSION",
+    "SQLITE_DQS=0",
+    "SQLITE_DEFAULT_FOREIGN_KEYS=1",
+    "SQLITE_DEFAULT_MEMSTATUS=0",
+    "SQLITE_MAX_EXPR_DEPTH=1000"
+  ],
+  "public_domain_url": "https://sqlite.org/copyright.html"
+}
