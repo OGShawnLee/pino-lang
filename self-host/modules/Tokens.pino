@@ -137,3 +137,56 @@ pub fn integer_value(text string) int {
   }
   return int(text:replace("_", "")) or { yield -1 }
 }
+
+# Each limb holds an unsigned 32-bit value in a bootstrap int. All bit
+# patterns are valid, including the one integer_value uses for failure.
+pub struct U64Limbs {
+  pub hi int
+  pub lo int
+}
+
+pub fn u64_magnitude(text string) Option[U64Limbs] {
+  var radix = 10
+  if text:starts_with("0x") or text:starts_with("0X") { radix = 16 }
+  else if text:starts_with("0b") or text:starts_with("0B") { radix = 2 }
+  else if text:starts_with("0o") or text:starts_with("0O") { radix = 8 }
+  val start = if radix == 10 then 0 else 2
+  val bound = "18446744073709551615"
+  var digits = 0
+  var comparison = 0
+  var after_digit = false
+  var hi = 0
+  var lo = 0
+  for i in start .. text:byte_len {
+    val b = int(text:byte_at(i))
+    if b == 95 and after_digit {
+      after_digit = false
+      continue
+    }
+    var digit = 0
+    if b >= 48 and b <= 57 { digit = b - 48 }
+    else if b >= 65 and b <= 70 { digit = b - 55 }
+    else if b >= 97 and b <= 102 { digit = b - 87 }
+    else { return Option::None }
+    if digit >= radix { return Option::None }
+    after_digit = true
+    if digits == 0 and digit == 0 { continue }
+
+    # Record the first differing decimal digit, but only use its sign at
+    # equal length. No normalized string or unbounded buffer is needed.
+    if radix == 10 {
+      if digits == bound:byte_len { return Option::None }
+      if comparison == 0 { comparison = b - int(bound:byte_at(digits)) }
+      if digits + 1 == bound:byte_len and comparison > 0 { return Option::None }
+    }
+    digits += 1
+
+    # Radix <= 16 keeps both products, including carry, below 2^36.
+    val low = lo * radix + digit
+    hi = hi * radix + (low >> 32)
+    if hi > 0xffff_ffff { return Option::None }
+    lo = low & 0xffff_ffff
+  }
+  if not after_digit { return Option::None }
+  return Option::Some(U64Limbs { hi: hi, lo: lo })
+}

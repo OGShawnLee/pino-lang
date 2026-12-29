@@ -1,0 +1,130 @@
+import Types
+from Source import SourceFile
+from Checker import check, fixed_primitive_id, fixed_cast_target_info, parse_u64_literal
+from Tokens import based_integer, integer_value
+
+test "legacy type IDs, names and ownership stay stable" {
+  val table = Types::TypeTable::new()
+  val ids = [Types::unknown, Types::unit_type, Types::never, Types::integer, Types::decimal,
+    Types::boolean, Types::octet, Types::character, Types::text_type, Types::regex_type,
+    Types::tcp_listener, Types::tcp_stream, Types::file_type, Types::string_builder_type, Types::tls_stream]
+  val names = ["_", "void", "never", "int", "float", "bool", "byte", "rune", "string",
+    "Regex", "TCPListener", "TCPStream", "File", "StringBuilder", "TLSStream"]
+  val widths = [0, 0, 0, 64, 64, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0]
+  for id, name in names {
+    assert ids[id] == id
+    assert Types::type_name(table, id) == name
+    assert Types::is_copy_scalar(table, id) == (id >= 3 and id <= 7)
+    assert Types::is_refcounted(table, id) == (id >= 8)
+    assert table:numeric_bit_width(id) == widths[id]
+    assert not table:is_fixed_numeric(id) and not table:is_fixed_float(id)
+    assert not table:is_fixed_int(id) and not table:is_fixed_unsigned(id)
+    assert fixed_primitive_id(table, name) == Types::unknown
+    assert fixed_cast_target_info(table, name):is_none()
+  }
+}
+
+test "fixed primitives are distinct copy scalars with exact cast metadata" {
+  var table = Types::TypeTable::new()
+  val ids = [Types::i32_type, Types::u32_type, Types::u64_type, Types::f32_type, Types::f16_type]
+  val widths = [32, 32, 64, 32, 16]
+  for i, name in ["i32", "u32", "u64", "f32", "f16"] {
+    val id = 15 + i
+    assert ids[i] == id
+    assert table:types[id]:kind == Types::TypeTag::Primitive
+    assert Types::type_name(table, id) == name
+    assert fixed_primitive_id(table, name) == id
+    assert Types::is_copy_scalar(table, id) and not Types::is_refcounted(table, id)
+    assert table:is_fixed_numeric(id) and table:numeric_bit_width(id) == widths[i]
+    assert table:is_fixed_int(id) == (i < 3)
+    assert table:is_fixed_unsigned(id) == (i == 1 or i == 2)
+    assert table:is_fixed_float(id) == (i >= 3)
+    val info = fixed_cast_target_info(table, name):unwrap()
+    assert info:typ == id and info:width == widths[i]
+    assert info:unsigned == table:is_fixed_unsigned(id) and info:floating == table:is_fixed_float(id)
+  }
+  val vector = table:vector(Types::u64_type)
+  assert not table:is_fixed_numeric(vector) and table:numeric_bit_width(vector) == 0
+  assert Types::is_refcounted(table, vector)
+  assert fixed_primitive_id(table, "U64") == Types::unknown
+}
+
+test "seeded prelude keeps fixed types and constructors private" {
+  val result = check(SourceFile::new("user.pino", "fn u64(x int) int { return x } val n = u64(1)"))
+  assert result:diagnostics:len == 0
+  val names = result:scopes[0]:names
+  for name in ["i32", "u32", "u64", "f32", "f16"] {
+    assert name not in names
+    val bad = check(SourceFile::new("bad.pino", "val n $name = 1"))
+    assert bad:diagnostics:len > 0 and bad:diagnostics[0]:code == "PN3003"
+  }
+  for id in 8 .. 15 {
+    val name = Types::type_name(result:types, id)
+    assert result:symbols[names[name]]:typ == id
+  }
+}
+
+fn expect(text string, hi int, lo int) {
+  val value = parse_u64_literal(text) or { panic("Rejected $text") }
+  assert value:hi == hi and value:lo == lo
+}
+
+test "decimal zero, separators and low limb carry" {
+  expect("0", 0, 0)
+  expect("000_0", 0, 0)
+  expect("00000000000000000000000000000000_42", 0, 42)
+  expect("4_294_967_295", 0, 4294967295)
+  expect("4294967296", 1, 0)
+  expect("9007199254740993", 2097152, 1)
+}
+
+test "decimal magnitudes across the sign bit and up to the last unit" {
+  expect("9223372036854775807", 2147483647, 4294967295)
+  expect("9223372036854775808", 2147483648, 0)
+  expect("18446744073709551614", 4294967295, 4294967294)
+  expect("18446744073709551615", 4294967295, 4294967295)
+  expect("000_18_446_744_073_709_551_615", 4294967295, 4294967295)
+}
+
+test "decimal overflow by value or significant length" {
+  for text in ["18446744073709551616", "00_18_446_744_073_709_551_616", "99999999999999999999",
+    "100000000000000000000", "1234567890123456789012345678901234567890"] {
+      assert parse_u64_literal(text):is_none()
+    }
+}
+
+test "hexadecimal, binary and octal magnitudes keep all 64 bits" {
+  expect("0x0", 0, 0)
+  expect("0X0000_89ab_cDeF_0123_4567", 0x89ab_cdef, 0x0123_4567)
+  expect("0xffff_ffff_ffff_ffff", 4294967295, 4294967295)
+  expect("0B001_010", 0, 10)
+  expect("0b11111111_11111111_11111111_11111111_11111111_11111111_11111111_11111111", 4294967295, 4294967295)
+  expect("0O00_77", 0, 63)
+  expect("0o1777777777777777777777", 4294967295, 4294967295)
+}
+
+test "reject bit 65 in each radix" {
+  for text in ["0x1_0000_0000_0000_0000", "0o2000000000000000000000",
+    "0b1_00000000_00000000_00000000_00000000_00000000_00000000_00000000_00000000"] {
+      assert parse_u64_literal(text):is_none()
+    }
+}
+
+test "a magnitude needs valid digits with separators only between digits" {
+  for text in ["", "_", "_1", "1_", "1__2", "+0", "-1", " 2", "3 ", "1.0", "2e5", "4u64",
+    "0x", "0b", "0o", "0x_F", "0xf_", "0Xg", "0b2", "0o8", "0d1", "0b1__1"] {
+      assert parse_u64_literal(text):is_none()
+    }
+}
+
+test "legacy signed decoding still accepts the minimum and full bit patterns" {
+  val minimum = 0x8000_0000_0000_0000
+  assert integer_value("-9223372036854775808") == minimum
+  assert integer_value("9223372036854775807") == 9223372036854775807
+  assert integer_value("9223372036854775808") == -1
+  assert integer_value("1_234") == 1234
+  assert integer_value("0b1010") == 10
+  assert integer_value("0x8000_0000_0000_0000") == minimum
+  assert based_integer("0xffff_ffff_ffff_ffff"):unwrap() == -1
+  assert based_integer("0x1_0000_0000_0000_0000"):is_none()
+}

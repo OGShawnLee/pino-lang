@@ -17,6 +17,11 @@ pub val tcp_stream = 11
 pub val file_type = 12
 pub val string_builder_type = 13
 pub val tls_stream = 14
+pub val i32_type = 15
+pub val u32_type = 16
+pub val u64_type = 17
+pub val f32_type = 18
+pub val f16_type = 19
 
 pub enum TypeTag {
   Unknown Primitive Vector Map Set Pool Handle Function Tuple
@@ -71,7 +76,23 @@ pub struct TypeTable {
     for name in ["TCPListener", "TCPStream", "File", "StringBuilder", "TLSStream"] {
       table:intern(TypeTag::Resource, name, -1, []int, []string)
     }
+    for name in ["i32", "u32", "u64", "f32", "f16"] {
+      table:intern(TypeTag::Primitive, name, -1, []int, []string)
+    }
     return table
+  }
+
+  pub fn is_fixed_int(id int) bool { return id == i32_type or self:is_fixed_unsigned(id) }
+  pub fn is_fixed_unsigned(id int) bool { return id == u32_type or id == u64_type }
+  pub fn is_fixed_float(id int) bool { return id == f32_type or id == f16_type }
+  pub fn is_fixed_numeric(id int) bool { return id >= i32_type and id <= f16_type }
+
+  pub fn numeric_bit_width(id int) int {
+    if id == octet { return 8 }
+    if id == f16_type { return 16 }
+    if id == i32_type or id == u32_type or id == f32_type { return 32 }
+    if id == integer or id == u64_type or id == decimal { return 64 }
+    return 0
   }
 
   pub fn arg(id int, index int) int {
@@ -152,7 +173,7 @@ pub fn same_type(left int, right int) bool { return left == right }
 
 pub fn is_copy_scalar(table TypeTable, id int) bool {
   val kind = table:types[id]:kind
-  return (id >= integer and id <= character) or kind == TypeTag::Enum or kind == TypeTag::Handle
+  return (id >= integer and id <= character) or table:is_fixed_numeric(id) or kind == TypeTag::Enum or kind == TypeTag::Handle
 }
 
 pub fn is_refcounted(table TypeTable, id int) bool {

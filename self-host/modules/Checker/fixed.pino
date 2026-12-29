@@ -1,0 +1,33 @@
+module Checker
+
+from Types import TypeTable, unknown, i32_type, f16_type
+from Tokens import U64Limbs, u64_magnitude
+
+@@Testable fn fixed_primitive_id(types TypeTable, name string) int {
+  for id in i32_type .. (f16_type + 1) {
+    if types:types[id]:name == name { return id }
+  }
+  return unknown
+}
+
+struct FixedCastTarget {
+  pub typ int
+  pub width int
+  pub unsigned bool
+  pub floating bool
+}
+
+# Callers must resolve the builtin first. A user function can have the
+# same spelling without acquiring any of the numeric conversion rules.
+@@Testable fn fixed_cast_target_info(types TypeTable, name string) Option[FixedCastTarget] {
+  val id = fixed_primitive_id(types, name)
+  if id == unknown { return Option::None }
+  return Option::Some(FixedCastTarget {
+    typ: id, width: types:numeric_bit_width(id),
+    unsigned: types:is_fixed_unsigned(id), floating: types:is_fixed_float(id)
+  })
+}
+
+@@Testable fn parse_u64_literal(text string) Option[U64Limbs] {
+  return u64_magnitude(text)
+}

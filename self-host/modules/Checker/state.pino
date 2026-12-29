@@ -136,6 +136,8 @@ fn make_seed() State {
   c:open(-1)
   for id in (c:types:types:len - 1) {
     val typ = id + 1
+    # Reserve the IDs without publishing names until native support is ready.
+    if c:types:is_fixed_numeric(typ) { continue }
     val name = c:types:types[typ]:name
     if typ != integer and typ != decimal and typ != octet and typ != character and typ != boolean { c:define(name, Binding::Type, -1, typ) }
   }
