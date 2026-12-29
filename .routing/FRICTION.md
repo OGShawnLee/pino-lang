@@ -8,7 +8,8 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Perf Opportunities (Open — Active Native Pino)
 
-- **Ticket `223a` / `224-design` (`224-p2`) — Reachability / dead-function pruning before feature scan & C emission (`Lowerer/functions.pino`, `CEmitter/emitter.pino`)**: currently `emit_with_features` emits every function in `m:funcs` (importing `STD::REST` grew `receipt_service.pino` emitted C from `296 KB` → `639 KB` of unused middleware helpers!). Pruning unreachable functions & compacting `sh_types` halves emitted C and speeds up FTLC/GCC/TCC builds across all `STD::` apps.
+- **Ticket `222c` — Windows high-resolution `QueryPerformanceCounter` in `runtime-re/io/io_paths_os.inc::pino_monotonic_ms`** (eliminates 15.6 ms `GetTickCount64` quantum where fast sub-tick batches measure `0 ms`), plus single-probe `group_ids` & direct column appends in `STD::DataFrame`.
+- **Ticket `224-p2` — Dense runtime `sh_types` descriptor index in `CEmitter/metadata.pino`** (saves ~31 KB of sparse zero entries per REST binary) & lazy reachability-driven lowering in `Lowerer/functions.pino::prepare_jobs`.
 - **Ticket `224-design` — Bulk raw-vector `Channel` snapshots for `int`/`f32`/`f16`, direct scalar `sh_find`/`sh_eq` loops, `TypeTable.intern` hash mix, single-pass `parser_parse_number` span callback, and `SQL/pull` pre-sorted order vector**.
 - **Ticket `163` / `181` / `213` — Workspace parse cache, shared LSP project snapshot (`LSP/{imports,server}.pino`), once-per-source path normalization (`Modules.pino`) & mtime-aware directory export cache**: avoid reparsing shared dependencies and repeated workspace manifest walks per LSP edit.
 - **Ticket `206b` — Zero-extra-copy `sh_tls_text` (`CEmitter/tls.pino`)**: saves 1 buffer copy per full TLS text read.
@@ -21,8 +22,7 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Open (Active Native Pino)
 
-- **Ticket `223a`:** `self-host/test/lsp_test.pino:803` asserts `STD::Math` is absent from `STD::`, which fails if `PINO_STDLIB` points at the repo `stdlib/` now that `STD::Math` exists (`222a`); switch that negative assertion to a guaranteed nonexistent module name (e.g., `STD::NoSuchModule`).
-- **Ticket `222b`:** GCC 16 LTO `-Werror=stringop-overflow` false positive on compile-time constant `k` passed to `STD::Stats::kmeans_fit` (`stdlib/Stats/models.pino`).
+- **Ticket `224-p2`:** Whole-vector interface conversion `[]Item` → `[]Named` followed by `labels()[0]:label()` indexes a native record array as boxed values ("Missing function."); tuple interface conversion works (`optional_prune_test.pino`).
 - **Ticket `205`:** `Checker/http_pool.pino` rejects `Channel:recv`/`try_recv` inside HTTP pool workers (`PN3605`), forcing concurrent services with shared channel-backed DB/Redis pools to split into an edge + core process (`env(...)` in HTTP pool resolved in `202c`).
 - **Tickets `200b` / `207b` / `209a`:** `Checker/concurrency.pino` rejects `Channel` inside captured structs/requests (3× recurring `PN3603` pre-join loop friction resolved in `202c`!).
 - **Ticket `136`:** `pino check` writes diagnostics to `stdout` while `pino run` writes diagnostics to `stderr` (inconsistent stream convention across CLI subcommands).
@@ -31,6 +31,10 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 - **Ticket `159`:** FTLC 0.4.26 on Windows returns `ENOSYS` from POSIX `fork()` in `pino_io.c`; worked around in `self-host` FTLC unity output via `posix_spawnp`.
 
 ## Resolved (recent — 0.6 Sprint)
+
+- **Sound Reachability Pruning Before Feature Scan & C Emission (`-60.85%` Emitted C, `-40.4%` JSON REST Binary, 46/46 Suites & `lsp_test.pino` Fix)** → `224-p2` (`99c05364`, `self-host/`, `CEmitter/prune.pino` `157` LOC, `639 → 251 KB` `receipt_service.pino`, `46/46` suites byte-identical, Stage 0 promoted).
+- **Data Science & Stdlib Perf Pass 5 (`STD::CSV` Unquoted Fast Scan, `STD::DataFrame` `2.81×` Python ETL, `STD::Stats` GCC LTO Fix & `STD::WS` Zero-Copy UTF-8)** → `222c` (`164eb62a`, `stdlib/{CSV,DataFrame,Stats,WS}/`, `MAX_LOC=245`, `0` warnings/leaks, `~/.pino/stdlib/` synced).
+- **Daedalus Opt-In Shortest-Roundtrip Decimal Formatting (`f32`, `f16`, `u64` — `10.11M` C Checks, 100% Inline SSO, 0 Bytes Disabled)** → `224b.6` (`751cc281`, `runtime-re/`, `75` files UTF-8/LF, `80/80` checks, `10,116,407` checks, `allocs=58,037 == frees=58,037`, `~/.pino/runtime-re/` synced).
 
 - **Daedalus Opt-In C99 Numeric Runtime (`pino_numeric`: Binary16, Exact Zero-Double-Rounding Conversions, 12 Checked Casts & 6.42M Checks)** → `224b.1` (`56c17d95`, `runtime-re/` + `tools/verify.ps1`, `73` files UTF-8/LF, `80/80` checks, `6,423,313` checks, `allocs=58,037 == frees=58,037`, `0` bytes disabled, `0` warnings/leaks).
 - **Operation Overdrive Pass 3 (`self-host/`: `pino_str_append_owned_n`, `static inline` `is_keyword` `-32.1%` `lexer`, Borrowed Local `ShRec`, Unique `mut` Vecs, Zero-RC Probes `-99.6%` & Multi-Branch FBIP 2.0)** → `221a` (`ed433a7d`, `self-host/`, `45/45` suites, `-5.6%` GCC / `-8.0%` FTLC geomean, Stage 0 promoted).
