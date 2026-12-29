@@ -1,0 +1,270 @@
+from Source import SourceFile, Severity
+from Modules import load
+from Checker import check_unit, check_fixed_unit
+from Lowerer import lower
+from RCPasses import run_passes
+from IR import IRModule, IRFunc, IRInst, Op, Role, slot, inst, print_module, verify_module
+from Types import integer, decimal, boolean, octet, text_type, i32_type, u32_type, u64_type, f32_type, f16_type
+
+fn verify(m IRModule, expected string) {
+  for error in verify_module(m) { panic("$error\n$(print_module(m))") }
+  val pir = print_module(m)
+  assert pir:starts_with("pir rc=$(m:rc)")
+  if not pir:contains(expected:trim()) { panic("Missing $expected in\n$pir") }
+  for f in m:funcs {
+    for x in f:insts {
+      if x:op == Op::Inc or x:op == Op::Dec { assert not m:types:is_fixed_numeric(f:insts[x:args[0]]:typ) }
+      if x:op == Op::DropSlot { assert not m:types:is_fixed_numeric(f:slots[x:aux]:typ) }
+    }
+  }
+}
+
+fn compile(source string, expected string) IRModule {
+  val unit = load(SourceFile::new("fixed.pino", source))
+  val result = check_fixed_unit(unit)
+  for d in result:diagnostics {
+    if d:severity == Severity::Error { panic("$source\n$(d:code) $(d:message)") }
+  }
+  var m = lower(unit, result)
+  assert not m:rc
+  verify(m, expected)
+  run_passes(mut m)
+  assert m:rc
+  verify(m, expected)
+  return m
+}
+
+fn named(m IRModule, name string) IRFunc {
+  for f in m:funcs { if f:name == name { return f } }
+  panic("Missing $name")
+}
+
+fn count(f IRFunc, op Op) int {
+  var n = 0
+  for x in f:insts { if x:op == op { n += 1 } }
+  return n
+}
+
+test "maximum decimal magnitude stays unsigned until the final narrowing" {
+  for token in ["18446744073709551615", "(18446744073709551615)", "18_446_744_073_709_551_615", "((000_18446744073709551615))"] {
+    val m = compile("fn high() u32 { return u32(u64($token) >> 32) }", """
+%0 :17 = Op::Literal 18446744073709551615 #0
+  %1 :3 = Op::Literal 32 #0
+  %2 :17 = Op::Binary >> %0 %1
+  %3 :16 = Op::Convert  %2
+""")
+    assert named(m, "high"):insts:len == 4
+  }
+}
+
+test "only direct decimal u64 literals bypass the int conversion" {
+  compile("fn zero() u64 { return u64((000_0)) }", "%0 :17 = Op::Literal 0 #0\n  End::Return 0")
+  compile("fn small() u64 { return u64(000_12_3) }", "%0 :17 = Op::Literal 123 #0\n  End::Return 0")
+  for token in ["0xffff_ffff_ffff_ffff", "0B1010"] {
+    compile("fn bits() u64 { return u64($token) }", "%0 :3 = Op::Literal $token #0\n  %1 :17 = Op::Convert  %0")
+  }
+  compile("fn negative() u64 { return u64(-1) }", "%1 :3 = Op::Unary - %0\n  %2 :17 = Op::Convert  %1")
+}
+
+test "half arithmetic widens operands in order and narrows only at an explicit cast" {
+  for op in ["+", "-", "*", "/", "//", "%"] {
+    compile("fn calc(a f16, b f16) f16 { return f16(a $op b) }", """
+%0 :19 = Op::Load  #0
+  %1 :18 = Op::Convert  %0
+  %2 :19 = Op::Load  #1
+  %3 :18 = Op::Convert  %2
+  %4 :18 = Op::Binary $op %1 %3
+  %5 :19 = Op::Convert  %4
+""")
+  }
+  compile("fn neg(a f16) f32 { return -a }", "%0 :19 = Op::Load  #0\n  %1 :18 = Op::Convert  %0\n  %2 :18 = Op::Unary - %1")
+}
+
+test "half comparisons and membership retain their original operand types" {
+  for op in ["==", "!=", "<", "<=", ">", ">="] {
+    val m = compile("fn compare(a f16, b f16) bool { return a $op b }", "%2 :5 = Op::Binary $op %0 %1")
+    assert count(named(m, "compare"), Op::Convert) == 0
+  }
+  compile("fn has(x f16, xs []f16) bool { return x not in xs }", "Binary not in")
+}
+
+test "half operands are called once and widened from left to right" {
+  val m = compile("""
+fn first() f16 { return f16(1) }
+fn second() f16 { return f16(2) }
+fn add() f32 { return first() + second() }
+""", "Op::Binary + %1 %3")
+  val f = named(m, "add")
+  assert f:blocks[0]:code == [0, 1, 2, 3, 4]
+  assert f:insts[0]:op == Op::Call and f:insts[0]:text == "first"
+  assert f:insts[1]:op == Op::Convert and f:insts[1]:args == [0]
+  assert f:insts[2]:op == Op::Call and f:insts[2]:text == "second"
+  assert f:insts[3]:op == Op::Convert and f:insts[3]:args == [2]
+}
+
+test "fixed casts use Convert even for identity and legacy destinations" {
+  for src in ["i32", "u32", "u64", "f32", "f16", "int", "byte", "float"] {
+    var targets = ["i32", "u32", "u64", "f32", "f16"]
+    if src != "int" and src != "byte" and src != "float" {
+      targets:push("int")
+      targets:push("float")
+      if src != "f32" and src != "f16" { targets:push("byte") }
+    }
+    for dst in targets {
+      val m = compile("fn cast(x $src) $dst { return $dst(x) }", "Op::Convert  %0")
+      val f = named(m, "cast")
+      assert f:insts:len == 2 and f:insts[1]:typ == f:result
+      assert m:types:types[f:result]:name == dst
+    }
+  }
+}
+
+test "rendering and legacy parsing remain intrinsics" {
+  val m = compile("fn render() string { return str(u32(1)) }", "%1 :16 = Op::Convert  %0\n  %2 :8 = Op::Intrinsic str %1")
+  assert count(named(m, "render"), Op::Intrinsic) == 1
+  for name in ["int", "float"] {
+    compile("fn parse(s string) { $name(s) }", "Intrinsic $name")
+  }
+}
+
+test "discarded trapping conversions retain their source line and survive RC" {
+  for src in ["float", "f32", "f16"] {
+    val m = compile("fn check(x $src) {\n  i32(\n    x)\n}", "%1 :15 = Op::Convert  %0\n  End::Return -1")
+    val f = named(m, "check")
+    assert f:insts[0]:line == 3 and f:insts[1]:line == 2
+  }
+}
+
+test "compound indexing reads and writes through a single evaluated address" {
+  val m = compile("""
+fn idx() int { return 0 }
+fn edit(mut v []u32) { v[idx()] += u32(1) }
+""", """
+%2 :16 = Op::IndexAddr v %0 %1
+  %3 :16 = Op::Read  %2
+  %4 :3 = Op::Literal 1 #0
+  %5 :16 = Op::Convert  %4
+  %6 :16 = Op::Binary + %3 %5
+  %7 :1 = Op::Write  %2 %6
+""")
+  val f = named(m, "edit")
+  assert count(f, Op::Call) == 1 and f:insts[1]:text == "idx"
+  assert count(f, Op::IndexAddr) == 1 and count(f, Op::Write) == 1
+}
+
+test "compound operators preserve the place type and int shift count" {
+  compile("fn shift(mut x u32) { x <<= 3 }", """
+%0 :16 = Op::Addr  #0
+  %1 :16 = Op::Read  %0
+  %2 :3 = Op::Literal 3 #0
+  %3 :16 = Op::Binary << %1 %2
+  %4 :1 = Op::Write  %0 %3
+""")
+  for op in ["+", "-", "*", "//", "%", "&", "|", "^", ">>"] {
+    val rhs = if op == ">>" then "3" else "x"
+    compile("fn edit(mut x i32) { x $op= $rhs }", ":15 = Op::Binary $op ")
+  }
+  compile("fn divide(mut x f32, y f32) { x /= y }", ":18 = Op::Binary / %1 %2")
+}
+
+test "scalar slots and branch results need no ownership operations" {
+  val m = compile("""
+fn choose(x i32, flag bool) f16 {
+  val a = u32(~(-x))
+  val b = u64(a) ^ u64(1)
+  val c = f32(b)
+  val h = f16(c)
+  return if flag then h else f16(-h)
+}
+""", "Binary ^")
+  val f = named(m, "choose")
+  for op in [Op::Inc, Op::Dec, Op::DropSlot] { assert count(f, op) == 0 }
+  for typ in [i32_type, u32_type, u64_type, f32_type, f16_type] { assert not m:defs[typ]:managed }
+}
+
+test "ordinary prelude and shadowed constructors have no special lowering" {
+  val unit = load(SourceFile::new("plain.pino", "fn u64(x int) int { return x } val a = u64(1)"))
+  val checked = check_unit(unit)
+  assert checked:diagnostics:len == 0
+  for name in ["i32", "u32", "u64", "f32", "f16"] { assert name not in checked:scopes[0]:names }
+  verify(lower(unit, checked), "Call u64")
+  compile("fn u64(x int) u32 { return u32(x) } val a = u64(1)", "Call u64")
+}
+
+# Append one unused instruction to a verified void body. The return type
+# and all input definitions remain valid, so rejection must come from shape.
+fn probe() IRModule {
+  return compile("fn main {}", "main file=")
+}
+
+fn expect_shape(base IRModule, operands []int, x IRInst, problem string) {
+  var m = base
+  var f = m:funcs[m:entry]
+  for i, typ in operands {
+    f:slots:push(slot("arg$i", typ, Role::Inout))
+    val id = f:add(inst(Op::Load, typ, "", i, []int, 1))
+    f:blocks[0]:code:push(id)
+  }
+  val id = f:add(x)
+  f:blocks[0]:code:push(id)
+  m:funcs[m:entry] = f
+  val errors = verify_module(m)
+  if problem == "" { assert errors:len == 0 }
+  else { assert errors:len == 1 and errors[0]:ends_with(problem) }
+}
+
+test "verifier checks fixed arithmetic and comparison operand and result widths" {
+  val m = probe()
+  expect_shape(m, [f16_type, f16_type], inst(Op::Binary, f32_type, "+", -1, [0, 1], 1), "Invalid fixed arithmetic")
+  expect_shape(m, [u32_type, u32_type], inst(Op::Binary, u32_type, "/", -1, [0, 1], 1), "Invalid fixed arithmetic")
+  expect_shape(m, [u32_type, i32_type], inst(Op::Binary, u32_type, "+", -1, [0, 1], 1), "Invalid fixed arithmetic")
+  expect_shape(m, [f32_type, f32_type], inst(Op::Binary, f16_type, "*", -1, [0, 1], 1), "Invalid fixed arithmetic")
+  expect_shape(m, [f16_type, f32_type], inst(Op::Binary, boolean, "<", -1, [0, 1], 1), "Invalid fixed comparison")
+  expect_shape(m, [u32_type, u32_type], inst(Op::Binary, u32_type, "==", -1, [0, 1], 1), "Invalid fixed comparison")
+}
+
+test "verifier rejects unsigned and unpromoted negation, mismatched bits and bad counts" {
+  val m = probe()
+  for typ in [f16_type, u32_type, u64_type] {
+    expect_shape(m, [typ], inst(Op::Unary, typ, "-", -1, [0], 1), "Invalid negation")
+  }
+  expect_shape(m, [u32_type], inst(Op::Unary, integer, "~", -1, [0], 1), "Invalid complement")
+  expect_shape(m, [u32_type, u32_type], inst(Op::Binary, u32_type, "<<", -1, [0, 1], 1), "Invalid bitwise operands")
+  expect_shape(m, [u32_type, i32_type], inst(Op::Binary, u32_type, "&", -1, [0, 1], 1), "Invalid bitwise operands")
+  expect_shape(m, [u32_type, integer], inst(Op::Binary, i32_type, ">>", -1, [0, 1], 1), "Invalid bitwise operands")
+}
+
+test "verifier rejects invalid conversions and RC on scalar values" {
+  val m = probe()
+  expect_shape(m, [boolean], inst(Op::Convert, u32_type, "", -1, [0], 1), "Invalid fixed conversion")
+  expect_shape(m, [u32_type], inst(Op::Convert, boolean, "", -1, [0], 1), "Invalid fixed conversion")
+  expect_shape(m, [text_type], inst(Op::Convert, f32_type, "", -1, [0], 1), "Invalid fixed conversion")
+  expect_shape(m, [f32_type], inst(Op::Convert, text_type, "", -1, [0], 1), "Invalid fixed conversion")
+  for typ in [f16_type, f32_type, decimal] { expect_shape(m, [typ], inst(Op::Convert, octet, "", -1, [0], 1), "Invalid byte conversion") }
+  expect_shape(m, []int, inst(Op::Convert, u64_type, "", -1, []int, 1), "Expected one operand")
+  expect_shape(m, [f32_type], inst(Op::Inc, f32_type, "", -1, [0], 1), "Invalid RC operand")
+}
+
+test "a numeric conversion needs the loaded value of a place" {
+  var m = compile("fn main { var x = u32(1) i32(x) }", "Op::Convert  %3")
+  assert m:funcs[m:entry]:insts[3]:op == Op::Load
+  m:funcs[m:entry]:insts[3]:op = Op::Addr
+  val errors = verify_module(m)
+  assert errors:len == 1 and errors[0]:ends_with("Expected a value")
+}
+
+test "verifier bounds decimal magnitudes and validates floating spelling" {
+  val m = probe()
+  for typ in [i32_type, u32_type, u64_type, f32_type, f16_type] {
+    for text in ["", "1x", "1_0", "-", "1e+"] {
+      expect_shape(m, []int, inst(Op::Literal, typ, text, 0, []int, 1), "Invalid fixed literal")
+    }
+  }
+  for text in ["01", "-1", "0xff", "18446744073709551616"] {
+    expect_shape(m, []int, inst(Op::Literal, u64_type, text, 0, []int, 1), "Invalid fixed literal")
+  }
+  expect_shape(m, []int, inst(Op::Literal, i32_type, "-2147483648", 0, []int, 1), "")
+  expect_shape(m, []int, inst(Op::Literal, i32_type, "2147483648", 0, []int, 1), "Invalid fixed literal")
+  expect_shape(m, []int, inst(Op::Literal, u32_type, "4294967296", 0, []int, 1), "Invalid fixed literal")
+  expect_shape(m, []int, inst(Op::Literal, f32_type, "-1.25E+02", 0, []int, 1), "")
+}

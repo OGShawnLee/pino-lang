@@ -3,7 +3,7 @@ module Lowerer
 from Checker import Binding
 from AST import Expr, ExprKind
 from Tokens import TokenKind
-from Types import unify, TypeTag, unit_type, integer
+from Types import unify, TypeTag, unit_type, integer, u64_type, f32_type, f16_type
 from IR import Op
 
 fn lower_environment(mut b Builder, ids []int) []int {
@@ -55,6 +55,23 @@ fn lower_argument(mut b Builder, id int, want int) int {
   return b:convert(v, want)
 }
 
+# NUM-2 applies only to a decimal token under grouping. Based literals
+# still go through the ordinary int bit pattern and an explicit cast.
+fn decimal_magnitude(b Builder, id int) string {
+  var e = b:a:exprs[id]
+  for e:kind == ExprKind::Group { e = b:a:exprs[e:left] }
+  if e:kind != ExprKind::Literal or b:a:tokens[e:token]:kind != TokenKind::IntLit { return "" }
+  val text = b:names[e:token]
+  var start = 0
+  for i in text:byte_len {
+    val c = int(text:byte_at(i))
+    if c != 95 and (c < 48 or c > 57) { return "" }
+    if i == start and (c == 48 or c == 95) { start += 1 }
+  }
+  if start == text:byte_len { return "0" }
+  return text:substring(start, text:byte_len - start):replace("_", "")
+}
+
 fn lower_call(mut b Builder, e Expr, typ int) int {
   var id = e:left
   if b:a:exprs[id]:kind == ExprKind::Generic { id = b:a:exprs[id]:left }
@@ -74,8 +91,13 @@ fn lower_call(mut b Builder, e Expr, typ int) int {
     }
   }
   if sym >= 0 and b:checked:symbols[sym]:kind == Binding::Variant { op = Op::Variant }
-  else if sym >= 0 and b:checked:symbols[sym]:kind == Binding::Builtin { op = Op::Intrinsic }
-  else if sym >= 0 and b:checked:symbols[sym]:kind == Binding::Function {
+  else if sym >= 0 and b:checked:symbols[sym]:kind == Binding::Builtin {
+    op = Op::Intrinsic
+    if typ == u64_type and name == "u64" and e:items:count == 1 {
+      val magnitude = decimal_magnitude(b, b:a:args[e:items:start]:value)
+      if magnitude != "" { return b:emit(Op::Literal, u64_type, magnitude, 0, []int) }
+    }
+  } else if sym >= 0 and b:checked:symbols[sym]:kind == Binding::Function {
     val s = b:checked:symbols[sym]
     name = s:name
     # Earlier recursive calls can precede inference of the return type.
@@ -118,6 +140,16 @@ fn lower_call(mut b Builder, e Expr, typ int) int {
     else { v = lower_argument(mut b, arg:value, want) }
     args:push(v)
     labels:push(if arg:name < 0 then "" else b:names[arg:name])
+  }
+  if op == Op::Intrinsic and args:len == 1 and args[0] >= 0 {
+    val source = b:f:insts[args[0]]:typ
+    val fixed = b:m:types:is_fixed_numeric(typ) or b:m:types:is_fixed_numeric(source)
+    if fixed and name == b:m:types:types[typ]:name and b:m:types:numeric_bit_width(typ) != 0 {
+      # Explicit casts survive even when the result is unused or the
+      # source and destination have the same type.
+      b:line = b:a:tokens[e:first]:line
+      return b:emit(Op::Convert, typ, "", -1, args)
+    }
   }
   if op == Op::Intrinsic and name == "json_encode" { aux = b:m:types:arg(sig, 0) }
   if op == Op::Intrinsic and name == "json_decode" {
@@ -258,12 +290,18 @@ fn lower_binary(mut b Builder, id int) int {
   for i in chain:len {
     val node = chain[chain:len - i - 1]
     val e = b:a:exprs[node]
-    val right = lower_value(mut b, e:right)
     var typ = b:typ(node)
+    # Only arithmetic returns f32. Keep comparisons and membership on
+    # the original half values, including the operands of failed asserts.
+    val promote = typ == f32_type and left >= 0 and b:f:insts[left]:typ == f16_type
+    if promote { left = b:convert(left, f32_type) }
+    var right = lower_value(mut b, e:right)
+    if promote { right = b:convert(right, f32_type) }
     if typ == 0 and left >= 0 and right >= 0 {
       typ = if b:f:insts[left]:typ == 0 then b:f:insts[right]:typ else b:f:insts[left]:typ
     }
     val op = if b:names[e:token] == "not" then "not in" else b:names[e:token]
+    if left >= 0 and b:m:types:is_fixed_numeric(b:f:insts[left]:typ) { b:line = b:a:tokens[e:token]:line }
     left = b:emit(Op::Binary, typ, op, -1, [left, right])
   }
   return left
@@ -292,7 +330,9 @@ fn lower_value(mut b Builder, id int) int {
     when ExprKind::If, ExprKind::Is, ExprKind::IsNot { return lower_choice(mut b, id, typ) }
     when ExprKind::Recover, ExprKind::Bubble, ExprKind::Do { return lower_recover(mut b, e, typ) }
     when ExprKind::Unary {
-      val v = lower_value(mut b, e:left)
+      var v = lower_value(mut b, e:left)
+      if typ == f32_type and v >= 0 and b:f:insts[v]:typ == f16_type { v = b:convert(v, f32_type) }
+      if b:m:types:is_fixed_numeric(typ) { b:line = b:a:tokens[e:token]:line }
       return b:emit(Op::Unary, typ, text, -1, [v])
     }
     when ExprKind::Binary {
@@ -309,6 +349,7 @@ fn lower_value(mut b Builder, id int) int {
       var prior = -1
       if text != "=" { prior = b:emit(Op::Read, typ, "", -1, [ptr]) }
       var v = lower_value(mut b, e:right)
+      if b:m:types:is_fixed_numeric(typ) { b:line = b:a:tokens[e:token]:line }
       if prior >= 0 { v = b:emit(Op::Binary, typ, text:substring(0, text:len - 1), -1, [prior, v]) }
       v = b:convert(v, typ)
       b:emit(Op::Write, unit_type, "", -1, [ptr, v])

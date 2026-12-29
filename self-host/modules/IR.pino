@@ -1,6 +1,7 @@
 module IR
 
-from Types import TypeTag, TypeTable, is_refcounted, boolean, unit_type, never, integer, octet
+from Types import TypeTag, TypeTable, is_refcounted, boolean, unit_type, never, integer, octet, decimal, i32_type, u32_type, u64_type, f32_type
+from Tokens import u64_magnitude
 
 # Types and functions are module-relative. All other IDs are relative to a
 # function, except Global and GlobalAddr. An instruction ID is also its SSA
@@ -184,11 +185,84 @@ pub fn consumes(op Op) bool {
 
 fn valid(i int, size int) bool { return i >= 0 and i < size }
 
+fn digit_end(text string, start int) int {
+  var i = start
+  for i < text:byte_len {
+    val c = int(text:byte_at(i))
+    if c < 48 or c > 57 { break }
+    i += 1
+  }
+  return i
+}
+
+fn fixed_literal(typ int, text string) bool {
+  val size = text:byte_len
+  val start = if text:starts_with("-") then 1 else 0
+  var i = digit_end(text, start)
+  if i == start { return false }
+  if typ == u64_type {
+    return start == 0 and i == size and (size == 1 or not text:starts_with("0")) and u64_magnitude(text):is_some()
+  }
+  if typ == i32_type or typ == u32_type {
+    if i != size { return false }
+    val n = int(text) or { return false }
+    if typ == u32_type { return start == 0 and n <= 4294967295 }
+    return n >= -2147483648 and n <= 2147483647
+  }
+  # Validate decimal spelling without rounding through a host float.
+  if i < size and int(text:byte_at(i)) == 46 {
+    val fraction = i + 1
+    i = digit_end(text, fraction)
+    if i == fraction { return false }
+  }
+  if i == size { return true }
+  if int(text:byte_at(i)) != 69 and int(text:byte_at(i)) != 101 { return false }
+  i += 1
+  if i < size and (int(text:byte_at(i)) == 43 or int(text:byte_at(i)) == 45) { i += 1 }
+  return i < size and digit_end(text, i) == size
+}
+
+fn bitwise_type(types TypeTable, typ int) bool {
+  return typ == integer or typ == octet or types:is_fixed_int(typ)
+}
+
+fn binary_shape(types TypeTable, op string, left int, right int, result int) string {
+  val shift = op == "<<" or op == ">>"
+  if shift or op == "&" or op == "|" or op == "^" {
+    if not bitwise_type(types, left) or result != left or right != (if shift then integer else left) { return "Invalid bitwise operands" }
+    return ""
+  }
+  if types:is_fixed_numeric(left) or types:is_fixed_numeric(right) or types:is_fixed_numeric(result) {
+    match op {
+      when "in", "not in" {
+        val kind = types:types[right]:kind
+        if (kind != TypeTag::Vector and kind != TypeTag::Set and kind != TypeTag::Map) or types:arg(right, 0) != left or result != boolean { return "Invalid membership" }
+      }
+      when "==", "!=", "<", "<=", ">", ">=" {
+        if left != right or result != boolean { return "Invalid fixed comparison" }
+      }
+      when "+", "-", "*", "/", "//", "%" {
+        if left != right or result != left or (left != f32_type and (op == "/" or not types:is_fixed_int(left))) { return "Invalid fixed arithmetic" }
+      }
+      else { return "Invalid fixed operator" }
+    }
+  } else if left == integer and right == integer {
+    match op {
+      when "+", "-", "*", "//", "%" { if result != integer { return "Invalid integer result" } }
+      else {}
+    }
+  }
+  return ""
+}
+
 fn shape(m IRModule, f IRFunc, x IRInst) string {
   val op = x:op
   val n = x:args:len
   if x:typ <= 0 or not valid(x:typ, m:defs:len) { return "Invalid result type" }
-  for arg in x:args { if not valid(f:insts[arg]:typ, m:defs:len) { return "Invalid operand type" } }
+  for arg in x:args {
+    if not valid(f:insts[arg]:typ, m:defs:len) { return "Invalid operand type" }
+    if (op == Op::Convert or op == Op::Unary or op == Op::Binary) and address(f:insts[arg]:op) { return "Expected a value" }
+  }
   if not m:rc and (op == Op::Move or op == Op::Borrow or op == Op::DropSlot) { return "Unexpected ownership operation" }
   if consumes(op) or op == Op::DropSlot or op == Op::Keep {
     if x:typ != unit_type { return "Expected a void instruction" }
@@ -265,7 +339,7 @@ fn shape(m IRModule, f IRFunc, x IRInst) string {
   if op == Op::Binary or op == Op::Index or op == Op::HasNext or op == Op::IndexAddr {
     if n != 2 { return "Expected two operands" }
   }
-  if op == Op::Unary or op == Op::Field or op == Op::Tag or op == Op::Payload or op == Op::Read {
+  if op == Op::Unary or op == Op::Convert or op == Op::Field or op == Op::Tag or op == Op::Payload or op == Op::Read {
     if n != 1 { return "Expected one operand" }
   }
   if op == Op::Tag or op == Op::HasNext {
@@ -277,22 +351,26 @@ fn shape(m IRModule, f IRFunc, x IRInst) string {
       if m:types:arg(base, 0) != x:typ or f:insts[x:args[1]]:typ != integer { return "Invalid vector index" }
     }
   }
-  if op == Op::Unary and x:text == "~" {
-    if (x:typ != integer and x:typ != octet) or x:typ != f:insts[x:args[0]]:typ { return "Invalid complement" }
+  if op == Op::Literal and m:types:is_fixed_numeric(x:typ) {
+    if n != 0 or not fixed_literal(x:typ, x:text) { return "Invalid fixed literal" }
+  }
+  if op == Op::Convert {
+    val source = f:insts[x:args[0]]:typ
+    if x:typ == octet and (source == decimal or m:types:is_fixed_float(source)) { return "Invalid byte conversion" }
+    if m:types:is_fixed_numeric(source) or m:types:is_fixed_numeric(x:typ) {
+      if m:types:numeric_bit_width(source) == 0 or m:types:numeric_bit_width(x:typ) == 0 { return "Invalid fixed conversion" }
+    }
+  }
+  if op == Op::Unary {
+    val source = f:insts[x:args[0]]:typ
+    if x:text == "~" {
+      if source != x:typ or not bitwise_type(m:types, source) { return "Invalid complement" }
+    } else if x:text == "-" {
+      if source != x:typ or (source != integer and source != decimal and source != i32_type and source != f32_type) { return "Invalid negation" }
+    } else if m:types:is_fixed_numeric(source) or m:types:is_fixed_numeric(x:typ) { return "Invalid fixed unary operator" }
   }
   if op == Op::Binary {
-    val left = f:insts[x:args[0]]:typ
-    val right = f:insts[x:args[1]]:typ
-    val shift = x:text == "<<" or x:text == ">>"
-    if shift or x:text == "&" or x:text == "|" or x:text == "^" {
-      if (left != integer and left != octet) or x:typ != left or right != (if shift then integer else left) { return "Invalid bitwise operands" }
-    }
-    if left == integer and right == integer {
-      match x:text {
-        when "+", "-", "*", "//", "%" { if x:typ != integer { return "Invalid integer result" } }
-        else {}
-      }
-    }
+    return binary_shape(m:types, x:text, f:insts[x:args[0]]:typ, f:insts[x:args[1]]:typ, x:typ)
   }
   return ""
 }
