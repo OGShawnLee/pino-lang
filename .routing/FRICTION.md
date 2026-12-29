@@ -22,19 +22,23 @@ Full 100% line-by-line Operation Aegis Phase 1 defensive audits (`1139d566`, **1
   - Linux CI note (`229i` / `229j`): `tls_posix.inc` OpenSSL >= 1.2 & `close_notify` checks and `-D_FORTIFY_SOURCE=2` on Linux distros that predefine `_FORTIFY_SOURCE=3` need Linux CI verification.
 - **Remaining P3 Low:** 20 from Phase 1 (`audit-229{a,b,c,d}-*.md`) + minor follow-ups logged in `229i`/`229j`/`229k` changelogs (`Redis::scan` `max_scan_keys`, `MySQL` expanded row overhead, `io_process.inc` 1024-char Win32 stack path buffer, `RtlGenRandom` → `BCryptGenRandom`).
 
-## Perf Opportunities (Open — Active Native Pino)
+## Perf Opportunities (Open — Active Native Pino, Audited by Neon High `229v`)
 
-- **Tickets `229i` / `229j` / `229k` — Post-Aegis micro-optimizations:** hoist `sh_hash_seed()` out of `sh_hash`/`sh_reindex`/`sh_lookup` loops + short-circuit `!o->len` in `sh_probe` (`CEmitter/runtime.pino`), index `Op::Store` once per function in `collect_len_slot_stats` (`CEmitter/loop_hoist.pino`), skip `SearchPath` on explicit `.exe` paths (`io_process.inc`), cache `pino_str_hash_seed` under TCC+`PINO_THREADS` (`str_api.inc`), and add bulk slice copy in `MySQL::receive_bytes`/`Postgres::State::read` + geometric `reserve` in `Redis::Decoder::payload`.
+Curated from [neon-perf-verification-report.md](file:///C:/Users/OGSha/OneDrive/Escritorio/Developer/Systems%20Programming/Pino/.tickets/229-aegis/neon-perf-verification-report.md) (`19` HIGH-ROI confirmed, `34` low-ROI micro-noise dropped, `5` already-fixed pruned, `7` invalid/unsafe rejected — **DO NOT** short-circuit `!o->len` in `sh_probe` or switch POSIX `pthread_cond_signal` to edge-triggered!):
 
-- **Ticket `221e` — Sizing prepass for unequal-width `pino_str_replace` (`str_search.inc`) & cached-ASCII shortcut in `re_ascii_run_replace` (`re_api.inc`)**.
-- **Ticket `221d` — Typed scalar `sh_hash` (`CEmitter/runtime.pino`), hit-before-grow `sh_pack_edge` (`CEmitter/concurrency.pino`), single-pass PATH quote strip (`Driver.pino`)**.
-- **Ticket `222c` — Single-probe `group_ids` & direct column appends in `STD::DataFrame`** (Windows QPC `pino_monotonic_ms` resolved in `221c`!).
-- **Ticket `224-p2` — Dense runtime `sh_types` descriptor index in `CEmitter/metadata.pino`** (saves ~31 KB of sparse zero entries per REST binary) & lazy reachability-driven lowering in `Lowerer/functions.pino::prepare_jobs`.
-- **Ticket `224-design` — Bulk raw-vector `Channel` snapshots for `int`/`f32`/`f16`, direct scalar `sh_find`/`sh_eq` loops, `TypeTable.intern` hash mix, single-pass `parser_parse_number` span callback, and `SQL/pull` pre-sorted order vector**.
-- **Ticket `163` / `181` / `213` — Workspace parse cache, shared LSP project snapshot (`LSP/{imports,server}.pino`), once-per-source path normalization (`Modules.pino`) & mtime-aware directory export cache**: avoid reparsing shared dependencies and repeated workspace manifest walks per LSP edit.
-- **Ticket `206b` — Zero-extra-copy `sh_tls_text` (`CEmitter/tls.pino`)**: saves 1 buffer copy per full TLS text read.
-- **Ticket `202e` — Separate flat-JSON cursor/error frame in `json_flat.pino` (`self-host/modules/CEmitter/`)**: shrinks flat decoder stack in mixed flat+nested programs.
-- **Ticket `221a` (`self-host/modules/CEmitter/`):** propagate element bounds in `range.pino:find_nonneg_vals` across permutation-only functions (eliminating remaining signed-modulo correction in `sort`), index slot uses per function in `snapshot.pino:plan_snapshot_items`, and consider mixed literal+int runtime append helper for `strings.pino:emit_append_parts`.
+- **Tier 1 High-ROI (`stdlib/`):**
+  - `STD::GZIP`: cache/const 256-entry CRC-32 table (`checksum.pino:4-13`) and build fixed Huffman LUTs lazily only for `btype == 1` (`inflate.pino:122`).
+  - `STD::Redis`: replace exact-size `data:reserve(data:len + n)` per 16 KiB chunk with geometric growth (`resp.pino:135`, fixes `O(N^2)` reallocs).
+  - `STD::TOML`: avoid holding `doc[key]` while mutating `items` in `[[array_of_tables]]` (`parser.pino:27-49`, fixes `O(N^2)` CoW cloning).
+  - `STD::DataFrame`: single-probe `group_ids` (`ops.pino:54-75`) and direct per-column appends in `integer_columns` (`io.pino:50-86`).
+  - `STD::REST`: ASCII case-insensitive scans without per-header `:lower()`/`:split()` allocs (`cors.pino:19-45`, `compression.pino:26-48`).
+- **Tier 1 High-ROI (`runtime-re/` & `self-host/`):**
+  - Avoid double-hashing already-keyed `pino_str_hash` inside `sh_mix` (`CEmitter/runtime.pino:325,360`, removes 2nd atomic load & 2nd finalizer per map lookup) + avoid TCC `InterlockedCompareExchange` per hash under `PINO_THREADS` (`str_api.inc:106-107`).
+  - POSIX `getrandom`/`arc4random_buf` in `enc_crypto_time.inc:293-310` (3× fewer syscalls + resolves `AEGIS-B-15`).
+- **Tier 2 High-Impact:**
+  - `parser_parse_number` short-int fast path + single-pass `@@JSON` number span (`json_parse.inc:332-430`, `CEmitter/json_flat.pino:60-67`).
+  - Win32 `run_process` 15.6 ms poll (`io_process.inc:480`), wiring `pino_str_append_lit_i64_lit` (`CEmitter/strings.pino:448`), sizing prepass for unequal-width `pino_str_replace` (`str_search.inc`), native `[]byte:extend` + `Postgres/query.pino:125` direct cell decode.
+  - Compiler/LSP: lazy reachability-driven lowering (`Lowerer/functions.pino:258-271`), dense `sh_types` descriptor index (`CEmitter/metadata.pino`), workspace parse cache (`Modules.pino:32-42`, `LSP/{imports,server}.pino`), and `range.pino:find_nonneg_vals` propagation across permutation functions.
 
 ## Open (Active Native Pino)
 
