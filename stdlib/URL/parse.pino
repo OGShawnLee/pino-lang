@@ -1,0 +1,120 @@
+module URL
+
+fn tail(s string, i int) string { return s:substring(i, s:len - i) }
+
+fn valid_literal(ip string) bool {
+  if regex("^[vV][0-9a-fA-F]+\\.[a-zA-Z0-9._~!$&'()*+,;=:-]+\\z"):has_match(ip) { return true }
+  if ip == "" or ip:contains(":::") or ip:index_of("::") != ip:last_index_of("::") { return false }
+  if ip:starts_with(":") and not ip:starts_with("::") { return false }
+  if ip:ends_with(":") and not ip:ends_with("::") { return false }
+  var groups = 0
+  val hex = regex("^[0-9a-fA-F]{1,4}\\z")
+  for piece in ip:split(":") {
+    if piece == "" { continue }
+    if piece:contains(".") {
+      if not ip:ends_with(":" + piece) or ip:index_of(".") < ip:last_index_of(":") { return false }
+      val octets = piece:split(".")
+      if octets:len != 4 { return false }
+      for octet in octets {
+        if not regex("^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\z"):has_match(octet) { return false }
+      }
+      groups += 2
+    } else {
+      if not hex:has_match(piece) { return false }
+      groups += 1
+    }
+  }
+  if ip:contains("::") { return groups < 8 }
+  return groups == 8
+}
+
+fn parse_authority(base URL, raw string) Result[URL, string] {
+  var u = base
+  u:authority = true
+  var addr = raw
+  val at = raw:index_of("@")
+  if at >= 0 {
+    u:has_user = true
+    u:userinfo = raw:substring(0, at)
+    if u:userinfo:contains("[") or u:userinfo:contains("]") { return Result::Failure("Invalid userinfo.") }
+    addr = tail(raw, at + 1)
+  }
+  var stop = addr:index_of(":")
+  if stop < 0 { stop = addr:len }
+  if addr:starts_with("[") {
+    val close = addr:index_of("]")
+    if close < 2 or not valid_literal(addr:substring(1, close - 1)) {
+      return Result::Failure("Invalid IP literal.")
+    }
+    stop = close + 1
+  } else if addr:contains("[") or addr:contains("]") or addr:contains("@") {
+    return Result::Failure("Invalid host.")
+  }
+  u:host = addr:substring(0, stop):lower()
+  if u:host == "" and raw != "" { return Result::Failure("Missing host.") }
+  if stop < addr:len {
+    if addr:substring(stop, 1) != ":" { return Result::Failure("Unexpected text after host.") }
+    for b in tail(addr, stop + 1):bytes() {
+      if b < byte('0') or b > byte('9') { return Result::Failure("Invalid port.") }
+      u:port = u:port * 10 + int(b) - 48
+      if u:port > 65535 { return Result::Failure("Port out of range.") }
+    }
+    if u:port == 0 { return Result::Failure("Port out of range.") }
+  }
+  return Result::Success(u)
+}
+
+fn checked(u URL) Result[URL, string] {
+  if u:host == "" and u:scheme in ["http", "https", "ws", "wss"] {
+    return Result::Failure("Missing host.")
+  }
+  return Result::Success(u)
+}
+
+fn parse_reference(raw string) Result[URL, string] {
+  if regex("[^a-zA-Z0-9._~!$&'()*+,;=:@/?#%\\[\\]-]"):has_match(raw) {
+    return Result::Failure("Invalid URI character.")
+  }
+  if raw:contains("%") {
+    val decoded = url_decode(raw) or { return Result::Failure("Invalid percent escape.") }
+  }
+  var u = URL {}
+  var rest = raw
+  val hash = rest:index_of("#")
+  if hash >= 0 {
+    u:has_fragment = true
+    u:fragment = tail(rest, hash + 1)
+    if u:fragment:contains("#") { return Result::Failure("Invalid fragment.") }
+    rest = rest:substring(0, hash)
+  }
+  val question = rest:index_of("?")
+  if question >= 0 {
+    u:has_query = true
+    u:query = tail(rest, question + 1)
+    rest = rest:substring(0, question)
+  }
+  val colon = rest:index_of(":")
+  val slash = rest:index_of("/")
+  if colon >= 0 and (slash < 0 or colon < slash) {
+    u:scheme = rest:substring(0, colon):lower()
+    if not regex("^[a-z][a-z0-9+.-]*\\z"):has_match(u:scheme) { return Result::Failure("Invalid scheme.") }
+    rest = tail(rest, colon + 1)
+  }
+  if rest:starts_with("//") {
+    rest = tail(rest, 2)
+    var end = rest:index_of("/")
+    if end < 0 { end = rest:len }
+    u = parse_authority(u, rest:substring(0, end))?
+    rest = tail(rest, end)
+  }
+  u:path = rest
+  if regex("[\\[\\]]"):has_match(rest + u:query + u:fragment) { return Result::Failure("Unexpected bracket.") }
+  if u:authority { return checked(u) }
+  return Result::Success(u)
+}
+
+pub fn parse(raw string) Result[URL, string] {
+  val u = parse_reference(raw)?
+  if u:scheme == "" { return Result::Failure("Missing scheme.") }
+  return checked(u)
+}

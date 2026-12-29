@@ -1,0 +1,45 @@
+module Diff
+
+pub enum Op { Equal Delete Insert }
+
+pub struct Edit {
+  pub op Op
+  pub line string
+}
+
+pub struct Hunk {
+  pub old_start int
+  pub old_count int
+  pub new_start int
+  pub new_count int
+  pub lines []Edit
+}
+
+pub struct DiffStats {
+  pub added int
+  pub removed int
+  pub unchanged int
+}
+
+pub fn stats(edits []Edit) DiffStats {
+  var added = 0
+  var removed = 0
+  for e in edits {
+    if e:op == Op::Insert { added += 1 }
+    if e:op == Op::Delete { removed += 1 }
+  }
+  return DiffStats { added: added, removed: removed, unchanged: edits:len - added - removed }
+}
+
+# Keep terminators attached, including CRLF. An empty file has no lines.
+fn lines(text string) []string {
+  var out = []string
+  val parts = text:split("\n")
+  var i = 0
+  for i < parts:len {
+    if i + 1 < parts:len { out:push(parts[i] + "\n") }
+    else if parts[i] != "" { out:push(parts[i]) }
+    i += 1
+  }
+  return out
+}

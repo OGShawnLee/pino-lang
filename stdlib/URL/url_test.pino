@@ -1,0 +1,115 @@
+from STD::URL import parse, parse_query, normalize_path, URL, QueryParams
+
+test "components and origin" {
+  val u = parse("HTTPS://User:p%40ss@EXAMPLE.Org:443/A%20B?K=v#Top"):unwrap()
+  assert u:scheme == "https" and u:host == "example.org"
+  assert u:userinfo == "User:p%40ss" and u:port == 443
+  assert u:path == "/A%20B" and u:query == "K=v" and u:fragment == "Top"
+  assert u:origin() == "https://example.org:443"
+  assert u:to_string() == "https://User:p%40ss@example.org:443/A%20B?K=v#Top"
+}
+
+test "database and socket URLs" {
+  for raw in ["postgres://u:p@host:5432/db", "mysql://host", "redis://:p@host/1", "rediss://host", "ws://host/", "wss://host:65535"] {
+    assert parse(raw):unwrap():to_string() == raw
+  }
+}
+
+test "IP literals" {
+  assert parse("http://[::1]:8080/api"):unwrap():origin() == "http://[::1]:8080"
+  assert parse("http://[2001:DB8::1]"):unwrap():host == "[2001:db8::1]"
+  assert parse("http://[::ffff:192.0.2.1]"):unwrap():port == 0
+}
+
+test "empty components" {
+  for raw in ["sqlite:///var/db/app.db", "mailto:dev@example.com", "http://host", "https://a/?#", "file:/tmp"] {
+    assert parse(raw):unwrap():to_string() == raw
+  }
+}
+
+test "reject invalid input" {
+  for raw in ["", "relative", "1a:x", "http://", "http://a:", "http://a:0", "http://a:65536", "http://a:x", "http://a:99999999999999999999", "http://[::1", "http://[1:2]", "http://[::1]x", "http://a b", "http://a/\n", "http://a/\t", "http://a/%GG", "http://a@b@c"] {
+    match parse(raw) { when Result::Failure(msg) { assert msg != "" } else { assert false } }
+  }
+}
+
+test "dot segments" {
+  assert normalize_path("/a/b/c/./../../g") == "/a/g"
+  assert normalize_path("mid/content=5/../6") == "mid/6"
+  assert normalize_path("/a//b/.") == "/a//b/"
+  assert normalize_path("/a/..") == "/"
+  assert normalize_path("") == ""
+}
+
+test "RFC 3986 normal references" {
+  val base = parse("http://a/b/c/d;p?q"):unwrap()
+  for r in ["g", "g?y", "g#s", ";x", "g;x", "g;x?y#s", "g.", ".g", "g..", "..g", "g?y/./x", "g?y/../x", "g#s/./x", "g#s/../x"] {
+    assert base:resolve(r):unwrap():to_string() == "http://a/b/c/" + r
+  }
+  for pair in [
+    ["http:g", "http:g"],
+    ["./", "http://a/b/c/"],
+    ["../", "http://a/b/"],
+    ["../..", "http://a/"],
+    ["../../", "http://a/"],
+    ["../../../../g", "http://a/g"],
+    ["./../g", "http://a/b/g"],
+    ["./g/.", "http://a/b/c/g/"],
+    ["g/./h", "http://a/b/c/g/h"],
+    ["g/../h", "http://a/b/c/h"],
+    ["g;x=1/./y", "http://a/b/c/g;x=1/y"],
+    ["g;x=1/../y", "http://a/b/c/y"]
+  ] {
+    assert base:resolve(pair[0]):unwrap():to_string() == pair[1]
+  }
+  for pair in [
+    ["g:h", "g:h"],
+    ["g", "http://a/b/c/g"],
+    ["./g", "http://a/b/c/g"],
+    ["g/", "http://a/b/c/g/"],
+    ["/g", "http://a/g"],
+    ["//g", "http://g"],
+    ["?y", "http://a/b/c/d;p?y"],
+    ["#s", "http://a/b/c/d;p?q#s"],
+    ["g?y#s", "http://a/b/c/g?y#s"],
+    ["", "http://a/b/c/d;p?q"],
+    [".", "http://a/b/c/"],
+    ["..", "http://a/b/"],
+    ["../g", "http://a/b/g"],
+    ["../../g", "http://a/g"]
+  ] {
+    assert base:resolve(pair[0]):unwrap():to_string() == pair[1]
+  }
+}
+
+test "abnormal paths and empty delimiters" {
+  val base = parse("http://a/b/c/d;p?q#old"):unwrap()
+  for r in ["../../../g", "/./g", "/../g", "//a/x/../g", "http://a/./g"] {
+    assert base:resolve(r):unwrap():to_string() == "http://a/g"
+  }
+  assert base:resolve("g/../h?y/../x"):unwrap():to_string() == "http://a/b/c/h?y/../x"
+  assert base:resolve("?#"):unwrap():to_string() == "http://a/b/c/d;p?#"
+  assert parse("http://a"):unwrap():resolve("g"):unwrap():to_string() == "http://a/g"
+}
+
+test "query order and form decoding" {
+  var q = parse_query("?tag=a&x=a+b%2Bc&tag=b&flag&k=a=b")
+  assert q:get_all("tag") == ["a", "b"]
+  assert q:get("x"):unwrap() == "a b+c"
+  assert q:has("flag") and q:get("flag"):unwrap() == ""
+  assert q:get("k"):unwrap() == "a=b"
+  q:set("tag", "new")
+  q:remove("flag")
+  q:append("tag", "last")
+  assert q:encode() == "tag=new&x=a%20b%2Bc&k=a%3Db&tag=last"
+  assert parse_query(q:encode()):get_all("tag") == ["new", "last"]
+}
+
+test "replace query without changing original" {
+  val u = parse("http://a/?tag=x#f"):unwrap()
+  var q = u:query_params()
+  q:set("page", "2")
+  assert u:with_query(q):to_string() == "http://a/?tag=x&page=2#f"
+  assert u:query == "tag=x"
+  assert u:with_query(QueryParams {}):to_string() == "http://a/#f"
+}

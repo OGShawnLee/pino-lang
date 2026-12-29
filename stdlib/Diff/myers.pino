@@ -1,0 +1,69 @@
+module Diff
+
+# Row d stores only reachable diagonals k = 2*i - d. On ties prefer
+# deletion. Use the same predecessor decision when walking backwards.
+fn down(prev []int, i int) bool {
+  return i == 0 or (i < prev:len and prev[i - 1] < prev[i])
+}
+
+fn backtrack(a []string, b []string, trace [][]int) []Edit {
+  var x = a:len
+  var y = b:len
+  var d = trace:len
+  var rev = []Edit
+  for d > 0 {
+    val prev = trace[d - 1]
+    val i = (x - y + d) // 2
+    val insert = down(prev, i)
+    var px = 0
+    if insert { px = prev[i] } else { px = prev[i - 1] + 1 }
+    for x > px {
+      x -= 1
+      y -= 1
+      rev:push(Edit { op: Op::Equal, line: a[x] })
+    }
+    if insert {
+      y -= 1
+      rev:push(Edit { op: Op::Insert, line: b[y] })
+    } else {
+      x -= 1
+      rev:push(Edit { op: Op::Delete, line: a[x] })
+    }
+    d -= 1
+  }
+  for x > 0 {
+    x -= 1
+    rev:push(Edit { op: Op::Equal, line: a[x] })
+  }
+  var out = []Edit
+  for rev:len > 0 { out:push(rev:pop():unwrap()) }
+  return out
+}
+
+pub fn diff_lines(old_text string, new_text string) []Edit {
+  val a = lines(old_text)
+  val b = lines(new_text)
+  var trace = [][]int
+  var prev = [0]
+  var d = 0
+  for d <= a:len + b:len {
+    var row = []int
+    var i = 0
+    for i <= d {
+      var x = 0
+      if down(prev, i) { x = prev[i] } else { x = prev[i - 1] + 1 }
+      var y = x - (2 * i - d)
+      for x < a:len and y < b:len and a[x] == b[y] {
+        x += 1
+        y += 1
+      }
+      if x == a:len and y == b:len { return backtrack(a, b, trace) }
+      row:push(x)
+      i += 1
+    }
+    trace:push(row)
+    prev = row
+    d += 1
+  }
+  return []Edit
+}

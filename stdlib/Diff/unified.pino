@@ -1,0 +1,147 @@
+module Diff
+
+fn start_at(offset int, count int) int {
+  if count == 0 { return offset }
+  return offset + 1
+}
+
+fn render(h Hunk) string {
+  var out = ["@@ -$(h:old_start),$(h:old_count) +$(h:new_start),$(h:new_count) @@\n"]
+  for e in h:lines {
+    var prefix = " "
+    if e:op == Op::Delete { prefix = "-" }
+    if e:op == Op::Insert { prefix = "+" }
+    out:push(prefix + e:line)
+    if not e:line:ends_with("\n") { out:push("\n\\ No newline at end of file\n") }
+  }
+  return out:join("")
+}
+
+pub fn unified(old_name string, new_name string, old_text string, new_text string, context int) string {
+  if old_text == new_text { return "" }
+  val edits = diff_lines(old_text, new_text)
+  val radius = max(0, min(context, edits:len))
+  var out = ["--- " + old_name + "\n+++ " + new_name + "\n"]
+  var i = 0
+  var x = 0
+  var y = 0
+  for i < edits:len {
+    var first = i
+    for first < edits:len and edits[first]:op == Op::Equal { first += 1 }
+    if first == edits:len { break }
+    val left = max(i, first - radius)
+    x += left - i
+    y += left - i
+    var right = first + radius + 1
+    var j = first + 1
+    for j < edits:len and j <= right + radius {
+      if edits[j]:op != Op::Equal { right = j + radius + 1 }
+      j += 1
+    }
+    var body = []Edit
+    i = left
+    for i < min(right, edits:len) {
+      body:push(edits[i])
+      i += 1
+    }
+    val s = stats(body)
+    val before = s:removed + s:unchanged
+    val after = s:added + s:unchanged
+    out:push(render(Hunk {
+      old_start: start_at(x, before), old_count: before,
+      new_start: start_at(y, after), new_count: after, lines: body
+    }))
+    x += before
+    y += after
+  }
+  return out:join("")
+}
+
+struct Span {
+  offset int
+  count int
+}
+
+fn number(s string) Result[int, string] {
+  if s == "" { return Result::Failure("Missing hunk number.") }
+  var n = 0
+  for b in s:bytes() {
+    if b < byte('0') or b > byte('9') or n > 214748364 {
+      return Result::Failure("Invalid hunk number.")
+    }
+    n = n * 10 + int(b) - 48
+  }
+  return Result::Success(n)
+}
+
+fn span(s string, sign string) Result[Span, string] {
+  if not s:starts_with(sign) { return Result::Failure("Invalid hunk sign.") }
+  val parts = s:substring(1, s:len - 1):split(",")
+  if parts:len < 1 or parts:len > 2 { return Result::Failure("Invalid hunk range.") }
+  var offset = number(parts[0])?
+  var count = 1
+  if parts:len == 2 { count = number(parts[1])? }
+  if count > 0 { offset -= 1 }
+  return Result::Success(Span { offset: offset, count: count })
+}
+
+pub fn apply_unified(old_text string, patch string) Result[string, string] {
+  if patch == "" { return Result::Success(old_text) }
+  val src = lines(old_text)
+  val rows = patch:split("\n")
+  var out = []string
+  var i = 0
+  var x = 0
+  if rows:len > 0 and rows[0]:starts_with("--- ") {
+    if rows:len < 3 or not rows[1]:starts_with("+++ ") { return Result::Failure("Missing file header.") }
+    i = 2
+  }
+  var end = rows:len
+  if end > 0 and rows[end - 1] == "" { end -= 1 }
+  if i >= end { return Result::Failure("Missing hunk.") }
+  for i < end {
+    val fields = rows[i]:split(" ")
+    if fields:len < 4 or fields[0] != "@@" or fields[3] != "@@" {
+      return Result::Failure("Malformed hunk header.")
+    }
+    val a = span(fields[1], "-")?
+    val b = span(fields[2], "+")?
+    if a:offset < x or a:offset > src:len { return Result::Failure("Invalid source position.") }
+    for x < a:offset {
+      out:push(src[x])
+      x += 1
+    }
+    if b:offset != out:len { return Result::Failure("Invalid target position.") }
+    i += 1
+    var changed = false
+    for i < end and not rows[i]:starts_with("@@") {
+      val row = rows[i]
+      i += 1
+      if row == "" { return Result::Failure("Empty patch row.") }
+      val tag = row:substring(0, 1)
+      if tag not in [" ", "-", "+"] { return Result::Failure("Invalid patch row.") }
+      var line = row:substring(1, row:len - 1)
+      if i < end and rows[i] == "\\ No newline at end of file" { i += 1 }
+      else { line += "\n" }
+      if tag != "+" {
+        if x >= src:len or src[x] != line { return Result::Failure("Source mismatch at line $(x + 1).") }
+        x += 1
+      }
+      if tag != "-" { out:push(line) }
+      if tag != " " { changed = true }
+    }
+    if not changed or x - a:offset != a:count or out:len - b:offset != b:count {
+      return Result::Failure("Hunk counts or body invalid.")
+    }
+  }
+  for x < src:len {
+    out:push(src[x])
+    x += 1
+  }
+  var j = 1
+  for j < out:len {
+    if not out[j - 1]:ends_with("\n") { return Result::Failure("Premature end of file.") }
+    j += 1
+  }
+  return Result::Success(out:join(""))
+}

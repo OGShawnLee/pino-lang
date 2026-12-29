@@ -1,0 +1,98 @@
+module URL
+
+pub struct URL {
+  pub mut scheme string = ""
+  pub mut userinfo string = ""
+  pub mut host string = ""
+  pub mut port int = 0
+  pub mut path string = ""
+  pub mut query string = ""
+  pub mut fragment string = ""
+
+  # Empty delimiters are significant in relative references.
+  mut authority bool = false
+  mut has_user bool = false
+  mut has_query bool = false
+  mut has_fragment bool = false
+
+  fn address() string {
+    if self:port == 0 { return self:host }
+    return self:host + ":" + str(self:port)
+  }
+
+  pub fn origin() string {
+    if self:host == "" { return "" }
+    return self:scheme + "://" + self:address()
+  }
+
+  pub fn to_string() string {
+    var out = self:scheme + ":"
+    if self:authority or self:host != "" {
+      out += "//"
+      if self:has_user or self:userinfo != "" { out += self:userinfo + "@" }
+      out += self:address()
+    }
+    out += self:path
+    if self:has_query or self:query != "" { out += "?" + self:query }
+    if self:has_fragment or self:fragment != "" { out += "#" + self:fragment }
+    return out
+  }
+
+  pub fn query_params() QueryParams { return fields(self:query) }
+
+  pub fn with_query(q QueryParams) URL {
+    var out = self
+    out:query = q:encode()
+    out:has_query = out:query != ""
+    return out
+  }
+
+  pub fn resolve(reference string) Result[URL, string] {
+    var r = parse_reference(reference)?
+    if r:scheme != "" {
+      r:path = normalize_path(r:path)
+      return Result::Success(r)
+    }
+    if r:authority {
+      r:scheme = self:scheme
+      r:path = normalize_path(r:path)
+      return checked(r)
+    }
+    var out = self
+    out:fragment = r:fragment
+    out:has_fragment = r:has_fragment
+    if r:path != "" or r:has_query {
+      out:query = r:query
+      out:has_query = r:has_query
+    }
+    if r:path != "" {
+      var prefix = ""
+      if not r:path:starts_with("/") {
+        prefix = self:path:substring(0, self:path:last_index_of("/") + 1)
+        if self:path == "" and (self:authority or self:host != "") { prefix = "/" }
+      }
+      out:path = normalize_path(prefix + r:path)
+    }
+    return Result::Success(out)
+  }
+}
+
+# Pop only actual segments, keeping repeated slashes and a final directory slash.
+pub fn normalize_path(path string) string {
+  var absolute = path:starts_with("/")
+  var parts = []string
+  var raw = path
+  if absolute { raw = tail(path, 1) }
+  for part in raw:split("/") {
+    if part == "." { continue }
+    if part == ".." {
+      if parts:len > 0 {
+        parts:pop()
+        if parts:len == 0 { absolute = true }
+      }
+    } else { parts:push(part) }
+  }
+  if path:ends_with("/.") or path:ends_with("/..") { parts:push("") }
+  if absolute { return "/" + parts:join("/") }
+  return parts:join("/")
+}

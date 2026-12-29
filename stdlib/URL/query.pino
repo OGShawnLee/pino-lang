@@ -1,0 +1,77 @@
+module URL
+
+pub struct QueryPair {
+  pub key string
+  pub value string
+}
+
+pub struct QueryParams {
+  pub mut pairs []QueryPair = []QueryPair
+
+  pub fn get(key string) Option[string] {
+    for p in self:pairs { if p:key == key { return Option::Some(p:value) } }
+    return Option::None
+  }
+
+  pub fn has(key string) bool {
+    for p in self:pairs { if p:key == key { return true } }
+    return false
+  }
+
+  pub fn get_all(key string) []string {
+    var values = []string
+    for p in self:pairs { if p:key == key { values:push(p:value) } }
+    return values
+  }
+
+  pub mut fn append(key string, value string) {
+    self:pairs:push(QueryPair { key: key, value: value })
+  }
+
+  pub mut fn remove(key string) {
+    var kept = []QueryPair
+    for p in self:pairs { if p:key != key { kept:push(p) } }
+    self:pairs = kept
+  }
+
+  pub mut fn set(key string, value string) {
+    var kept = []QueryPair
+    var found = false
+    for p in self:pairs {
+      if p:key != key { kept:push(p) }
+      else if not found {
+        kept:push(QueryPair { key: key, value: value })
+        found = true
+      }
+    }
+    self:pairs = kept
+    if not found { self:append(key, value) }
+  }
+
+  pub fn encode() string {
+    var parts = []string
+    for p in self:pairs { parts:push(url_encode(p:key) + "=" + url_encode(p:value)) }
+    return parts:join("&")
+  }
+}
+
+fn decode_field(s string) string {
+  val raw = s:replace("+", " ")
+  return url_decode(raw):unwrap_or(raw)
+}
+
+fn fields(raw string) QueryParams {
+  var q = QueryParams {}
+  for part in raw:split("&") {
+    if part == "" { continue }
+    val i = part:index_of("=")
+    if i < 0 { q:append(decode_field(part), "") }
+    else { q:append(decode_field(part:substring(0, i)), decode_field(tail(part, i + 1))) }
+  }
+  return q
+}
+
+pub fn parse_query(raw string) QueryParams {
+  if raw:starts_with("?") { return fields(tail(raw, 1)) }
+  return fields(raw)
+}

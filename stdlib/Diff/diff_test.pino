@@ -1,0 +1,77 @@
+from STD::Diff import diff_lines, stats, unified, apply_unified, Op
+
+fn round_trip(a string, b string) {
+  for n in [0, 1, 3] {
+    val patch = unified("a", "b", a, b, n)
+    assert apply_unified(a, patch):unwrap() == b
+  }
+}
+
+test "identical" {
+  assert unified("a", "b", "same", "same", 3) == ""
+  assert diff_lines("", ""):len == 0
+  assert stats(diff_lines("x\n", "x\n")):unchanged == 1
+  round_trip("", "")
+}
+
+test "insert into empty file" {
+  assert unified("a", "b", "", "x\n", 3) == "--- a\n+++ b\n@@ -0,0 +1,1 @@\n+x\n"
+  round_trip("", "x\n")
+  round_trip("", "\n\n")
+}
+
+test "delete file" {
+  assert unified("a", "b", "x\n", "", 3):contains("@@ -1,1 +0,0 @@")
+  round_trip("x\n", "")
+  round_trip("abc", "")
+}
+
+test "one replacement and shorthand" {
+  val edits = diff_lines("x\n", "y\n")
+  assert edits[0]:op == Op::Delete
+  assert edits[1]:op == Op::Insert
+  assert apply_unified("x\n", "@@ -1 +1 @@\n-x\n+y\n"):unwrap() == "y\n"
+  round_trip("x", "y")
+}
+
+test "context windows" {
+  val a = "1\n2\n3\n4\n5\n6\n7\n"
+  val b = "a\n2\n3\n4\n5\n6\nb\n"
+  assert unified("a", "b", a, b, 1):contains("@@ -6,2 +6,2 @@")
+  assert unified("a", "b", a, b, 3):contains("@@ -1,7 +1,7 @@")
+  round_trip(a, b)
+}
+
+test "line endings and repeated lines" {
+  round_trip("a\n", "a")
+  round_trip("a", "a\n")
+  round_trip("a\r\nb\r\n", "a\nb\n")
+  round_trip("\n\n", "\n")
+  round_trip("a\nb\na\n", "b\na\nb\n")
+  round_trip("a\nb\n", "x\na\nb\ny")
+  round_trip("a\nb\nc", "c")
+}
+
+test "shortest interleaved script" {
+  val a = "A\nB\nC\nA\nB\nB\nA\n"
+  val b = "C\nB\nA\nB\nA\nC\n"
+  val s = stats(diff_lines(a, b))
+  assert s:added == 2 and s:removed == 3 and s:unchanged == 4
+  round_trip(a, b)
+}
+
+test "large input" {
+  var rows = []string
+  for rows:len < 200 { rows:push(str(rows:len)) }
+  val a = rows:join("\n")
+  rows[150] = "changed"
+  val b = rows:join("\n")
+  assert stats(diff_lines(a, b)):unchanged == 199
+  round_trip(a, b)
+}
+
+test "reject malformed headers, counts, context and deletions" {
+  for p in ["@@ bad", "@@ -1 +1 @@\n-z\n+b\n", "@@ -1,2 +1 @@\n-a\n z\n", "@@ -1,2 +1 @@\n-a\n+b\n", "@@ -0 +1 @@\n-a\n+b\n", "@@ -1 +1 @@\n!a\n"] {
+    match apply_unified("a\nb\n", p) { when Result::Failure(msg) { assert msg != "" } else { assert false } }
+  }
+}
