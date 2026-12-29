@@ -1,0 +1,184 @@
+from Projection import SQLiteTableMeta, SQLiteColumnMeta, SQLiteIndexMeta, SQLiteIndexColMeta, SQLiteTableInput, project_schema, encode_reply, decode_reply
+
+fn table(name string, columns []SQLiteColumnMeta) SQLiteTableInput {
+  return SQLiteTableInput { meta: SQLiteTableMeta { name: name }, columns: columns }
+}
+
+fn id() SQLiteColumnMeta {
+  return SQLiteColumnMeta { cid: 0, name: "id", declared_type: "INTEGER", pk: 1 }
+}
+
+fn sample(name string) SQLiteTableInput { return table(name, [id()]) }
+
+fn rejected(t SQLiteTableInput, reason string) bool {
+  match project_schema([t]) {
+    when Result::Failure(msg) { return msg:contains(reason) }
+    else { return false }
+  }
+}
+
+fn with_default(value string) SQLiteTableInput {
+  return table("items", [SQLiteColumnMeta { cid: 0, name: "v", declared_type: "TEXT", default_value: Option::Some(value) }])
+}
+
+fn indexed(idx SQLiteIndexMeta, parts []SQLiteIndexColMeta) SQLiteTableInput {
+  var keys = map[string, []SQLiteIndexColMeta]
+  keys[idx:name] = parts
+  return SQLiteTableInput { meta: SQLiteTableMeta { name: "items" }, columns: [id()], indexes: [idx], index_cols: keys }
+}
+
+fn part(seq int, cid int, name string) SQLiteIndexColMeta {
+  return SQLiteIndexColMeta { seqno: seq, cid: cid, name: Option::Some(name) }
+}
+
+test "binary table order, internal tables skipped and rowid alias non-null" {
+  val a = sample("alpha")
+  val b = sample("Beta")
+  val z = sample("Zebra")
+  val expected = "-- pino:dialect sqlite\nCREATE TABLE Beta (\n  id INTEGER NOT NULL,\n  PRIMARY KEY (id)\n);\n\nCREATE TABLE Zebra (\n  id INTEGER NOT NULL,\n  PRIMARY KEY (id)\n);\n\nCREATE TABLE alpha (\n  id INTEGER NOT NULL,\n  PRIMARY KEY (id)\n);\n"
+  assert project_schema([a, z, sample("sqlite_sequence"), b, sample("_pino_migrations")]):unwrap() == expected
+  assert project_schema([z, b, a]):unwrap() == expected
+  assert project_schema([]SQLiteTableInput):unwrap() == "-- pino:dialect sqlite\n"
+}
+
+test "cid order, declared composite key order and nullability" {
+  val a = SQLiteColumnMeta { cid: 0, name: "a", declared_type: " text ", pk: 2, not_null: true }
+  val b = SQLiteColumnMeta { cid: 1, name: "b", declared_type: "INTEGER", pk: 1, not_null: true }
+  val c = SQLiteColumnMeta { cid: 2, name: "c", declared_type: "BLOB" }
+  val d = SQLiteColumnMeta { cid: 3, name: "d", declared_type: "REAL", default_value: Option::Some("3.14") }
+  assert project_schema([table("items", [c, b, d, a])]):unwrap() == "-- pino:dialect sqlite\nCREATE TABLE items (\n  a TEXT NOT NULL,\n  b INTEGER NOT NULL,\n  c BLOB,\n  d REAL DEFAULT 3.14,\n  PRIMARY KEY (b, a)\n);\n"
+}
+
+test "literal defaults preserve quotes and normalize scanner escapes" {
+  for s in ["'abc'", "''", "'it''s'", "'café'", "0", "-42", "3.14", "-0.1", "TRUE", "FALSE", "NULL", "CURRENT_TIMESTAMP"] {
+    assert project_schema([with_default(s)]):unwrap():contains(" DEFAULT $s\n")
+  }
+  assert project_schema([with_default("+42")]):unwrap():contains(" DEFAULT 42\n")
+  assert project_schema([with_default("'a\\'")]):unwrap():contains(" DEFAULT 'a\\\\'\n")
+}
+
+test "expressions and malformed literals fail closed" {
+  for s in ["(1 + 1)", "datetime('now')", "CURRENT_TIMESTAMP()", "'a' || 'b'", "'a'; DROP TABLE x; --'", "'", "", "-", "+", "1.2.3", "1e2", "1.", ".5", "--2"] {
+    assert rejected(with_default(s), "items.v")
+  }
+}
+
+test "unsupported declared types identify the field" {
+  for kind in ["", "ANY", "VARCHAR", "VARCHAR(255)", "NUMERIC", "INT", "TEXT COLLATE NOCASE"] {
+    assert rejected(table("items", [SQLiteColumnMeta { cid: 0, name: "v", declared_type: kind }]), "items.v")
+  }
+}
+
+test "nullable text and composite primary keys cannot be represented" {
+  val text = SQLiteColumnMeta { cid: 0, name: "v", declared_type: "TEXT", pk: 1 }
+  assert rejected(table("items", [text]), "Nullable primary")
+  val other = SQLiteColumnMeta { cid: 1, name: "v", declared_type: "INTEGER", pk: 2, not_null: true }
+  assert rejected(table("items", [id(), other]), "Nullable primary")
+}
+
+test "duplicate or noncontiguous primary ordinals fail" {
+  for ordinal in [-1, 1, 3] {
+    val other = SQLiteColumnMeta { cid: 1, name: "v", declared_type: "INTEGER", pk: ordinal, not_null: true }
+    assert project_schema([table("items", [id(), other])]) is Result::Failure
+  }
+}
+
+test "indexed INTEGER primary key is not a rowid alias" {
+  val pk = SQLiteIndexMeta { name: "pk", unique: true, origin: "pk" }
+  assert rejected(indexed(pk, [part(0, 0, "id")]), "Nullable primary")
+  val desc = SQLiteIndexColMeta { seqno: 0, cid: 0, name: Option::Some("id"), desc: true }
+  assert rejected(indexed(pk, [desc]), "DESC")
+  assert rejected(indexed(SQLiteIndexMeta { name: "u", unique: true }, [desc]), "DESC")
+}
+
+test "unique keys use binary index order and seqno, ignoring auxiliary rowid" {
+  val a = SQLiteIndexMeta { name: "auto", unique: true, origin: "u" }
+  val z = SQLiteIndexMeta { name: "Z", unique: true }
+  var keys = map[string, []SQLiteIndexColMeta]
+  keys[a:name] = [part(0, 1, "v"), SQLiteIndexColMeta { seqno: 1, cid: -1, name: Option::None, key: false }]
+  keys[z:name] = [part(1, 0, "id"), part(0, 1, "v")]
+  val v = SQLiteColumnMeta { cid: 1, name: "v", declared_type: "TEXT" }
+  val t = SQLiteTableInput { meta: SQLiteTableMeta { name: "items" }, columns: [id(), v], indexes: [a, z], index_cols: keys }
+  assert project_schema([t]):unwrap():contains("  PRIMARY KEY (id),\n  UNIQUE (v, id),\n  UNIQUE (v)\n")
+}
+
+test "partial and expression indexes fail" {
+  for unique in [true, false] {
+    val idx = SQLiteIndexMeta { name: "x", unique: unique }
+    assert rejected(indexed(idx, [part(0, -1, "id")]), "expression")
+    assert rejected(indexed(idx, [SQLiteIndexColMeta { seqno: 0, cid: 0, name: Option::None }]), "expression")
+    assert rejected(indexed(SQLiteIndexMeta { name: "x", unique: unique, partial: true }, [part(0, 0, "id")]), "partial")
+  }
+}
+
+test "index column references and ordinals must agree" {
+  val idx = SQLiteIndexMeta { name: "u", unique: true }
+  for p in [part(1, 0, "id"), part(0, 1, "id"), part(0, 0, "other")] {
+    assert project_schema([indexed(idx, [p])]) is Result::Failure
+  }
+}
+
+test "only main tables are projected" {
+  for kind in ["view", "virtual", "shadow"] {
+    assert rejected(SQLiteTableInput { meta: SQLiteTableMeta { name: "t", kind: kind }, columns: [id()] }, kind)
+  }
+  assert rejected(SQLiteTableInput { meta: SQLiteTableMeta { schema: "temp", name: "t" }, columns: [id()] }, "main")
+}
+
+test "hidden and generated columns fail" {
+  for hidden in [1, 2, 3] {
+    assert rejected(table("t", [SQLiteColumnMeta { cid: 0, name: "v", declared_type: "TEXT", hidden: hidden }]), "generated")
+  }
+}
+
+test "case insensitive collisions and bad column ordinals fail" {
+  assert project_schema([sample("a"), sample("A")]) is Result::Failure
+  assert project_schema([sample("a"), sample("a")]) is Result::Failure
+  assert rejected(table("t", [id(), SQLiteColumnMeta { cid: 1, name: "ID", declared_type: "TEXT" }]), "duplicate")
+  assert rejected(table("t", [SQLiteColumnMeta { cid: 1, name: "v", declared_type: "TEXT" }]), "order")
+}
+
+test "unsafe and reserved identifiers fail" {
+  for name in ["", "9id", "two words", "a-b", "x;", "é", "SELECT", "primary", "if", "constraint"] {
+    assert rejected(sample(name), "name")
+    assert rejected(table("t", [SQLiteColumnMeta { cid: 0, name: name, declared_type: "TEXT" }]), "column")
+  }
+  assert project_schema([sample("_a9")]) is Result::Success
+}
+
+test "version one uses byte lengths for success and failure" {
+  assert encode_reply(true, "é\n"):unwrap() == "PINO-SQLITE-PULL/1 OK 3\né\n"
+  assert encode_reply(false, ""):unwrap() == "PINO-SQLITE-PULL/1 ERR 0\n"
+  for ok in [true, false] {
+    for payload in ["", "line\nline\n", "café 水", project_schema([sample("items")]):unwrap()] {
+      val reply = decode_reply(encode_reply(ok, payload):unwrap()):unwrap()
+      assert reply:ok == ok and reply:payload == payload
+    }
+  }
+}
+
+test "reject corrupted framing, lengths, version and status" {
+  for raw in ["", "PINO-SQLITE-PULL/2 OK 0\n", "PINO-SQLITE-PULL/1 OK 0", "PINO-SQLITE-PULL/1 OK 0\r\n"] {
+    assert decode_reply(raw) is Result::Failure
+  }
+  for suffix in ["OK 2\nx", "ERR 1\nxy", "OK -1\n", "OK 16777217\n", "OK 99999999999999999999999\n", "OK 00\n", "OK +0\n", "OK  0\n", "BAD 0\n", "ok 0\n", "OK 1\né"] {
+    assert decode_reply("PINO-SQLITE-PULL/1 $suffix") is Result::Failure
+  }
+}
+
+test "invalid UTF-8 fails on both sides" {
+  for bytes in [[0x80], [0xC0, 0x80], [0xE0, 0x80, 0x80], [0xED, 0xA0, 0x80], [0xF4, 0x90, 0x80, 0x80], [0xC2], [0xC2, 65]] {
+    val buf = string_builder(4)
+    for b in bytes { buf:write_byte(byte(b)) }
+    val bad = buf:to_string()
+    assert encode_reply(true, bad) is Result::Failure
+    assert decode_reply("PINO-SQLITE-PULL/1 ERR $(bad:byte_len)\n$bad") is Result::Failure
+  }
+}
+
+test "exactly 16 MiB fits but another byte fails" {
+  var s = "x"
+  for _ in 24 { s = s + s }
+  assert decode_reply(encode_reply(true, s):unwrap()):unwrap():payload == s
+  assert encode_reply(false, s + "x") is Result::Failure
+}

@@ -1,0 +1,270 @@
+module Projection
+
+pub struct SQLiteTableMeta {
+  pub schema string = "main"
+  pub name string
+  pub kind string = "table"
+}
+
+pub struct SQLiteColumnMeta {
+  pub cid int
+  pub name string
+  pub declared_type string
+  pub not_null bool = false
+  pub default_value Option[string] = Option::None
+  pub pk int = 0
+  pub hidden int = 0
+}
+
+pub struct SQLiteIndexMeta {
+  pub name string
+  pub unique bool
+  pub origin string = "c"
+  pub partial bool = false
+}
+
+pub struct SQLiteIndexColMeta {
+  pub seqno int
+  pub cid int
+  pub name Option[string]
+  pub desc bool = false
+  pub key bool = true
+}
+
+pub struct SQLiteTableInput {
+  pub meta SQLiteTableMeta
+  pub columns []SQLiteColumnMeta
+  pub indexes []SQLiteIndexMeta = []SQLiteIndexMeta
+  pub index_cols map[string, []SQLiteIndexColMeta] = map[string, []SQLiteIndexColMeta]
+}
+
+pub struct PullReply {
+  pub ok bool
+  pub payload string
+}
+
+fn valid_utf8(s string) bool {
+  var i = 0
+  for i < s:byte_len {
+    val b = int(s:byte_at(i))
+    i += 1
+    if b < 128 { continue }
+    if b < 0xC2 or b > 0xF4 { return false }
+    val n = if b < 0xE0 then 1 else if b < 0xF0 then 2 else 3
+    if s:byte_len - i < n { return false }
+    val c = int(s:byte_at(i))
+    if b == 0xE0 and c < 0xA0 or b == 0xED and c >= 0xA0 { return false }
+    if b == 0xF0 and c < 0x90 or b == 0xF4 and c >= 0x90 { return false }
+    for _ in n {
+      val next = int(s:byte_at(i))
+      if next < 128 or next > 191 { return false }
+      i += 1
+    }
+  }
+  return true
+}
+
+fn header(ok bool, size int) string {
+  val status = if ok then "OK" else "ERR"
+  return "PINO-SQLITE-PULL/1 $status $size\n"
+}
+
+pub fn encode_reply(ok bool, payload string) Result[string, string] {
+  if payload:byte_len > 16777216 { return Result::Failure("SQLite reply exceeds 16 MiB.") }
+  if not valid_utf8(payload) { return Result::Failure("Invalid UTF-8 in SQLite reply.") }
+  return Result::Success(header(ok, payload:byte_len) + payload)
+}
+
+pub fn decode_reply(raw string) Result[PullReply, string] {
+  val limit = header(false, 16777216):byte_len
+  if raw:byte_len > limit + 16777216 { return Result::Failure("SQLite reply exceeds 16 MiB.") }
+  if not valid_utf8(raw) { return Result::Failure("Invalid UTF-8 in SQLite reply.") }
+  var i = 0
+  for i < min(limit, raw:byte_len) and int(raw:byte_at(i)) != 10 { i += 1 }
+  if i == limit or i == raw:byte_len { return Result::Failure("Missing SQLite reply header.") }
+  val start = i + 1
+  val size = raw:byte_len - start
+  # Compare the canonical header with the actual size. Never parse untrusted integers.
+  val line = raw:byte_slice(0, start)
+  val ok = line == header(true, size)
+  if size > 16777216 or (not ok and line != header(false, size)) {
+    return Result::Failure("Invalid SQLite reply version, status or length.")
+  }
+  val payload = raw:byte_slice(start, raw:byte_len)
+  return Result::Success(PullReply { ok: ok, payload: payload })
+}
+
+fn identifier(s string) bool {
+  if s == "" { return false }
+  for i in s:byte_len {
+    val b = int(s:byte_at(i))
+    if b == 95 or b >= 65 and b <= 90 or b >= 97 and b <= 122 { continue }
+    if i == 0 or b < 48 or b > 57 { return false }
+  }
+  return s:upper() not in [
+    "ABORT", "ACTION", "ADD", "AFTER", "ALL", "ALTER", "ANALYZE", "AND",
+    "AS", "ASC", "ATTACH", "AUTOINCREMENT", "BEFORE", "BEGIN", "BETWEEN", "BY",
+    "CASCADE", "CASE", "CAST", "CHECK", "COLLATE", "COLUMN", "COMMIT", "CONFLICT",
+    "CONSTRAINT", "CREATE", "CROSS", "CURRENT", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "DATABASE",
+    "DEFAULT", "DEFERRABLE", "DEFERRED", "DELETE", "DESC", "DETACH", "DISTINCT", "DO",
+    "DROP", "EACH", "ELSE", "END", "ESCAPE", "EXCEPT", "EXCLUDE", "EXCLUSIVE",
+    "EXISTS", "EXPLAIN", "FAIL", "FILTER", "FIRST", "FOLLOWING", "FOR", "FOREIGN",
+    "FROM", "FULL", "GENERATED", "GLOB", "GROUP", "GROUPS", "HAVING", "IF",
+    "IGNORE", "IMMEDIATE", "IN", "INDEX", "INDEXED", "INITIALLY", "INNER", "INSERT",
+    "INSTEAD", "INTERSECT", "INTO", "IS", "ISNULL", "JOIN", "KEY", "LAST",
+    "LEFT", "LIKE", "LIMIT", "MATCH", "MATERIALIZED", "NATURAL", "NO", "NOT",
+    "NOTHING", "NOTNULL", "NULL", "NULLS", "OF", "OFFSET", "ON", "OR",
+    "ORDER", "OTHERS", "OUTER", "OVER", "PARTITION", "PLAN", "PRAGMA", "PRECEDING",
+    "PRIMARY", "QUERY", "RAISE", "RANGE", "RECURSIVE", "REFERENCES", "REGEXP", "REINDEX",
+    "RELEASE", "RENAME", "REPLACE", "RESTRICT", "RETURNING", "RIGHT", "ROLLBACK", "ROW",
+    "ROWS", "SAVEPOINT", "SELECT", "SET", "TABLE", "TEMP", "TEMPORARY", "THEN",
+    "TIES", "TO", "TRANSACTION", "TRIGGER", "UNBOUNDED", "UNION", "UNIQUE", "UPDATE",
+    "USING", "VACUUM", "VALUES", "VIEW", "VIRTUAL", "WHEN", "WHERE", "WINDOW",
+    "WITH", "WITHOUT"
+  ]
+}
+
+fn less(a string, b string) bool {
+  for i in min(a:byte_len, b:byte_len) {
+    if a:byte_at(i) != b:byte_at(i) { return a:byte_at(i) < b:byte_at(i) }
+  }
+  return a:byte_len < b:byte_len
+}
+
+fn sorted(names []string) []string {
+  var out = names
+  for i, name in names {
+    var j = i
+    for j > 0 and less(name, out[j - 1]) {
+      out[j] = out[j - 1]
+      j -= 1
+    }
+    out[j] = name
+  }
+  return out
+}
+
+fn literal(raw string, field string) Result[string, string] {
+  val s = raw:trim()
+  val failure = "Unsupported default for '$field'."
+  if s:upper() in ["NULL", "TRUE", "FALSE", "CURRENT_TIMESTAMP"] { return Result::Success(s:upper()) }
+  if s:starts_with("'") {
+    if s:byte_len < 2 or not s:ends_with("'") { return Result::Failure(failure) }
+    val body = s:byte_slice(1, s:byte_len - 1)
+    if body:replace("''", ""):contains("'") { return Result::Failure(failure) }
+    # The snapshot scanner treats backslashes as escapes, unlike SQLite.
+    return Result::Success(s:replace("\\", "\\\\"))
+  }
+  var start = 0
+  if s:starts_with("+") or s:starts_with("-") { start = 1 }
+  var dot = false
+  if s:byte_len == start { return Result::Failure(failure) }
+  for i in start .. s:byte_len {
+    val b = int(s:byte_at(i))
+    if b == 46 and not dot and i > start and i + 1 < s:byte_len { dot = true }
+    else if b < 48 or b > 57 { return Result::Failure(failure) }
+  }
+  if s:starts_with("+") { return Result::Success(s:byte_slice(1, s:byte_len)) }
+  return Result::Success(s)
+}
+
+fn ordered(parts map[int, string], context string) Result[string, string] {
+  var names = []string
+  for i in parts:len {
+    if i not in parts { return Result::Failure("Invalid key order in '$context'.") }
+    names:push(parts[i])
+  }
+  return Result::Success(names:join(", "))
+}
+
+fn index_key(t SQLiteTableInput, idx SQLiteIndexMeta, cols map[int, SQLiteColumnMeta]) Result[string, string] {
+  val name = idx:name
+  if idx:partial { return Result::Failure("Unsupported partial index '$name'.") }
+  if name not in t:index_cols { return Result::Failure("Missing columns for index '$name'.") }
+  var parts = map[int, string]
+  for part in t:index_cols[name] {
+    if not part:key { continue }
+    val field = part:name:unwrap_or("")
+    if part:cid < 0 or field == "" { return Result::Failure("Unsupported expression index '$name'.") }
+    if part:cid not in cols or cols[part:cid]:name != field or part:seqno in parts {
+      return Result::Failure("Invalid column in index '$name'.")
+    }
+    if part:desc and (idx:unique or idx:origin == "pk") { return Result::Failure("Unsupported DESC key in '$name'.") }
+    parts[part:seqno] = field
+  }
+  if parts:len == 0 { return Result::Failure("Empty index '$name'.") }
+  return ordered(parts, name)
+}
+
+fn table_sql(t SQLiteTableInput) Result[string, string] {
+  val name = t:meta:name
+  if t:meta:kind != "table" { return Result::Failure("Unsupported SQLite $(t:meta:kind) '$name'.") }
+  if not identifier(name) { return Result::Failure("Unsupported table name '$name'.") }
+  if t:columns:len == 0 { return Result::Failure("No columns for '$name'.") }
+  var cols = map[int, SQLiteColumnMeta]
+  var fields = set[string]
+  var pk = map[int, string]
+  for col in t:columns {
+    val field = "$name.$(col:name)"
+    if col:hidden != 0 { return Result::Failure("Hidden or generated column '$field'.") }
+    if not identifier(col:name) or col:name:lower() in fields or col:cid in cols {
+      return Result::Failure("Invalid or duplicate column '$field'.")
+    }
+    if col:pk < 0 or col:pk - 1 in pk { return Result::Failure("Invalid primary key for '$field'.") }
+    if col:pk > 0 { pk[col:pk - 1] = col:name }
+    fields:add(col:name:lower())
+    cols[col:cid] = col
+  }
+  val primary = ordered(pk, name)?
+  var indexed_pk = false
+  var unique = map[string, string]
+  for idx in t:indexes {
+    val key = index_key(t, idx, cols)?
+    if idx:origin == "pk" {
+      if indexed_pk or key != primary { return Result::Failure("Invalid primary index for '$name'.") }
+      indexed_pk = true
+    } else if idx:unique {
+      if idx:name in unique { return Result::Failure("Duplicate index '$(idx:name)'.") }
+      unique[idx:name] = key
+    }
+  }
+  var lines = []string
+  for i in cols:len {
+    if i not in cols { return Result::Failure("Invalid column order in '$name'.") }
+    val col = cols[i]
+    val field = "$name.$(col:name)"
+    val kind = col:declared_type:trim():upper()
+    if kind not in ["INTEGER", "REAL", "TEXT", "BLOB"] {
+      return Result::Failure("Unsupported type '$kind' for '$field'.")
+    }
+    val alias = col:pk == 1 and pk:len == 1 and kind == "INTEGER" and not indexed_pk
+    if col:pk > 0 and not col:not_null and not alias { return Result::Failure("Nullable primary key '$field'.") }
+    var line = "  $(col:name) $kind"
+    if col:not_null or alias { line += " NOT NULL" }
+    match col:default_value {
+      when Option::Some(value) { line += " DEFAULT " + literal(value, field)? }
+      else {}
+    }
+    lines:push(line)
+  }
+  if primary != "" { lines:push("  PRIMARY KEY ($primary)") }
+  for index in sorted(unique:keys()) { lines:push("  UNIQUE ($(unique[index]))") }
+  return Result::Success("CREATE TABLE $name (\n$(lines:join(",\n"))\n);\n")
+}
+
+pub fn project_schema(tables []SQLiteTableInput) Result[string, string] {
+  var seen = set[string]
+  var ddl = map[string, string]
+  for t in tables {
+    val name = t:meta:name
+    val id = name:lower()
+    if t:meta:schema != "main" { return Result::Failure("Expected main schema for '$name'.") }
+    if id:starts_with("sqlite_") or id == "_pino_migrations" { continue }
+    if id in seen { return Result::Failure("Duplicate table '$name'.") }
+    seen:add(id)
+    ddl[name] = table_sql(t)?
+  }
+  var statements = []string
+  for name in sorted(ddl:keys()) { statements:push(ddl[name]) }
+  return Result::Success("-- pino:dialect sqlite\n" + statements:join("\n"))
+}
