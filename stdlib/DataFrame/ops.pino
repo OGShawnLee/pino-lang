@@ -4,51 +4,27 @@ import STD::Stats
 
 pub fn filter_rows(df DataFrame, keep fn (DataFrame, int) -> bool) DataFrame {
   var indices = []int
+  indices:reserve(df:rows)
   for i in df:rows { if keep(df, i) { indices:push(i) } }
   return gather(df, indices)
-}
-
-fn less(col Column, i int, j int) bool {
-  match col {
-    when Column::Ints(xs) { return xs[i] < xs[j] }
-    when Column::Floats(xs) { return xs[i] < xs[j] }
-    when Column::Strings(xs) { return xs[i] < xs[j] }
-    when Column::Bools(xs) { return not xs[i] and xs[j] }
-  }
-}
-
-fn merge_sort(col Column, ascending bool, mut idx []int, mut tmp []int, lo int, hi int) {
-  if hi - lo < 2 { return }
-  val mid = lo + (hi - lo) // 2
-  merge_sort(col, ascending, mut idx, mut tmp, lo, mid)
-  merge_sort(col, ascending, mut idx, mut tmp, mid, hi)
-  var i = lo
-  var j = mid
-  for k in lo .. hi {
-    var right = i == mid
-    if i < mid and j < hi {
-      right = if ascending then less(col, idx[j], idx[i]) else less(col, idx[i], idx[j])
-    }
-    if right {
-      tmp[k] = idx[j]
-      j += 1
-    } else {
-      tmp[k] = idx[i]
-      i += 1
-    }
-  }
-  for k in lo .. hi { idx[k] = tmp[k] }
 }
 
 pub fn sort_by(df DataFrame, name string, ascending bool) Result[DataFrame, string] {
   val col = column(df, name)?
   var idx = []int
   var tmp = []int
+  idx:reserve(df:rows)
+  tmp:reserve(df:rows)
   for i in df:rows {
     idx:push(i)
     tmp:push(0)
   }
-  merge_sort(col, ascending, mut idx, mut tmp, 0, df:rows)
+  match col {
+    when Column::Ints(xs) { sort_ints(xs, ascending, mut idx, mut tmp, 0, df:rows) }
+    when Column::Floats(xs) { sort_floats(xs, ascending, mut idx, mut tmp, 0, df:rows) }
+    when Column::Strings(xs) { sort_strings(xs, ascending, mut idx, mut tmp, 0, df:rows) }
+    when Column::Bools(xs) { sort_bools(xs, ascending, mut idx, mut tmp, 0, df:rows) }
+  }
   return Result::Success(gather(df, idx))
 }
 
@@ -65,64 +41,92 @@ fn numeric(col Column) Result[[]float, string] {
   }
 }
 
+fn aggregation(op string) int {
+  if op == "count" { return 0 }
+  if op == "sum" { return 1 }
+  if op == "mean" { return 2 }
+  if op == "min" { return 3 }
+  if op == "max" { return 4 }
+  return -1
+}
+
+fn group_ids(keys Column, mut first []int, rows int) []int {
+  var ids = []int
+  ids:reserve(rows)
+  if keys is Column::Ints(ks) {
+    var groups = map[int, int]
+    for i, k in ks {
+      if not (k in groups) {
+        groups[k] = first:len
+        first:push(i)
+      }
+      ids:push(groups[k])
+    }
+  }
+  if keys is Column::Strings(ks) {
+    var groups = map[string, int]
+    for i, k in ks {
+      if not (k in groups) {
+        groups[k] = first:len
+        first:push(i)
+      }
+      ids:push(groups[k])
+    }
+  }
+  return ids
+}
+
 pub fn group_by_agg(df DataFrame, key string, value string, op string) Result[DataFrame, string] {
   val keys = column(df, key)?
   if not (keys is Column::Ints or keys is Column::Strings) { return Result::Failure("Expected integer or string keys.") }
-  if op != "count" and op != "sum" and op != "mean" and op != "min" and op != "max" { return Result::Failure("Unknown aggregation.") }
+  val tag = aggregation(op)
+  if tag < 0 { return Result::Failure("Unknown aggregation.") }
   val values = column(df, value)?
   var xs = []float
-  if op != "count" { xs = numeric(values)? }
-  var groups = map[string, int]
+  if tag != 0 { xs = numeric(values)? }
   var first = []int
+  val ids = group_ids(keys, mut first, df:rows)
   var counts = []int
   var totals = []float
-  for i in df:rows {
-    val k = cell(keys, i)
-    if not (k in groups) {
-      groups[k] = first:len
-      first:push(i)
-      counts:push(0)
-      totals:push(0.0)
-    }
-    val g = groups[k]
+  counts:reserve(first:len)
+  totals:reserve(first:len)
+  for _ in first:len {
+    counts:push(0)
+    totals:push(0.0)
+  }
+  for i, g in ids {
     counts[g] += 1
-    if op == "count" { continue }
+    if tag == 0 { continue }
     val x = xs[i]
     if counts[g] == 1 { totals[g] = x }
-    else if op == "min" { totals[g] = min(totals[g], x) }
-    else if op == "max" { totals[g] = max(totals[g], x) }
+    else if tag == 3 { totals[g] = min(totals[g], x) }
+    else if tag == 4 { totals[g] = max(totals[g], x) }
     else { totals[g] += x }
   }
-  if op == "mean" {
+  if tag == 2 {
     for i in totals:len { totals[i] /= float(counts[i]) }
   }
-  val result = if op == "count" then Column::Ints(counts) else Column::Floats(totals)
+  val result = if tag == 0 then Column::Ints(counts) else Column::Floats(totals)
   val name = if key == op then op + "_value" else op
   return from_columns([NamedColumn { name: key, col: take(keys, first) }, NamedColumn { name: name, col: result }])
 }
 
 # Store each key's matches as a linked list in a flat index array.
 # Reverse insertion preserves right-hand row order even for duplicate keys.
-fn join_frames(left DataFrame, right DataFrame, key string, outer bool) Result[DataFrame, string] {
-  val a = column(left, key)?
-  val b = column(right, key)?
-  if not ((a is Column::Ints and b is Column::Ints) or (a is Column::Strings and b is Column::Strings)) {
-    return Result::Failure("Join keys must match and be integers or strings.")
-  }
-  var heads = map[string, int]
+fn join_ints(ka []int, kb []int, outer bool, mut li []int, mut ri []int) bool {
+  var heads = map[int, int]
   var next = []int
-  for _ in right:rows { next:push(-1) }
-  for offset in right:rows {
-    val j = right:rows - 1 - offset
-    val k = cell(b, j)
+  next:reserve(kb:len)
+  for _ in kb:len { next:push(-1) }
+  for offset in kb:len {
+    val j = kb:len - 1 - offset
+    val k = kb[j]
     if k in heads { next[j] = heads[k] }
     heads[k] = j
   }
-  var li = []int
-  var ri = []int
   var missing = false
-  for i in left:rows {
-    val k = cell(a, i)
+  for i in ka:len {
+    val k = ka[i]
     if k in heads {
       var j = heads[k]
       for j >= 0 {
@@ -136,6 +140,58 @@ fn join_frames(left DataFrame, right DataFrame, key string, outer bool) Result[D
       missing = true
     }
   }
+  return missing
+}
+
+fn join_strings(ka []string, kb []string, outer bool, mut li []int, mut ri []int) bool {
+  var heads = map[string, int]
+  var next = []int
+  next:reserve(kb:len)
+  for _ in kb:len { next:push(-1) }
+  for offset in kb:len {
+    val j = kb:len - 1 - offset
+    val k = kb[j]
+    if k in heads { next[j] = heads[k] }
+    heads[k] = j
+  }
+  var missing = false
+  for i in ka:len {
+    val k = ka[i]
+    if k in heads {
+      var j = heads[k]
+      for j >= 0 {
+        li:push(i)
+        ri:push(j)
+        j = next[j]
+      }
+    } else if outer {
+      li:push(i)
+      ri:push(-1)
+      missing = true
+    }
+  }
+  return missing
+}
+
+fn join_frames(left DataFrame, right DataFrame, key string, outer bool) Result[DataFrame, string] {
+  val a = column(left, key)?
+  val b = column(right, key)?
+  var li = []int
+  var ri = []int
+  li:reserve(left:rows)
+  ri:reserve(left:rows)
+  var missing = false
+  match a {
+    when Column::Ints(ka) {
+      if b is Column::Ints(kb) { missing = join_ints(ka, kb, outer, mut li, mut ri) }
+      else { return Result::Failure("Join keys must match and be integers or strings.") }
+    }
+    when Column::Strings(ka) {
+      if b is Column::Strings(kb) { missing = join_strings(ka, kb, outer, mut li, mut ri) }
+      else { return Result::Failure("Join keys must match and be integers or strings.") }
+    }
+    else { return Result::Failure("Join keys must match and be integers or strings.") }
+  }
   var columns = gather(left, li):columns
   var used = map[string, bool]
   for item in columns { used[item:name] = true }
@@ -146,6 +202,7 @@ fn join_frames(left DataFrame, right DataFrame, key string, outer bool) Result[D
     used[name] = true
     if missing {
       var out = []string
+      out:reserve(ri:len)
       for j in ri { out:push(if j < 0 then "" else cell(item:col, j)) }
       columns:push(NamedColumn { name: name, col: Column::Strings(out) })
     } else {

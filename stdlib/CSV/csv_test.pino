@@ -38,3 +38,11 @@ test "header validation and malformed input" {
   }
   assert parse_records_with("a", CSVOptions { has_header: false }) == Result::Failure("Records require a header.")
 }
+
+test "plain fields and quoted records share byte offsets" {
+  val opts = CSVOptions { delimiter: ";" }
+  assert parse_with("a;b\r\n1;\"x\ny\"\n2;\n;", opts):unwrap() == [["a", "b"], ["1", "x\ny"], ["2", ""], ["", ""]]
+  assert parse("a,b\nx,y\"") == Result::Failure("Unexpected quote at byte 7.")
+  assert parse("a,b\nx,y\r") == Result::Failure("Expected delimiter or newline at byte 8.")
+  assert parse_with("", CSVOptions { delimiter: "" }) is Result::Failure
+}

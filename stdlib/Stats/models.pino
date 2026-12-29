@@ -1,6 +1,6 @@
 module Stats
 
-from STD::Math import Matrix, valid, zeros, matvec, transpose, matmul, qr, lu_solve
+from STD::Math import Matrix, valid, matvec, transpose, matmul, qr, lu_solve
 
 pub struct LinearModel {
   pub coefficients []float
@@ -106,12 +106,21 @@ fn distance(x Matrix, i int, centers Matrix, c int) float {
   return total
 }
 
+# The caller has checked that rows * cols fits within the input matrix.
+fn zero_matrix(rows int, cols int) Matrix {
+  var data = []float
+  data:reserve(rows * cols)
+  for _ in rows * cols { data:push(0.0) }
+  return Matrix { rows: rows, cols: cols, data: data }
+}
+
 # k-means++ samples each additional center by nearest squared distance.
 fn initialize(x Matrix, k int, seed int) Result[Matrix, string] {
-  var centers = zeros(k, x:cols)?
+  var centers = zero_matrix(k, x:cols)
   var state = initial_state(seed)
   var choice = int(draw(mut state) * float(x:rows))
   var nearest = []float
+  nearest:reserve(x:rows)
   for _ in x:rows { nearest:push(0.0) }
   for c in k {
     for j in x:cols { centers:data[c * x:cols + j] = x:data[choice * x:cols + j] }
@@ -139,7 +148,12 @@ pub fn kmeans_fit(x Matrix, k int, max_iter int, seed int) Result[KMeans, string
   if not valid(x) or k < 1 or k > x:rows or max_iter <= 0 { return Result::Failure("Invalid data, cluster count or iteration limit.") }
   var centers = initialize(x, k, seed)?
   var labels = []int
+  labels:reserve(x:rows)
   for _ in x:rows { labels:push(-1) }
+  var counts = []int
+  counts:reserve(k)
+  for _ in k { counts:push(0) }
+  var totals = zero_matrix(k, x:cols):data
   var inertia = 0.0
   # One final assignment makes inertia consistent even at the iteration limit.
   for iteration in max_iter + 1 {
@@ -160,19 +174,18 @@ pub fn kmeans_fit(x Matrix, k int, max_iter int, seed int) Result[KMeans, string
       inertia += cost
     }
     if not changed or iteration == max_iter { break }
-    var counts = []int
-    for _ in k { counts:push(0) }
-    var totals = zeros(k, x:cols)?
+    for c in k { counts[c] = 0 }
+    for j in totals:len { totals[j] = 0.0 }
     for i in x:rows {
       val c = labels[i]
       counts[c] += 1
-      for j in x:cols { totals:data[c * x:cols + j] += x:data[i * x:cols + j] }
+      for j in x:cols { totals[c * x:cols + j] += x:data[i * x:cols + j] }
     }
     for c in k {
       if counts[c] == 0 { continue }
       for j in x:cols {
         val pos = c * x:cols + j
-        centers:data[pos] = totals:data[pos] / float(counts[c])
+        centers:data[pos] = totals[pos] / float(counts[c])
       }
     }
   }

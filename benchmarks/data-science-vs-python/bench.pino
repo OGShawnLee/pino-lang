@@ -65,8 +65,7 @@ fn stats_kmeans() int {
   }
   val x = Math::from_flat(4000, 4, data):unwrap()
   val fit = Stats::ols_fit(x, y):unwrap()
-  val k = if args():len == 0 then 4 else int(args()[0]):unwrap()
-  val clusters = Stats::kmeans_fit(x, k, 20, 42):unwrap()
+  val clusters = Stats::kmeans_fit(x, 4, 20, 42):unwrap()
   var check = int(round(fit:intercept * 1000.0)) + int(round(clusters:inertia * 1000.0))
   for j, beta in fit:coefficients { check += int(round(beta * 1000.0)) * (j + 1) }
   for i, label in clusters:assignments { check += (i + 1) * label }

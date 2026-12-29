@@ -13,8 +13,15 @@ fn payload(size int) []byte {
 fn exchange(c WSConn) {
   assert c:send_ping(payload(126)) is Result::Failure
   assert c:close(1005, "") is Result::Failure
+  for bad in [[0x80], [0xC2], [0xE0, 0xA0], [0xF0, 0x90, 0x80], [0xC0, 0x80], [0xE0, 0x9F, 0xBF], [0xF0, 0x8F, 0xBF, 0xBF], [0xED, 0xA0, 0x80], [0xF4, 0x90, 0x80, 0x80], [0xF5, 0x80, 0x80, 0x80], [0xE1, 0x80, 65]] {
+    val buf = string_builder(4)
+    for b in bad { buf:write_byte(byte(b)) }
+    val invalid = buf:to_string()
+    assert c:send_text(invalid) is Result::Failure
+    assert c:close(1000, invalid) is Result::Failure
+  }
   c:send_text("hello"):unwrap()
-  assert c:recv():unwrap() == Message::Text("café 世界")
+  assert c:recv():unwrap() == Message::Text("café 世界𐀀")
   for size in [0, 125, 1024, 70000] {
     val data = payload(size)
     c:send_binary(data):unwrap()
@@ -40,7 +47,7 @@ test "client and server exchange text, binary, ping and close" {
 
 fn serve(c WSConn) {
   assert c:recv():unwrap() == Message::Text("hello")
-  c:send_text("café 世界"):unwrap()
+  c:send_text("café 世界𐀀"):unwrap()
   for size in [0, 125, 1024, 70000] {
     val data = payload(size)
     assert c:recv():unwrap() == Message::Binary(data)

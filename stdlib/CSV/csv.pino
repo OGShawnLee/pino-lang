@@ -95,9 +95,48 @@ pub struct CSVReader {
 pub fn parse_with(src string, opts CSVOptions) Result[[][]string, string] {
   var reader = CSVReader { src: src, opts: opts }
   var rows = [][]string
-  for {
-    val row = reader:next_row()?
-    if row:len == 0 { break }
+  if not valid(opts) { return Result::Failure("Expected one non-quote, non-newline delimiter.") }
+  val n = src:byte_len
+  rows:reserve(min(n // 32, 65536))
+  val sep = opts:delimiter:byte_at(0)
+  val simple = opts:delimiter:byte_len == 1 and not opts:trim_spaces
+  var cols = 0
+  for reader:pos < n {
+    if not simple {
+      rows:push(reader:next_row()?)
+      continue
+    }
+    var row = []string
+    row:reserve(cols)
+    var start = reader:pos
+    var i = start
+    for {
+      if i == n {
+        row:push(src:byte_slice(start, i))
+        reader:pos = i
+        break
+      }
+      val b = src:byte_at(i)
+      if b == byte('"') {
+        # Replay this record with the full reader, including quote diagnostics.
+        row = reader:next_row()?
+        break
+      }
+      if b == sep {
+        row:push(src:byte_slice(start, i))
+        start = i + 1
+      } else if b == byte('\n') or b == byte('\r') {
+        row:push(src:byte_slice(start, i))
+        if b == byte('\r') {
+          i += 1
+          if i == n or src:byte_at(i) != byte('\n') { return Result::Failure("Expected delimiter or newline at byte $i.") }
+        }
+        reader:pos = i + 1
+        break
+      }
+      i += 1
+    }
+    if cols == 0 { cols = min(row:len, 1024) }
     rows:push(row)
   }
   return Result::Success(rows)

@@ -3,25 +3,33 @@ module DataFrame
 import STD::CSV
 
 fn infer(values []string) Column {
-  if values:len == 0 { return Column::Strings(values) }
-  for v in values { if v == "" { return Column::Strings(values) } }
-  var ints = []int
-  for v in values {
-    match int(v) {
-      when Result::Success(x) { ints:push(x) }
+  if values:len == 0 or values[0] == "" { return Column::Strings(values) }
+  if int(values[0]) is Result::Success(first) {
+    var ints = []int
+    ints:reserve(values:len)
+    ints:push(first)
+    for i in 1 .. values:len {
+      if values[i] == "" { return Column::Strings(values) }
+      if int(values[i]) is Result::Success(x) { ints:push(x) }
       else { break }
     }
+    if ints:len == values:len { return Column::Ints(ints) }
   }
-  if ints:len == values:len { return Column::Ints(ints) }
-  var floats = []float
-  for v in values {
-    match float(v) {
-      when Result::Success(x) { floats:push(x) }
-      else { break }
+  # A later decimal can promote an integer prefix to a float column.
+  if float(values[0]) is Result::Success(first) {
+    var floats = []float
+    floats:reserve(values:len)
+    floats:push(first)
+    for i in 1 .. values:len {
+      if values[i] == "" { return Column::Strings(values) }
+      if float(values[i]) is Result::Success(x) { floats:push(x) }
+      else { return Column::Strings(values) }
     }
+    return Column::Floats(floats)
   }
-  if floats:len == values:len { return Column::Floats(floats) }
+  if values[0] != "true" and values[0] != "false" { return Column::Strings(values) }
   var flags = []bool
+  flags:reserve(values:len)
   for v in values {
     if v != "true" and v != "false" { return Column::Strings(values) }
     flags:push(v == "true")
@@ -29,7 +37,56 @@ fn infer(values []string) Column {
   return Column::Bools(flags)
 }
 
+# Stage plain decimal records without creating a string for every cell.
+# Anything ambiguous goes through CSV and the normal inference rules.
+fn integer_columns(text string) Option[[]NamedColumn] {
+  val n = text:byte_len
+  var i = 0
+  for i < n and text:byte_at(i) != byte('\n') {
+    if text:byte_at(i) == byte('"') or text:byte_at(i) == byte('\r') { return Option::None }
+    i += 1
+  }
+  if i + 1 >= n { return Option::None }
+  val names = text:byte_slice(0, i):split(",")
+  i += 1
+  var data = []int
+  data:reserve(min((n - i) // 3, 65536))
+  var fields = 0
+  for i < n {
+    val start = i
+    var x = 0
+    for i < n {
+      val b = int(text:byte_at(i))
+      if b < 48 or b > 57 { break }
+      # Eighteen digits always fit a signed 64-bit integer.
+      if i - start >= 18 { return Option::None }
+      x = x * 10 + b - 48
+      i += 1
+    }
+    if start == i { return Option::None }
+    data:push(x)
+    fields += 1
+    if i == n or text:byte_at(i) == byte('\n') {
+      if fields != names:len { return Option::None }
+      fields = 0
+    } else if text:byte_at(i) != byte(',') { return Option::None }
+    i += 1
+  }
+  if fields != 0 { return Option::None }
+  var columns = []NamedColumn
+  columns:reserve(names:len)
+  val rows = data:len // names:len
+  for j, name in names {
+    var xs = []int
+    xs:reserve(rows)
+    for r in rows { xs:push(data[r * names:len + j]) }
+    columns:push(NamedColumn { name: name, col: Column::Ints(xs) })
+  }
+  return Option::Some(columns)
+}
+
 pub fn from_csv(text string) Result[DataFrame, string] {
+  if integer_columns(text) is Option::Some(cols) { return from_columns(cols) }
   val rows = CSV::parse(text)?
   if rows:len == 0 { return Result::Failure("Missing CSV header.") }
   val names = rows[0]
@@ -37,6 +94,7 @@ pub fn from_csv(text string) Result[DataFrame, string] {
     if rows[i]:len != names:len { return Result::Failure("Incorrect field count at row $i.") }
   }
   var columns = []NamedColumn
+  columns:reserve(names:len)
   for j in names:len {
     var values = []string
     values:reserve(rows:len - 1)

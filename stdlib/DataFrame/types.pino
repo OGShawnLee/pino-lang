@@ -137,3 +137,96 @@ pub fn slice(df DataFrame, start int, count int) DataFrame {
 
 pub fn head(df DataFrame, n int) DataFrame { return slice(df, 0, n) }
 pub fn tail(df DataFrame, n int) DataFrame { return slice(df, df:rows - max(0, n), n) }
+
+# Stable index merges for each column type. Equal keys stay in input order.
+fn sort_ints(xs []int, ascending bool, mut idx []int, mut tmp []int, lo int, hi int) {
+  if hi - lo < 2 { return }
+  val mid = lo + (hi - lo) // 2
+  sort_ints(xs, ascending, mut idx, mut tmp, lo, mid)
+  sort_ints(xs, ascending, mut idx, mut tmp, mid, hi)
+  var i = lo
+  var j = mid
+  for k in lo .. hi {
+    var right = i == mid
+    if i < mid and j < hi {
+      right = if ascending then xs[idx[j]] < xs[idx[i]] else xs[idx[i]] < xs[idx[j]]
+    }
+    if right {
+      tmp[k] = idx[j]
+      j += 1
+    } else {
+      tmp[k] = idx[i]
+      i += 1
+    }
+  }
+  for k in lo .. hi { idx[k] = tmp[k] }
+}
+
+fn sort_floats(xs []float, ascending bool, mut idx []int, mut tmp []int, lo int, hi int) {
+  if hi - lo < 2 { return }
+  val mid = lo + (hi - lo) // 2
+  sort_floats(xs, ascending, mut idx, mut tmp, lo, mid)
+  sort_floats(xs, ascending, mut idx, mut tmp, mid, hi)
+  var i = lo
+  var j = mid
+  for k in lo .. hi {
+    var right = i == mid
+    if i < mid and j < hi {
+      right = if ascending then xs[idx[j]] < xs[idx[i]] else xs[idx[i]] < xs[idx[j]]
+    }
+    if right {
+      tmp[k] = idx[j]
+      j += 1
+    } else {
+      tmp[k] = idx[i]
+      i += 1
+    }
+  }
+  for k in lo .. hi { idx[k] = tmp[k] }
+}
+
+fn sort_strings(xs []string, ascending bool, mut idx []int, mut tmp []int, lo int, hi int) {
+  if hi - lo < 2 { return }
+  val mid = lo + (hi - lo) // 2
+  sort_strings(xs, ascending, mut idx, mut tmp, lo, mid)
+  sort_strings(xs, ascending, mut idx, mut tmp, mid, hi)
+  var i = lo
+  var j = mid
+  for k in lo .. hi {
+    var right = i == mid
+    if i < mid and j < hi {
+      right = if ascending then xs[idx[j]] < xs[idx[i]] else xs[idx[i]] < xs[idx[j]]
+    }
+    if right {
+      tmp[k] = idx[j]
+      j += 1
+    } else {
+      tmp[k] = idx[i]
+      i += 1
+    }
+  }
+  for k in lo .. hi { idx[k] = tmp[k] }
+}
+
+fn sort_bools(xs []bool, ascending bool, mut idx []int, mut tmp []int, lo int, hi int) {
+  if hi - lo < 2 { return }
+  val mid = lo + (hi - lo) // 2
+  sort_bools(xs, ascending, mut idx, mut tmp, lo, mid)
+  sort_bools(xs, ascending, mut idx, mut tmp, mid, hi)
+  var i = lo
+  var j = mid
+  for k in lo .. hi {
+    var right = i == mid
+    if i < mid and j < hi {
+      right = if ascending then not xs[idx[j]] and xs[idx[i]] else not xs[idx[i]] and xs[idx[j]]
+    }
+    if right {
+      tmp[k] = idx[j]
+      j += 1
+    } else {
+      tmp[k] = idx[i]
+      i += 1
+    }
+  }
+  for k in lo .. hi { idx[k] = tmp[k] }
+}
