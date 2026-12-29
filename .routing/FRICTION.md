@@ -8,16 +8,21 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Perf Opportunities (Open — Active Native Pino)
 
+- **Ticket `223a` / `224-design` (`224-p2`) — Reachability / dead-function pruning before feature scan & C emission (`Lowerer/functions.pino`, `CEmitter/emitter.pino`)**: currently `emit_with_features` emits every function in `m:funcs` (importing `STD::REST` grew `receipt_service.pino` emitted C from `296 KB` → `639 KB` of unused middleware helpers!). Pruning unreachable functions & compacting `sh_types` halves emitted C and speeds up FTLC/GCC/TCC builds across all `STD::` apps.
+- **Ticket `224-design` — Bulk raw-vector `Channel` snapshots for `int`/`f32`/`f16`, direct scalar `sh_find`/`sh_eq` loops, `TypeTable.intern` hash mix, single-pass `parser_parse_number` span callback, and `SQL/pull` pre-sorted order vector**.
 - **Ticket `163` / `181` / `213` — Workspace parse cache, shared LSP project snapshot (`LSP/{imports,server}.pino`), once-per-source path normalization (`Modules.pino`) & mtime-aware directory export cache**: avoid reparsing shared dependencies and repeated workspace manifest walks per LSP edit.
 - **Ticket `206b` — Zero-extra-copy `sh_tls_text` (`CEmitter/tls.pino`)**: saves 1 buffer copy per full TLS text read.
 - **Ticket `202e` — Separate flat-JSON cursor/error frame in `json_flat.pino` (`self-host/modules/CEmitter/`)**: shrinks flat decoder stack in mixed flat+nested programs.
 - **Ticket `218c` — Zero-copy UTF-8 validation predicate for `STD::WS` `send_text`** (`STD::Redis` `RespReader:payload` per-block `reserve` resolved in `223b`).
 - **Ticket `221b` — Count prepass for dense `ReAsciiRun` `find_all` (`re_api.inc`) & non-overlapping prepass for multi-byte `pino_str_split` (`str_format.inc`)**.
 - **Ticket `201o` — Zero-copy `tls_posix_fill()` BIO (`tls_posix.inc`)**: remaining POSIX TLS optimization.
-- **Ticket `220a` (`self-host/modules/CEmitter/` — Dispatched in `221a`):** wire `pino_str_append_owned_n`, `is_keyword` `static inline`, `Role::Local` borrowed `ShRec` & unique `mut` vector specialization (`lexer`/`quicksort`), zero-RC `word-count` probes + outer `split` fusion, fast leaf `sh_dec_u`, non-negative `%`, multi-branch/param FBIP!
+- **Ticket `221a` (`self-host/modules/CEmitter/`):** propagate element bounds in `range.pino:find_nonneg_vals` across permutation-only functions (eliminating remaining signed-modulo correction in `sort`), index slot uses per function in `snapshot.pino:plan_snapshot_items`, and consider mixed literal+int runtime append helper for `strings.pino:emit_append_parts`.
+- **Ticket `224b.1` (`runtime-re/numeric/convert.inc`):** fast `>= 65520` overflow early-return in `pino_u64_to_f16` (skipping 6-step leading-bit search).
 
 ## Open (Active Native Pino)
 
+- **Ticket `223a`:** `self-host/test/lsp_test.pino:803` asserts `STD::Math` is absent from `STD::`, which fails if `PINO_STDLIB` points at the repo `stdlib/` now that `STD::Math` exists (`222a`); switch that negative assertion to a guaranteed nonexistent module name (e.g., `STD::NoSuchModule`).
+- **Ticket `222b`:** GCC 16 LTO `-Werror=stringop-overflow` false positive on compile-time constant `k` passed to `STD::Stats::kmeans_fit` (`stdlib/Stats/models.pino`).
 - **Ticket `205`:** `Checker/http_pool.pino` rejects `Channel:recv`/`try_recv` inside HTTP pool workers (`PN3605`), forcing concurrent services with shared channel-backed DB/Redis pools to split into an edge + core process (`env(...)` in HTTP pool resolved in `202c`).
 - **Tickets `200b` / `207b` / `209a`:** `Checker/concurrency.pino` rejects `Channel` inside captured structs/requests (3× recurring `PN3603` pre-join loop friction resolved in `202c`!).
 - **Ticket `136`:** `pino check` writes diagnostics to `stdout` while `pino run` writes diagnostics to `stderr` (inconsistent stream convention across CLI subcommands).
@@ -27,6 +32,11 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Resolved (recent — 0.6 Sprint)
 
+- **Daedalus Opt-In C99 Numeric Runtime (`pino_numeric`: Binary16, Exact Zero-Double-Rounding Conversions, 12 Checked Casts & 6.42M Checks)** → `224b.1` (`56c17d95`, `runtime-re/` + `tools/verify.ps1`, `73` files UTF-8/LF, `80/80` checks, `6,423,313` checks, `allocs=58,037 == frees=58,037`, `0` bytes disabled, `0` warnings/leaks).
+- **Operation Overdrive Pass 3 (`self-host/`: `pino_str_append_owned_n`, `static inline` `is_keyword` `-32.1%` `lexer`, Borrowed Local `ShRec`, Unique `mut` Vecs, Zero-RC Probes `-99.6%` & Multi-Branch FBIP 2.0)** → `221a` (`ed433a7d`, `self-host/`, `45/45` suites, `-5.6%` GCC / `-8.0%` FTLC geomean, Stage 0 promoted).
+- **Open Normative Decision Drafts (`D-208` Daedalus, `D-209` SQLite, `D-210` Romdeau)** → `224-0` (`a89763d5`, `spec/decisions/`, `Status: open`, `7/7` `SpecLintTests`, `Friction: None`).
+
+- **Rename `STD::Gzip` → `STD::GZIP`, `STD::REST` Production Middleware Pack & 45-Suite Bootstrap** → `223a` (`427640cf`, `stdlib/{GZIP,REST}/` + `tools/bootstrap-selfhost.ps1`, 5 opt-in middleware modules `33–89` LOC, `27/27` FTLC/TCC/strict GCC `0` warnings/leaks, `45/45` bootstrap, `~/.pino/stdlib/{GZIP,REST}/` synced).
 - **Production Cloud DB TLS Pack (`STD::Postgres` & `STD::MySQL` StartTLS + Full `caching_sha2_password` TLS, `STD::Redis` `rediss://` + Block Reserve)** → `223b` (`55988b0f`, `stdlib/{Postgres,MySQL,Redis}/`, `0/0/0` `PINO_TLS` hits on plain suites, `12/12` FTLC & strict GCC runs `0` warnings/leaks, `~/.pino/stdlib/` synced).
 - **Data Science Pack #2 — Pure-Pino `STD::DataFrame`, `STD::Tensor` (2-Layer MLP `100%` XOR) & Pino vs Python 3.14 Benchmark (`41.5×` matmul)** → `222b` (`348f4962`, `stdlib/{DataFrame,Tensor}/` + `benchmarks/data-science-vs-python/`, max `201` LOC, `12/12` FTLC/TCC/strict GCC `0` warnings/leaks, `~/.pino/stdlib/` synced — **23 `STD::` modules**).
 
