@@ -8,35 +8,21 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 
 ## Security Findings (Open — Active Native Pino)
 
-Full 100% line-by-line Operation Aegis Phase 1 defensive audits completed at `1139d566` (**141 files, 31,981 LOC** audited by Gemini Helium High — **1 P0 Critical, 18 P1 High, 25 P2 Medium, 20 P3 Low**; reports in `.tickets/229-aegis/audit-229{a,b,c,d}-*.md`):
+Full 100% line-by-line Operation Aegis Phase 1 defensive audits completed at `1139d566` (**141 files, 31,981 LOC** audited by Gemini Helium High — reports in `.tickets/229-aegis/audit-229{a,b,c,d}-*.md`), followed by **Phase 2 P0/P1 Remediation (`229k` `d2d9bdef`, `229j` `355647fd`, `229i` `fdcd5f6c`)**:
 
-- **P0 Critical (1 — Fix First!):**
-  - **`AEGIS-D-01` (`self-host/modules/CEmitter/loop_hoist.pino:420-435,455-466,563-586`):** BCE OOB bypass when a cached `len` local slot is mutated via `Op::Write(Op::Addr(n))` without invalidating `plan_loop_local_bce` / `plan_range_bce`.
-- **P1 High — `self-host/` Codegen (`229d`, 4 findings):**
-  - **`AEGIS-D-02` (`loop_hoist.pino:47-63`, `fast_loops.pino:87-96`):** Negative loop-index BCE bypass via unchecked `Op::Write` / repeated `Op::Store` in `pre`.
-  - **`AEGIS-D-03` (`fast_loops.pino:195-214,240-270`):** Stale preheader bounds and unchecked exit edges in `try_hoare_fast_loop`.
-  - **`AEGIS-D-04` (`operations.pino:280`, `runtime.pino:184-187`):** Signed `int64_t` overflow UB & unchecked `size_t` table math in `sh_collection("reserve")`, `sh_grow`, `sh_map_room`, `sh_reindex`, `sh_lookup`.
-  - **`AEGIS-D-05` (`runtime.pino:322-360`, `str_api.inc:133-179`, `str_search.inc:439-461`):** Unkeyed deterministic hashing (`sh_hash` / `pino_str_hash`) + linear probing (CWE-407 HashDoS).
-- **P1 High — `runtime-re/` Core (`229a`, 4 findings):**
-  - **`AEGIS-A-01` (`io/io_process.inc:240-316`):** Win32 `CreateProcess` implicit `cmd.exe` quoting bypass for `.bat`/`.cmd` (BatBadBut, CWE-78).
-  - **`AEGIS-A-02` (`numeric/format.inc:205-215`):** 32-bit inline SSO overflow in `pino_u64_to_str` and `pino_f32_to_str`.
-  - **`AEGIS-A-03` (`io/io_process.inc:261-263,438-441`):** Unchecked `size_t` overflow in Win32/POSIX `run_process` allocation sizes.
-  - **`AEGIS-A-04` (`io/io_process.inc:271-316`):** Win32 `CreatePipe` + `bInheritHandles = TRUE` cross-thread handle inheritance race under `PINO_THREADS`.
-- **P1 High — `runtime-re/` Net/Parsers/Crypto (`229b`, 4 findings):**
-  - **`AEGIS-B-01` (`regex/re_compile.inc:500-523`):** Nested bounded quantifiers `((a{100}){100}){100}` bypass per-quantifier `PINO_RE_MAX_REPEAT = 1000` + uncapped parser/compiler recursion depth.
-  - **`AEGIS-B-02` (`tls/tls_win32.inc:332-343`, `tls/tls_posix.inc:36-49`):** Missing explicit TLS >= 1.2 minimum protocol pin + SChannel certificate revocation flags.
-  - **`AEGIS-B-03` (`tls/tls_win32.inc:519-526`, `tls/tls_posix.inc:186-193`):** Premature TCP EOF without TLS `close_notify` treated as orderly EOF (truncation risk on EOF-delimited HTTP/1.1).
-  - **`AEGIS-B-04` (`tls/tls_win32.inc:123`, `encoding/enc_crypto_time.inc:237`):** Unqualified `LoadLibraryA("secur32.dll"|"advapi32.dll")` → switch to `LoadLibraryExA(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
-- **P1 High — `stdlib/` (`229c`, 6 findings):**
-  - **`AEGIS-C-01` (`stdlib/MySQL/packet.pino:101-176`):** Up to 1 GiB pre-auth packet `reserve(n)` & unbounded result-row accumulation.
-  - **`AEGIS-C-02` (`stdlib/Redis/{resp,conn}.pino`):** 512 MiB × 64-level RESP decode without global byte/node budget + unbounded `SCAN`/`PubSub` queues.
-  - **`AEGIS-C-03` (`stdlib/Diff/myers.pino:49-65`):** Unbounded `O(D^2)` trace matrix in `Diff::diff_lines` (~6.4 GiB on 20k disjoint lines).
-  - **`AEGIS-C-04` (`stdlib/Postgres/{scram,conn}.pino`):** Plaintext default + unconditional cleartext/MD5 auth downgrade acceptance.
-  - **`AEGIS-C-05` (`stdlib/Postgres/{wire,query}.pino`):** Missing post-login timeout & unbounded async `N`/`S`/`A` / `pending` / `rows` accumulation.
-  - **`AEGIS-C-06` (`stdlib/S3/{client,sigv4}.pino`):** Missing `bucket` host validation & unnormalized `key` dot-segments (path traversal).
-- **Key P2 Medium (25 total across audits):** `AEGIS-A-05` (`contains_nul` missing in `pino_read_file`), `AEGIS-A-08` (ownerless-view alias in `pino_str_append_owned`), `AEGIS-B-05` (`volatile` barrier in `pino_constant_time_eq`), `AEGIS-B-06` (SChannel `in_buf`/renegotiation caps), `AEGIS-D-07` (`-fwrapv`, `-fstack-protector-strong`, `_FORTIFY_SOURCE=2` in `NativeDeps.pino`), `AEGIS-D-08` (predictable temp files in `Driver.pino`), `AEGIS-D-09` (latent `fbip.pino` checks). Full details in `.tickets/229-aegis/audit-229{a,b,c,d}-*.md`.
+- **P0 Critical: 0 open!** (`AEGIS-D-01` resolved in `229i` `fdcd5f6c`.)
+- **P1 High: 0 open!** (All 18 P1 High resolved across `229i` `AEGIS-D-02..D-05`, `229j` `AEGIS-A-01..04` + `AEGIS-B-01..04` + `D-05`, and `229k` `AEGIS-C-01..06`!)
+- **Remaining P2 Medium (20 open from Phase 1 + 1 new in `229j`):**
+  - `runtime-re/` Core (`229a`): `AEGIS-A-06` & `A-07` (`alloc_debug.inc` debug-only size/magic checks), `AEGIS-A-09` (`str_core.inc` `PINO_STR_MAX_BYTES` overflow checks), `AEGIS-A-10`..`A-11` (see `audit-229a-runtime-core.md`). *(Resolved: `A-05`, `A-08` in `229j`.)*
+  - `runtime-re/` Net/Parsers/Crypto (`229b`): `AEGIS-B-06` (SChannel `in_buf`/renegotiation caps), `AEGIS-B-07` (blocking HTTP pool concurrency/options caps), `AEGIS-B-08` (`re_out_append`/`pino_regex_replace` arithmetic), `AEGIS-B-09` (OpenSSL SNI/`SSL_set1_host` on IP literals), plus new `229j` `re_parse_1.inc:145` (`set_error_reason` truncates security-limit reason when pattern `> ~200 B`). *(Resolved: `B-05` in `229j`.)*
+  - `stdlib/` (`229c`): `AEGIS-C-07`..`C-14` (`MySQL` SHA-1 `mysql_native_password` opt-in & per-read timeout, `Postgres` plaintext default `sslmode: ""`, `JWT`/`REST`/`YAML`/`WS`/`Template` medium bounds — see `audit-229c-stdlib.md`).
+  - `self-host/` (`229d`): `AEGIS-D-06` (unbounded recursion in `sh_hash`/`sh_eq`/`sh_show`/union helpers), `AEGIS-D-08` (predictable temp files in `Driver::temporary`), `AEGIS-D-10` (latent `sh_convert` tag overwrite). *(Resolved: `D-07`, `D-09` in `229i`.)*
+  - Linux CI note (`229i` / `229j`): `tls_posix.inc` OpenSSL >= 1.2 & `close_notify` checks and `-D_FORTIFY_SOURCE=2` on Linux distros that predefine `_FORTIFY_SOURCE=3` need Linux CI verification.
+- **Remaining P3 Low:** 20 from Phase 1 (`audit-229{a,b,c,d}-*.md`) + minor follow-ups logged in `229i`/`229j`/`229k` changelogs (`Redis::scan` `max_scan_keys`, `MySQL` expanded row overhead, `io_process.inc` 1024-char Win32 stack path buffer, `RtlGenRandom` → `BCryptGenRandom`).
 
 ## Perf Opportunities (Open — Active Native Pino)
+
+- **Tickets `229i` / `229j` / `229k` — Post-Aegis micro-optimizations:** hoist `sh_hash_seed()` out of `sh_hash`/`sh_reindex`/`sh_lookup` loops + short-circuit `!o->len` in `sh_probe` (`CEmitter/runtime.pino`), index `Op::Store` once per function in `collect_len_slot_stats` (`CEmitter/loop_hoist.pino`), skip `SearchPath` on explicit `.exe` paths (`io_process.inc`), cache `pino_str_hash_seed` under TCC+`PINO_THREADS` (`str_api.inc`), and add bulk slice copy in `MySQL::receive_bytes`/`Postgres::State::read` + geometric `reserve` in `Redis::Decoder::payload`.
 
 - **Ticket `221e` — Sizing prepass for unequal-width `pino_str_replace` (`str_search.inc`) & cached-ASCII shortcut in `re_ascii_run_replace` (`re_api.inc`)**.
 - **Ticket `221d` — Typed scalar `sh_hash` (`CEmitter/runtime.pino`), hit-before-grow `sh_pack_edge` (`CEmitter/concurrency.pino`), single-pass PATH quote strip (`Driver.pino`)**.
@@ -60,6 +46,10 @@ Full 100% line-by-line Operation Aegis Phase 1 defensive audits completed at `11
 - **Ticket `159`:** FTLC 0.4.26 on Windows returns `ENOSYS` from POSIX `fork()` in `pino_io.c`; worked around in `self-host` FTLC unity output via `posix_spawnp`.
 
 ## Resolved (recent — 0.6 Sprint)
+
+- **Operation Aegis Remediation #1 — `self-host/` P0 BCE + P1 Overflow/HashDoS + Hardening (`-fwrapv`, `-fstack-protector-strong`, `_FORTIFY_SOURCE=2`, RELRO) & FBIP Guards (`AEGIS-D-01..05`, `D-07`, `D-09`)** → `229i` (`fdcd5f6c`, `self-host/`, max module `658` LOC, `47/47` bootstrap suites byte-identical SHA-256 `095DBD52...`, `0` `PINO_THREADS|PINO_TLS` refs, `0` warnings/leaks, Stage 0 `~/.pino/pino.exe` promoted).
+- **Operation Aegis Remediation #2 — `runtime-re/` All 8 P1 + Key P2 + CSPRNG-Seeded `pino_str_hash` (`AEGIS-A-01..05, A-08`, `AEGIS-B-01..05`, `D-05`)** → `229j` (`355647fd`, `runtime-re/`, `77` files UTF-8/LF, max `712` LOC, `80/80` GCC+TCC compile checks, **`10,510,955` checks**, `allocs=58,493 == frees=58,493`, `0` warnings/leaks, `~/.pino/runtime-re/` synced).
+- **Operation Aegis Remediation #3 — `stdlib/` All 6 P1 Anti-DoS, Auth Downgrade & S3 Validation Fixes (`AEGIS-C-01..06`)** → `229k` (`d2d9bdef`, `stdlib/{MySQL,Redis,Diff,Postgres,S3}/`, max `665` LOC, `5/5` FTLC + strict GCC + `3/3` TLS suites `0` warnings/leaks, `~/.pino/stdlib/` synced).
 
 - **Runtime C99 Perf Pass 33 (Exact-Sized `ReAsciiRun replace` `1.74×`/`0` Reallocs, `json_target_float` Int Fast Path `4.16×`/`5.08×` & `pino_str_append_lit_i64_lit`)** → `221e` (`5f3e2832`, `runtime-re/`, `77` files UTF-8/LF, `80/80` checks, `10,510,884` checks, `allocs=58,290 == frees=58,290`, `~/.pino/runtime-re/` synced).
 
