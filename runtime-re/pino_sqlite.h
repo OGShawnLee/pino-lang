@@ -11,6 +11,7 @@ extern "C" {
 
 typedef struct PinoSQLiteDB PinoSQLiteDB;
 typedef struct PinoSQLiteStmt PinoSQLiteStmt;
+typedef struct PinoSQLiteTx PinoSQLiteTx;
 
 typedef enum PinoSQLiteMode {
   PINO_SQLITE_MODE_READ_ONLY, PINO_SQLITE_MODE_READ_WRITE,
@@ -98,6 +99,21 @@ PinoSQLiteStatus pino_sqlite_stmt_query(PinoSQLiteStmt* stmt, const PinoSQLiteVa
 PinoSQLiteStatus pino_sqlite_db_exec(PinoSQLiteDB* db, PinoString sql, const PinoSQLiteValue* params,
                                      size_t param_count, PinoSQLiteChange* out_change);
 PinoSQLiteStatus pino_sqlite_db_query(PinoSQLiteDB* db, PinoString sql, const PinoSQLiteValue* params,
+                                      size_t param_count, PinoSQLiteRows* out_rows);
+
+/* Only the innermost callback may run SQL on this connection. It borrows
+ * tx and returns an owned status. Retained aliases expire and statements
+ * close when the callback returns. All user PRAGMAs, ATTACH, DETACH and
+ * transaction/savepoint commands are denied by the connection authorizer. */
+typedef PinoSQLiteStatus (*PinoSQLiteTxFn)(PinoSQLiteTx* tx, void* ctx);
+void pino_sqlite_tx_retain(PinoSQLiteTx* tx);
+void pino_sqlite_tx_release(PinoSQLiteTx* tx);
+PinoSQLiteStatus pino_sqlite_transaction(PinoSQLiteDB* db, PinoSQLiteTxFn body, void* ctx);
+PinoSQLiteStatus pino_sqlite_savepoint(PinoSQLiteTx* parent, PinoSQLiteTxFn body, void* ctx);
+PinoSQLiteStatus pino_sqlite_tx_prepare(PinoSQLiteTx* tx, PinoString sql, PinoSQLiteStmt** out_stmt);
+PinoSQLiteStatus pino_sqlite_tx_exec(PinoSQLiteTx* tx, PinoString sql, const PinoSQLiteValue* params,
+                                     size_t param_count, PinoSQLiteChange* out_change);
+PinoSQLiteStatus pino_sqlite_tx_query(PinoSQLiteTx* tx, PinoString sql, const PinoSQLiteValue* params,
                                       size_t param_count, PinoSQLiteRows* out_rows);
 
 /* Raw engine types are distinct from the owner-local Pino wrappers. SQLite's

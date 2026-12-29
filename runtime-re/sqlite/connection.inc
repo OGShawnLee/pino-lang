@@ -3,6 +3,10 @@ struct PinoSQLiteDB {
   int32_t rc;
   int32_t live_stmts;
   int32_t scope_depth;
+  uint64_t next_gen, scope_gens[34]; /* root, transaction, 32 savepoints */
+  PinoSQLiteStmt* scoped_stmts; /* non-owning, newest first */
+  bool tainted, in_wrapper_sql;
+  bool saw_action, direct_write; /* classification for the current prepare */
   PinoAlloc* alloc;
   const PinoSQLiteApi* api;
   struct sqlite3* raw;
@@ -10,6 +14,9 @@ struct PinoSQLiteDB {
 };
 
 #ifndef PINO_SQLITE_DB_LAYOUT_ONLY
+
+static int sqlite_authorize(void*, int, const char*, const char*, const char*, const char*);
+static PinoSQLiteStatus sqlite_scope_check(PinoSQLiteDB* db, uint64_t gen);
 
 enum {
   PINO_SQL_OPEN_READONLY = 0x00000001,
@@ -158,10 +165,18 @@ PinoSQLiteStatus pino_sqlite_open(PinoString path, PinoSQLiteOptions opts, PinoS
     return s;
   }
 
-  /* Only publish or allocate a wrapper once every configuration step passed. */
+  /* The authorizer needs a stable context for the entire connection lifetime.
+   * Install it after the configuration PRAGMAs and before publishing db. */
   PinoAlloc* alloc = pino_cur_alloc;
   PinoSQLiteDB* db = (PinoSQLiteDB*)PINO_ALLOC(alloc, sizeof *db, "SQLite database");
-  *db = (PinoSQLiteDB){.rc = 1, .alloc = alloc, .api = api, .raw = raw, .opts = opts};
+  *db = (PinoSQLiteDB){.rc = 1, .next_gen = 1, .alloc = alloc, .api = api, .raw = raw, .opts = opts};
+  rc = api->set_authorizer(raw, sqlite_authorize, db);
+  if (rc) {
+    s = sqlite_raw_error(api, raw, PINO_SQLITE_ERR_OPEN, rc, "Could not install the database authorizer.");
+    if (api->close_v2(raw)) s.cleanup = PINO_STR_LIT("Could not close the database.");
+    pino_dealloc(alloc, db, sizeof *db);
+    return s;
+  }
   *out_db = db;
   return s;
 }

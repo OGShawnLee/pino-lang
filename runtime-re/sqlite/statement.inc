@@ -9,11 +9,14 @@ struct PinoSQLiteStmt {
   struct sqlite3_stmt* raw;
   int slots;
   bool dml;
+  uint64_t scope_gen;
+  PinoSQLiteStmt *prev, *next;
 };
 
 enum {
   PINO_SQL_BUSY = 5, PINO_SQL_LOCKED = 6, PINO_SQL_NOMEM = 7, PINO_SQL_READONLY = 8,
-  PINO_SQL_TOOBIG = 18, PINO_SQL_CONSTRAINT = 19, PINO_SQL_ROW = 100, PINO_SQL_DONE = 101,
+  PINO_SQL_TOOBIG = 18, PINO_SQL_CONSTRAINT = 19, PINO_SQL_AUTH = 23,
+  PINO_SQL_ROW = 100, PINO_SQL_DONE = 101,
   PINO_SQL_INTEGER = 1, PINO_SQL_FLOAT, PINO_SQL_TEXT, PINO_SQL_BLOB, PINO_SQL_NULL,
   PINO_SQL_PERSISTENT = 1, PINO_SQL_LIMIT_LENGTH = 0
 };
@@ -28,6 +31,7 @@ static PinoSQLiteStatus sqlite_stmt_error(PinoSQLiteDB* db, int rc) {
     case PINO_SQL_READONLY: kind = PINO_SQLITE_ERR_READ_ONLY; break;
     case PINO_SQL_CONSTRAINT: kind = PINO_SQLITE_ERR_CONSTRAINT; break;
     case PINO_SQL_TOOBIG: kind = PINO_SQLITE_ERR_LIMIT; break;
+    case PINO_SQL_AUTH: kind = PINO_SQLITE_ERR_SCOPE; break;
     default: kind = PINO_SQLITE_ERR_ENGINE; break;
   }
   PinoSQLiteStatus s = sqlite_error(kind, kind == PINO_SQLITE_ERR_BUSY ?
@@ -135,11 +139,12 @@ static PinoSQLiteStatus sqlite_scan(const char* p, const char* end, int* slots, 
   return pino_sqlite_status_ok();
 }
 
-static PinoSQLiteStatus sqlite_prepare(PinoSQLiteDB* db, PinoString sql, unsigned flags,
+static PinoSQLiteStatus sqlite_prepare(PinoSQLiteDB* db, uint64_t gen, PinoString sql, unsigned flags,
                                        PinoSQLiteStmt** out) {
+  if (out) *out = NULL;
+  PinoSQLiteStatus s = sqlite_scope_check(db, gen);
+  if (s.kind) return s;
   if (!out) return sqlite_error(PINO_SQLITE_ERR_INVALID, "Expected a statement output.");
-  *out = NULL;
-  if (pino_sqlite_db_is_closed(db)) return sqlite_error(PINO_SQLITE_ERR_CLOSED, "The database is closed.");
   int64_t n = pino_str_len(&sql);
   const char* p = pino_str_data(&sql);
   if (n > 1048576) return sqlite_error(PINO_SQLITE_ERR_LIMIT, "The SQL statement is too large.");
@@ -147,13 +152,17 @@ static PinoSQLiteStatus sqlite_prepare(PinoSQLiteDB* db, PinoString sql, unsigne
   if (!sqlite_utf8(p, (size_t)n)) return sqlite_encoding_error();
   int slots = 0;
   bool dml = false;
-  PinoSQLiteStatus s = sqlite_scan(p, p + n, &slots, &dml);
+  s = sqlite_scan(p, p + n, &slots, &dml);
   if (s.kind) return s;
 
   struct sqlite3_stmt* raw = NULL;
   const char* tail = NULL;
   const PinoSQLiteApi* api = db->api;
+  db->saw_action = db->direct_write = false;
   int rc = api->prepare_v3(db->raw, p, (int)n, flags, &raw, &tail);
+  /* Exclude writes made by triggers. Keep the lexical check too, as
+   * schema changes can authorize writes to SQLite's catalog tables. */
+  if (db->saw_action && !db->direct_write) dml = false;
   if (rc) s = sqlite_stmt_error(db, rc);
   else if (!raw || (uintptr_t)tail <= (uintptr_t)p || (uintptr_t)tail > (uintptr_t)(p + n) ||
            sqlite_skip(tail, p + n) != p + n) s = sqlite_invalid_sql();
@@ -164,7 +173,13 @@ static PinoSQLiteStatus sqlite_prepare(PinoSQLiteDB* db, PinoString sql, unsigne
     return s;
   }
   PinoSQLiteStmt* stmt = PINO_ALLOC(db->alloc, sizeof *stmt, "SQLite statement");
-  *stmt = (PinoSQLiteStmt){1, db->alloc, db, raw, slots, dml};
+  *stmt = (PinoSQLiteStmt){.rc = 1, .alloc = db->alloc, .db = db, .raw = raw,
+                           .slots = slots, .dml = dml, .scope_gen = gen};
+  if (gen) {
+    stmt->next = db->scoped_stmts;
+    if (stmt->next) stmt->next->prev = stmt;
+    db->scoped_stmts = stmt;
+  }
   pino_sqlite_db_retain(db);
   db->live_stmts++;
   *out = stmt;
@@ -172,7 +187,7 @@ static PinoSQLiteStatus sqlite_prepare(PinoSQLiteDB* db, PinoString sql, unsigne
 }
 
 PinoSQLiteStatus pino_sqlite_prepare(PinoSQLiteDB* db, PinoString sql, PinoSQLiteStmt** out) {
-  return sqlite_prepare(db, sql, PINO_SQL_PERSISTENT, out);
+  return sqlite_prepare(db, 0, sql, PINO_SQL_PERSISTENT, out);
 }
 
 bool pino_sqlite_stmt_is_closed(const PinoSQLiteStmt* stmt) {
@@ -182,6 +197,12 @@ bool pino_sqlite_stmt_is_closed(const PinoSQLiteStmt* stmt) {
 static void sqlite_finalize(PinoSQLiteStmt* stmt, PinoSQLiteStatus* s) {
   if (pino_sqlite_stmt_is_closed(stmt)) return;
   PinoSQLiteDB* db = stmt->db;
+  if (stmt->scope_gen) {
+    if (stmt->prev) stmt->prev->next = stmt->next;
+    else db->scoped_stmts = stmt->next;
+    if (stmt->next) stmt->next->prev = stmt->prev;
+    stmt->prev = stmt->next = NULL;
+  }
   sqlite_cleanup(s, db, db->api->finalize(stmt->raw), "Could not finalize the statement.");
   stmt->raw = NULL;
   stmt->db = NULL;
@@ -374,9 +395,10 @@ static PinoSQLiteStatus sqlite_run(PinoSQLiteStmt* stmt, const PinoSQLiteValue* 
   if (pino_sqlite_stmt_is_closed(stmt) || pino_sqlite_db_is_closed(stmt->db))
     return sqlite_error(PINO_SQLITE_ERR_CLOSED, "The statement is closed.");
   PinoSQLiteDB* db = stmt->db;
+  PinoSQLiteStatus s = sqlite_scope_check(db, stmt->scope_gen);
+  if (s.kind) return s;
   const PinoSQLiteApi* api = db->api;
   int cols = api->column_count(stmt->raw);
-  PinoSQLiteStatus s;
   if (!change && !rows) s = sqlite_error(PINO_SQLITE_ERR_INVALID, "Expected a statement output.");
   else if (rows ? cols <= 0 : cols != 0)
     s = sqlite_error(PINO_SQLITE_ERR_INVALID, rows ? "Expected result columns." : "Use query for result columns.");
@@ -404,14 +426,14 @@ static PinoSQLiteStatus sqlite_run(PinoSQLiteStmt* stmt, const PinoSQLiteValue* 
 }
 
 /* Publish only after reset, clear and any one-shot finalization succeed. */
-static PinoSQLiteStatus sqlite_execute(PinoSQLiteStmt* stmt, PinoSQLiteDB* db, PinoString sql,
+static PinoSQLiteStatus sqlite_execute(PinoSQLiteStmt* stmt, PinoSQLiteDB* db, uint64_t gen, PinoString sql,
                                        const PinoSQLiteValue* params, size_t count,
                                        PinoSQLiteChange* change, PinoSQLiteRows* rows) {
   if (rows) *rows = (PinoSQLiteRows){0};
   if (change) *change = (PinoSQLiteChange){0};
   PinoSQLiteStatus s;
   if (db) {
-    s = sqlite_prepare(db, sql, 0, &stmt);
+    s = sqlite_prepare(db, gen, sql, 0, &stmt);
     if (s.kind) return s;
   }
   s = sqlite_run(stmt, params, count, change, rows);
@@ -428,20 +450,20 @@ static PinoSQLiteStatus sqlite_execute(PinoSQLiteStmt* stmt, PinoSQLiteDB* db, P
 
 PinoSQLiteStatus pino_sqlite_stmt_exec(PinoSQLiteStmt* stmt, const PinoSQLiteValue* params,
                                        size_t count, PinoSQLiteChange* change) {
-  return sqlite_execute(stmt, NULL, PINO_STR_EMPTY, params, count, change, NULL);
+  return sqlite_execute(stmt, NULL, 0, PINO_STR_EMPTY, params, count, change, NULL);
 }
 
 PinoSQLiteStatus pino_sqlite_stmt_query(PinoSQLiteStmt* stmt, const PinoSQLiteValue* params,
                                         size_t count, PinoSQLiteRows* rows) {
-  return sqlite_execute(stmt, NULL, PINO_STR_EMPTY, params, count, NULL, rows);
+  return sqlite_execute(stmt, NULL, 0, PINO_STR_EMPTY, params, count, NULL, rows);
 }
 
 PinoSQLiteStatus pino_sqlite_db_exec(PinoSQLiteDB* db, PinoString sql, const PinoSQLiteValue* params,
                                      size_t count, PinoSQLiteChange* change) {
-  return sqlite_execute(NULL, db, sql, params, count, change, NULL);
+  return sqlite_execute(NULL, db, 0, sql, params, count, change, NULL);
 }
 
 PinoSQLiteStatus pino_sqlite_db_query(PinoSQLiteDB* db, PinoString sql, const PinoSQLiteValue* params,
                                       size_t count, PinoSQLiteRows* rows) {
-  return sqlite_execute(NULL, db, sql, params, count, NULL, rows);
+  return sqlite_execute(NULL, db, 0, sql, params, count, NULL, rows);
 }

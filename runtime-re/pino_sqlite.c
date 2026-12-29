@@ -14,6 +14,7 @@
 #include "sqlite/provider.inc"
 #include "sqlite/connection.inc"
 #include "sqlite/statement.inc"
+#include "sqlite/scope.inc"
 #else
 typedef int pino_sqlite_unused_t;
 #endif
