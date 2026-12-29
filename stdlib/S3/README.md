@@ -18,7 +18,7 @@ fn main {
 }
 ```
 
-Use a trusted endpoint including the scheme, an ASCII host and optional port and path prefix. Pass raw object keys. Slashes are preserved and other reserved bytes are percent encoded. An empty bucket argument selects the configured bucket. Defaults are path-style addressing and region `us-east-1`. Set `path_style: false` for bucket-prefixed hosts, `region: "auto"` for R2, and `session_token` for temporary credentials.
+Use a trusted endpoint including the scheme, an ASCII host and optional port and path prefix. Bucket names must be DNS-safe lowercase ASCII labels (`a-z`, `0-9`, `-`, `.`, length 3-63, no leading/trailing dot or hyphen, no `..`, `.-` or `-.`). Pass raw object keys; empty keys, leading `/`, backslashes, control characters (`< 0x20`, `0x7f`) and `.`/`..` path segments are rejected. Slashes are preserved and other reserved bytes are percent encoded. An empty bucket argument selects the configured bucket. Defaults are path-style addressing and region `us-east-1`. Set `path_style: false` for bucket-prefixed hosts, `region: "auto"` for R2, and `session_token` for temporary credentials.
 
 `put_object`, `get_object`, `head_object` and `delete_object` return `Result[HTTPResponse, IOError]`. Check `status` for service errors including 404. The current transport supports plain HTTP and UTF-8 bodies up to 1 MiB. Use it only on a trusted local connection. HTTPS URLs can be presigned offline for use by a TLS-capable client. Treat presigned URLs as credentials.
 

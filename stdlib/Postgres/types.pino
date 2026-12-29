@@ -8,6 +8,12 @@ pub struct PGConfig {
   pub database string = ""
   pub application_name string = "pino"
   pub connect_timeout_ms int = 5000
+  pub query_timeout_ms int = 30000
+  pub max_rows int = 100000
+  pub max_result_bytes int = 67108864
+  pub max_async_messages int = 1024
+  pub max_pending_notifications int = 4096
+  pub allow_insecure_auth bool = false
   pub sslmode string = ""
 }
 
@@ -37,6 +43,7 @@ fn has_nul(s string) bool { return s:contains(str(rune(0))) }
 
 fn valid_config(cfg PGConfig) bool {
   if cfg:port < 1 or cfg:port > 65535 or cfg:connect_timeout_ms < 1 or cfg:user == "" or cfg:host == "" or cfg:host:contains(":") { return false }
+  if cfg:query_timeout_ms < 0 or cfg:max_rows < 1 or cfg:max_result_bytes < 1 or cfg:max_async_messages < 1 or cfg:max_pending_notifications < 1 { return false }
   for s in [cfg:host, cfg:user, cfg:password, cfg:database, cfg:application_name] {
     if has_nul(s) { return false }
   }

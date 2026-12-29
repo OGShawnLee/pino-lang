@@ -1,4 +1,4 @@
-from STD::Diff import diff_lines, stats, unified, apply_unified, Op
+from STD::Diff import diff_lines, diff_lines_limited, stats, unified, apply_unified, Op
 
 fn round_trip(a string, b string) {
   for n in [0, 1, 3] {
@@ -68,6 +68,27 @@ test "large input" {
   val b = rows:join("\n")
   assert stats(diff_lines(a, b)):unchanged == 199
   round_trip(a, b)
+}
+
+test "Aegis C-03 bounded Myers falls back cleanly on large disjoint inputs" {
+  val a_small = "A\nB\nC\nD\nE\nF\n"
+  val b_small = "X\nB\nY\nD\nZ\nF\n"
+  val limited = diff_lines_limited(a_small, b_small, 1)
+  val s_small = stats(limited)
+  assert s_small:removed == 5 and s_small:added == 5 and s_small:unchanged == 1
+
+  var old_rows = []string
+  var new_rows = []string
+  for i in 20000 {
+    old_rows:push("old-$i")
+    new_rows:push("new-$i")
+  }
+  val old_text = old_rows:join("\n") + "\n"
+  val new_text = new_rows:join("\n") + "\n"
+  val s = stats(diff_lines(old_text, new_text))
+  assert s:removed == 20000 and s:added == 20000 and s:unchanged == 0
+  val patch = unified("a", "b", old_text, new_text, 0)
+  assert apply_unified(old_text, patch):unwrap() == new_text
 }
 
 test "reject malformed headers, counts, context and deletions" {

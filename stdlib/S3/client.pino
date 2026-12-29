@@ -16,10 +16,41 @@ struct Address {
   url string
 }
 
+fn valid_bucket(name string) bool {
+  val n = name:byte_len
+  if n < 3 or n > 63 { return false }
+  var prev = 0
+  for i in n {
+    val b = int(name:byte_at(i))
+    val is_lower = b >= 97 and b <= 122
+    val is_digit = b >= 48 and b <= 57
+    val is_dash = b == 45
+    val is_dot = b == 46
+    if not (is_lower or is_digit or is_dash or is_dot) { return false }
+    if (i == 0 or i == n - 1) and (is_dash or is_dot) { return false }
+    if is_dot and (prev == 46 or prev == 45) { return false }
+    if is_dash and prev == 46 { return false }
+    prev = b
+  }
+  return true
+}
+
+fn valid_key(key string) bool {
+  if key == "" or key:starts_with("/") { return false }
+  for i in key:byte_len {
+    val b = int(key:byte_at(i))
+    if b < 32 or b == 127 or b == 92 { return false }
+  }
+  for seg in key:split("/") {
+    if seg == "." or seg == ".." { return false }
+  }
+  return true
+}
+
 fn address(cfg S3Config, bucket string, key string) Address {
   val name = if bucket == "" then cfg:bucket else bucket
   val invalid = Address { host: "", uri: "", url: "" }
-  if name == "" or name:contains("/") or key == "" { return invalid }
+  if not valid_bucket(name) or not valid_key(key) { return invalid }
   if not cfg:endpoint:starts_with("http://") and not cfg:endpoint:starts_with("https://") { return invalid }
   if cfg:endpoint:contains("?") or cfg:endpoint:contains("#") { return invalid }
   val split = cfg:endpoint:index_of("://") + 3

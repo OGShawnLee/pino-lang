@@ -158,12 +158,157 @@ fn command(s TCPStream, sql string, tag string, status string) {
   ready(s, status)
 }
 
+fn expect_closed(s TCPStream) {
+  match s:read_bytes(1) {
+    when Result::Success(b) { assert b:len == 0 }
+    when Result::Failure {}
+  }
+  s:close()
+}
+
+fn config_with(addr string, insecure bool, qtimeout int, rows int, bytes int, async_max int, pending_max int) PGConfig {
+  val base = config(addr)
+  return PGConfig {
+    host: base:host,
+    port: base:port,
+    user: base:user,
+    password: base:password,
+    database: base:database,
+    application_name: base:application_name,
+    connect_timeout_ms: base:connect_timeout_ms,
+    query_timeout_ms: qtimeout,
+    max_rows: rows,
+    max_result_bytes: bytes,
+    max_async_messages: async_max,
+    max_pending_notifications: pending_max,
+    allow_insecure_auth: insecure,
+    sslmode: base:sslmode
+  }
+}
+
+test "Aegis C-04 rejects cleartext and MD5 auth downgrade by default" {
+  assert connect(PGConfig { host: "127.0.0.1", port: 1, user: "u", query_timeout_ms: -1 }) is Result::Failure
+  assert connect(PGConfig { host: "127.0.0.1", port: 1, user: "u", max_rows: 0 }) is Result::Failure
+  assert connect(PGConfig { host: "127.0.0.1", port: 1, user: "u", max_result_bytes: 0 }) is Result::Failure
+  assert connect(PGConfig { host: "127.0.0.1", port: 1, user: "u", max_async_messages: 0 }) is Result::Failure
+  assert connect(PGConfig { host: "127.0.0.1", port: 1, user: "u", max_pending_notifications: 0 }) is Result::Failure
+  for mode in ["clear", "md5"] {
+    val listener = tcp_listen("127.0.0.1:0"):unwrap()
+    val addr = listener:local_addr():unwrap()
+    val client = spawn fn {
+      match connect(config(addr)) {
+        when Result::Failure(e) { assert e:kind == PGErrorKind::Auth }
+        else { panic("Accepted insecure PostgreSQL auth downgrade without opt-in.") }
+      }
+      return true
+    }
+    val s = listener:accept():unwrap()
+    listener:close()
+    assert receive(s, "")[0] == byte(0)
+    if mode == "clear" { auth(s, 3, []byte) } else { auth(s, 5, "abcd":bytes()) }
+    expect_closed(s)
+    assert client:join()
+  }
+}
+
+test "Aegis C-05 enforces async loop, pending queue, row/byte caps and query timeout" {
+  val l1 = tcp_listen("127.0.0.1:0"):unwrap()
+  val a1 = l1:local_addr():unwrap()
+  val c1 = spawn fn {
+    val c = connect(config_with(a1, false, 30000, 100000, 67108864, 3, 4096)):unwrap()
+    val ok = match c:query_simple("SELECT 1") {
+      when Result::Failure(e) { yield e:kind == PGErrorKind::Protocol }
+      else { yield false }
+    }
+    assert c:broken()
+    c:close()
+    return ok
+  }
+  val s1 = l1:accept():unwrap()
+  l1:close()
+  handshake(s1, "trust")
+  assert receive(s1, "Q") == z("SELECT 1")
+  for 4 { send(s1, "N", fields("00000")) }
+  expect_closed(s1)
+  assert c1:join()
+
+  val l2 = tcp_listen("127.0.0.1:0"):unwrap()
+  val a2 = l2:local_addr():unwrap()
+  val c2 = spawn fn {
+    val c = connect(config_with(a2, false, 30000, 100000, 67108864, 1024, 2)):unwrap()
+    val ok = match c:query_simple("SELECT 1") {
+      when Result::Failure(e) { yield e:kind == PGErrorKind::Protocol }
+      else { yield false }
+    }
+    assert c:broken()
+    c:close()
+    return ok
+  }
+  val s2 = l2:accept():unwrap()
+  l2:close()
+  handshake(s2, "trust")
+  assert receive(s2, "Q") == z("SELECT 1")
+  for i in 3 { s2:write_bytes(notification("n$i")):unwrap() }
+  expect_closed(s2)
+  assert c2:join()
+
+  for limit_bytes in [false, true] {
+    val l3 = tcp_listen("127.0.0.1:0"):unwrap()
+    val a3 = l3:local_addr():unwrap()
+    val c3 = spawn fn {
+      val max_r = if limit_bytes then 100 else 2
+      val max_b = if limit_bytes then 16 else 10000
+      val c = connect(config_with(a3, false, 30000, max_r, max_b, 1024, 4096)):unwrap()
+      val ok = match c:query_simple("SELECT x") {
+        when Result::Failure(e) { yield e:kind == PGErrorKind::Protocol }
+        else { yield false }
+      }
+      assert c:broken()
+      c:close()
+      return ok
+    }
+    val s3 = l3:accept():unwrap()
+    l3:close()
+    handshake(s3, "trust")
+    assert receive(s3, "Q") == z("SELECT x")
+    describe(s3, [25])
+    var d = hex_decode("0001"):unwrap()
+    sized(mut d, "0123456789":bytes())
+    for 3 { send(s3, "D", d) }
+    expect_closed(s3)
+    assert c3:join()
+  }
+
+  val l4 = tcp_listen("127.0.0.1:0"):unwrap()
+  val a4 = l4:local_addr():unwrap()
+  val c4 = spawn fn {
+    val c = connect(config_with(a4, false, 25, 100000, 67108864, 1024, 4096)):unwrap()
+    val ok = match c:query_simple("SELECT 1") {
+      when Result::Failure(e) { yield e:kind == PGErrorKind::IO }
+      else { yield false }
+    }
+    assert c:broken()
+    c:close()
+    return ok
+  }
+  val s4 = l4:accept():unwrap()
+  l4:close()
+  handshake(s4, "trust")
+  assert receive(s4, "Q") == z("SELECT 1")
+  sleep_ms(60)
+  send(s4, "C", z("SELECT 1"))
+  ready(s4, "I")
+  expect_closed(s4)
+  assert c4:join()
+}
+
 test "startup with SCRAM, cleartext, MD5, forged signature and clean termination" {
   val listener = tcp_listen("127.0.0.1:0"):unwrap()
   val addr = listener:local_addr():unwrap()
   val client = spawn fn {
     for i in 3 {
-      val c = connect(config(addr)):unwrap()
+      val cfg = config_with(addr, i > 0, 30000, 100000, 67108864, 1024, 4096)
+      val c = connect(cfg):unwrap()
       assert c:ping():unwrap()
       c:close()
       c:close()

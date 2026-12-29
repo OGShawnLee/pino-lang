@@ -55,7 +55,7 @@ test "CLIENT_SSL is mandatory and the sequence-one request contains no credentia
     if ssl {
       # Wire checks sequence 1. Flags, max packet size, charset and 23 reserved bytes.
       val request = w:receive():unwrap()
-      assert hex_encode(request) == "0daa0801000000402d0000000000000000000000000000000000000000000000"
+      assert hex_encode(request) == "0daa0801000000012d0000000000000000000000000000000000000000000000"
       assert peer:read_bytes(8192):unwrap()[0] == byte(22)
       peer:write_bytes("plaintext server response":bytes()):unwrap()
     } else { assert peer:read_bytes(1):unwrap():len == 0 }

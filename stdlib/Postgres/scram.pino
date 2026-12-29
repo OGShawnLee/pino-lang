@@ -111,6 +111,9 @@ fn login(mut s State, stream S, cfg PGConfig) Result[void, PGError] {
         } else if kind == 10 {
           sasl(mut s, stream, cfg, p:take(p:remaining()))?
         } else if (kind == 3 and p:done()) or (kind == 5 and p:remaining() == 4) {
+          if not cfg:allow_insecure_auth {
+            return Result::Failure(auth_error("Refusing insecure PostgreSQL authentication downgrade; set allow_insecure_auth = true to opt in."))
+          }
           var password = cfg:password
           if kind == 5 { password = md5_password(cfg, p:take(4)) }
           var data = []byte

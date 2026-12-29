@@ -93,6 +93,7 @@ fn login(c Session[S], cfg Config) Result[void, RedisError] {
 
 pub fn connect(cfg Config) Result[Conn, RedisError] {
   if cfg:tls { return Result::Failure(RedisError::Protocol("Use connect_tls for rediss URLs.")) }
+  config_limits(cfg)?
   val stream = tcp_connect("$(cfg:host):$(cfg:port)") or { return Result::Failure(RedisError::IO(str(err))) }
   val plain = Plain { socket: stream }
   return Result::Success(Conn { session: open_stream(plain, cfg)? })
@@ -100,9 +101,10 @@ pub fn connect(cfg Config) Result[Conn, RedisError] {
 
 @@Generic[S is Transport]
 fn open_stream(stream S, cfg Config) Result[Session[S], RedisError] {
+  val limits = config_limits(cfg)?
   val token = channel[State](1)
   token:send(State {})
-  val c = Session[S] { stream: stream, state: token }
+  val c = Session[S] { stream: stream, limits: limits, state: token }
   login(c, cfg) or {
     c:close()
     return Result::Failure(err)
@@ -132,6 +134,7 @@ fn event(parts []Reply) Result[PubSubMessage, RedisError] {
 @@Generic[S is Transport]
 struct Session {
   stream S
+  limits Limits
   state Channel[State]
   mut lease int = 0
 
@@ -175,7 +178,13 @@ struct Session {
       return Result::Failure(RedisError::Protocol("Unsubscribe before issuing commands."))
     }
     s:dirty = s:dirty or dirty
-    var reader = Decoder[S] { stream: self:stream, buf: s:buf, pos: s:pos }
+    var reader = Decoder[S] {
+      stream: self:stream,
+      max_reply_bytes: self:limits:max_reply_bytes,
+      max_reply_nodes: self:limits:max_reply_nodes,
+      buf: s:buf,
+      pos: s:pos
+    }
     val result = batch(mut reader, data, count)
     self:finish(mut s, reader, result is Result::Failure)
     return result
@@ -256,7 +265,12 @@ struct Session {
     val pattern = prefix:replace("\\", "\\\\"):replace("*", "\\*"):replace("?", "\\?"):replace("[", "\\[") + "*"
     var cursor = "0"
     var removed = 0
+    var pages = 0
     for {
+      if pages >= self:limits:max_scan_pages {
+        return Result::Failure(RedisError::Protocol("Redis SCAN exceeded max_scan_pages ($(self:limits:max_scan_pages))."))
+      }
+      pages += 1
       val page = tuple(self:cmd(["SCAN", cursor, "MATCH", pattern, "COUNT", str(count)])?, 2)?
       cursor = text(page[0])?
       for item in array(page[1])? {
@@ -341,8 +355,14 @@ struct Session {
 
   fn change(kind string, channels []string) Result[void, RedisError] {
     var s = self:take()?
-    var reader = Decoder[S] { stream: self:stream, buf: s:buf, pos: s:pos }
-    val result = change_subscriptions(mut reader, mut s, kind, channels)
+    var reader = Decoder[S] {
+      stream: self:stream,
+      max_reply_bytes: self:limits:max_reply_bytes,
+      max_reply_nodes: self:limits:max_reply_nodes,
+      buf: s:buf,
+      pos: s:pos
+    }
+    val result = change_subscriptions(mut reader, mut s, kind, channels, self:limits:max_pending)
     self:finish(mut s, reader, result is Result::Failure)
     return result
   }
@@ -372,7 +392,13 @@ struct Session {
       self:state:send(s)
       return Result::Failure(RedisError::Protocol("Subscribe before reading messages."))
     }
-    var reader = Decoder[S] { stream: self:stream, buf: s:buf, pos: s:pos }
+    var reader = Decoder[S] {
+      stream: self:stream,
+      max_reply_bytes: self:limits:max_reply_bytes,
+      max_reply_nodes: self:limits:max_reply_nodes,
+      buf: s:buf,
+      pos: s:pos
+    }
     val reply = reader:read()
     self:finish(mut s, reader, reply is Result::Failure)
     return event(tuple(checked(reply?)?, 3)?)
@@ -380,7 +406,7 @@ struct Session {
 }
 
 @@Generic[S is Transport]
-fn change_subscriptions(mut reader Decoder[S], mut s State, kind string, channels []string) Result[void, RedisError] {
+fn change_subscriptions(mut reader Decoder[S], mut s State, kind string, channels []string, max_pending int) Result[void, RedisError] {
   val args = arguments(kind:upper(), channels)
   reader:stream:write_bytes(encode_command(args)) or { return Result::Failure(RedisError::IO(str(err))) }
   var remaining = max(1, channels:len)
@@ -388,6 +414,9 @@ fn change_subscriptions(mut reader Decoder[S], mut s State, kind string, channel
     val parts = tuple(checked(reader:read()?)?, 3)?
     val name = text(parts[0])?
     if name == "message" {
+      if s:pending:len - s:head >= max_pending {
+        return Result::Failure(RedisError::Protocol("Redis Pub/Sub pending queue exceeded max_pending ($max_pending)."))
+      }
       s:pending:push(event(parts)?)
       continue
     }

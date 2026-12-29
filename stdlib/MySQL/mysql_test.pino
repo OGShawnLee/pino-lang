@@ -490,6 +490,86 @@ test "full-size frame has an empty terminator and a 16 MiB payload is reassemble
   assert sender:join()
 }
 
+test "Aegis C-01 MySQL rejects oversized pre-auth frames, post-auth packets and result floods" {
+  assert connect(Config { addr: "127.0.0.1:1", user: "u", max_packet_bytes: 0 }) is Result::Failure
+  assert connect(Config { addr: "127.0.0.1:1", user: "u", max_rows: 0 }) is Result::Failure
+  assert connect(Config { addr: "127.0.0.1:1", user: "u", max_result_bytes: 0 }) is Result::Failure
+
+  # Pre-auth frame > 64 KiB fails immediately on the header without large reserve.
+  val l1 = tcp_listen("127.0.0.1:0"):unwrap()
+  val a1 = l1:local_addr():unwrap()
+  val s1 = spawn fn {
+    val stream = tcp_connect(a1):unwrap()
+    stream:write_bytes([byte(1), byte(0), byte(1), byte(0)]):unwrap()
+    assert stream:read_bytes(1):unwrap():len == 0
+    stream:close()
+    return true
+  }
+  match from_stream(l1:accept():unwrap(), config(a1)) {
+    when Result::Failure(e) { assert e is MySQLError::Protocol }
+    else { panic("Accepted oversized pre-auth MySQL frame.") }
+  }
+  l1:close()
+  assert s1:join()
+
+  # Post-auth max_packet_bytes cap.
+  val l2 = tcp_listen("127.0.0.1:0"):unwrap()
+  val a2 = l2:local_addr():unwrap()
+  val s2 = spawn fn {
+    var w = login(tcp_connect(a2):unwrap(), "fast")
+    expect(mut w, 3, "BIG":bytes())
+    val big = []byte { len: 1025, init: byte(0) }
+    val _ = w:send(big)
+    w:stream:close()
+    return true
+  }
+  val c2 = from_stream(l2:accept():unwrap(), Config { addr: a2, user: "tester", password: "secret", database: "db", max_packet_bytes: 1024 }):unwrap()
+  l2:close()
+  match c2:query("BIG") {
+    when Result::Failure(e) { assert e is MySQLError::Protocol }
+    else { panic("Accepted oversized post-auth MySQL packet.") }
+  }
+  assert c2:broken()
+  c2:close()
+  assert s2:join()
+
+  # max_rows and max_result_bytes caps.
+  for limit_bytes in [false, true] {
+    val l3 = tcp_listen("127.0.0.1:0"):unwrap()
+    val a3 = l3:local_addr():unwrap()
+    val s3 = spawn fn {
+      var w = login(tcp_connect(a3):unwrap(), "fast")
+      expect(mut w, 3, "ROWS":bytes())
+      w:send([byte(1)]):unwrap()
+      field(mut w, "name", 253)
+      for 3 {
+        var row = []byte
+        put_bytes(mut row, "abcdef":bytes())
+        val _ = w:send(row)
+      }
+      w:stream:close()
+      return true
+    }
+    val cfg3 = Config {
+      addr: a3,
+      user: "tester",
+      password: "secret",
+      database: "db",
+      max_rows: if limit_bytes then 100 else 2,
+      max_result_bytes: if limit_bytes then 10 else 10000
+    }
+    val c3 = from_stream(l3:accept():unwrap(), cfg3):unwrap()
+    l3:close()
+    match c3:query("ROWS") {
+      when Result::Failure(e) { assert e is MySQLError::Protocol }
+      else { panic("Accepted MySQL result exceeding limit.") }
+    }
+    assert c3:broken()
+    c3:close()
+    assert s3:join()
+  }
+}
+
 test "live MySQL only with PINO_MYSQL_URL" {
   match env("PINO_MYSQL_URL") {
     when Option::Some(url) {

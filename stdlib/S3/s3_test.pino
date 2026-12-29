@@ -70,6 +70,37 @@ test "AWS S3 GET Object with Range, 24 May 2013" {
   assert signed:authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=$(signed:signature)"
 }
 
+test "Aegis C-06 rejects hostile bucket names and traversal/control keys" {
+  val ms = 1369353600000
+  val vhost = S3Config {
+    endpoint: "https://s3.example", path_style: false, bucket: "valid-bucket",
+    access_key: "a", secret_key: "b"
+  }
+  val pstyle = S3Config {
+    endpoint: "https://s3.example", path_style: true, bucket: "valid-bucket",
+    access_key: "a", secret_key: "b"
+  }
+  val bad_buckets = [
+    "evil.com?", "evil.com#", "evil.com@", "evil.com:80", "a/b", "a\\b", "a b", "a\nb",
+    "ab", "Bad", "-bad", "bad-", ".bad", "bad.", "a..b", "a.-b", "a-.b", "a_b"
+  ]
+  for b in bad_buckets {
+    assert presign_get(vhost, b, "obj", 60, ms) == ""
+    assert presign_put(pstyle, b, "obj", 60, ms) == ""
+  }
+  val nul = str(rune(0))
+  val bad_keys = [
+    "", ".", "..", "../private/secret", "public/../private", "public/./a", "a/..",
+    "/leading", "a\\b", "a\nb", "a\rb", "a\tb", "a$(nul)b", "a$(str(rune(127)))b"
+  ]
+  for k in bad_keys {
+    assert presign_get(pstyle, "public", k, 60, ms) == ""
+    assert presign_put(vhost, "valid-bucket", k, 60, ms) == ""
+  }
+  assert presign_get(vhost, "my-bucket.123", "dir/sub/file.txt", 60, ms):starts_with("https://my-bucket.123.s3.example/dir/sub/file.txt?")
+  assert presign_get(pstyle, "my-bucket.123", "dir/sub/file.txt", 60, ms):starts_with("https://s3.example/my-bucket.123/dir/sub/file.txt?")
+}
+
 test "AWS presigned GET and canonical encoding" {
   val cfg = example()
   val ms = 1369353600000

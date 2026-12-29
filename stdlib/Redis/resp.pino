@@ -46,11 +46,20 @@ fn decimal(text string) Result[int, RedisError] {
 pub struct RespReader {
   pub stream TCPStream
   pub read_size int = 16384
+  pub max_reply_bytes int = 16777216
+  pub max_reply_nodes int = 100000
   mut buf []byte = []byte
   mut pos int = 0
 
   pub mut fn read() Result[Reply, RedisError] {
-    var reader = Decoder[Plain] { stream: Plain { socket: self:stream }, read_size: self:read_size, buf: self:buf, pos: self:pos }
+    var reader = Decoder[Plain] {
+      stream: Plain { socket: self:stream },
+      read_size: self:read_size,
+      max_reply_bytes: self:max_reply_bytes,
+      max_reply_nodes: self:max_reply_nodes,
+      buf: self:buf,
+      pos: self:pos
+    }
     val reply = reader:read()
     self:buf = reader:buf
     self:pos = reader:pos
@@ -62,8 +71,28 @@ pub struct RespReader {
 struct Decoder {
   stream S
   read_size int = 16384
+  max_reply_bytes int = 16777216
+  max_reply_nodes int = 100000
   mut buf []byte = []byte
   mut pos int = 0
+  mut reply_bytes int = 0
+  mut reply_nodes int = 0
+
+  mut fn charge_bytes(n int) Result[void, RedisError] {
+    if n < 0 or n > self:max_reply_bytes - self:reply_bytes {
+      return Result::Failure(RedisError::Protocol("RESP reply exceeds max_reply_bytes."))
+    }
+    self:reply_bytes += n
+    return Result::Success
+  }
+
+  mut fn charge_node() Result[void, RedisError] {
+    if self:reply_nodes >= self:max_reply_nodes {
+      return Result::Failure(RedisError::Protocol("RESP reply exceeds max_reply_nodes."))
+    }
+    self:reply_nodes += 1
+    return Result::Success
+  }
 
   mut fn fill() Result[void, RedisError] {
     if self:pos < self:buf:len { return Result::Success }
@@ -96,7 +125,8 @@ struct Decoder {
   }
 
   mut fn payload(mut data []byte, size int) Result[void, RedisError] {
-    if size < 0 or size > 536870912 - data:len { return Result::Failure(invalid()) }
+    if size < 0 { return Result::Failure(invalid()) }
+    self:charge_bytes(size)?
     var remaining = size
     for remaining > 0 {
       self:fill()?
@@ -146,6 +176,9 @@ struct Decoder {
       count = decimal(header)?
       if count < 0 or count > 1048576 { return Result::Failure(invalid()) }
       if pairs { count *= 2 }
+      if count > self:max_reply_nodes - self:reply_nodes {
+        return Result::Failure(RedisError::Protocol("RESP reply exceeds max_reply_nodes."))
+      }
     }
     var items = []Reply
     for streamed or items:len < count {
@@ -154,7 +187,9 @@ struct Decoder {
         if self:line()? != "" or (pairs and items:len % 2 != 0) { return Result::Failure(invalid()) }
         break
       }
-      if items:len >= 2097152 { return Result::Failure(invalid()) }
+      if items:len >= self:max_reply_nodes {
+        return Result::Failure(RedisError::Protocol("RESP reply exceeds max_reply_nodes."))
+      }
       items:push(self:frame(kind, depth + 1)?)
     }
     # RESP3 attributes decorate the following reply and do not consume
@@ -168,7 +203,9 @@ struct Decoder {
 
   mut fn frame(tag byte, depth int) Result[Reply, RedisError] {
     if depth > 64 { return Result::Failure(RedisError::Protocol("RESP nesting exceeds 64 levels.")) }
+    self:charge_node()?
     val header = self:line()?
+    self:charge_bytes(header:byte_len)?
     match tag {
       when byte('+') { return Result::Success(Reply::Simple(header)) }
       when byte('-') { return Result::Success(Reply::Error(header)) }
@@ -191,6 +228,8 @@ struct Decoder {
   }
 
   pub mut fn read() Result[Reply, RedisError] {
+    self:reply_bytes = 0
+    self:reply_nodes = 0
     val tag = self:next_byte()?
     return self:frame(tag, 0)
   }

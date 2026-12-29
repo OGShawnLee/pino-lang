@@ -36,12 +36,20 @@ fn open_plain(stream TCPStream, cfg PGConfig, started int) Result[PGConn, PGErro
 
 @@Generic[S is Transport]
 fn open_stream(stream S, cfg PGConfig, started int) Result[Session[S], PGError] {
-  var s = State { started: started, timeout_ms: cfg:connect_timeout_ms }
+  var s = State {
+    started: started,
+    timeout_ms: cfg:connect_timeout_ms,
+    query_timeout_ms: cfg:query_timeout_ms,
+    max_rows: cfg:max_rows,
+    max_result_bytes: cfg:max_result_bytes,
+    max_async_messages: cfg:max_async_messages,
+    max_pending_notifications: cfg:max_pending_notifications
+  }
   login(mut s, stream, cfg) or {
     stream:close()
     return Result::Failure(err)
   }
-  s:timeout_ms = 0
+  s:timeout_ms = cfg:query_timeout_ms
   val state = channel[State](1)
   state:send(s)
   return Result::Success(Session[S] { stream: stream, state: state })
@@ -80,6 +88,8 @@ struct Session {
 
   fn run(data []byte) Result[PGResult, PGError] {
     var s = self:take()?
+    s:started = monotonic_ms()
+    s:timeout_ms = s:query_timeout_ms
     val result = exchange(mut s, self:stream, data)
     if result is Result::Failure(e) {
       if e:kind != PGErrorKind::Server {

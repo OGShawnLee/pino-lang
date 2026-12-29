@@ -17,9 +17,9 @@ pub fn full_auth_password(password string) Result[[]byte, MySQLError] {
 }
 
 fn ssl_request(tcp TCPStream, cfg Config) Result[Greeting, MySQLError] {
-  var wire = Packets[Plain] { stream: Plain { socket: tcp } }
+  var wire = Packets[Plain] { stream: Plain { socket: tcp }, max_bytes: 65536 }
   val hello = greeting(wire:response()?, cfg:database, true)?
-  wire:send(handshake_header(hello:flags))?
+  wire:send(handshake_header(hello:flags, cfg:max_packet_bytes))?
   return Result::Success(hello)
 }
 
@@ -27,6 +27,7 @@ fn ssl_request(tcp TCPStream, cfg Config) Result[Greeting, MySQLError] {
 # entry point specializes only at a call site, keeping TLS out of TCP builds.
 @@Generic[OptIn]
 pub fn connect_tls(cfg Config) Result[TLSConn, MySQLError] {
+  val limits = config_limits(cfg)?
   val host = server_name(cfg:addr)?
   val tcp = tcp_connect(cfg:addr) or { return Result::Failure(MySQLError::IO(str(err))) }
   val hello = ssl_request(tcp, cfg) or {
@@ -39,12 +40,12 @@ pub fn connect_tls(cfg Config) Result[TLSConn, MySQLError] {
   }
   val secure = Secure[TLSStream] { socket: tls }
   # Greeting and SSLRequest consumed sequence numbers 0 and 1.
-  var wire = Packets[Secure[TLSStream]] { stream: secure, seq: 2 }
+  var wire = Packets[Secure[TLSStream]] { stream: secure, seq: 2, max_bytes: 65536 }
   val modern = authenticate(mut wire, cfg, hello) or {
     tls:close()
     return Result::Failure(err)
   }
-  return Result::Success(TLSConn { session: Session[Secure[TLSStream]] { stream: secure, modern: modern, state: new_state() } })
+  return Result::Success(TLSConn { session: Session[Secure[TLSStream]] { stream: secure, modern: modern, limits: limits, state: new_state() } })
 }
 
 pub struct TLSConn {

@@ -6,6 +6,29 @@ pub struct Config {
   pub password string = ""
   pub database string = ""
   pub tls bool = false
+  pub max_packet_bytes int = 16777216
+  pub max_rows int = 100000
+  pub max_result_bytes int = 67108864
+}
+
+struct Limits {
+  max_packet_bytes int = 16777216
+  max_rows int = 100000
+  max_result_bytes int = 67108864
+}
+
+fn config_limits(cfg Config) Result[Limits, MySQLError] {
+  if cfg:max_packet_bytes < 1 or cfg:max_packet_bytes > 1073741824 {
+    return Result::Failure(MySQLError::Protocol("Invalid MySQL max_packet_bytes."))
+  }
+  if cfg:max_rows < 1 or cfg:max_result_bytes < 1 {
+    return Result::Failure(MySQLError::Protocol("Invalid MySQL result limits."))
+  }
+  return Result::Success(Limits {
+    max_packet_bytes: cfg:max_packet_bytes,
+    max_rows: cfg:max_rows,
+    max_result_bytes: cfg:max_result_bytes
+  })
 }
 
 pub struct PoolConfig {

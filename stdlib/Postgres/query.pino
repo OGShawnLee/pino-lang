@@ -139,6 +139,7 @@ fn exchange(mut s State, stream S, data []byte) Result[PGResult, PGError] {
   var expected = if prepared then "1" else ""
   var columns = []PGColumn
   var rows = []PGRow
+  var result_bytes = 0
   var result = PGResult {}
   var failure Option[PGError] = Option::None
   var described = false
@@ -166,6 +167,13 @@ fn exchange(mut s State, stream S, data []byte) Result[PGResult, PGError] {
       }
       when "D" {
         if not described { return Result::Failure(protocol("DataRow without RowDescription.")) }
+        if rows:len >= s:max_rows {
+          return Result::Failure(protocol("PostgreSQL result exceeds max_rows ($(s:max_rows))."))
+        }
+        if p:data:len > s:max_result_bytes - result_bytes {
+          return Result::Failure(protocol("PostgreSQL result exceeds max_result_bytes ($(s:max_result_bytes))."))
+        }
+        result_bytes += p:data:len
         rows:push(row(p:data, columns)?)
       }
       when "C", "I" {
@@ -176,6 +184,7 @@ fn exchange(mut s State, stream S, data []byte) Result[PGResult, PGError] {
         result = PGResult { columns: columns, rows: rows, command: tag, affected_rows: affected(tag) }
         columns = []PGColumn
         rows = []PGRow
+        result_bytes = 0
         described = false
         complete = true
         if prepared { expected = "3" }

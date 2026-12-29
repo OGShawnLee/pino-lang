@@ -7,6 +7,29 @@ pub struct Config {
   pub password string = ""
   pub db int = 0
   pub tls bool = false
+  pub max_reply_bytes int = 16777216
+  pub max_reply_nodes int = 100000
+  pub max_scan_pages int = 10000
+  pub max_pending int = 10000
+}
+
+struct Limits {
+  max_reply_bytes int = 16777216
+  max_reply_nodes int = 100000
+  max_scan_pages int = 10000
+  max_pending int = 10000
+}
+
+fn config_limits(cfg Config) Result[Limits, RedisError] {
+  if cfg:max_reply_bytes < 1 or cfg:max_reply_nodes < 1 or cfg:max_scan_pages < 1 or cfg:max_pending < 1 {
+    return Result::Failure(RedisError::Protocol("Invalid Redis safety limits."))
+  }
+  return Result::Success(Limits {
+    max_reply_bytes: cfg:max_reply_bytes,
+    max_reply_nodes: cfg:max_reply_nodes,
+    max_scan_pages: cfg:max_scan_pages,
+    max_pending: cfg:max_pending
+  })
 }
 
 pub struct PoolConfig {

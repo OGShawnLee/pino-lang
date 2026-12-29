@@ -66,7 +66,7 @@ Connections start in RESP2. Use `c:cmd(["HELLO", "3"])` to switch a dedicated co
 | Array, set or push | `Reply::Array` in wire order |
 | Map | `Reply::Array` of alternating keys and values |
 
-`encode_command` and `encode_bytes_command` return raw frames. A mutable `RespReader { stream: stream }` retains unread bytes across `read()` calls. It consumes attributes before returning the associated value and accepts streamed blobs and aggregates. It limits lines to 64 KiB, blobs to 512 MiB and nesting to 64 levels.
+`encode_command` and `encode_bytes_command` return raw frames. A mutable `RespReader { stream: stream }` retains unread bytes across `read()` calls. It consumes attributes before returning the associated value and accepts streamed blobs and aggregates. It limits lines to 64 KiB, nesting to 64 levels, and enforces a global per-reply budget (`max_reply_bytes = 16777216`, `max_reply_nodes = 100000`). `Config` also bounds `SCAN` iterations (`max_scan_pages = 10000`) and queued Pub/Sub messages received during subscription acknowledgements (`max_pending = 10000`).
 
 ## Cache and rate limits
 

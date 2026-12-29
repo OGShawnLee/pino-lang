@@ -120,8 +120,13 @@ pub fn parse_error(data []byte) PGError {
 # Keep read-ahead, transaction status and notifications with the socket's
 # single state token. A read may already include data past ReadyForQuery.
 struct State {
-  started int = 0
+  mut started int = 0
   mut timeout_ms int = 0
+  query_timeout_ms int = 30000
+  max_rows int = 100000
+  max_result_bytes int = 67108864
+  max_async_messages int = 1024
+  max_pending_notifications int = 4096
   mut buf []byte = []byte
   mut pos int = 0
   mut pending []PGNotification = []PGNotification
@@ -135,7 +140,7 @@ struct State {
 
   fn check_timeout() Result[void, PGError] {
     if self:timeout_ms > 0 and monotonic_ms() - self:started >= self:timeout_ms {
-      return Result::Failure(io_error("PostgreSQL startup timed out."))
+      return Result::Failure(io_error("PostgreSQL operation timed out."))
     }
     return Result::Success
   }
@@ -143,7 +148,7 @@ struct State {
   @@Generic[S is Transport]
   mut fn read(stream S, n int) Result[[]byte, PGError] {
     var data = []byte
-    data:reserve(n)
+    data:reserve(min(n, 65536))
     for data:len < n {
       if self:pos == self:buf:len {
         self:check_timeout()?
@@ -171,20 +176,39 @@ struct State {
 
   @@Generic[S is Transport]
   mut fn next(stream S) Result[Packet, PGError] {
+    var async_count = 0
     for {
+      self:check_timeout()?
       var p = self:receive(stream)?
       match p:tag {
-        when "N" { continue }
+        when "N" {
+          async_count += 1
+          if async_count > self:max_async_messages {
+            return Result::Failure(protocol("Too many consecutive PostgreSQL async messages."))
+          }
+          continue
+        }
         when "S" {
+          async_count += 1
+          if async_count > self:max_async_messages {
+            return Result::Failure(protocol("Too many consecutive PostgreSQL async messages."))
+          }
           p:string_field()
           p:string_field()
           if not p:done() { return Result::Failure(protocol("Invalid ParameterStatus.")) }
         }
         when "A" {
+          async_count += 1
+          if async_count > self:max_async_messages {
+            return Result::Failure(protocol("Too many consecutive PostgreSQL async messages."))
+          }
           val pid = p:number(4)
           val name = p:string_field()
           val payload = p:string_field()
           if not p:done() { return Result::Failure(protocol("Invalid NotificationResponse.")) }
+          if self:pending:len - self:head >= self:max_pending_notifications {
+            return Result::Failure(protocol("PostgreSQL notification queue exceeded max_pending_notifications."))
+          }
           self:pending:push(PGNotification { pid: pid, channel: name, payload: payload })
         }
         else { return Result::Success(p) }

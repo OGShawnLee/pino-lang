@@ -11,8 +11,8 @@ struct Prepared {
 }
 
 @@Generic[S is Transport]
-fn command(stream S, code int, payload []byte) Result[Packets[S], MySQLError] {
-  var wire = Packets[S] { stream: stream }
+fn command(stream S, code int, payload []byte, max_bytes int) Result[Packets[S], MySQLError] {
+  var wire = Packets[S] { stream: stream, max_bytes: max_bytes }
   var packet = [byte(code)]
   packet:reserve(payload:len + 1)
   append_bytes(mut packet, payload)
@@ -21,10 +21,10 @@ fn command(stream S, code int, payload []byte) Result[Packets[S], MySQLError] {
 }
 
 @@Generic[S is Transport]
-fn stmt_close(stream S, id int) Result[void, MySQLError] {
+fn stmt_close(stream S, id int, max_bytes int) Result[void, MySQLError] {
   var data = []byte
   put_le(mut data, id, 4)
-  command(stream, 0x19, data)?
+  command(stream, 0x19, data, max_bytes)?
   return Result::Success
 }
 
@@ -58,8 +58,8 @@ fn metadata(mut wire Packets[S], n int, modern bool) Result[[]ColumnDef, MySQLEr
 }
 
 @@Generic[S is Transport]
-fn prepare_stmt(stream S, sql string, modern bool) Result[Prepared, MySQLError] {
-  var wire = command(stream, 0x16, sql:bytes())?
+fn prepare_stmt(stream S, sql string, modern bool, limits Limits) Result[Prepared, MySQLError] {
+  var wire = command(stream, 0x16, sql:bytes(), limits:max_packet_bytes)?
   var p = Packet { data: wire:response()? }
   val tag = p:le(1)
   val id = p:le(4)
@@ -229,7 +229,7 @@ fn decode_row(data []byte, cols []ColumnDef, binary bool) Result[Row, MySQLError
 }
 
 @@Generic[S is Transport]
-fn read_result(mut wire Packets[S], binary bool, modern bool) Result[Reply, MySQLError] {
+fn read_result(mut wire Packets[S], binary bool, modern bool, limits Limits) Result[Reply, MySQLError] {
   val data = wire:response()?
   if data[0] == byte(0) {
     val status = parse_ok(data)?
@@ -243,22 +243,30 @@ fn read_result(mut wire Packets[S], binary bool, modern bool) Result[Reply, MySQ
   }
   val cols = metadata(mut wire, n, modern)?
   var rows = []Row
+  var result_bytes = 0
   for {
     val row = wire:response()?
     if row[0] == byte(254) and row:len < 0xffffff {
       val end = if modern then parse_ok(row)? else parse_eof(row)?
       return Result::Success(Reply { status: end, result: QueryResult { columns: cols, rows: rows } })
     }
+    if rows:len >= limits:max_rows {
+      return Result::Failure(MySQLError::Protocol("MySQL result exceeds max_rows ($(limits:max_rows))."))
+    }
+    if row:len > limits:max_result_bytes - result_bytes {
+      return Result::Failure(MySQLError::Protocol("MySQL result exceeds max_result_bytes ($(limits:max_result_bytes))."))
+    }
+    result_bytes += row:len
     rows:push(decode_row(row, cols, binary)?)
   }
 }
 
 @@Generic[S is Transport]
-fn run_command(stream S, code int, data []byte, modern bool) Result[Reply, MySQLError] {
-  var wire = command(stream, code, data)?
+fn run_command(stream S, code int, data []byte, modern bool, limits Limits) Result[Reply, MySQLError] {
+  var wire = command(stream, code, data, limits:max_packet_bytes)?
   if code == 0x0e {
     val status = parse_ok(wire:response()?)?
     return Result::Success(Reply { status: status, result: QueryResult {} })
   }
-  return read_result(mut wire, code == 0x17, modern)
+  return read_result(mut wire, code == 0x17, modern, limits)
 }

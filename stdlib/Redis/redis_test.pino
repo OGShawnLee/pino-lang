@@ -427,6 +427,78 @@ test "SharedPool routes concurrent replies, times out before enqueue and drains 
   SharedPool::run(cfg, fn (pool SharedPool) { busy_clients(pool, listener) }):unwrap()
 }
 
+test "Aegis C-02 Redis enforces global reply byte/node budgets, SCAN page cap and PubSub queue cap" {
+  assert connect(Config { port: 1, max_reply_bytes: 0 }) is Result::Failure
+  assert connect(Config { port: 1, max_reply_nodes: 0 }) is Result::Failure
+  assert connect(Config { port: 1, max_scan_pages: 0 }) is Result::Failure
+  assert connect(Config { port: 1, max_pending: 0 }) is Result::Failure
+
+  # Global byte and node budgets across nested replies.
+  val l1 = tcp_listen("127.0.0.1:0"):unwrap()
+  val a1 = l1:local_addr():unwrap()
+  val p1 = spawn fn {
+    val s = tcp_connect(a1):unwrap()
+    s:write_bytes("*3\r\n\$8\r\n12345678\r\n\$8\r\n12345678\r\n\$1\r\nx\r\n":bytes()):unwrap()
+    s:close()
+    val s2 = tcp_connect(a1):unwrap()
+    s2:write_bytes("*2\r\n*2\r\n+a\r\n+b\r\n+c\r\n":bytes()):unwrap()
+    s2:close()
+    return true
+  }
+  var r1 = RespReader { stream: l1:accept():unwrap(), max_reply_bytes: 16, max_reply_nodes: 100 }
+  match r1:read() {
+    when Result::Failure(e) { assert e is RedisError::Protocol }
+    else { panic("Accepted RESP reply exceeding max_reply_bytes.") }
+  }
+  r1:stream:close()
+  var r2 = RespReader { stream: l1:accept():unwrap(), max_reply_bytes: 1024, max_reply_nodes: 4 }
+  match r2:read() {
+    when Result::Failure(e) { assert e is RedisError::Protocol }
+    else { panic("Accepted RESP reply exceeding max_reply_nodes.") }
+  }
+  r2:stream:close()
+  l1:close()
+  assert p1:join()
+
+  # SCAN page cap stops non-terminating cursor loops.
+  val l2 = tcp_listen("127.0.0.1:0"):unwrap()
+  val cfg2 = Config { port: port(l2), max_scan_pages: 2 }
+  val c2 = spawn fn {
+    val c = connect(cfg2):unwrap()
+    val result = c:scan_prefix("k:", 10)
+    c:close()
+    return result
+  }
+  val s2 = l2:accept():unwrap()
+  l2:close()
+  respond(s2, ["SCAN", "0", "MATCH", "k:*", "COUNT", "10"], "*2\r\n" + bulk("1") + list(["k:a"]))
+  respond(s2, ["SCAN", "1", "MATCH", "k:*", "COUNT", "10"], "*2\r\n" + bulk("1") + list(["k:b"]))
+  done(s2)
+  match c2:join() {
+    when Result::Failure(e) { assert e is RedisError::Protocol }
+    else { panic("SCAN loop bypassed max_scan_pages.") }
+  }
+
+  # PubSub pending queue cap rejects message floods before subscribe ack.
+  val l3 = tcp_listen("127.0.0.1:0"):unwrap()
+  val cfg3 = Config { port: port(l3), max_pending: 2 }
+  val c3 = spawn fn {
+    val c = connect(cfg3):unwrap()
+    val rejected = match c:subscribe(["news"]) {
+      when Result::Failure(e) { yield e is RedisError::Protocol }
+      else { yield false }
+    }
+    c:close()
+    return rejected
+  }
+  val s3 = l3:accept():unwrap()
+  l3:close()
+  val flood = list(["message", "news", "1"]) + list(["message", "news", "2"]) + list(["message", "news", "3"])
+  respond(s3, ["SUBSCRIBE", "news"], flood)
+  done(s3)
+  assert c3:join()
+}
+
 test "live Redis only with PINO_REDIS_URL" {
   match env("PINO_REDIS_URL") {
     when Option::Some(url) {

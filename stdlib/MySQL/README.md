@@ -69,6 +69,7 @@ fn update_name(c Conn, id int, name string) Result[QueryResult, MySQLError] {
 - Parameters support `Null`, signed 64-bit `Int`, finite `Float`, `Bool`, `Text` and `Bytes`.
 - Results retain `columns`, `rows`, `affected_rows` and `last_insert_id`. Each row has `get_int`, `get_float`, `get_string`, `get_bytes` and `is_null` by zero-based index, plus corresponding `_by_name` methods. Names match the first exact column label. All return a result. Invalid indexes, unknown names and mismatches return `TypeMismatch`.
 - DECIMAL values preserve precision as text. Binary strings and BLOBs use bytes. Integers must fit a Pino `int`. Binary temporal values are unsupported. Cast them to CHAR in SQL. Queries buffer one result set in memory. Multiple results, LOCAL INFILE and compression are unsupported.
+- Safety limits on `Config`: pre-auth handshake/auth frames are capped at 64 KiB, post-auth packets default to `max_packet_bytes = 16777216` (16 MiB, advertised in the handshake response), upfront read reserves are capped at 64 KiB, and buffered result sets default to `max_rows = 100000` and `max_result_bytes = 67108864` (64 MiB).
 
 ## Transactions
 

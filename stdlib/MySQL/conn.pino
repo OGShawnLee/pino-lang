@@ -32,13 +32,14 @@ fn tls_required() MySQLError { return MySQLError::Protocol("Use connect_tls for 
 
 pub fn connect(cfg Config) Result[Conn, MySQLError] {
   if cfg:tls { return Result::Failure(tls_required()) }
+  config_limits(cfg)?
   val stream = tcp_connect(cfg:addr) or { return Result::Failure(MySQLError::IO(str(err))) }
   return from_stream(stream, cfg)
 }
 
 fn plain_login(stream Plain, cfg Config) Result[bool, MySQLError] {
   if cfg:tls { return Result::Failure(tls_required()) }
-  var wire = Packets[Plain] { stream: stream }
+  var wire = Packets[Plain] { stream: stream, max_bytes: 65536 }
   val hello = greeting(wire:response()?, cfg:database, false)?
   return authenticate(mut wire, cfg, hello)
 }
@@ -50,18 +51,23 @@ fn new_state() Channel[State] {
 }
 
 pub fn from_stream(stream TCPStream, cfg Config) Result[Conn, MySQLError] {
+  val limits = config_limits(cfg) or {
+    stream:close()
+    return Result::Failure(err)
+  }
   val plain = Plain { socket: stream }
   val modern = plain_login(plain, cfg) or {
     stream:close()
     return Result::Failure(err)
   }
-  return Result::Success(Conn { session: Session[Plain] { stream: plain, modern: modern, state: new_state() } })
+  return Result::Success(Conn { session: Session[Plain] { stream: plain, modern: modern, limits: limits, state: new_state() } })
 }
 
 @@Generic[S is Transport]
 struct Session {
   stream S
   modern bool
+  limits Limits
   state Channel[State]
   mut lease int = 0
 
@@ -97,7 +103,7 @@ struct Session {
 
   fn run(code int, data []byte) Result[QueryResult, MySQLError] {
     self:ready()?
-    val reply = run_command(self:stream, code, data, self:modern) or { return Result::Failure(self:fault(err)) }
+    val reply = run_command(self:stream, code, data, self:modern, self:limits) or { return Result::Failure(self:fault(err)) }
     if (reply:status:flags & 8) != 0 {
       self:invalidate()
       return Result::Failure(MySQLError::Protocol("Multiple MySQL results are unsupported."))
@@ -121,7 +127,7 @@ struct Session {
 
   pub fn prepare(sql string) Result[PreparedHandle[S], MySQLError] {
     self:ready()?
-    val info = prepare_stmt(self:stream, sql, self:modern) or { return Result::Failure(self:fault(err)) }
+    val info = prepare_stmt(self:stream, sql, self:modern, self:limits) or { return Result::Failure(self:fault(err)) }
     var s = self:state:recv():unwrap()
     s:statements += 1
     self:state:send(s)
@@ -149,7 +155,7 @@ struct Session {
       self:state:send(s)
       return
     }
-    if not s:broken { val _ = command(self:stream, 1, []byte) }
+    if not s:broken { val _ = command(self:stream, 1, []byte, self:limits:max_packet_bytes) }
     self:stream:close()
     s:closed = true
     s:in_tx = false
@@ -177,7 +183,7 @@ struct PreparedHandle {
   pub fn close() Result[void, MySQLError] {
     self:open:try_recv() or { return Result::Success }
     self:conn:ready()?
-    stmt_close(self:conn:stream, self:info:id) or { return Result::Failure(self:conn:fault(err)) }
+    stmt_close(self:conn:stream, self:info:id, self:conn:limits:max_packet_bytes) or { return Result::Failure(self:conn:fault(err)) }
     var s = self:conn:state:recv():unwrap()
     s:statements -= 1
     self:conn:state:send(s)

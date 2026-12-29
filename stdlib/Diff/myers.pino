@@ -40,13 +40,31 @@ fn backtrack(a []string, b []string, trace [][]int) []Edit {
   return out
 }
 
-pub fn diff_lines(old_text string, new_text string) []Edit {
-  val a = lines(old_text)
-  val b = lines(new_text)
+fn append_range(mut out []Edit, op Op, src []string, start int, end int) {
+  var i = start
+  for i < end {
+    out:push(Edit { op: op, line: src[i] })
+    i += 1
+  }
+}
+
+fn slice_lines(src []string, start int, end int) []string {
+  var out = []string
+  out:reserve(end - start)
+  var i = start
+  for i < end {
+    out:push(src[i])
+    i += 1
+  }
+  return out
+}
+
+fn myers_bounded(a []string, b []string, max_distance int) []Edit {
+  val limit = min(a:len + b:len, max(0, max_distance))
   var trace = [][]int
   var prev = [0]
   var d = 0
-  for d <= a:len + b:len {
+  for d <= limit {
     var row = []int
     var i = 0
     for i <= d {
@@ -61,9 +79,44 @@ pub fn diff_lines(old_text string, new_text string) []Edit {
       row:push(x)
       i += 1
     }
+    if d == limit { break }
     trace:push(row)
     prev = row
     d += 1
   }
-  return []Edit
+  # Linear-space fallback when the edit distance exceeds the trace budget.
+  var out = []Edit
+  out:reserve(a:len + b:len)
+  append_range(mut out, Op::Delete, a, 0, a:len)
+  append_range(mut out, Op::Insert, b, 0, b:len)
+  return out
+}
+
+pub fn diff_lines_limited(old_text string, new_text string, max_distance int) []Edit {
+  val a = lines(old_text)
+  val b = lines(new_text)
+  var prefix = 0
+  for prefix < a:len and prefix < b:len and a[prefix] == b[prefix] { prefix += 1 }
+  var suffix = 0
+  for suffix < a:len - prefix and suffix < b:len - prefix and a[a:len - 1 - suffix] == b[b:len - 1 - suffix] {
+    suffix += 1
+  }
+  val a_end = a:len - suffix
+  val b_end = b:len - suffix
+  var out = []Edit
+  append_range(mut out, Op::Equal, a, 0, prefix)
+  if prefix == a_end {
+    append_range(mut out, Op::Insert, b, prefix, b_end)
+  } else if prefix == b_end {
+    append_range(mut out, Op::Delete, a, prefix, a_end)
+  } else {
+    val mid = myers_bounded(slice_lines(a, prefix, a_end), slice_lines(b, prefix, b_end), max_distance)
+    for e in mid { out:push(e) }
+  }
+  append_range(mut out, Op::Equal, a, a_end, a:len)
+  return out
+}
+
+pub fn diff_lines(old_text string, new_text string) []Edit {
+  return diff_lines_limited(old_text, new_text, 1024)
 }

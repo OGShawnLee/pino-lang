@@ -118,10 +118,10 @@ fn put_nul(mut data []byte, text string) {
   data:push(byte(0))
 }
 
-fn handshake_header(flags int) []byte {
+fn handshake_header(flags int, max_packet_bytes int) []byte {
   var data = []byte
   put_le(mut data, flags, 4)
-  put_le(mut data, 1073741824, 4)
+  put_le(mut data, max_packet_bytes, 4)
   data:push(byte(45))
   for 23 { data:push(byte(0)) }
   return data
@@ -133,7 +133,7 @@ fn handshake_response(cfg Config, hello Greeting) Result[[]byte, MySQLError] {
     return Result::Failure(MySQLError::Auth("MySQL user and database cannot contain NUL."))
   }
   val token = scramble(hello:plugin, hello:nonce, cfg:password)?
-  var data = handshake_header(hello:flags)
+  var data = handshake_header(hello:flags, cfg:max_packet_bytes)
   put_nul(mut data, cfg:user)
   put_bytes(mut data, token)
   if cfg:database != "" { put_nul(mut data, cfg:database) }

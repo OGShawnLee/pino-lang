@@ -4,7 +4,7 @@ A pure-Pino PostgreSQL v3.0 client for the native compiler. It uses the TCP prel
 
 Use `connect_tls` for remote servers. Plain `connect`, `connect_url` and the pools send unencrypted traffic, including passwords when requested by the server. Use them only with a trusted local endpoint or protected tunnel.
 
-Both transports support cleartext and MD5 authentication and [SCRAM-SHA-256](https://www.rfc-editor.org/rfc/rfc7677.html#section-3) with a fresh nonce, 4,096 to 1,000,000 iterations and constant-time server signature verification. The driver uses password bytes as supplied. Prepare non-ASCII passwords that require SASLprep before connecting. SCRAM channel binding is unsupported.
+Both transports support [SCRAM-SHA-256](https://www.rfc-editor.org/rfc/rfc7677.html#section-3) with a fresh nonce, 4,096 to 1,000,000 iterations and constant-time server signature verification. Cleartext (`AuthenticationCleartextPassword`) and MD5 (`AuthenticationMD5Password`) downgrades are rejected by default with `PGErrorKind::Auth`; set `PGConfig:allow_insecure_auth = true` only when explicitly opting in for a legacy endpoint on a trusted network or tunnel. The driver uses password bytes as supplied. Prepare non-ASCII passwords that require SASLprep before connecting. SCRAM channel binding is unsupported.
 
 ## TLS connections
 
@@ -43,7 +43,7 @@ fn main {
 }
 ```
 
-Alternatively call `connect(PGConfig { user: "app", database: "shop" })`. Defaults are `127.0.0.1`, port 5432, an empty password, the user's database, application name `pino` and `connect_timeout_ms = 5000`. The startup budget is checked between blocking operations. The native network deadlines apply during each call. URL options are `application_name`, `connect_timeout_ms` and `sslmode` (`disable` or `require`). Other SSL modes return a configuration error.
+Alternatively call `connect(PGConfig { user: "app", database: "shop" })`. Defaults are `127.0.0.1`, port 5432, an empty password, the user's database, application name `pino`, `connect_timeout_ms = 5000`, `query_timeout_ms = 30000`, `max_rows = 100000`, `max_result_bytes = 67108864`, `max_async_messages = 1024`, `max_pending_notifications = 4096` and `allow_insecure_auth = false`. The startup and per-query budgets are checked between blocking operations (set `query_timeout_ms = 0` to disable the post-login deadline). The native network deadlines apply during each call. URL options are `application_name`, `connect_timeout_ms` and `sslmode` (`disable` or `require`). Other SSL modes return a configuration error.
 
 - Use `query_simple(sql)` for fixed SQL. For multiple commands it returns the last result. Use `query(sql, params)` for a single statement with separately bound values and `exec(sql, params)` for its affected row count. Placeholders represent values only. Keep SQL and identifiers under application control.
 - `PGValue` supports `Null`, `Bool`, `Int` (bigint), `Float` (double precision), `Text` and `Bytes` (binary bytea). Cast ambiguous NULLs in SQL. Results use text format with hex bytea. Numeric, temporal and unknown types remain text.

@@ -16,7 +16,7 @@ fn main {
 }
 ```
 
-`diff_lines` uses Myers' shortest edit script algorithm. For N total lines and edit distance D, the search takes O(N(D + 1)) time and stores O(D²) frontier entries for backtracking.
+`diff_lines` trims shared prefix/suffix lines and uses Myers' shortest edit script algorithm with a default edit-distance trace budget of `1024` (about 4 MiB worst-case trace). For larger changes it falls back to a linear-space delete-then-insert script that remains valid for `apply_unified`. Use `diff_lines_limited(old_text, new_text, max_distance)` to select a custom trace budget.
 
 Each `Edit` holds an `Op` (Equal, Delete or Insert) and the original line including its LF when present. CR bytes are preserved. Empty input has zero lines. A final unterminated line uses the standard missing-newline marker in the patch.
 
