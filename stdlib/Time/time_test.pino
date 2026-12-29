@@ -1,0 +1,73 @@
+from STD::Time import DateTime, Duration, Weekday, from_unix_ms, from_unix_secs, now_utc, parse_rfc3339, is_leap_year, days_in_month, weekday
+
+test "Unix epoch" {
+  val epoch = from_unix_secs(0)
+  assert epoch:format_rfc3339() == "1970-01-01T00:00:00Z"
+  assert epoch:weekday() == Weekday::Thursday
+  assert epoch:to_unix_ms() == 0
+}
+
+test "negative instants" {
+  assert from_unix_secs(-1):format_rfc3339() == "1969-12-31T23:59:59Z"
+  assert from_unix_ms(-1):format_rfc3339_ms() == "1969-12-31T23:59:59.999Z"
+  assert from_unix_ms(-86400001):to_unix_ms() == -86400001
+}
+
+test "Gregorian centuries" {
+  assert is_leap_year(2000)
+  assert days_in_month(1900, 2) == 28
+  assert days_in_month(2000, 2) == 29
+  assert parse_rfc3339("1900-02-29T00:00:00Z") is Result::Failure
+  assert parse_rfc3339("2100-02-29T00:00:00Z") is Result::Failure
+  val leap = parse_rfc3339("2000-02-29T00:00:00Z"):unwrap()
+  assert leap:to_unix_ms() == 951782400000
+  assert leap:add_days(1):format_rfc3339() == "2000-03-01T00:00:00Z"
+}
+
+test "civil round trips" {
+  for stamp in ["0000-01-01T01:02:03Z", "2099-12-31T23:59:59Z", "9999-12-31T23:59:59Z"] {
+    assert from_unix_ms(parse_rfc3339(stamp):unwrap():to_unix_ms()):format_rfc3339() == stamp
+  }
+  assert weekday(2026, 12, 28) == Weekday::Monday
+}
+
+test "offsets preserve instant" {
+  val dt = parse_rfc3339("2026-12-28T17:00:00-06:00"):unwrap()
+  assert dt:to_offset(0):format_rfc3339() == "2026-12-28T23:00:00Z"
+  assert dt:to_offset(330):format_rfc3339() == "2026-12-29T04:30:00+05:30"
+  assert dt:add_days(1):format_rfc3339() == "2026-12-29T17:00:00-06:00"
+}
+
+test "fractional precision" {
+  assert parse_rfc3339("2026-12-28t17:00:00.1z"):unwrap():ms == 100
+  val dt = parse_rfc3339("2026-12-28 17:00:00.012999999+23:59"):unwrap()
+  assert dt:format_rfc3339_ms() == "2026-12-28T17:00:00.012+23:59"
+  assert parse_rfc3339(dt:format_rfc3339_ms()):unwrap():diff_ms(dt) == 0
+}
+
+test "invalid clocks and offsets" {
+  for tail in ["24:00:00Z", "00:60:00Z", "00:00:60Z", "00:00:00Zx", "00:00:00.Z", "00:00:00.1234567890Z", "00:00:00+24:00", "00:00:00-01:60", "00:00:00.5"] {
+    assert parse_rfc3339("2026-12-28T" + tail) is Result::Failure
+  }
+}
+
+test "HTTP dates" {
+  assert from_unix_secs(784111777):format_http_date() == "Sun, 06 Nov 1994 08:49:37 GMT"
+  assert parse_rfc3339("2026-12-29T01:20:00+02:00"):unwrap():format_http_date() == "Mon, 28 Dec 2026 23:20:00 GMT"
+}
+
+test "duration math and units" {
+  val start = DateTime { year: 2026, month: 12, day: 28 }
+  val end = start:add_duration(Duration::from_hours(2)):sub_duration(Duration::from_mins(30))
+  assert end:diff_ms(start) == 5400000
+  assert Duration::from_ms(0):format_human() == "0ms"
+  assert Duration::from_ms(250):format_human() == "250ms"
+  assert Duration::from_secs(1):format_human() == "1s"
+  assert Duration::from_secs(150):format_human() == "2m30s"
+  assert Duration::from_mins(65):format_human() == "1h5m"
+  assert Duration::from_secs(-3):format_human() == "-3s"
+}
+
+test "UTC clock" {
+  assert now_utc():year >= 2025
+}

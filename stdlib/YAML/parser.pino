@@ -1,0 +1,159 @@
+module YAML
+
+fn indent(s string) int {
+  var i = 0
+  for i < s:byte_len and int(s:byte_at(i)) == 32 { i += 1 }
+  return i
+}
+
+struct Document {
+  lines []string
+  mut row int = 0
+
+  fn reader() Reader {
+    if self:row >= self:lines:len { return Reader { src: "", line: self:row + 1 } }
+    val s = self:lines[self:row]
+    return Reader { src: s, line: self:row + 1, pos: indent(s) }
+  }
+
+  mut fn skip() {
+    for self:row < self:lines:len and self:reader():end_line() { self:row += 1 }
+  }
+
+  fn marker(mark string) bool {
+    val r = self:reader()
+    if r:pos != 0 or not r:src:starts_with(mark) or not r:separated(3) { return false }
+    val rest = r:src:byte_slice(3, r:src:byte_len):trim()
+    return rest == "" or rest:starts_with("#")
+  }
+
+  mut fn multiline(parent int, fold bool, strip bool) string {
+    var width = -1
+    var parts = []string
+    var blanks = 0
+    var previous_extra = false
+    for self:row < self:lines:len {
+      val raw = self:lines[self:row]
+      val spaces = indent(raw)
+      if spaces == raw:byte_len {
+        blanks += 1
+        self:row += 1
+        continue
+      }
+      if spaces <= parent { break }
+      if width < 0 { width = spaces }
+      if spaces < width { break }
+      val extra = spaces > width
+      if parts:len > 0 {
+        if fold and not extra and not previous_extra {
+          if blanks == 0 { parts:push(" ") }
+        } else { parts:push("\n") }
+      }
+      for i in blanks { parts:push("\n") }
+      blanks = 0
+      parts:push(raw:byte_slice(width, raw:byte_len))
+      previous_extra = extra
+      self:row += 1
+    }
+    if not strip and parts:len > 0 and (self:row < self:lines:len or blanks > 0) { parts:push("\n") }
+    return parts:join("")
+  }
+}
+
+fn mapping_start(r Reader) Result[bool, YAMLError] {
+  if r:peek() == 91 or r:peek() == 123 { return Result::Success(false) }
+  var probe = r
+  val name = probe:key(false)?
+  return Result::Success(probe:peek() == 58 and probe:separated(probe:pos + 1))
+}
+
+fn line_value(mut doc Document, source Reader, parent int, depth int) Result[JSON, YAMLError] {
+  var r = source
+  doc:row += 1
+  if r:peek() == 124 or r:peek() == 62 {
+    val fold = r:peek() == 62
+    r:pos += 1
+    val strip = r:take(45)
+    r:spaces()
+    if not r:end_line() { return Result::Failure(r:error("Invalid block scalar header.")) }
+    val text = doc:multiline(parent, fold, strip)
+    doc:skip()
+    return Result::Success(JSON::String(text))
+  }
+  val value = inline_value(mut r, depth, false)?
+  r:spaces()
+  if not r:end_line() { return Result::Failure(r:error("Unexpected text after value.")) }
+  doc:skip()
+  return Result::Success(value)
+}
+
+# A compact sequence item such as '- name: api' starts a mapping at the
+# column of 'name'. Its remaining fields align there on subsequent lines.
+fn block(mut doc Document, first Reader, depth int) Result[JSON, YAMLError] {
+  val base = first:pos
+  val sequence = first:dash()
+  if not sequence {
+    val mapping = mapping_start(first)?
+    if not mapping { return line_value(mut doc, first, base, depth) }
+  }
+  if depth >= 64 { return Result::Failure(first:error("Nesting exceeds 64 levels.")) }
+  var fields = map[string, JSON]
+  var items = []JSON
+  var r = first
+  for {
+    if r:dash() != sequence { return Result::Failure(r:error("Cannot mix lists and mappings at one indentation.")) }
+    var name = ""
+    if sequence {
+      r:pos += 1
+    } else {
+      val location = r:pos
+      name = r:key(false)?
+      if name in fields {
+        r:pos = location
+        return Result::Failure(r:error("Duplicate key '$name'."))
+      }
+      if not r:take(58) or not r:separated(r:pos) { return Result::Failure(r:error("Expected a colon and space.")) }
+    }
+    r:spaces()
+    var child = JSON::Null
+    if r:end_line() {
+      doc:row += 1
+      doc:skip()
+      val next = doc:reader()
+      if next:pos > base {
+        child = block(mut doc, next, depth + 1)?
+      }
+    } else if sequence and r:peek() != 124 and r:peek() != 62 {
+      child = block(mut doc, r, depth + 1)?
+    } else {
+      child = line_value(mut doc, r, base, depth + 1)?
+    }
+    if sequence { items:push(child) } else { fields[name] = child }
+    r = doc:reader()
+    if r:end_line() or r:pos < base or doc:marker("...") { break }
+    if r:pos > base { return Result::Failure(r:error("Unexpected indentation.")) }
+  }
+  if sequence { return Result::Success(JSON::Array(items)) }
+  return Result::Success(JSON::Object(fields))
+}
+
+pub fn parse(text string) Result[JSON, YAMLError] {
+  val lines = text:replace("\r\n", "\n"):replace("\r", "\n"):split("\n")
+  for i, line in lines {
+    val spaces = indent(line)
+    if spaces < line:byte_len and int(line:byte_at(spaces)) == 9 {
+      return Result::Failure(YAMLError { line: i + 1, col: spaces + 1, message: "Indent with spaces, not tabs." })
+    }
+  }
+  var doc = Document { lines: lines }
+  doc:skip()
+  if doc:marker("---") { doc:row += 1 doc:skip() }
+  var root = JSON::Null
+  if not doc:reader():end_line() and not doc:marker("...") {
+    val first = doc:reader()
+    root = block(mut doc, first, 0)?
+  }
+  if doc:marker("...") { doc:row += 1 doc:skip() }
+  if not doc:reader():end_line() { return Result::Failure(doc:reader():error("Unexpected content after document.")) }
+  return Result::Success(root)
+}

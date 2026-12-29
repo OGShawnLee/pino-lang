@@ -1,0 +1,68 @@
+module Time
+
+pub fn is_leap_year(y int) bool {
+  return (y % 4 == 0 and y % 100 != 0) or y % 400 == 0
+}
+
+pub fn days_in_month(y int, m int) int {
+  if m < 1 or m > 12 { return 0 }
+  if m == 2 and is_leap_year(y) { return 29 }
+  val lengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  return lengths[m - 1]
+}
+
+# Keep the remainder nonnegative even when native division truncates toward zero.
+fn floor_div(n int, divisor int) int {
+  val q = n // divisor
+  if q * divisor > n { return q - 1 }
+  return q
+}
+
+# Howard Hinnant's March-based Gregorian eras put the leap day last.
+# 719468 shifts the origin from March of year zero to the Unix epoch.
+pub fn days_from_civil(y int, m int, d int) int {
+  val year = if m <= 2 then y - 1 else y
+  val era = floor_div(year, 400)
+  val local = year - era * 400
+  val month = if m > 2 then m - 3 else m + 9
+  val ordinal = (153 * month + 2) // 5 + d - 1
+  return era * 146097 + local * 365 + local // 4 - local // 100 + ordinal - 719468
+}
+
+pub fn civil_from_days(z int) DateTime {
+  val shifted = z + 719468
+  val era = floor_div(shifted, 146097)
+  val days = shifted - era * 146097
+  val local = (days - days // 1460 + days // 36524 - days // 146096) // 365
+  val ordinal = days - (365 * local + local // 4 - local // 100)
+  val mp = (5 * ordinal + 2) // 153
+  val day = ordinal - (153 * mp + 2) // 5 + 1
+  val month = if mp < 10 then mp + 3 else mp - 9
+  val year = era * 400 + local
+  return DateTime { year: if month <= 2 then year + 1 else year, month: month, day: day }
+}
+
+fn day_index(dt int) int { return ((dt + 4) % 7 + 7) % 7 }
+
+pub fn weekday(y int, m int, d int) Weekday { return civil_weekday(y, m, d) }
+
+fn civil_weekday(y int, m int, d int) Weekday {
+  val names = [Weekday::Sunday, Weekday::Monday, Weekday::Tuesday, Weekday::Wednesday, Weekday::Thursday, Weekday::Friday, Weekday::Saturday]
+  return names[day_index(days_from_civil(y, m, d))]
+}
+
+fn at_offset(ms int, offset int) DateTime {
+  val local = ms + offset * 60000
+  val days = floor_div(local, 86400000)
+  val date = civil_from_days(days)
+  val clock = local - days * 86400000
+  return DateTime {
+    year: date:year, month: date:month, day: date:day,
+    hour: clock // 3600000, minute: clock // 60000 % 60,
+    second: clock // 1000 % 60, ms: clock % 1000, offset_minutes: offset
+  }
+}
+
+pub fn from_unix_ms(ms int) DateTime { return at_offset(ms, 0) }
+pub fn from_unix_secs(s int) DateTime { return from_unix_ms(s * 1000) }
+pub fn now_utc() DateTime { return from_unix_ms(now_unix_ms()) }

@@ -1,0 +1,82 @@
+module Time
+
+fn digits(s string, start int, count int) int {
+  var n = 0
+  for i in count {
+    val d = int(s:byte_at(start + i)) - 48
+    if d < 0 or d > 9 { return -1 }
+    n = n * 10 + d
+  }
+  return n
+}
+
+pub fn parse_rfc3339(s string) Result[DateTime, string] {
+  val size = s:byte_len
+  if size < 20 or size > 35 { return Result::Failure("Invalid timestamp length.") }
+  val sep = s:byte_slice(10, 11)
+  if sep != "T" and sep != "t" and sep != " " { return Result::Failure("Expected T or space.") }
+  if s:byte_slice(4, 5) != "-" or s:byte_slice(7, 8) != "-" or s:byte_slice(13, 14) != ":" or s:byte_slice(16, 17) != ":" {
+    return Result::Failure("Expected YYYY-MM-DDTHH:MM:SS.")
+  }
+  val y = digits(s, 0, 4)
+  val m = digits(s, 5, 2)
+  val d = digits(s, 8, 2)
+  if y < 0 or d < 1 or d > days_in_month(y, m) { return Result::Failure("Invalid calendar date.") }
+  val h = digits(s, 11, 2)
+  val minute = digits(s, 14, 2)
+  val sec = digits(s, 17, 2)
+  if h < 0 or h > 23 or minute < 0 or minute > 59 or sec < 0 or sec > 59 { return Result::Failure("Invalid clock time.") }
+  var pos = 19
+  var ms = 0
+  if s:byte_slice(pos, pos + 1) == "." {
+    pos += 1
+    var scale = 100
+    for pos < size {
+      val digit = digits(s, pos, 1)
+      if digit < 0 { break }
+      ms += digit * scale
+      scale = scale // 10
+      pos += 1
+    }
+    if pos == 20 or pos > 29 { return Result::Failure("Expected one to nine fractional digits.") }
+  }
+  val zone = s:byte_slice(pos, size)
+  var offset = 0
+  if zone != "Z" and zone != "z" {
+    if zone:byte_len != 6 or zone:byte_slice(3, 4) != ":" or not (zone:starts_with("+") or zone:starts_with("-")) {
+      return Result::Failure("Expected Z or a signed HH:MM offset.")
+    }
+    val hours = digits(zone, 1, 2)
+    val mins = digits(zone, 4, 2)
+    if hours < 0 or hours > 23 or mins < 0 or mins > 59 { return Result::Failure("Invalid offset.") }
+    offset = hours * 60 + mins
+    if zone:starts_with("-") { offset = -offset }
+  }
+  return Result::Success(DateTime { year: y, month: m, day: d, hour: h, minute: minute, second: sec, ms: ms, offset_minutes: offset })
+}
+
+fn pad(n int, width int) string {
+  var s = str(n)
+  for s:byte_len < width { s = "0" + s }
+  return s
+}
+
+fn clock_text(dt DateTime) string {
+  return pad(dt:hour, 2) + ":" + pad(dt:minute, 2) + ":" + pad(dt:second, 2)
+}
+
+fn render_stamp(dt DateTime, fraction bool) string {
+  var s = pad(dt:year, 4) + "-" + pad(dt:month, 2) + "-" + pad(dt:day, 2) + "T" + clock_text(dt)
+  if fraction { s += "." + pad(dt:ms, 3) }
+  var n = dt:offset_minutes
+  if n == 0 { return s + "Z" }
+  if n < 0 { n = -n s += "-" } else { s += "+" }
+  return s + pad(n // 60, 2) + ":" + pad(n % 60, 2)
+}
+
+fn http_date(dt DateTime) string {
+  val days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+  val months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  val day = days[day_index(days_from_civil(dt:year, dt:month, dt:day))]
+  return day + ", " + pad(dt:day, 2) + " " + months[dt:month - 1] + " " + pad(dt:year, 4) + " " + clock_text(dt) + " GMT"
+}

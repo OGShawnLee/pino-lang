@@ -1,0 +1,53 @@
+module Time
+
+pub enum Weekday { Sunday Monday Tuesday Wednesday Thursday Friday Saturday }
+
+pub struct Duration {
+  pub ms int
+
+  pub static fn from_ms(n int) Duration { return Duration { ms: n } }
+  pub static fn from_secs(n int) Duration { return Duration::from_ms(n * 1000) }
+  pub static fn from_mins(n int) Duration { return Duration::from_secs(n * 60) }
+  pub static fn from_hours(n int) Duration { return Duration::from_mins(n * 60) }
+  pub static fn from_days(n int) Duration { return Duration::from_hours(n * 24) }
+
+  pub fn format_human() string {
+    if self:ms == 0 { return "0ms" }
+    var out = ""
+    var n = self:ms
+    if n < 0 { out = "-" n = -n }
+    val labels = ["d", "h", "m", "s", "ms"]
+    for i, unit in [86400000, 3600000, 60000, 1000, 1] {
+      if n >= unit { out += str(n // unit) + labels[i] }
+      n = n % unit
+    }
+    return out
+  }
+}
+
+pub struct DateTime {
+  pub year int
+  pub month int
+  pub day int
+  pub hour int = 0
+  pub minute int = 0
+  pub second int = 0
+  pub ms int = 0
+  pub offset_minutes int = 0
+
+  pub fn to_unix_ms() int {
+    val days = days_from_civil(self:year, self:month, self:day)
+    val minutes = (days * 24 + self:hour) * 60 + self:minute - self:offset_minutes
+    return (minutes * 60 + self:second) * 1000 + self:ms
+  }
+
+  pub fn weekday() Weekday { return civil_weekday(self:year, self:month, self:day) }
+  pub fn to_offset(offset_minutes int) DateTime { return at_offset(self:to_unix_ms(), offset_minutes) }
+  pub fn add_duration(d Duration) DateTime { return at_offset(self:to_unix_ms() + d:ms, self:offset_minutes) }
+  pub fn sub_duration(d Duration) DateTime { return at_offset(self:to_unix_ms() - d:ms, self:offset_minutes) }
+  pub fn diff_ms(other DateTime) int { return self:to_unix_ms() - other:to_unix_ms() }
+  pub fn add_days(n int) DateTime { return self:add_duration(Duration::from_days(n)) }
+  pub fn format_rfc3339() string { return render_stamp(self, false) }
+  pub fn format_rfc3339_ms() string { return render_stamp(self, true) }
+  pub fn format_http_date() string { return http_date(self:to_offset(0)) }
+}

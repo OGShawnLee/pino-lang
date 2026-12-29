@@ -1,0 +1,71 @@
+module YAML
+
+fn less(a string, b string) bool {
+  for i in min(a:byte_len, b:byte_len) {
+    val x = int(a:byte_at(i))
+    val y = int(b:byte_at(i))
+    if x != y { return x < y }
+  }
+  return a:byte_len < b:byte_len
+}
+
+fn sorted(items []string) []string {
+  var out = items
+  for i, name in items {
+    var j = i
+    for j > 0 and less(name, out[j - 1]) {
+      out[j] = out[j - 1]
+      j -= 1
+    }
+    out[j] = name
+  }
+  return out
+}
+
+fn string_text(s string) string {
+  if s:trim() != s or s == "" or s == "---" or s == "..." or not (scalar(s) is JSON::String) {
+    return json_stringify(JSON::String(s))
+  }
+  for symbol in ["-", "?", ":", "!", "&", "*", "|", ">", "%", "@", "`"] {
+    if s:starts_with(symbol) { return json_stringify(JSON::String(s)) }
+  }
+  for symbol in ["#", ":", "\"", "'", "[", "]", "{", "}", ",", "\\"] {
+    if s:contains(symbol) { return json_stringify(JSON::String(s)) }
+  }
+  for b in s:bytes() {
+    if int(b) < 32 or int(b) == 127 { return json_stringify(JSON::String(s)) }
+  }
+  return s
+}
+
+fn collection(v JSON) bool {
+  if v is JSON::Array(items) { return items:len > 0 }
+  if v is JSON::Object(fields) { return fields:len > 0 }
+  return false
+}
+
+fn entry(prefix string, value JSON, spaces string) string {
+  if collection(value) { return spaces + prefix + "\n" + render(value, spaces + "  ") }
+  return spaces + prefix + " " + render(value, "")
+}
+
+fn render(v JSON, spaces string) string {
+  if v is JSON::String(s) { return string_text(s) }
+  if v is JSON::Object(fields) {
+    if fields:len == 0 { return "{}" }
+    var lines = []string
+    for key in sorted(fields:keys()) { lines:push(entry(string_text(key) + ":", fields[key], spaces)) }
+    return lines:join("\n")
+  }
+  if v is JSON::Array(items) {
+    if items:len == 0 { return "[]" }
+    var lines = []string
+    for item in items { lines:push(entry("-", item, spaces)) }
+    return lines:join("\n")
+  }
+  val text = json_stringify(v)
+  if v is JSON::Number and text:ends_with(".0") { return text:byte_slice(0, text:byte_len - 2) }
+  return text
+}
+
+pub fn stringify(value JSON) string { return render(value, "") + "\n" }

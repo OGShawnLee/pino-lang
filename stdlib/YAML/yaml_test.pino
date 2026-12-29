@@ -1,0 +1,87 @@
+from STD::YAML import parse, stringify, YAMLError
+
+fn canonical(text string) string {
+  val doc = parse(text):unwrap()
+  val out = stringify(doc)
+  assert stringify(parse(out):unwrap()) == out
+  return out
+}
+
+fn problem(text string) YAMLError {
+  if parse(text) is Result::Failure(e) { return e }
+  assert false
+  return YAMLError { line: 0, col: 0, message: "" }
+}
+
+test "nested service configuration" {
+  val text = "---\n# settings\napp: shop\ndb: {host: localhost, port: 5432}\nservices:\n  - name: api\n    ports:\n      - 8080\n      - 8443\n  - name: worker\n    queues: [fast, slow]\n...\n"
+  assert canonical(text) == "app: shop\ndb:\n  host: localhost\n  port: 5432\nservices:\n  -\n    name: api\n    ports:\n      - 8080\n      - 8443\n  -\n    name: worker\n    queues:\n      - fast\n      - slow\n"
+}
+
+test "core scalar rules" {
+  val doc = parse("[yes, no, on, off, null, ~, true, false, -12, 3.25, 1e2]"):unwrap()
+  assert json_stringify(doc) == "[\"yes\",\"no\",\"on\",\"off\",null,null,true,false,-12.0,3.25,100.0]"
+  assert canonical("empty:\nother: NULL") == "empty: null\nother: null\n"
+  assert parse("# blank"):unwrap() is JSON::Null
+}
+
+test "core numeric forms and numeric strings" {
+  assert canonical("[0xFF, 0o10, 0o8, 0x, +12, .5, 001]") == "- 255\n- 8\n- 0o8\n- 0x\n- 12\n- 0.5\n- 1\n"
+  assert canonical("['0xFF', '0o10']") == "- \"0xFF\"\n- \"0o10\"\n"
+}
+
+test "nested flow" {
+  assert canonical("{a: [1, 2, {b: [three, four]}]}") == "a:\n  - 1\n  - 2\n  -\n    b:\n      - three\n      - four\n"
+  assert canonical("- - one\n  - two") == "-\n  - one\n  - two\n"
+}
+
+test "quoted strings escapes and comments" {
+  val doc = parse("[\"a\\n\\t\\\"\\\\\\u0041#\", 'it''s # here', word#hash] # end"):unwrap()
+  assert json_stringify(doc) == json_stringify(JSON::Array([JSON::String("a\n\t\"\\A#"), JSON::String("it's # here"), JSON::String("word#hash")]))
+  assert canonical("url: https://example.org/a#b # comment") == "url: \"https://example.org/a#b\"\n"
+}
+
+test "literal and folded scalars" {
+  val text = "a: |\n  one\n  # two\nb: |-\n  one\n  two\nc: >\n  one\n  two\nd: >-\n  one\n  two\n"
+  assert canonical(text) == "a: \"one\\n# two\\n\"\nb: \"one\\ntwo\"\nc: \"one two\\n\"\nd: one two\n"
+  assert canonical(">\n  one\n\n  two\n") == "\"one\\ntwo\\n\"\n"
+}
+
+test "sorted keys and ambiguous strings round trip" {
+  val strings = ["true", "123", "a: b", "#hash", "null", "", " spaced ", "a\nb", "a'b", "\"", "...", "-", "[one]", "a\\b"]
+  var values = []JSON
+  for s in strings { values:push(JSON::String(s)) }
+  val doc = JSON::Object(map[string, JSON] { "z" -> JSON::Array(values), "a" -> JSON::Array([]JSON), "a: b" -> JSON::Object(map[string, JSON]) })
+  val text = stringify(doc)
+  assert text:starts_with("a: []\n\"a: b\": {}\nz:")
+  val parsed = parse(text):unwrap()
+  assert stringify(parsed) == text
+  if parsed is JSON::Object(fields) { assert json_stringify(fields["z"]) == json_stringify(JSON::Array(values)) } else { assert false }
+}
+
+test "indentation diagnostics" {
+  val tab = problem("a:\n \tb: 2")
+  assert tab:line == 2 and tab:col == 2
+  val bad = problem("a:\n  b: 2\n c: 3")
+  assert bad:line == 3 and bad:col == 2
+  assert problem("a: 1\n  b: 2"):line == 2
+}
+
+test "malformed flow and quotes" {
+  for text in ["a: 'bad", "a: \"bad", "[1, 2", "{key: [a}", "x: \"\\q\"", "[1,,2]", "a: 1: 2"] {
+    assert problem(text):message != ""
+  }
+}
+
+test "duplicate keys" {
+  val e = problem("db:\n  host: a\n  'host': b")
+  assert e:line == 3 and e:col == 3
+  assert problem("{a: 1, a: 2}"):col == 8
+}
+
+test "depth limit" {
+  var text = "0"
+  for i in 64 { text = "[" + text + "]" }
+  assert parse(text) is Result::Success
+  assert problem("[" + text + "]"):message:contains("64")
+}

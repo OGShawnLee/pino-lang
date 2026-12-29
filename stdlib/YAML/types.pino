@@ -1,0 +1,167 @@
+module YAML
+
+pub struct YAMLError {
+  pub line int
+  pub col int
+  pub message string
+}
+
+fn based_integer(s string, radix int) JSON {
+  var value = 0.0
+  var i = 2
+  for i < s:byte_len {
+    val b = int(s:byte_at(i))
+    var digit = -1
+    if b >= 48 and b <= 57 { digit = b - 48 }
+    if b >= 65 and b <= 70 { digit = b - 55 }
+    if b >= 97 and b <= 102 { digit = b - 87 }
+    if digit < 0 or digit >= radix { return JSON::String(s) }
+    value = value * float(radix) + float(digit)
+    i += 1
+  }
+  return JSON::Number(value)
+}
+
+fn scalar(s string) JSON {
+  if s:byte_len > 2 and s:starts_with("0x") { return based_integer(s, 16) }
+  if s:byte_len > 2 and s:starts_with("0o") { return based_integer(s, 8) }
+  if s == "" or s == "~" or s == "null" or s == "Null" or s == "NULL" { return JSON::Null }
+  if s == "true" or s == "True" or s == "TRUE" { return JSON::Bool(true) }
+  if s == "false" or s == "False" or s == "FALSE" { return JSON::Bool(false) }
+  for b in s:bytes() {
+    val n = int(b)
+    if (n < 48 or n > 57) and n != 43 and n != 45 and n != 46 and n != 69 and n != 101 {
+      return JSON::String(s)
+    }
+  }
+  val number = float(s) or { return JSON::String(s) }
+  return JSON::Number(number)
+}
+
+struct Reader {
+  src string
+  line int
+  mut pos int = 0
+
+  fn error(message string) YAMLError {
+    return YAMLError { line: self:line, col: self:src:byte_slice(0, self:pos):len + 1, message: message }
+  }
+
+  fn at(i int) int {
+    if i >= self:src:byte_len { return -1 }
+    return int(self:src:byte_at(i))
+  }
+
+  fn peek() int { return self:at(self:pos) }
+
+  mut fn take(c int) bool {
+    if self:peek() != c { return false }
+    self:pos += 1
+    return true
+  }
+
+  mut fn spaces() {
+    for self:peek() == 32 or self:peek() == 9 { self:pos += 1 }
+  }
+
+  fn end_line() bool { return self:peek() == -1 or self:peek() == 35 }
+
+  fn separated(i int) bool { return self:at(i) == -1 or self:at(i) == 32 or self:at(i) == 9 }
+
+  fn dash() bool { return self:peek() == 45 and self:separated(self:pos + 1) }
+
+  fn quoted() bool { return self:peek() == 34 or self:peek() == 39 }
+
+  mut fn read_quote() Result[string, YAMLError] {
+    val start = self:pos
+    val quote = self:peek()
+    self:pos += 1
+    for self:peek() >= 0 {
+      if self:take(quote) {
+        if quote == 39 {
+          if self:take(39) { continue }
+          return Result::Success(self:src:byte_slice(start + 1, self:pos - 1):replace("''", "'"))
+        }
+        val parsed = json_parse(self:src:byte_slice(start, self:pos)) or {
+          return Result::Failure(self:error("Invalid string escape."))
+        }
+        if parsed is JSON::String(value) { return Result::Success(value) }
+        return Result::Failure(self:error("Expected a string."))
+      }
+      if quote == 34 and self:take(92) and self:peek() < 0 { break }
+      self:pos += 1
+    }
+    return Result::Failure(self:error("Unclosed quoted string."))
+  }
+
+  # Colons inside URLs and hashes inside words are ordinary scalar content.
+  mut fn plain(flow bool, key bool) string {
+    val start = self:pos
+    for self:peek() >= 0 {
+      val c = self:peek()
+      if c == 35 and (self:pos == start or self:separated(self:pos - 1)) { break }
+      if c == 58 and (self:separated(self:pos + 1) or (key and flow)) { break }
+      if flow and (c == 44 or c == 93 or c == 125 or c == 91 or c == 123) { break }
+      self:pos += 1
+    }
+    return self:src:byte_slice(start, self:pos):trim()
+  }
+
+  mut fn key(flow bool) Result[string, YAMLError] {
+    if self:quoted() {
+      val name = self:read_quote()?
+      self:spaces()
+      return Result::Success(name)
+    }
+    val name = self:plain(flow, true)
+    if name == "" { return Result::Failure(self:error("Expected a mapping key.")) }
+    return Result::Success(name)
+  }
+}
+
+fn inline_value(mut r Reader, depth int, flow bool) Result[JSON, YAMLError] {
+  if r:quoted() {
+    val s = r:read_quote()?
+    return Result::Success(JSON::String(s))
+  }
+  if r:peek() != 91 and r:peek() != 123 {
+    val text = r:plain(flow, false)
+    if text == "" { return Result::Failure(r:error("Expected a scalar.")) }
+    return Result::Success(scalar(text))
+  }
+  if depth >= 64 { return Result::Failure(r:error("Nesting exceeds 64 levels.")) }
+  val mapping = r:peek() == 123
+  val close = if mapping then 125 else 93
+  r:pos += 1
+  r:spaces()
+  var fields = map[string, JSON]
+  var values = []JSON
+  for not r:take(close) {
+    if r:end_line() { return Result::Failure(r:error("Unclosed flow collection.")) }
+    if mapping {
+      val location = r:pos
+      val name = r:key(true)?
+      if name in fields {
+        r:pos = location
+        return Result::Failure(r:error("Duplicate key '$name'."))
+      }
+      if not r:take(58) { return Result::Failure(r:error("Expected a colon.")) }
+      r:spaces()
+      if r:peek() == 44 or r:peek() == close {
+        fields[name] = JSON::Null
+      } else {
+        val child = inline_value(mut r, depth + 1, true)?
+        fields[name] = child
+      }
+    } else {
+      val child = inline_value(mut r, depth + 1, true)?
+      values:push(child)
+    }
+    r:spaces()
+    if r:take(close) { break }
+    if not r:take(44) { return Result::Failure(r:error("Expected a comma or closing bracket.")) }
+    r:spaces()
+  }
+  if mapping { return Result::Success(JSON::Object(fields)) }
+  return Result::Success(JSON::Array(values))
+}
