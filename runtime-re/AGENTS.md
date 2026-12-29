@@ -40,7 +40,8 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
   - `http/http_pool.inc`: `PINO_THREADS` keep-alive connection, borrowed writer, signal handlers, and D-202 worker pool.
 - `pino_winsock_tcc.h` and `ws2_32.def` supply the private Win64 Winsock declarations and imports for bundled TCC. Link the absolute `.def` path with TCC or append `-lws2_32` with Windows GCC/Clang. POSIX needs neither.
 - `pino_json.h` / `pino_json.c`: thin hub compiling `json/*.inc` for the strict RFC 8259 / D-196 UTF-8 JSON parser (explicit depth-64 stack, typed `PinoJsonCallbacks`, locale-invariant exact binary64 parsing) and streaming `PinoJsonWriter` sealing into `PinoString`.
-  - `json/json_number.inc`: IEEE-754 binary64 helpers, stack `PinoJsonBigInt`, and exact decimal-to-binary64 parser.
+  - `json/json_number.inc` keeps the Clinger fast path for binary64 and shares stack-based exact rounding across IEEE formats.
+  - `json/json_target.inc` (`PINO_NUMERIC`) parses strict JSON number spans directly into i32, u32, u64, binary32 and binary16. Failed parses leave the output unchanged.
   - `json/json_parse.inc`: strict RFC 3629 UTF-8 validation, SWAR + table-driven string scanner, number scanner, and iterative parser.
   - `json/json_write.inc`: streaming compact UTF-8 JSON writer.
 - `pino_regex.h` / `pino_regex.c` / `pino_casefold.h`: linear-time Thompson NFA + lazy DFA regex engine and Unicode casefolding table. `pino_regex.c` is a thin hub (`23` LOC) compiling `regex/*.inc`:
@@ -64,6 +65,7 @@ GC-free C99 reference-counting runtime linked into every program emitted by `Cod
 - `test_io.inc` / `test_io_streams.inc`: math, system, OS, process/temp, dir, file, clock/path, stdio child, and binary `PinoFile` stream tests.
 - `test_encoding.inc` (`PINO_TEST_ENCODING`): Base64/Base64url, hex, SHA-256, HMAC, URL, UUID v4, ISO-8601, and CSPRNG vectors.
 - `test_json_1.inc` / `test_json_2.inc` (`PINO_TEST_JSON`): RFC 8259 / D-196 parser sink/tests (1–8) and writer/leak tests (9–10).
+- `test_json_target.inc` (`PINO_TEST_JSON` and `PINO_TEST_NUMERIC`) checks integer bounds, direct rounding at midpoints, every finite binary16 round trip and binary32/binary64 regressions.
 - `test_net.inc` (`PINO_TEST_NET`): blocking IPv4 TCP socket loopback tests.
 - `test_tls.inc` (`PINO_TEST_TLS`): offline TLS/StartTLS/HTTPS validation tests (and opt-in `PINO_TEST_TLS_LIVE=1` live HTTPS GET check).
 - `test_http.inc` / `test_http_2.inc` (`PINO_TEST_HTTP`) / `test_http_pool.inc` (`PINO_TEST_HTTP && PINO_THREADS`): HTTP/1.1 framing/loopback, RFC 9112 chunked response & split-line fallback tests, and D-202 worker pool tests.

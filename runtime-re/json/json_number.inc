@@ -199,6 +199,12 @@ static void bigint_from_decimal(PinoJsonBigInt* a, const uint8_t* digits, int nd
   }
 }
 
+/* The caller bounds the decimal exponent and supplies nonzero digits.
+ * For these IEEE formats the normal exponent range is [1 - bias, bias].
+ * Precision includes the implicit bit. The result excludes the sign bit. */
+static bool json_decimal_magnitude(const uint8_t* digits, int ndigits, int e10,
+                                   int precision, int bias, uint64_t* magnitude);
+
 /* Converts validated decimal digits[0..ndigits) * 10^exp10 to exact binary64. */
 static bool decimal_to_f64_exact(bool neg, const uint8_t* digits, int ndigits, int64_t exp10, double* out) {
   if (ndigits == 0) {
@@ -227,83 +233,87 @@ static bool decimal_to_f64_exact(bool neg, const uint8_t* digits, int ndigits, i
     return true;
   }
 
-  /* Exact multiprecision conversion: (num / den) * 2^shift2. */
+  uint64_t bits;
+  if (!json_decimal_magnitude(digits, ndigits, (int)exp10, 53, 1023, &bits)) {
+    return false;
+  }
+  if (neg) bits |= (uint64_t)1u << 63;
+  memcpy(out, &bits, sizeof bits);
+  return true;
+}
+
+static bool json_decimal_magnitude(const uint8_t* digits, int ndigits, int e10,
+                                   int precision, int bias, uint64_t* magnitude) {
+  /* Exact multiprecision conversion: (num / den) * 2^e10. */
   PinoJsonBigInt num;
   PinoJsonBigInt den;
   bigint_from_decimal(&num, digits, ndigits);
   bigint_set_u32(&den, 1u);
 
-  int e10 = (int)exp10;
   if (e10 > 0) {
     bigint_mul_pow5(&num, e10);
   } else if (e10 < 0) {
     bigint_mul_pow5(&den, -e10);
   }
 
-  int shift2 = e10;
+  const int fraction = precision - 1;
+  const int min_e2 = 1 - bias - fraction;
+  const int max_e2 = bias - fraction;
   int nb = bigint_bit_len(&num);
   int db = bigint_bit_len(&den);
-  int e2 = (nb - db) + shift2 - 53;
-  if (e2 < -1074) {
-    e2 = -1074;
+  int e2 = (nb - db) + e10 - precision;
+  if (e2 < min_e2) {
+    e2 = min_e2;
   }
 
-  int exp_diff = shift2 - e2;
+  int exp_diff = e10 - e2;
   if (exp_diff > 0) {
     bigint_shl(&num, exp_diff);
   } else if (exp_diff < 0) {
     bigint_shl(&den, -exp_diff);
   }
 
-  PinoJsonBigInt den53 = den;
-  bigint_shl(&den53, 53);
-  while (bigint_cmp(&num, &den53) >= 0) {
+  /* Normalize, then walk the shifted divisor down to the units bit. */
+  bigint_shl(&den, precision);
+  while (bigint_cmp(&num, &den) >= 0) {
     bigint_shl1(&den);
-    bigint_shl1(&den53);
     e2++;
   }
 
-  PinoJsonBigInt den52 = den53;
-  bigint_shr1(&den52);
-  while (e2 > -1074 && bigint_cmp(&num, &den52) < 0) {
+  bigint_shr1(&den);
+  while (e2 > min_e2 && bigint_cmp(&num, &den) < 0) {
     bigint_shl1(&num);
     e2--;
   }
 
-  /* Extract 53-bit quotient q = floor(num / den) and exact remainder in num. */
+  /* Extract the quotient q and leave the exact remainder in num. */
   uint64_t q = 0u;
-  for (int bit = 52; bit >= 0; bit--) {
-    if (bigint_cmp(&num, &den52) >= 0) {
-      bigint_sub(&num, &den52);
+  for (int bit = fraction; bit >= 0; bit--) {
+    if (bigint_cmp(&num, &den) >= 0) {
+      bigint_sub(&num, &den);
       q |= (uint64_t)1u << bit;
     }
     if (bit > 0) {
-      bigint_shr1(&den52);
+      bigint_shr1(&den);
     }
   }
 
-  /* Round to nearest, ties to even: compare 2 * rem against den (now in den52). */
+  /* Round to nearest, ties to even. */
   bigint_shl1(&num);
-  int cmp = bigint_cmp(&num, &den52);
+  int cmp = bigint_cmp(&num, &den);
   if (cmp > 0 || (cmp == 0 && (q & 1u) != 0u)) {
     q++;
   }
-  if (q == ((uint64_t)1u << 53)) {
+  if (q == ((uint64_t)1u << precision)) {
     q >>= 1;
     e2++;
   }
-  if (e2 > 971) {
+  if (e2 > max_e2) {
     return false; /* overflow to +/-Infinity */
   }
 
-  uint64_t ieee_exp;
-  if (e2 == -1074 && q < ((uint64_t)1u << 52)) {
-    ieee_exp = 0u; /* subnormal or zero */
-  } else {
-    ieee_exp = (uint64_t)(e2 + 1075);
-  }
-  uint64_t bits =
-      ((uint64_t)(neg ? 1u : 0u) << 63) | (ieee_exp << 52) | (q & (uint64_t)0x000FFFFFFFFFFFFFULL);
-  memcpy(out, &bits, sizeof bits);
+  /* A normal q contributes the low unit of the biased exponent through
+   * its implicit bit. At min_e2 a subnormal q already is the encoding. */
+  *magnitude = ((uint64_t)(e2 - min_e2) << fraction) + q;
   return true;
 }

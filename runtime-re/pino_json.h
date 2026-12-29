@@ -57,6 +57,22 @@ bool pino_json_parse_bytes(const char* data, size_t len, const PinoJsonCallbacks
 /* Convenience wrapper borrowing `text` via pino_str_data / pino_str_len. */
 bool pino_json_parse_str(PinoString text, const PinoJsonCallbacks* cb, void* ctx);
 
+#ifdef PINO_NUMERIC
+/*
+ * Parse exactly one JSON number in src[0..len). Whitespace is invalid.
+ * The span need not be NUL-terminated.
+ * Integer targets reject fractions and exponents. Unsigned targets also
+ * reject -0. Floats round directly to the requested width (nearest, ties
+ * to even), preserving signed zero. Binary16 returns its raw encoding.
+ * Invalid syntax and overflow return false without changing *out.
+ */
+bool pino_json_parse_i32_span(const char* src, size_t len, int32_t* out);
+bool pino_json_parse_u32_span(const char* src, size_t len, uint32_t* out);
+bool pino_json_parse_u64_span(const char* src, size_t len, uint64_t* out);
+bool pino_json_parse_f32_span(const char* src, size_t len, float* out);
+bool pino_json_parse_f16_span(const char* src, size_t len, uint16_t* out);
+#endif
+
 /*
  * Streaming compact UTF-8 JSON writer.
  * Buffers short outputs (<= PINO_STR_INLINE_MAX bytes) inline with zero heap

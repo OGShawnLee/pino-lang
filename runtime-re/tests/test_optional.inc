@@ -4,10 +4,16 @@
 #include "test_half.inc"
 #include "test_numeric_format.inc"
 #endif
+#if defined(PINO_TEST_JSON) && defined(PINO_TEST_NUMERIC)
+#include "test_json_target.inc"
+#endif
 
 static void test_optional_features(void) {
 #ifdef PINO_TEST_NUMERIC
   test_numeric_half_and_convert();
   test_numeric_format();
+#endif
+#if defined(PINO_TEST_JSON) && defined(PINO_TEST_NUMERIC)
+  test_json_target();
 #endif
 }

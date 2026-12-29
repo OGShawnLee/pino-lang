@@ -15,5 +15,8 @@
 typedef char pino_json_assert_f64_is_8[(sizeof(double) == 8) ? 1 : -1];
 
 #include "json/json_number.inc"
+#ifdef PINO_NUMERIC
+#include "json/json_target.inc"
+#endif
 #include "json/json_parse.inc"
 #include "json/json_write.inc"
