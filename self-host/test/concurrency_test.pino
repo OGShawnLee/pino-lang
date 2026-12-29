@@ -388,3 +388,29 @@ test "unboxed flat value unions, Option, and Result cross channels and spawn wit
   ch:close()
   rch:close()
 }
+
+test "integer and float snapshots preserve shared values, capacity and queued drops" {
+  var ints = [-1, 4294967297]
+  ints:reserve(32)
+  val shared = [ints, ints]
+  val floats = [-0.0, -1.25, 3.5]
+  val task = spawn fn {
+    var copy = shared[0]
+    copy:push(3)
+    assert shared[1]:len == 2 and shared[1]:cap == 32
+    return floats
+  }
+  val q = channel[[]int](2)
+  assert q:send(ints) and q:send([]int)
+  ints:clear()
+  val got = q:recv() or { panic("missing integers") }
+  assert got == [-1, 4294967297] and got:cap == 32
+  assert q:recv():unwrap():len == 0
+  assert task:join() == floats
+  val f = channel[[]float](2)
+  assert f:send([]float) and f:send(floats)
+  assert f:recv():unwrap():len == 0
+  f:close()
+  assert not f:send(floats)
+  assert q:send(got)
+}

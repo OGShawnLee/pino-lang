@@ -8,7 +8,7 @@ from Lowerer import lower
 from IR import verify_module, IRModule, print_module
 from RCPasses import run_passes
 from CEmitter import program_features, emit_with_features
-from NativeDeps import HostOS, BuildPlan, FeatureSet, compiler_kind, compiler_name, plan_build, compile_args
+from NativeDeps import HostOS, CompilerKind, BuildPlan, FeatureSet, needs_fallback, compiler_kind, compiler_name, plan_build, compile_args
 import Formatter
 import MCP
 import LSP
@@ -141,10 +141,11 @@ fn native_plan(action string, options Options, feat FeatureSet) Result[BuildPlan
   # Standalone C can be emitted even without a local compiler. Cache
   # executable discovery separately from the per-program build plan.
   val emitting = action == "emit-c" or action == "compile"
-  val tcc = emitting or compiler("tcc") != ""
-  val gcc = emitting or compiler("gcc") != ""
-  val clang = emitting or compiler("clang") != ""
-  val ftlc = emitting or compiler("ftlc") != ""
+  val ftlc = cc == CompilerKind::FTLC and (emitting or compiler("ftlc") != "")
+  val fallback = ftlc and needs_fallback(os, cc, feat)
+  val tcc = (cc == CompilerKind::TCC or fallback) and (emitting or compiler("tcc") != "")
+  val gcc = (cc == CompilerKind::GCC or (fallback and not tcc)) and (emitting or compiler("gcc") != "")
+  val clang = cc == CompilerKind::Clang and (emitting or compiler("clang") != "")
   return plan_build(os, cc, tcc, gcc, clang, ftlc, options:unity, options:memory or action == "test", false, feat)
 }
 

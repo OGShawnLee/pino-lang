@@ -1151,3 +1151,18 @@ fn main {
   assert code:contains("=sh_floormod_pos_i64(") and code:contains("=sh_floordiv_pos_i64(")
   for cc in ["tcc", "gcc", "ftlc"] { expect(run(m, "run", cc, true, []string), "2 -3\n1 2 1 6\n") }
 }
+
+test "scalar vector equality and membership respect the element type" {
+  val ints = [-1, 0, 4294967297]
+  assert ints == [-1, 0, 4294967297] and ints != [-1, 0, 1]
+  assert -1 in ints and 4294967297 in ints and 1 not in ints
+  val bytes = [byte(0), byte(255), byte(128)]
+  assert bytes == [byte(0), byte(255), byte(128)] and bytes != [byte(0)]
+  assert byte(255) in bytes and byte(1) not in bytes
+  assert 1 not in []int and byte(0) not in []byte
+  val floats = [-0.0, 1.5]
+  assert 0.0 in floats and 1.5 in floats and 1.0 not in floats
+  assert floats == [0.0, 1.5]
+  val nan = sqrt(-1.0)
+  assert nan not in [nan] and [nan] != [nan]
+}

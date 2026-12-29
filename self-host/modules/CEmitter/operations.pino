@@ -60,6 +60,14 @@ SV sh_convert(SV v,int t) {
   if (t==4) return sh_float(sh_num(v));
   if (t==6) return sh_int(6,(uint8_t)v.u.i);
   if (v.t==t || sh_kind(t)==SH_INTERFACE) return sh_copy(v);
+  if (sh_kind(t)==SH_VECTOR && sh_kind(v.t)==SH_VECTOR && v.u.o->elem && !sh_element(t)) {
+    /* sh_get owns each box, including retained fields of native records.
+     * Transfer it to the new vector with the concrete dispatch type intact. */
+    ShObj *src=v.u.o;
+    SV dst=sh_new(t,0,src->cap);
+    for (int64_t i=0;i<src->len;i++) sh_push(dst.u.o,sh_get(src,i));
+    return dst;
+  }
   if (sh_kind(t)==SH_TUPLE) {
     const ShType *d=&sh_types[t];
     SV tuple=sh_new(t,0,d->count);

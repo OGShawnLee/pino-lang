@@ -3,12 +3,61 @@ module CEmitter
 from IR import IRFunc, Op, End, Role
 from Types import text_type
 
+# Link reads by slot and decrements by value. The two lists are disjoint,
+# so they can share one instruction-to-site table.
+struct SnapshotSite {
+  block int
+  pos int
+  next int
+}
+
+struct SnapshotUses {
+  reads []int
+  drops []int
+  sites []SnapshotSite
+
+  fn safe(slot int, vec int, blocks []int) bool {
+    var n = drops[vec]
+    for n >= 0 {
+      if sites[n]:block in blocks { return false }
+      n = sites[n]:next
+    }
+    n = reads[slot]
+    for n >= 0 {
+      if sites[n]:block not in blocks { return false }
+      n = sites[n]:next
+    }
+    return true
+  }
+}
+
+fn snapshot_uses(f IRFunc) SnapshotUses {
+  var reads = []int { len: f:slots:len, init: -1 }
+  var drops = []int { len: f:insts:len, init: -1 }
+  var sites = []SnapshotSite { len: f:insts:len, init: SnapshotSite { block: -1, pos: -1, next: -1 } }
+  for bi, blk in f:blocks {
+    for ci, id in blk:code {
+      val x = f:insts[id]
+      if x:op == Op::Dec {
+        val v = x:args[0]
+        sites[id] = SnapshotSite { block: bi, pos: ci, next: drops[v] }
+        drops[v] = id
+      } else if x:op == Op::Load or x:op == Op::Borrow or x:op == Op::Move {
+        sites[id] = SnapshotSite { block: bi, pos: ci, next: reads[x:aux] }
+        reads[x:aux] = id
+      }
+    }
+  }
+  return SnapshotUses { reads: reads, drops: drops, sites: sites }
+}
+
 # A foreach snapshot owns its storage through the loop, even if a write
 # detaches the original local. Only borrow the immutable iteration binding.
 # Exclude address-taken slots and uses outside the natural loop (including
 # exits where RC may already have dropped the snapshot).
 fn plan_snapshot_items(mut w Writer, f IRFunc, heads []int, loops [][]int, uses []int, stores []int, pinned []bool) {
   var records = set[int]
+  var index = SnapshotUses { reads: []int, drops: []int, sites: []SnapshotSite }
   for li, head in heads {
     val ex = f:blocks[head]:exit
     if ex:kind != End::Branch { continue }
@@ -26,16 +75,8 @@ fn plan_snapshot_items(mut w Writer, f IRFunc, heads []int, loops [][]int, uses 
       if store:op != Op::Store or store:args[0] != id or id in w:loops:views { continue }
       val s = store:aux
       if f:slots[s]:role != Role::Local or f:slots[s]:cell or stores[s] != 1 or pinned[s] { continue }
-      var safe = true
-      for bi, blk in f:blocks {
-        for n in blk:code {
-          val use = f:insts[n]
-          if use:op == Op::Dec and use:args[0] == vec and bi in loops[li] { safe = false break }
-          if use:aux == s and (use:op == Op::Load or use:op == Op::Borrow or use:op == Op::Move) and bi not in loops[li] { safe = false break }
-        }
-        if not safe { break }
-      }
-      if not safe { continue }
+      if index:sites:len == 0 { index = snapshot_uses(f) }
+      if not index:safe(s, vec, loops[li]) { continue }
       if x:typ == text_type {
         w:loops:string_items:add(id)
         w:loops:string_slots:add(s)
@@ -46,12 +87,16 @@ fn plan_snapshot_items(mut w Writer, f IRFunc, heads []int, loops [][]int, uses 
   if w:loops:string_slots:len == 0 { return }
   # A move into a probe is still a borrow. Other moves (e.g. assigning
   # the best key to an outer variable) must first acquire their own RC.
-  for blk in f:blocks {
-    for ci, id in blk:code {
-      val x = f:insts[id]
-      if x:op != Op::Move or x:aux not in w:loops:string_slots { continue }
+  for s in w:loops:string_slots {
+    var n = index:reads[s]
+    for n >= 0 {
+      val id = n
+      val site = index:sites[id]
+      n = site:next
+      if f:insts[id]:op != Op::Move { continue }
+      val blk = f:blocks[site:block]
       var probe = false
-      var k = ci + 1
+      var k = site:pos + 1
       for k < blk:code:len {
         val u = f:insts[blk:code[k]]
         if u:op == Op::Dec and u:args[0] == id {

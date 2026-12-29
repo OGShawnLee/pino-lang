@@ -53,8 +53,11 @@ pub fn compiler_name(cc CompilerKind) string {
 
 # FTLC 0.4.26 on Windows exposes POSIX sockets but lacks Win32 dynamic
 # loading. Keep this check independent of compiler discovery and unity.
-fn win32_requirements(os HostOS, cc CompilerKind, feat FeatureSet) string {
-  if os != HostOS::Windows or cc != CompilerKind::FTLC { return "" }
+pub fn needs_fallback(os HostOS, cc CompilerKind, feat FeatureSet) bool {
+  return os == HostOS::Windows and cc == CompilerKind::FTLC and (feat:tls or feat:sqlite or feat:webview)
+}
+
+fn win32_requirements(feat FeatureSet) string {
   var names = []string
   if feat:tls { names:push("TLS") }
   if feat:sqlite { names:push("SQLite") }
@@ -128,8 +131,8 @@ pub fn plan_build(os HostOS, requested CompilerKind, avail_tcc bool, avail_gcc b
   if not available { return Result::Failure("Compiler '$(compiler_name(requested))' is unavailable.") }
   var cc = requested
   var reason = ""
-  val needs = win32_requirements(os, requested, feat)
-  if needs != "" {
+  if needs_fallback(os, requested, feat) {
+    val needs = win32_requirements(feat)
     if avail_tcc { cc = CompilerKind::TCC }
     else if avail_gcc { cc = CompilerKind::GCC }
     else { return Result::Failure("Compiler 'ftlc' cannot build $needs on Windows and no fallback compiler (tcc or gcc) is available.") }

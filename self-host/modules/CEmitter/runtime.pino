@@ -24,8 +24,6 @@ fn prelude(threads bool, uses_tls bool, has_unions bool) string {
   val u_hash = if has_unions then "  if (k==SH_REC_UNION) return sh_u_hash(v.t,v.u.ptr);\n" else ""
   val u_eq = if has_unions then "  if (k==SH_REC_UNION) return sh_u_eq(a.t,a.u.ptr,b.u.ptr);\n" else ""
   return """
-#include "pino_rt.h"
-#include "pino_regex.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -39,15 +37,6 @@ fn prelude(threads bool, uses_tls bool, has_unions bool) string {
 #define PINO_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
 #define PINO_UNLIKELY(x) (x)
-#endif
-#ifdef SH_NET
-#include "pino_net.h"
-#endif
-#ifdef SH_HTTP
-#include "pino_http.h"
-#endif
-#ifdef SH_ENCODING
-#include "pino_encoding.h"
 #endif
 enum { SH_SCALAR, SH_ENUM, SH_HANDLE, SH_VECTOR, SH_MAP, SH_SET, SH_POOL,
        SH_STRUCT, SH_TUPLE, SH_UNION, SH_FUNCTION, SH_INTERFACE, SH_CELL, SH_REC_UNION };
@@ -503,6 +492,24 @@ int64_t sh_find(SV v,SV key) {
     return i<o->len && o->a[i+1].t && o->a[i].u.h.gen==key.u.h.gen ? i : -1;
   }
   if (o->elem==SH_STRING_INT) return 2*sh_probe(o,&key.u.s).pos;
+  /* Mixed numeric keys still need sh_eq's coercion. */
+  if (o->elem && o->elem==key.t && o->len) {
+    if (o->elem==3) {
+      const int64_t *items=(const int64_t *)o->a;
+      for (int64_t i=0;i<o->len;i++) if (items[i]==key.u.i) return i;
+      return -1;
+    }
+    if (o->elem==6) {
+      const uint8_t *items=(const uint8_t *)o->a;
+      const uint8_t *hit=memchr(items,(uint8_t)key.u.i,(size_t)o->len);
+      return hit ? hit-items : -1;
+    }
+    if (o->elem==4) {
+      const double *items=(const double *)o->a;
+      for (int64_t i=0;i<o->len;i++) if (items[i]==key.u.d) return i;
+      return -1;
+    }
+  }
   if (o->elem) {
     for (int64_t i=0;i<o->len;i++) {
       SV x=sh_get(o,i);
@@ -530,6 +537,8 @@ bool sh_eq(SV a,SV b) {
   if (x==y) return true;
   if (k==SH_MAP) { if (sh_map_len(x)!=sh_map_len(y)) return false; }
   else if (x->len!=y->len || x->tag!=y->tag || k==SH_FUNCTION) return false;
+  if (k==SH_VECTOR && x->elem==y->elem && (x->elem==3 || x->elem==6))
+    return !x->len || memcmp(x->a,y->a,(size_t)x->len*sh_width(x->elem))==0;
   for (int64_t i=0;i<x->len;i++) {
     if (k==SH_SET || k==SH_MAP) {
       if (k==SH_MAP && sh_dead(x,i)) { i++; continue; }

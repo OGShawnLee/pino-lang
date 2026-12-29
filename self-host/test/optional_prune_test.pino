@@ -145,3 +145,28 @@ test "nested typed readers retain default helpers including skipped fields" {
   assert items[0]:private_id == 31
   assert json_encode(items) == "[{\"displayName\":\"from decoder\"}]"
 }
+
+interface Named { fn label() string }
+
+struct Item {
+  name string
+  fn label() string { return self:name }
+}
+
+fn labels() []Named {
+  val xs = [Item { name: "ok" }]
+  return xs
+}
+
+fn as_named(items []Item) []Named { return items }
+
+test "whole record vectors box each interface receiver" {
+  assert labels()[0]:label() == "ok"
+  assert as_named([]Item):len == 0
+  val name = "a heap allocated label for item ":upper() + "two"
+  var items = [Item { name: "first" }, Item { name: name }]
+  val names = as_named(items)
+  items:clear()
+  assert names:len == 2 and names[0]:label() == "first"
+  assert names[1]:label() == name
+}

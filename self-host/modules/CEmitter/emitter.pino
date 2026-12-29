@@ -10,27 +10,6 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
   return emit_with_features(m, plan, tests, used)
 }
 
-# The shared helper templates still carry their own Pino includes. Strip
-# those from the directive prefix so the plan owns all runtime headers.
-fn template_body(code string) string {
-  var start = 0
-  var lines = []string
-  for start < code:byte_len {
-    val rest = code:byte_slice(start, code:byte_len)
-    if not rest:starts_with("#") and not rest:starts_with("\n") { break }
-    val end = rest:index_of("\n")
-    if end < 0 { break }
-    val line = rest:byte_slice(0, end)
-    start += end + 1
-    if line:starts_with("#include \"pino_") { continue }
-    if line == "#endif" and lines:len > 0 and lines[lines:len - 1]:starts_with("#ifdef SH_") {
-      lines:pop()
-    } else { lines:push(line) }
-  }
-  lines:push(code:byte_slice(start, code:byte_len))
-  return lines:join("\n")
-}
-
 pub fn emit_with_features(source IRModule, plan BuildPlan, tests bool, options Features) string {
   assert source:rc
   val m = pruned_module(source, options:plan:live)
@@ -70,10 +49,10 @@ pub fn emit_with_features(source IRModule, plan BuildPlan, tests bool, options F
       }
     }
   }
-  w:add(template_body(prelude(options:threads, options:uses_tls, has_unions)))
+  w:add(prelude(options:threads, options:uses_tls, has_unions))
   w:add(metadata(m, types, options))
   w:add(layouts(m, types, options:threads))
-  if options:json { w:add(template_body(json_helpers())) }
+  if options:json { w:add(json_helpers()) }
   w:add("SV sh_error(int t,int tag,PinoString msg);")
   if options:net { w:add(network_helpers(options:uses_tls)) }
   if options:http { w:add(http_helpers(m, types)) }

@@ -4,7 +4,6 @@ from IR import IRModule, MemberKind
 
 fn json_helpers() string {
   return """
-#include "pino_json.h"
 typedef struct {
   SV root, key;
   ShObj *levels[PINO_JSON_MAX_DEPTH];

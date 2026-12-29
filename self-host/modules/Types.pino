@@ -23,6 +23,26 @@ pub enum TypeTag {
   Struct Enum Union Interface Parameter Resource
 }
 
+fn kind_key(kind TypeTag) int {
+  return match kind {
+    when TypeTag::Unknown -> 0
+    when TypeTag::Primitive -> 1
+    when TypeTag::Vector -> 2
+    when TypeTag::Map -> 3
+    when TypeTag::Set -> 4
+    when TypeTag::Pool -> 5
+    when TypeTag::Handle -> 6
+    when TypeTag::Function -> 7
+    when TypeTag::Tuple -> 8
+    when TypeTag::Struct -> 9
+    when TypeTag::Enum -> 10
+    when TypeTag::Union -> 11
+    when TypeTag::Interface -> 12
+    when TypeTag::Parameter -> 13
+    when TypeTag::Resource -> 14
+  }
+}
+
 pub struct TypeInfo {
   pub kind TypeTag
   pub name string
@@ -67,9 +87,11 @@ pub struct TypeTable {
   pub fn result(id int) int { return self:arg(id, types[id]:count - 1) }
 
   pub mut fn intern(kind TypeTag, name string, owner int, parts []int, names []string) int {
-    # Bucket by owner and ordered argument IDs. Names and labels are
-    # compared in place, so hits never build a textual signature.
-    var key = owner * 31 + parts:len
+    # Include the name even for zero-argument types with no owner.
+    # Compare full signatures in place to resolve collisions.
+    var key = owner * 31 + kind_key(kind)
+    for i in name:byte_len { key = key * 33 + int(name:byte_at(i)) }
+    key = key * 31 + parts:len
     for item in parts { key = key * 1000003 + item }
     val head = if key in heads then heads[key] else -1
     var cursor = head

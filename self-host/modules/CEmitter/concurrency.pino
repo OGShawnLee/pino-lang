@@ -11,51 +11,11 @@ fn task_prefix() string { return "pino_" + "task_" }
 fn thread_file(ext string) string { return "pino_" + "threads.$ext" }
 
 fn snapshot_helpers(has_unions bool) string {
-  val u_pack = if has_unions then """  if (sh_kind(v.t)==SH_REC_UNION && !v.u.ptr) return sh_int(v.t,-1);
-  if (p->count==p->cap) sh_packet_grow(w);
-  size_t k=sh_memo_slot(w,v);
-  if (!w->slots[k]) {
-    if (sh_kind(v.t)==SH_REC_UNION) {
-      ShNode *node=&p->nodes[p->count++];
-      node->t=v.t; node->tag=sh_u_tag(v.t,v.u.ptr); node->elem=0;
+  val u_nil = if has_unions then "  if (sh_kind(v.t)==SH_REC_UNION && !v.u.ptr) return sh_int(v.t,-1);\n" else ""
+  val u_pack = if has_unions then """    if (sh_kind(v.t)==SH_REC_UNION) {
+      node->tag=sh_u_tag(v.t,v.u.ptr);
       node->len=sh_u_count(v.t,v.u.ptr); node->cap=node->len;
-      node->local=v; node->raw=NULL;
-      node->edges=sh_packet_array((size_t)node->len,sizeof(SV));
-      w->slots[k]=p->count;
-    } else {
-      ShObj *o=v.u.o;
-      ShNode *node=&p->nodes[p->count++];
-      if (sh_kind(v.t)==SH_MAP) sh_compact(o);
-      node->t=v.t; node->tag=o->tag; node->elem=o->elem; node->len=o->len; node->cap=o->cap;
-      node->local=v;
-      if (o->elem==6) {
-        node->edges=NULL;
-        node->raw=sh_packet_array((size_t)o->len,1);
-        if (o->len>0) memcpy(node->raw,o->a,(size_t)o->len);
-      } else {
-        node->raw=NULL;
-        node->edges=sh_packet_array((size_t)o->len,sizeof(SV));
-      }
-      w->slots[k]=p->count;
-    }
-  } else sh_drop(v);""" else """  if (p->count==p->cap) sh_packet_grow(w);
-  size_t k=sh_memo_slot(w,v);
-  if (!w->slots[k]) {
-    ShObj *o=v.u.o;
-    ShNode *node=&p->nodes[p->count++];
-    if (sh_kind(v.t)==SH_MAP) sh_compact(o);
-    node->t=v.t; node->tag=o->tag; node->elem=o->elem; node->len=o->len; node->cap=o->cap;
-    node->local=v;
-    if (o->elem==6) {
-      node->edges=NULL;
-      node->raw=sh_packet_array((size_t)o->len,1);
-      if (o->len>0) memcpy(node->raw,o->a,(size_t)o->len);
-    } else {
-      node->raw=NULL;
-      node->edges=sh_packet_array((size_t)o->len,sizeof(SV));
-    }
-    w->slots[k]=p->count;
-  } else sh_drop(v);"""
+    } else """ else "    "
   val u_snap_loop = if has_unions then """    if (sh_kind(p->nodes[i].t)==SH_REC_UNION) {
       const void *up=p->nodes[i].local.u.ptr;
       SV *edges=p->nodes[i].edges;
@@ -82,7 +42,8 @@ fn snapshot_helpers(has_unions bool) string {
 #define SH_INLINE_NODES 8
 #define SH_INLINE_MEMO 16
 typedef struct {
-  int t,tag,elem;
+  int t,tag;
+  size_t raw_bytes;
   int64_t len,cap;
   SV *edges;
   uint8_t *raw;
@@ -141,7 +102,27 @@ static SV sh_pack_edge(ShPacker *w,SV v) {
     return v;
   }
   if (sh_kind(v.t)<SH_VECTOR) return v;
-""" + u_pack + """
+""" + u_nil + """  if (p->count==p->cap) sh_packet_grow(w);
+  size_t k=sh_memo_slot(w,v);
+  if (!w->slots[k]) {
+    ShNode *node=&p->nodes[p->count++];
+    node->t=v.t; node->local=v;
+    node->raw=NULL; node->raw_bytes=0;
+""" + u_pack + """{
+      ShObj *o=v.u.o;
+      if (sh_kind(v.t)==SH_MAP) sh_compact(o);
+      node->tag=o->tag; node->len=o->len; node->cap=o->cap;
+      /* Pointer-free native vectors have no outgoing graph edges. */
+      if (o->len && (o->elem==3 || o->elem==4 || o->elem==6)) {
+        size_t width=sh_width(o->elem);
+        node->raw=sh_packet_array((size_t)o->len,width);
+        node->raw_bytes=(size_t)o->len*width;
+        memcpy(node->raw,o->a,node->raw_bytes);
+      }
+    }
+    node->edges=node->raw ? NULL : sh_packet_array((size_t)node->len,sizeof(SV));
+    w->slots[k]=p->count;
+  } else sh_drop(v);
   return sh_int(v.t,(int64_t)(w->slots[k]-1));
 }
 static size_t sh_packet_size(int has_nodes) {
@@ -158,7 +139,7 @@ static ShPacket *sh_snapshot(SV value) {
   for (size_t i=0;i<p->count;i++) {
     /* Appending nodes can relocate the table, but never the edges. */
 """ + u_snap_loop + """    ShObj *o=p->nodes[i].local.u.o;
-    if (p->nodes[i].elem==6) continue;
+    if (p->nodes[i].raw) continue;
     SV *edges=p->nodes[i].edges;
     for (int64_t j=0;j<o->len;j++) edges[j]=sh_pack_edge(&w,sh_get(o,j));
   }
@@ -177,8 +158,8 @@ static void sh_packet_drop(void *slot) {
   sh_drop_edge(p->root);
   for (size_t i=0;i<p->count;i++) {
     ShNode *node=&p->nodes[i];
-    if (node->elem==6) {
-      pino_packet_free(node->raw,(size_t)node->len);
+    if (node->raw) {
+      pino_packet_free(node->raw,node->raw_bytes);
     } else {
       for (int64_t j=0;j<node->len;j++) sh_drop_edge(node->edges[j]);
       pino_packet_free(node->edges,(size_t)node->len*sizeof(SV));
@@ -204,12 +185,9 @@ static SV sh_restore(ShPacket *p) {
   for (size_t i=p->count;i>0;i--) {
     ShNode *n=&p->nodes[i-1];
 """ + u_restore2 + """    ShObj *o=n->local.u.o;
-    if (n->elem==6) {
-      if (n->len>0) {
-        sh_reserve(o,n->len);
-        memcpy(o->a,n->raw,(size_t)n->len);
-        o->len=n->len;
-      }
+    if (n->raw) {
+      memcpy(o->a,n->raw,n->raw_bytes);
+      o->len=n->len;
     } else {
       for (int64_t j=0;j<n->len;j++) sh_push(o,sh_unpack_edge(p,&n->edges[j]));
     }
