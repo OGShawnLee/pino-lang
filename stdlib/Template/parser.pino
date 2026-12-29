@@ -1,0 +1,158 @@
+module Template
+
+struct Cursor {
+  src string
+  mut pos int = 0
+  mut line int = 1
+  mut col int = 1
+
+  fn at(offset int) int {
+    if self:pos + offset >= self:src:byte_len { return -1 }
+    return int(self:src:byte_at(self:pos + offset))
+  }
+
+  mut fn advance() {
+    val b = self:at(0)
+    self:pos += 1
+    if b == 10 { self:line += 1 self:col = 1 } else if b < 128 or b >= 192 { self:col += 1 }
+  }
+
+  fn opener() bool {
+    return self:at(0) == 123 and self:at(1) in [123, 37, 35]
+  }
+}
+
+fn path_ok(s string) bool {
+  return regex("^[a-zA-Z_][a-zA-Z0-9_-]*(\\.[a-zA-Z_][a-zA-Z0-9_-]*)*\\z"):has_match(s)
+}
+
+fn quoted(s string) Option[string] {
+  val v = json_parse(s) or { return Option::None }
+  if v is JSON::String(text) { return Option::Some(text) }
+  return Option::None
+}
+
+fn expression(body string, site Step) Result[Expression, TemplateError] {
+  var filters = []Filter
+  var path = []string
+  var start = 0
+  var inside = false
+  var escaped = false
+  for i in (body:byte_len + 1) {
+    if i < body:byte_len {
+      val b = int(body:byte_at(i))
+      if escaped { escaped = false continue }
+      if inside and b == 92 { escaped = true continue }
+      if b == 34 { inside = not inside }
+      if inside or b != 124 { continue }
+    }
+    val part = body:byte_slice(start, i):trim()
+    if start == 0 {
+      if not path_ok(part) { return Result::Failure(site:error("Expected a dotted path.")) }
+      path = part:split(".")
+    } else if part in ["trim", "upper", "lower", "len", "json"] {
+      filters:push(Filter { name: part })
+    } else if part:starts_with("default(") and part:ends_with(")") {
+      val fallback = quoted(part:byte_slice(8, part:byte_len - 1):trim()) or {
+        return Result::Failure(site:error("Expected a quoted default."))
+      }
+      filters:push(Filter { name: "default", fallback: fallback })
+    } else {
+      return Result::Failure(site:error("Invalid filter '$part'."))
+    }
+    start = i + 1
+  }
+  return Result::Success(Expression { path: path, filters: filters })
+}
+
+fn control(body string, site Step, mut steps []Step, mut blocks []int) Result[void, TemplateError] {
+  val words = regex("\\S+"):find_all(body)
+  var op = Node::Else
+  if words:len >= 2 and words[0] == "if" {
+    val neg = words:len == 3 and words[1] == "not"
+    val path = words[words:len - 1]
+    if (words:len != 2 and not neg) or not path_ok(path) or path == "not" {
+      return Result::Failure(site:error("Expected if [not] path."))
+    }
+    op = Node::If(path:split("."), neg)
+    blocks:push(steps:len)
+  } else if words:len == 4 and words[0] == "for" and words[2] == "in" {
+    if not path_ok(words[1]) or words[1]:contains(".") or words[1] == "loop" or not path_ok(words[3]) {
+      return Result::Failure(site:error("Invalid loop binding or path."))
+    }
+    op = Node::For(words[1], words[3]:split("."))
+    blocks:push(steps:len)
+  } else if words:len >= 2 and words[0] == "include" {
+    val name = quoted(body:byte_slice(7, body:byte_len):trim()) or {
+      return Result::Failure(site:error("Expected a quoted partial name."))
+    }
+    op = Node::Include(name)
+  } else if body in ["else", "endif", "endfor"] {
+    val index = blocks:pop() or { return Result::Failure(site:error("Unexpected $body.")) }
+    val prior = steps[index]:node
+    if body == "else" and prior is Node::If {
+      steps[index]:jump = steps:len + 1
+      blocks:push(steps:len)
+    } else if body == "endif" and (prior is Node::If or prior is Node::Else) {
+      steps[index]:jump = steps:len
+      return Result::Success
+    } else if body == "endfor" and prior is Node::For {
+      steps[index]:jump = steps:len + 1
+      steps:push(Step { node: Node::Next, line: site:line, col: site:col, jump: index + 1 })
+      return Result::Success
+    } else { return Result::Failure(site:error("Mismatched $body.")) }
+  } else { return Result::Failure(site:error("Unknown or malformed tag '$body'.")) }
+  steps:push(Step { node: op, line: site:line, col: site:col })
+  return Result::Success
+}
+
+# Patch forward jumps as blocks close. Rendering needs no recursive block traversal.
+pub fn compile(source string) Result[Template, TemplateError] {
+  var p = Cursor { src: source }
+  var steps = []Step
+  var blocks = []int
+  for p:pos < source:byte_len {
+    val line = p:line
+    val col = p:col
+    val start = p:pos
+    if not p:opener() {
+      for p:pos < source:byte_len and not p:opener() { p:advance() }
+      steps:push(Step { node: Node::Text(source:byte_slice(start, p:pos)), line: line, col: col })
+      continue
+    }
+    val site = Step { node: Node::Else, line: line, col: col }
+    val kind = p:at(1)
+    val raw = kind == 123 and p:at(2) == 123
+    p:advance()
+    p:advance()
+    if raw { p:advance() }
+    val first = p:pos
+    var inside = false
+    for {
+      val b = p:at(0)
+      if b < 0 { return Result::Failure(site:error("Unclosed tag.")) }
+      if kind != 35 and b == 34 { inside = not inside }
+      if not inside and p:at(1) == 125 {
+        if kind == 123 and b == 125 and (not raw or p:at(2) == 125) { break }
+        if kind != 123 and b == kind { break }
+      }
+      if inside and b == 92 and p:at(1) >= 0 { p:advance() }
+      p:advance()
+    }
+    val body = source:byte_slice(first, p:pos):trim()
+    p:advance()
+    p:advance()
+    if raw { p:advance() }
+    if kind == 35 { continue }
+    if kind == 37 {
+      control(body, site, mut steps, mut blocks)?
+    } else {
+      val expr = expression(body, site)?
+      var op = Node::Var(expr)
+      if raw { op = Node::RawVar(expr) }
+      steps:push(Step { node: op, line: line, col: col })
+    }
+  }
+  if blocks:len > 0 { return Result::Failure(steps[blocks[blocks:len - 1]]:error("Unclosed block.")) }
+  return Result::Success(Template { steps: steps })
+}

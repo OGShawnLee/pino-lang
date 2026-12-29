@@ -1,0 +1,98 @@
+from STD::Validate import Validator
+
+test "valid payload" {
+  var v = Validator::new()
+  v:required("name", "Ada")
+  val ids = [1]
+  v:non_empty_list("ids", ids)
+  v:email("email", "a+b@example.org")
+  v:url("site", "https://example.org:443/path?q=1")
+  v:uuid("id", "12345678-ABCD-1234-1234-123456789abc")
+  assert v:ok()
+  assert v:finish() is Result::Success
+}
+
+test "rules collect all errors in order" {
+  var v = Validator::new()
+  v:required("a", " \t\n")
+  v:min_len("a", "a", 2)
+  v:max_len("b", "abc", 2)
+  v:len_between("c", "", 1, 3)
+  v:range_int("d", -1, 0, 10)
+  v:range_float("e", 1.1, 0.0, 1.0)
+  v:positive("f", 0)
+  v:one_of("g", "one", ["two", "three"])
+  v:prefix("h", "file", "/")
+  v:suffix("i", "file", ".txt")
+  val empty = []string
+  v:non_empty_list("j", empty)
+  val codes = ["required", "min_len", "max_len", "len_between", "range_int", "range_float", "positive", "one_of", "prefix", "suffix", "non_empty_list"]
+  assert v:errors():len == codes:len
+  for i in codes:len { assert v:errors()[i]:code == codes[i] }
+  assert not v:ok()
+  assert v:finish() is Result::Failure
+}
+
+test "inclusive ranges and character counts" {
+  var v = Validator::new()
+  v:min_len("x", "é", 1)
+  v:max_len("x", "é", 1)
+  v:len_between("x", "abc", 1, 3)
+  v:range_int("x", 0, 0, 1)
+  v:range_float("x", 1.0, 0.0, 1.0)
+  v:positive("x", 1)
+  v:one_of("x", "b", ["a", "b"])
+  v:prefix("x", "ok", "o")
+  v:suffix("x", "ok", "k")
+  assert v:ok()
+}
+
+test "email domain and local syntax" {
+  var v = Validator::new()
+  v:email("email", "Ada.A+test@example.co.uk")
+  assert v:ok()
+  for bad in ["@a.org", "a@b", "x@@a.org", "a b@example.org", "x@-a.org", "a..b@example.com", "a@b.com\n", "a@b..org"] {
+    var invalid = Validator::new()
+    invalid:email("email", bad)
+    assert not invalid:ok()
+  }
+}
+
+test "HTTP authority and port validation" {
+  var v = Validator::new()
+  v:url("site", "http://localhost:8080/")
+  v:url("site", "https://127.0.0.1?x=y")
+  assert v:ok()
+  for bad in ["ftp://x", "http://", "https:///a", "http://x y", "http://a..b", "http://example.com:65536", "http://a:", "http://a/\t", "http://999.0.0.1"] {
+    var invalid = Validator::new()
+    invalid:url("site", bad)
+    assert not invalid:ok()
+  }
+}
+
+test "UUID, ASCII tokens and custom patterns" {
+  var v = Validator::new()
+  v:ascii_alnum("id", "X_9-abc")
+  v:matches("zip", "12345", "^[0-9]{5}\\z", "zip", "Invalid ZIP.")
+  assert v:ok()
+  v:uuid("id", "12345678-ABCD-1234-1234-123456789abg")
+  v:uuid("id", "12345678abcd12341234123456789abc")
+  v:ascii_alnum("id", "ñ")
+  v:ascii_alnum("id", "")
+  v:matches("zip", "1234", "^[0-9]{5}\\z", "zip", "Invalid ZIP.")
+  assert v:errors():len == 5
+  assert v:errors()[4]:message == "Invalid ZIP."
+}
+
+test "nested errors and JSON escaping" {
+  var sub = Validator::new()
+  sub:check("zip", false, "bad", "Invalid \"zip\"\n")
+  var v = Validator::new()
+  v:nested("shipping", sub)
+  assert v:errors()[0]:field == "shipping.zip"
+  val expected = "{\"errors\":[{\"field\":\"shipping.zip\",\"code\":\"bad\",\"message\":\"Invalid \\\"zip\\\"\\n\"}]}"
+  assert json_parse(v:to_json()):unwrap() == json_parse(expected):unwrap()
+  var child = v:with_prefix("billing")
+  child:required("zip", "")
+  assert child:errors()[0]:field == "billing.zip"
+}

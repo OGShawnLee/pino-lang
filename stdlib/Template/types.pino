@@ -1,0 +1,76 @@
+module Template
+
+pub fn ctx_object(fields map[string, JSON]) JSON { return JSON::Object(fields) }
+pub fn ctx_str(s string) JSON { return JSON::String(s) }
+pub fn ctx_int(n int) JSON { return JSON::Number(float(n)) }
+pub fn ctx_float(n float) JSON { return JSON::Number(n) }
+pub fn ctx_bool(b bool) JSON { return JSON::Bool(b) }
+pub fn ctx_list(items []JSON) JSON { return JSON::Array(items) }
+
+pub struct TemplateError {
+  pub line int
+  pub col int
+  pub message string
+}
+
+pub enum Mode {
+  HTML
+  Plain
+}
+
+struct Filter {
+  name string
+  fallback string = ""
+}
+
+struct Expression {
+  path []string
+  filters []Filter
+}
+
+union Node {
+  Text(string)
+  Var(Expression)
+  RawVar(Expression)
+  If([]string, bool)
+  Else
+  For(string, []string)
+  Next
+  Include(string)
+}
+
+struct Step {
+  node Node
+  line int
+  col int
+  mut jump int = 0
+
+  fn error(message string) TemplateError {
+    return TemplateError { line: self:line, col: self:col, message: message }
+  }
+}
+
+pub struct Template {
+  steps []Step
+}
+
+pub struct Engine {
+  mut partials map[string, Template] = map[string, Template] {}
+  pub mode Mode = Mode::HTML
+  pub max_include_depth int = 16
+  pub max_output_bytes int = 1048576
+
+  pub mut fn register(name string, source string) Result[void, TemplateError] {
+    val partial = compile(source)?
+    self:partials[name] = partial
+    return Result::Success
+  }
+
+  pub fn render(t Template, data JSON) Result[string, TemplateError] {
+    var out = string_builder(128)
+    var remaining = self:max_output_bytes
+    var scopes = []Loop
+    execute(self, t, data, mut scopes, 0, mut out, mut remaining)?
+    return Result::Success(out:to_string())
+  }
+}

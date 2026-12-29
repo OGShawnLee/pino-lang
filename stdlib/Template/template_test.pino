@@ -1,0 +1,75 @@
+from STD::Template import compile, Engine, Mode, escape_html, ctx_object, ctx_str
+
+test "HTML escapes and raw output" {
+  val x = "<script>alert(\"x\")</script>"
+  val data = ctx_object(map[string, JSON] { "x" -> ctx_str(x) })
+  val t = compile("{{x}}|{{{x}}}"):unwrap()
+  assert Engine {}:render(t, data):unwrap() == "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;|" + x
+  assert Engine { mode: Mode::Plain }:render(t, data):unwrap() == x + "|" + x
+  assert escape_html("&'") == "&amp;&#39;"
+}
+
+fn show(source string, json string) string {
+  return Engine {}:render(compile(source):unwrap(), json_parse(json):unwrap()):unwrap()
+}
+
+test "dotted paths, filters and quoted delimiters" {
+  val data = "{\"user\":{\"name\":\" Ada \"},\"xs\":[1,2]}"
+  val src = "{{ user.name | trim | upper }}:{{xs|len}}:{{xs|json}}:{{x.y}}:{{ missing | default(\"Guest|}}\") | lower }}"
+  assert show(src, data) == "ADA:2:[1.0,2.0]::guest|}}"
+  assert show("{{user.name|json}}", data) == "&quot; Ada &quot;"
+}
+
+test "nested conditions and falsy values" {
+  val src = "{% if ok %}{% if not x %}empty{% else %}full{% endif %}{% else %}no{% endif %}"
+  for x in ["false", "null", "0", "\"\"", "[]", "{}"] {
+    assert show(src, "{\"ok\":true,\"x\":" + x + "}") == "empty"
+  }
+  assert show(src, "{\"ok\":1,\"x\":[0]}") == "full"
+  assert show(src, "{}") == "no"
+}
+
+test "loop bindings shadow outer names and restore metadata" {
+  val src = "{% for x in xs %}{{loop.index}}/{{loop.index1}}:{{x}}:{{loop.first}}:{{loop.last}};{% endfor %}{{x}}"
+  assert show(src, "{\"xs\":[\"a\",\"b\"],\"x\":\"outer\"}") == "0/1:a:true:false;1/2:b:false:true;outer"
+  assert show(src, "{\"xs\":[]}") == ""
+  val nested = "{% for x in xs %}{% for x in x %}{{x}}{% endfor %}{{loop.index}}{% endfor %}"
+  assert show(nested, "{\"xs\":[[3,4],[5]]}") == "34051"
+}
+
+test "partials see the current scope and cycles stop" {
+  var e = Engine { max_include_depth: 2 }
+  e:register("card", "<p>{{item}}</p>"):unwrap()
+  val t = compile("{% for item in items %}{% include \"card\" %}{% endfor %}"):unwrap()
+  val data = json_parse("{\"items\":[\"&\",\"b\"]}"):unwrap()
+  assert e:render(t, data):unwrap() == "<p>&amp;</p><p>b</p>"
+  e:register("card", "{% include \"card\" %}"):unwrap()
+  assert e:render(t, data) is Result::Failure
+  assert Engine {}:render(t, data) is Result::Failure
+}
+
+test "comments discard tags and preserve surrounding braces" {
+  assert show("a{# {{ missing }}\n{% if x %} #}b { c }", "{}") == "ab { c }"
+  assert escape_html("plain") == "plain"
+}
+
+test "syntax errors point to the opening delimiter in Unicode columns" {
+  for bad in ["{{", "{{{", "{%", "{#", "{% xyz %}", "{% endif %}", "{% for x in xs %}", "{{ x | }}", "{{ x | default(1) }}"] {
+    val result = compile("a\né " + bad)
+    assert result is Result::Failure
+    if result is Result::Failure(e) { assert e:line == 2 and e:col == 3 and e:message != "" }
+  }
+  val result = compile("{% if ok %}\n   {% endfor %}")
+  assert result is Result::Failure
+  if result is Result::Failure(e) { assert e:line == 2 and e:col == 4 }
+}
+
+test "output budget counts UTF-8 and escaped bytes across partials" {
+  var e = Engine { max_output_bytes: 7 }
+  e:register("a", "{{x}}"):unwrap()
+  val data = json_parse("{\"x\":\"&\"}"):unwrap()
+  assert e:render(compile("é{% include \"a\" %}"):unwrap(), data):unwrap() == "é&amp;"
+  val result = e:render(compile("é\n{% include \"a\" %}"):unwrap(), data)
+  assert result is Result::Failure
+  if result is Result::Failure(err) { assert err:line == 1 and err:col == 1 }
+}

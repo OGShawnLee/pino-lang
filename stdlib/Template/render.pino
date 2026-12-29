@@ -1,0 +1,169 @@
+module Template
+
+fn entity(b int) string {
+  match b {
+    when 38 { return "&amp;" }
+    when 60 { return "&lt;" }
+    when 62 { return "&gt;" }
+    when 34 { return "&quot;" }
+    when 39 { return "&#39;" }
+    else { return "" }
+  }
+}
+
+# Charge expansion before writing each entity.
+fn write_escaped(s string, offset int, mut out StringBuilder, mut remaining int) bool {
+  if s:byte_len - offset > remaining { return false }
+  remaining -= s:byte_len - offset
+  var start = offset
+  var pos = offset
+  for pos < s:byte_len {
+    val i = pos
+    pos += 1
+    val replacement = entity(int(s:byte_at(i)))
+    if replacement == "" { continue }
+    remaining -= replacement:byte_len - 1
+    if remaining < 0 { return false }
+    if start < i { out:write_str(s:byte_slice(start, i)) }
+    out:write_str(replacement)
+    start = i + 1
+  }
+  if start == 0 { out:write_str(s) }
+  else if start < s:byte_len { out:write_str(s:byte_slice(start, s:byte_len)) }
+  return true
+}
+
+pub fn escape_html(s string) string {
+  for i in s:byte_len {
+    val replacement = entity(int(s:byte_at(i)))
+    if replacement == "" { continue }
+    var out = string_builder(s:byte_len)
+    out:write_str(s:byte_slice(0, i))
+    out:write_str(replacement)
+    var budget = 9223372036854775807
+    write_escaped(s, i + 1, mut out, mut budget)
+    return out:to_string()
+  }
+  return s
+}
+
+struct Loop {
+  name string
+  items []JSON
+  mut index int = 0
+
+  fn metadata() JSON {
+    return ctx_object(map[string, JSON] {
+      "index" -> ctx_int(self:index), "index1" -> ctx_int(self:index + 1),
+      "first" -> ctx_bool(self:index == 0), "last" -> ctx_bool(self:index + 1 == self:items:len)
+    })
+  }
+}
+
+fn member(value JSON, key string) JSON {
+  if value is JSON::Object(fields) {
+    if key in fields { return fields[key] }
+  }
+  return JSON::Null
+}
+
+fn lookup(data JSON, scopes []Loop, path []string) JSON {
+  var value = member(data, path[0])
+  var i = scopes:len
+  for i > 0 {
+    i -= 1
+    val frame = scopes[i]
+    if path[0] == "loop" { value = frame:metadata() break }
+    if path[0] == frame:name { value = frame:items[frame:index] break }
+  }
+  for j in path:len {
+    if j > 0 { value = member(value, path[j]) }
+  }
+  return value
+}
+
+fn length(v JSON) int {
+  if v is JSON::String(s) { return s:len }
+  if v is JSON::Array(a) { return a:len }
+  if v is JSON::Object(m) { return m:len }
+  return 0
+}
+
+fn truthy(v JSON) bool {
+  if v is JSON::Bool(b) { return b }
+  if v is JSON::Number(n) { return n != 0.0 }
+  return length(v) > 0
+}
+
+fn display(v JSON) string {
+  if v is JSON::String(s) { return s }
+  if v is JSON::Null { return "" }
+  val encoded = json_stringify(v)
+  if v is JSON::Number and encoded:ends_with(".0") { return encoded:byte_slice(0, encoded:byte_len - 2) }
+  return encoded
+}
+
+fn evaluate(expr Expression, data JSON, scopes []Loop) string {
+  var v = lookup(data, scopes, expr:path)
+  for f in expr:filters {
+    match f:name {
+      when "trim" { v = ctx_str(display(v):trim()) }
+      when "upper" { v = ctx_str(display(v):upper()) }
+      when "lower" { v = ctx_str(display(v):lower()) }
+      when "json" { v = ctx_str(json_stringify(v)) }
+      when "len" { v = ctx_int(length(v)) }
+      else { if not truthy(v) { v = ctx_str(f:fallback) } }
+    }
+  }
+  return display(v)
+}
+
+fn execute(engine Engine, t Template, data JSON, mut scopes []Loop, depth int, mut out StringBuilder, mut remaining int) Result[void, TemplateError] {
+  var pc = 0
+  for pc < t:steps:len {
+    val step = t:steps[pc]
+    pc += 1
+    var text = ""
+    match step:node {
+      when Node::Text(s) { text = s }
+      when Node::Var(expr) {
+        text = evaluate(expr, data, scopes)
+        if engine:mode == Mode::HTML {
+          if not write_escaped(text, 0, mut out, mut remaining) { return Result::Failure(step:error("Output byte limit exceeded.")) }
+          continue
+        }
+      }
+      when Node::RawVar(expr) { text = evaluate(expr, data, scopes) }
+      when Node::If(path, neg) {
+        if truthy(lookup(data, scopes, path)) == neg { pc = step:jump }
+      }
+      when Node::Else { pc = step:jump }
+      when Node::For(name, path) {
+        if lookup(data, scopes, path) is JSON::Array(items) {
+          if items:len > 0 {
+            scopes:push(Loop { name: name, items: items })
+            continue
+          }
+        }
+        pc = step:jump
+      }
+      when Node::Next {
+        var frame = scopes:pop():unwrap()
+        frame:index += 1
+        if frame:index < frame:items:len {
+          scopes:push(frame)
+          pc = step:jump
+        }
+      }
+      when Node::Include(name) {
+        if depth >= engine:max_include_depth { return Result::Failure(step:error("Include depth exceeded at '$name'.")) }
+        if not (name in engine:partials) { return Result::Failure(step:error("Unknown partial '$name'.")) }
+        execute(engine, engine:partials[name], data, mut scopes, depth + 1, mut out, mut remaining)?
+      }
+    }
+    if text:byte_len > remaining { return Result::Failure(step:error("Output byte limit exceeded.")) }
+    remaining -= text:byte_len
+    out:write_str(text)
+  }
+  return Result::Success
+}

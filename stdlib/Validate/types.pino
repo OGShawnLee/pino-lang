@@ -1,0 +1,109 @@
+module Validate
+
+pub struct FieldError {
+  pub field string
+  pub code string
+  pub message string
+}
+
+pub struct Validator {
+  mut issues []FieldError = []FieldError
+  path string = ""
+
+  pub static fn new() Validator { return Validator {} }
+  pub fn ok() bool { return self:issues:len == 0 }
+  pub fn errors() []FieldError { return self:issues }
+
+  pub fn finish() Result[void, []FieldError] {
+    if self:ok() { return Result::Success }
+    return Result::Failure(self:issues)
+  }
+
+  pub fn to_json() string {
+    var rows = []JSON
+    for e in self:issues {
+      rows:push(JSON::Object(map[string, JSON] {
+        "field" -> JSON::String(e:field), "code" -> JSON::String(e:code), "message" -> JSON::String(e:message)
+      }))
+    }
+    return json_stringify(JSON::Object(map[string, JSON] { "errors" -> JSON::Array(rows) }))
+  }
+
+  pub fn with_prefix(name string) Validator {
+    return Validator { path: self:path + name + "." }
+  }
+
+  pub mut fn nested(name string, sub Validator) {
+    for e in sub:issues { self:check(name + "." + e:field, false, e:code, e:message) }
+  }
+
+  pub mut fn check(field string, cond bool, code string, message string) {
+    if not cond { self:issues:push(FieldError { field: self:path + field, code: code, message: message }) }
+  }
+
+  pub mut fn required(field string, value string) {
+    self:check(field, value:trim() != "", "required", "This field is required.")
+  }
+
+  pub mut fn min_len(field string, value string, n int) {
+    self:check(field, value:len >= n, "min_len", "Use at least $n characters.")
+  }
+
+  pub mut fn max_len(field string, value string, n int) {
+    self:check(field, value:len <= n, "max_len", "Use at most $n characters.")
+  }
+
+  pub mut fn len_between(field string, value string, lo int, hi int) {
+    val n = value:len
+    self:check(field, n >= lo and n <= hi, "len_between", "Use between $lo and $hi characters.")
+  }
+
+  pub mut fn range_int(field string, value int, lo int, hi int) {
+    self:check(field, value >= lo and value <= hi, "range_int", "Enter a number between $lo and $hi.")
+  }
+
+  pub mut fn range_float(field string, value float, lo float, hi float) {
+    self:check(field, value >= lo and value <= hi, "range_float", "Enter a number between $lo and $hi.")
+  }
+
+  pub mut fn positive(field string, value int) {
+    self:check(field, value > 0, "positive", "Enter a positive number.")
+  }
+
+  pub mut fn one_of(field string, value string, allowed []string) {
+    self:check(field, value in allowed, "one_of", "Select an allowed value.")
+  }
+
+  pub mut fn prefix(field string, value string, start string) {
+    self:check(field, value:starts_with(start), "prefix", "Must start with $start.")
+  }
+
+  pub mut fn suffix(field string, value string, ending string) {
+    self:check(field, value:ends_with(ending), "suffix", "Must end with $ending.")
+  }
+
+  @@Generic[T]
+  pub mut fn non_empty_list(field string, value []T) {
+    self:check(field, value:len > 0, "non_empty_list", "Provide at least one item.")
+  }
+
+  pub mut fn matches(field string, value string, pattern string, code string, message string) {
+    self:check(field, regex(pattern):has_match(value), code, message)
+  }
+
+  pub mut fn email(field string, value string) {
+    self:check(field, valid_email(value), "email", "Enter a valid email address.")
+  }
+
+  pub mut fn url(field string, value string) {
+    self:check(field, valid_url(value), "url", "Enter an HTTP or HTTPS URL.")
+  }
+
+  pub mut fn uuid(field string, value string) {
+    self:matches(field, value, "(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}\\z", "uuid", "Enter a canonical UUID.")
+  }
+
+  pub mut fn ascii_alnum(field string, value string) {
+    self:matches(field, value, "^[a-zA-Z0-9_-]+\\z", "ascii_alnum", "Use ASCII letters, digits, underscores or hyphens.")
+  }
+}
