@@ -1,0 +1,107 @@
+module TUI
+
+fn tail(text string, start int) string { return text:substring(start, text:len - start) }
+
+fn inline_text(text string, plain bool) string {
+  var out = ""
+  var i = 0
+  val size = text:len
+  for i < size {
+    val ch = text:substring(i, 1)
+    if ch != "*" and ch != "`" {
+      out += ch
+      i += 1
+      continue
+    }
+    var marker = ch
+    if ch == "*" and i + 1 < size and text:substring(i + 1, 1) == "*" { marker = "**" }
+    val rest = tail(text, i + marker:len)
+    val end = rest:index_of(marker)
+    if end <= 0 {
+      out += marker
+      i += marker:len
+      continue
+    }
+    val inner = rest:substring(0, end)
+    if plain { out += inner }
+    else if marker == "`" { out += Style::new():fg(yellow()):render(inner) }
+    else if marker == "**" { out += Style::new():bold():render(inner) }
+    else { out += Style::new():italic():render(inner) }
+    i += marker:len * 2 + end
+  }
+  return out
+}
+
+fn list_prefix(line string) string {
+  if line:starts_with("- ") or line:starts_with("* ") { return "- " }
+  var i = 0
+  for i < line:byte_len {
+    val b = int(line:byte_at(i))
+    if b < 48 or b > 57 { break }
+    i += 1
+  }
+  if i > 0 and i + 2 <= line:len and line:substring(i, 2) == ". " { return line:substring(0, i + 2) }
+  return ""
+}
+
+fn heading_level(line string) int {
+  if line:starts_with("# ") { return 1 }
+  if line:starts_with("## ") { return 2 }
+  if line:starts_with("### ") { return 3 }
+  return 0
+}
+
+pub fn render_markdown(md string, width int, plain bool) string {
+  val simple = plain or no_color()
+  var lines = []string
+  var fenced = false
+  for raw in md:replace("\r\n", "\n"):split("\n") {
+    val line = raw:trim()
+    if line:starts_with("```") {
+      fenced = not fenced
+      continue
+    }
+    if fenced {
+      if simple { lines:push("    " + raw) }
+      else { lines:push("    " + Style::new():fg(yellow()):render(raw)) }
+      continue
+    }
+    if line == "---" or line == "***" {
+      lines:push(rule("", width, simple))
+      continue
+    }
+    val level = heading_level(line)
+    if level > 0 {
+      val title = inline_text(tail(line, level + 1), true)
+      var style = Style::new():bold():fg(cyan())
+      if level == 2 { style = style:fg(blue()) }
+      if level == 3 { style = style:fg(magenta()) }
+      for part in wrap_text(title, width) {
+        if simple { lines:push(part:upper()) }
+        else { lines:push(style:render(part)) }
+      }
+      continue
+    }
+    var prefix = ""
+    var indent = ""
+    var body = line
+    val marker = list_prefix(line)
+    if marker != "" {
+      prefix = repeat_cell(" ", raw:len - raw:trim_start():len + 2) + marker
+      indent = repeat_cell(" ", prefix:len)
+      body = tail(line, marker:len)
+    } else if line:starts_with("> ") {
+      prefix = "│ "
+      if simple { prefix = "| " }
+      indent = prefix
+      body = tail(line, 2)
+    }
+    for part in wrap_text(inline_text(body, simple), width - prefix:len) {
+      lines:push(prefix + part)
+      prefix = indent
+    }
+  }
+  val result = lines:join("\n")
+  if simple { return strip_ansi(result) }
+  return result
+}

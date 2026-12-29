@@ -1,0 +1,161 @@
+module TUI
+
+pub union Color {
+  Default
+  Basic(int)
+  Indexed(int)
+  RGB(int, int, int)
+}
+
+pub enum Align { Left Center Right }
+
+pub fn black() Color { return Color::Basic(0) }
+pub fn red() Color { return Color::Basic(1) }
+pub fn green() Color { return Color::Basic(2) }
+pub fn yellow() Color { return Color::Basic(3) }
+pub fn blue() Color { return Color::Basic(4) }
+pub fn magenta() Color { return Color::Basic(5) }
+pub fn cyan() Color { return Color::Basic(6) }
+pub fn white() Color { return Color::Basic(7) }
+pub fn gray() Color { return Color::Basic(8) }
+
+pub fn bright_black() Color { return Color::Basic(8) }
+pub fn bright_red() Color { return Color::Basic(9) }
+pub fn bright_green() Color { return Color::Basic(10) }
+pub fn bright_yellow() Color { return Color::Basic(11) }
+pub fn bright_blue() Color { return Color::Basic(12) }
+pub fn bright_magenta() Color { return Color::Basic(13) }
+pub fn bright_cyan() Color { return Color::Basic(14) }
+pub fn bright_white() Color { return Color::Basic(15) }
+
+fn channel(n int) int { return max(0, min(255, n)) }
+pub fn rgb(r int, g int, b int) Color { return Color::RGB(channel(r), channel(g), channel(b)) }
+pub fn no_color() bool { return env("NO_COLOR"):unwrap_or("") != "" }
+fn esc() string { return bytes_to_string([byte(27)]):unwrap() }
+
+fn color_code(color Color, base int) string {
+  match color {
+    when Color::Basic(n) {
+      val index = max(0, min(15, n))
+      if index >= 8 { return str(base + 60 + index - 8) }
+      return str(base + index)
+    }
+    when Color::Indexed(n) { return "$(base + 8);5;$(channel(n))" }
+    when Color::RGB(r, g, b) { return "$(base + 8);2;$(channel(r));$(channel(g));$(channel(b))" }
+    else { return "" }
+  }
+}
+
+# Return the byte offset after a complete CSI, or the original offset.
+fn csi_end(text string, start int) int {
+  if start + 1 >= text:byte_len or text:byte_at(start) != byte(27) or text:byte_at(start + 1) != byte(91) { return start }
+  for i in start + 2 .. text:byte_len {
+    val b = int(text:byte_at(i))
+    if b >= 64 and b <= 126 { return i + 1 }
+    if b < 32 or b > 63 { break }
+  }
+  return start
+}
+
+pub fn strip_ansi(text string) string {
+  if not text:contains(esc()) { return text }
+  var out = []byte
+  var i = 0
+  for i < text:byte_len {
+    val next = csi_end(text, i)
+    if next > i { i = next }
+    else {
+      out:push(text:byte_at(i))
+      i += 1
+    }
+  }
+  return bytes_to_string(out):unwrap()
+}
+
+pub fn visible_len(text string) int { return strip_ansi(text):len }
+
+fn repeat_cell(cell string, count int) string {
+  var out = ""
+  for i in 0 .. count { out += cell }
+  return out
+}
+
+fn aligned(text string, width int, alignment Align) string {
+  val gap = max(0, width - visible_len(text))
+  var left = 0
+  if alignment == Align::Center { left = gap // 2 }
+  if alignment == Align::Right { left = gap }
+  return repeat_cell(" ", left) + text + repeat_cell(" ", gap - left)
+}
+
+pub struct Style {
+  mut foreground Color = Color::Default
+  mut background Color = Color::Default
+  mut codes string = ""
+  mut padding int = 0
+  mut columns int = 0
+  mut alignment Align = Align::Left
+  mut unstyled bool = false
+
+  pub static fn new() Style { return Style {} }
+
+  pub fn fg(value Color) Style {
+    var next = self
+    next:foreground = value
+    return next
+  }
+
+  pub fn bg(value Color) Style {
+    var next = self
+    next:background = value
+    return next
+  }
+
+  pub fn pad(value int) Style {
+    var next = self
+    next:padding = max(0, value)
+    return next
+  }
+
+  pub fn width(value int) Style {
+    var next = self
+    next:columns = max(0, value)
+    return next
+  }
+
+  pub fn align(value Align) Style {
+    var next = self
+    next:alignment = value
+    return next
+  }
+
+  pub fn plain() Style {
+    var next = self
+    next:unstyled = true
+    return next
+  }
+
+  fn attribute(value string) Style {
+    var next = self
+    next:codes += value + ";"
+    return next
+  }
+
+  pub fn bold() Style { return self:attribute("1") }
+  pub fn dim() Style { return self:attribute("2") }
+  pub fn italic() Style { return self:attribute("3") }
+  pub fn underline() Style { return self:attribute("4") }
+  pub fn strike() Style { return self:attribute("9") }
+
+  pub fn render(text string) string {
+    val space = repeat_cell(" ", self:padding)
+    val body = space + aligned(text, self:columns, self:alignment) + space
+    if self:unstyled or no_color() { return strip_ansi(body) }
+    var codes = self:codes
+    for code in [color_code(self:foreground, 30), color_code(self:background, 40)] {
+      if code != "" { codes += code + ";" }
+    }
+    if codes == "" { return body }
+    return esc() + "[" + codes:substring(0, codes:len - 1) + "m" + body + esc() + "[0m"
+  }
+}

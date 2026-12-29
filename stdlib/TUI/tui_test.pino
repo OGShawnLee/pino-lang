@@ -1,0 +1,110 @@
+from STD::TUI import Style, Color, Align, Border, Table, red, green, rgb, no_color, strip_ansi, visible_len, panel, wrap_text, join_horizontal, join_vertical, rule, progress_bar, sparkline, badge, key_values, render_markdown
+
+fn escape() string { return bytes_to_string([byte(27)]):unwrap() }
+
+fn colored(text string) string { return escape() + "[31m" + text + escape() + "[0m" }
+
+fn rectangular(block string, width int) {
+  for line in block:split("\n") { assert visible_len(line) == width }
+}
+
+test "immutable style composes SGR, clamps colors and strips nested ANSI in plain mode" {
+  val base = Style::new()
+  val style = base:bold():dim():italic():underline():strike():fg(rgb(-1, 23, 300)):bg(Color::Indexed(42))
+  assert base:render("a") == "a"
+  assert style:plain():render(colored("a")) == "a"
+  assert base:width(5):align(Align::Center):pad(1):render("a") == "   a   "
+  if no_color() {
+    assert style:render(colored("a")) == "a"
+  } else {
+    assert style:render("a") == escape() + "[1;2;3;4;9;38;2;0;23;255;48;5;42ma" + escape() + "[0m"
+    assert base:fg(red()):render("a") == colored("a")
+    assert base:bg(Color::Basic(15)):render("a"):contains("[107m")
+  }
+}
+
+test "visible length counts code points and ignores complete CSI sequences" {
+  assert visible_len("abc") == 3
+  assert visible_len(colored("é水┌")) == 3
+  assert strip_ansi("a" + escape() + "[?25l" + colored("b")) == "ab"
+  assert strip_ansi(escape() + "[31") == escape() + "[31"
+}
+
+test "wrapping keeps newlines and splits long Unicode words at rune boundaries" {
+  assert wrap_text("one two three\n\nend", 7):join("|") == "one two|three||end"
+  assert wrap_text("abcde", 2):join("|") == "ab|cd|e"
+  assert wrap_text("é水", 0):join("|") == "é|水"
+  assert strip_ansi(wrap_text(colored("é水abc"), 2):join("|")) == "é水|ab|c"
+}
+
+test "panels expand to fit and keep every border aligned" {
+  val style = Style::new()
+  for border in [Border::Rounded, Border::ASCII, Border::Double, Border::Heavy, Border::Single] {
+    val box = panel("Title", colored("é") + "\nwide", border, 12, style)
+    rectangular(box, 12)
+    assert box:contains("Title")
+  }
+  assert panel("", "a", Border::ASCII, 1, style) == "+---+\n| a |\n+---+"
+  assert panel("", "a", Border::Rounded, 5, style):starts_with("╭─")
+  assert panel("", "a", Border::Double, 5, style):ends_with("═╝")
+  assert panel("", "a", Border::None, 0, style) == "a"
+}
+
+test "joins pad missing lines and dividers center titles" {
+  val right = panel("", "x", Border::ASCII, 5, Style::new())
+  assert strip_ansi(join_horizontal(colored("a") + "\nbb", right, 1)) == "a  +---+\nbb | x |\n   +---+"
+  assert join_vertical("a", "b", 1) == "a\n\nb"
+  assert rule("T", 9, true) == "--- T ---"
+  assert rule("", 4, false) == "────"
+}
+
+test "table sizes styled cells and pads jagged rows" {
+  var table = Table::new(["key", "mid", "sum"])
+  table:set_aligns([Align::Left, Align::Center, Align::Right])
+  table:add_row([colored("é"), "b", "2"])
+  table:add_row(["z"])
+  rectangular(table:render(), 19)
+  table:border = Border::ASCII
+  val lines = strip_ansi(table:render()):split("\n")
+  assert lines[2] == "+-----+-----+-----+"
+  assert lines[3] == "| é   |  b  |   2 |"
+  assert lines[4] == "| z   |     |     |"
+}
+
+test "progress clamps endpoints and avoids division by zero" {
+  assert progress_bar(0, 4, 4, "", true) == "[----] 0%"
+  assert progress_bar(2, 4, 4, "run", false) == "run [██░░] 50%"
+  assert progress_bar(4, 4, 4, "", true) == "[####] 100%"
+  assert progress_bar(5, 4, 4, "", true) == "[####] 100%"
+  assert progress_bar(1, 0, 4, "", true) == "[----] 0%"
+  assert progress_bar(-1, 4, 4, "", true) == "[----] 0%"
+}
+
+test "sparklines cover all levels including negative and constant series" {
+  assert sparkline([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]) == "▁▂▃▄▅▆▇█"
+  assert sparkline([-2.0, -1.0]) == "▁█"
+  assert sparkline([-2.0, 0.0, 2.0]) == "▁▅█"
+  assert sparkline([1.0, 1.0]) == "▄▄"
+  assert sparkline([]float) == ""
+}
+
+test "summaries strip embedded styles in plain mode" {
+  assert badge(colored("OK"), green(), true) == "[OK]"
+  assert key_values([["id", colored("5")], ["job"]], true) == "id  : 5\njob : "
+}
+
+test "markdown recognizes headings, lists, quotes and literal fenced code" {
+  val md = "# Title\n## Two\n### Three\n- **bold**\n* *italic*\n12. `code`\n> quote\n---\n```pino\n  **not bold**\n```\n***"
+  val plain = render_markdown(md, 12, true)
+  assert plain == "TITLE\nTWO\nTHREE\n  - bold\n  - italic\n  12. code\n| quote\n------------\n      **not bold**\n------------"
+  val styled = render_markdown(md, 12, false)
+  if no_color() { assert styled == plain }
+  else {
+    assert styled:contains("[1;36mTitle")
+    assert styled:contains("[1mbold")
+    assert styled:contains("[3mitalic")
+    assert styled:contains("[33mcode")
+    assert strip_ansi(styled):contains("**not bold**")
+  }
+  assert render_markdown("- one two", 7, true) == "  - one\n    two"
+}

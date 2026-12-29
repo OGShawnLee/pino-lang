@@ -1,0 +1,110 @@
+module TUI
+
+pub struct Table {
+  pub headers []string
+  pub mut aligns []Align = []Align
+  pub mut rows [][]string = [][]string
+  pub mut border Border = Border::Single
+
+  pub static fn new(headers []string) Table { return Table { headers: headers } }
+  pub mut fn set_aligns(a []Align) { self:aligns = a }
+  pub mut fn add_row(row []string) { self:rows:push(row) }
+
+  fn row_text(row []string, widths []int, bar string) string {
+    var cells = []string
+    for i in 0 .. widths:len {
+      var alignment = Align::Left
+      if i < self:aligns:len { alignment = self:aligns[i] }
+      cells:push(aligned(cell_at(row, i), widths[i], alignment))
+    }
+    if self:border == Border::None { return cells:join("  ") }
+    return bar + " " + cells:join(" " + bar + " ") + " " + bar
+  }
+
+  pub fn render() string {
+    var widths = []int
+    for header in self:headers { widths:push(visible_len(header)) }
+    for row in self:rows {
+      for i in 0 .. row:len {
+        if i == widths:len { widths:push(0) }
+        widths[i] = max(widths[i], visible_len(row[i]))
+      }
+    }
+    if widths:len == 0 { return "" }
+    val f = frame(self:border)
+    var bars = []string
+    for width in widths { bars:push(repeat_cell(f[4], width + 2)) }
+    var lines = []string
+    if self:border != Border::None { lines:push(f[0] + bars:join(f[6]) + f[1]) }
+    if self:headers:len > 0 {
+      lines:push(self:row_text(self:headers, widths, f[5]))
+      if self:border != Border::None { lines:push(f[7] + bars:join(f[8]) + f[9]) }
+    }
+    for row in self:rows { lines:push(self:row_text(row, widths, f[5])) }
+    if self:border != Border::None { lines:push(f[2] + bars:join(f[10]) + f[3]) }
+    return lines:join("\n")
+  }
+}
+
+fn scaled(current int, total int, scale int) int {
+  if current <= 0 or total <= 0 or scale <= 0 { return 0 }
+  if current >= total { return scale }
+  if current <= 0x7fffffffffffffff // scale { return current * scale // total }
+  return min(scale - 1, int(float(current) / float(total) * float(scale)))
+}
+
+pub fn progress_bar(current int, total int, width int, label string, ascii bool) string {
+  val size = max(0, width)
+  val filled = scaled(current, total, size)
+  val percent = scaled(current, total, 100)
+  var full = "█"
+  var empty = "░"
+  if ascii {
+    full = "#"
+    empty = "-"
+  }
+  var prefix = ""
+  if label != "" { prefix = label + " " }
+  return prefix + "[" + repeat_cell(full, filled) + repeat_cell(empty, size - filled) + "] $percent%"
+}
+
+pub fn sparkline(values []float) string {
+  if values:len == 0 { return "" }
+  var lo = values[0]
+  var hi = lo
+  for v in values {
+    if v < lo { lo = v }
+    if v > hi { hi = v }
+  }
+  if lo == hi { return repeat_cell("▄", values:len) }
+  var scale = 1.0
+  if lo < 0.0 and hi > 0.0 and (lo < -1.0 or hi > 1.0) { scale = 2.0 }
+  val levels = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+  var out = ""
+  for v in values {
+    val ratio = (v / scale - lo / scale) / (hi / scale - lo / scale)
+    out += levels[int(ratio * 7.0 + 0.5)]
+  }
+  return out
+}
+
+pub fn badge(label string, color Color, plain bool) string {
+  var style = Style::new():fg(color):bold()
+  if plain { style = style:plain() }
+  return style:render("[" + label + "]")
+}
+
+pub fn key_values(pairs [][]string, plain bool) string {
+  var width = 0
+  for pair in pairs { width = max(width, visible_len(cell_at(pair, 0))) }
+  var style = Style::new():bold()
+  if plain { style = style:plain() }
+  var lines = []string
+  for pair in pairs {
+    val key = style:render(aligned(cell_at(pair, 0), width, Align::Left))
+    lines:push(key + " : " + cell_at(pair, 1))
+  }
+  val body = lines:join("\n")
+  if plain or no_color() { return strip_ansi(body) }
+  return body
+}

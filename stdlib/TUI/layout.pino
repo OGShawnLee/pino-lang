@@ -1,0 +1,129 @@
+module TUI
+
+pub enum Border { None ASCII Single Rounded Double Heavy }
+
+# Corners, strokes, then top, middle and bottom table junctions.
+fn frame(border Border) []string {
+  match border {
+    when Border::ASCII { return ["+", "+", "+", "+", "-", "|", "+", "+", "+", "+", "+"] }
+    when Border::Rounded { return ["╭", "╮", "╰", "╯", "─", "│", "┬", "├", "┼", "┤", "┴"] }
+    when Border::Double { return ["╔", "╗", "╚", "╝", "═", "║", "╦", "╠", "╬", "╣", "╩"] }
+    when Border::Heavy { return ["┏", "┓", "┗", "┛", "━", "┃", "┳", "┣", "╋", "┫", "┻"] }
+    else { return ["┌", "┐", "└", "┘", "─", "│", "┬", "├", "┼", "┤", "┴"] }
+  }
+}
+
+# Split only between code points. A CSI is indivisible and occupies no column.
+fn chunks(word string, width int) []string {
+  var parts = []string
+  var part = []byte
+  var used = 0
+  var i = 0
+  for i < word:byte_len {
+    val next = csi_end(word, i)
+    if next > i {
+      for j in i .. next { part:push(word:byte_at(j)) }
+      i = next
+      continue
+    }
+    val b = int(word:byte_at(i))
+    if b < 128 or b >= 192 {
+      if used == width {
+        parts:push(bytes_to_string(part):unwrap())
+        part = []byte
+        used = 0
+      }
+      used += 1
+    }
+    part:push(byte(b))
+    i += 1
+  }
+  parts:push(bytes_to_string(part):unwrap())
+  return parts
+}
+
+pub fn wrap_text(text string, max_width int) []string {
+  val width = max(1, max_width)
+  var lines = []string
+  for paragraph in text:split("\n") {
+    var line = ""
+    var used = 0
+    for word in paragraph:split(" ") {
+      if word == "" { continue }
+      val size = visible_len(word)
+      if used > 0 and used + 1 + size > width {
+        lines:push(line)
+        line = ""
+        used = 0
+      }
+      if size > width {
+        val parts = chunks(word, width)
+        for i in 0 .. parts:len - 1 { lines:push(parts[i]) }
+        line = parts[parts:len - 1]
+        used = visible_len(line)
+      } else {
+        if used > 0 {
+          line += " "
+          used += 1
+        }
+        line += word
+        used += size
+      }
+    }
+    lines:push(line)
+  }
+  return lines
+}
+
+fn widest(lines []string) int {
+  var width = 0
+  for line in lines { width = max(width, visible_len(line)) }
+  return width
+}
+
+pub fn panel(title string, body string, border Border, width int, style Style) string {
+  var lines = []string
+  for line in body:split("\n") { lines:push(style:render(line)) }
+  val heading = title:replace("\n", " ")
+  if border == Border::None {
+    if heading == "" { return lines:join("\n") }
+    return style:render(heading) + "\n" + lines:join("\n")
+  }
+  val f = frame(border)
+  var label = ""
+  if heading != "" { label = " " + style:render(heading) + " " }
+  val span = max(width - 2, max(widest(lines) + 2, visible_len(label)))
+  var out = [f[0] + label + repeat_cell(f[4], span - visible_len(label)) + f[1]]
+  for line in lines { out:push(f[5] + " " + aligned(line, span - 2, style:alignment) + " " + f[5]) }
+  out:push(f[2] + repeat_cell(f[4], span) + f[3])
+  return out:join("\n")
+}
+
+pub fn rule(title string, width int, ascii bool) string {
+  var stroke = "─"
+  if ascii { stroke = "-" }
+  var label = ""
+  if title != "" { label = " " + title + " " }
+  val gap = max(0, width - visible_len(label))
+  return repeat_cell(stroke, gap // 2) + label + repeat_cell(stroke, gap - gap // 2)
+}
+
+fn cell_at(row []string, i int) string {
+  if i < row:len { return row[i] }
+  return ""
+}
+
+pub fn join_horizontal(left string, right string, gap int) string {
+  val a = left:split("\n")
+  val b = right:split("\n")
+  val width = widest(a) + max(0, gap)
+  var lines = []string
+  for i in 0 .. max(a:len, b:len) {
+    lines:push(aligned(cell_at(a, i), width, Align::Left) + cell_at(b, i))
+  }
+  return lines:join("\n")
+}
+
+pub fn join_vertical(top string, bottom string, gap int) string {
+  return top + repeat_cell("\n", max(0, gap) + 1) + bottom
+}
