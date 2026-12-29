@@ -1,0 +1,67 @@
+module Crypto
+
+pub enum CryptoError { InvalidKeyLength InvalidNonceLength InvalidOutputLength InvalidIterations AuthenticationFailed CiphertextTooShort RandomFailed }
+
+pub fn message(err CryptoError) string {
+  return match err {
+    when CryptoError::InvalidKeyLength -> "The key has the wrong length."
+    when CryptoError::InvalidNonceLength -> "Use a 12-byte nonce."
+    when CryptoError::InvalidOutputLength -> "The requested length or block counter is out of range."
+    when CryptoError::InvalidIterations -> "Choose between 1 and 1000000 iterations."
+    when CryptoError::AuthenticationFailed -> "The authentication tag does not match."
+    when CryptoError::CiphertextTooShort -> "The packet is too short."
+    when CryptoError::RandomFailed -> "Could not generate a nonce."
+  }
+}
+
+fn append_bytes(mut out []byte, data []byte) {
+  for b in data { out:push(b) }
+}
+
+fn portion(data []byte, start int, end int) []byte {
+  var out = []byte
+  for i in start .. end { out:push(data[i]) }
+  return out
+}
+
+pub fn hkdf_extract(salt []byte, ikm []byte) []byte {
+  # HMAC pads an empty key with zeros, as required for absent salt.
+  return hmac_sha256(salt, ikm)
+}
+
+pub fn hkdf_expand(prk []byte, info []byte, length int) Result[[]byte, CryptoError] {
+  if length < 1 or length > 8160 { return Result::Failure(CryptoError::InvalidOutputLength) }
+  if prk:len < 32 { return Result::Failure(CryptoError::InvalidKeyLength) }
+  var out = []byte
+  var prev = []byte
+  for i in (length + 31) // 32 {
+    var input = prev
+    append_bytes(mut input, info)
+    input:push(byte(i + 1))
+    prev = hmac_sha256(prk, input)
+    for b in prev { if out:len < length { out:push(b) } }
+  }
+  return Result::Success(out)
+}
+
+pub fn hkdf_sha256(salt []byte, ikm []byte, info []byte, length int) Result[[]byte, CryptoError] {
+  return hkdf_expand(hkdf_extract(salt, ikm), info, length)
+}
+
+pub fn pbkdf2_sha256(password []byte, salt []byte, iterations int, length int) Result[[]byte, CryptoError] {
+  if iterations < 1 or iterations > 1000000 { return Result::Failure(CryptoError::InvalidIterations) }
+  if length < 1 or length > 1024 { return Result::Failure(CryptoError::InvalidOutputLength) }
+  var out = []byte
+  for i in (length + 31) // 32 {
+    var first = salt
+    for j in 4 { first:push(byte((i + 1) >> (24 - 8 * j))) }
+    var u = hmac_sha256(password, first)
+    var block = u
+    for round in 1 .. iterations {
+      u = hmac_sha256(password, u)
+      for j in 32 { block[j] = block[j] ^ u[j] }
+    }
+    for b in block { if out:len < length { out:push(b) } }
+  }
+  return Result::Success(out)
+}

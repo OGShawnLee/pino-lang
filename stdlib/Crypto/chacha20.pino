@@ -1,0 +1,74 @@
+module Crypto
+
+fn little_word(data []byte, pos int) int {
+  var x = 0
+  for i in 4 { x = x | (int(data[pos + i]) << (8 * i)) }
+  return x
+}
+
+fn little_bytes(mut out []byte, x int, count int) {
+  for i in count { out:push(byte(x >> (8 * i))) }
+}
+
+fn rotate_left(x int, n int) int {
+  return ((x << n) | (x >> (32 - n))) & 0xffffffff
+}
+
+fn quarter(mut x []int, a int, b int, c int, d int) {
+  x[a] = (x[a] + x[b]) & 0xffffffff
+  x[d] = rotate_left(x[d] ^ x[a], 16)
+  x[c] = (x[c] + x[d]) & 0xffffffff
+  x[b] = rotate_left(x[b] ^ x[c], 12)
+  x[a] = (x[a] + x[b]) & 0xffffffff
+  x[d] = rotate_left(x[d] ^ x[a], 8)
+  x[c] = (x[c] + x[d]) & 0xffffffff
+  x[b] = rotate_left(x[b] ^ x[c], 7)
+}
+
+fn stream_block(key []byte, counter int, nonce []byte) []byte {
+  var state = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
+  for i in 8 { state:push(little_word(key, 4 * i)) }
+  state:push(counter)
+  for i in 3 { state:push(little_word(nonce, 4 * i)) }
+  var x = state
+  for i in 10 {
+    quarter(mut x, 0, 4, 8, 12)
+    quarter(mut x, 1, 5, 9, 13)
+    quarter(mut x, 2, 6, 10, 14)
+    quarter(mut x, 3, 7, 11, 15)
+    quarter(mut x, 0, 5, 10, 15)
+    quarter(mut x, 1, 6, 11, 12)
+    quarter(mut x, 2, 7, 8, 13)
+    quarter(mut x, 3, 4, 9, 14)
+  }
+  var out = []byte
+  for i in 16 { little_bytes(mut out, (x[i] + state[i]) & 0xffffffff, 4) }
+  return out
+}
+
+fn validate(key []byte, counter int, nonce []byte, size int) Result[void, CryptoError] {
+  if key:len != 32 { return Result::Failure(CryptoError::InvalidKeyLength) }
+  if nonce:len != 12 { return Result::Failure(CryptoError::InvalidNonceLength) }
+  if counter < 0 or counter > 0xffffffff { return Result::Failure(CryptoError::InvalidOutputLength) }
+  if size > (4294967296 - counter) * 64 { return Result::Failure(CryptoError::InvalidOutputLength) }
+  return Result::Success
+}
+
+pub fn chacha20_block(key []byte, counter int, nonce []byte) Result[[]byte, CryptoError] {
+  validate(key, counter, nonce, 64) or { return Result::Failure(err) }
+  return Result::Success(stream_block(key, counter, nonce))
+}
+
+pub fn chacha20_xor(key []byte, counter int, nonce []byte, input []byte) Result[[]byte, CryptoError] {
+  validate(key, counter, nonce, input:len) or { return Result::Failure(err) }
+  var out = []byte
+  for i in (input:len + 63) // 64 {
+    val block = stream_block(key, counter + i, nonce)
+    for j in 64 {
+      val pos = 64 * i + j
+      if pos >= input:len { break }
+      out:push(input[pos] ^ block[j])
+    }
+  }
+  return Result::Success(out)
+}

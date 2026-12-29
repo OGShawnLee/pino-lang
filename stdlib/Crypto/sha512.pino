@@ -1,0 +1,133 @@
+module Crypto
+
+# FIPS 180-4, sections 4.2.3 and 5.3.5. The fractional parts of
+# cube roots and square roots of primes are stored as signed bit patterns.
+fn round_constants() []int {
+  return [
+    4794697086780616226, 8158064640168781261, -5349999486874862801,
+    -1606136188198331460, 4131703408338449720, 6480981068601479193,
+    -7908458776815382629, -6116909921290321640, -2880145864133508542,
+    1334009975649890238, 2608012711638119052, 6128411473006802146,
+    8268148722764581231, -9160688886553864527, -7215885187991268811,
+    -4495734319001033068, -1973867731355612462, -1171420211273849373,
+    1135362057144423861, 2597628984639134821, 3308224258029322869,
+    5365058923640841347, 6679025012923562964, 8573033837759648693,
+    -7476448914759557205, -6327057829258317296, -5763719355590565569,
+    -4658551843659510044, -4116276920077217854, -3051310485924567259,
+    489312712824947311, 1452737877330783856, 2861767655752347644,
+    3322285676063803686, 5560940570517711597, 5996557281743188959,
+    7280758554555802590, 8532644243296465576, -9096487096722542874,
+    -7894198246740708037, -6719396339535248540, -6333637450476146687,
+    -4446306890439682159, -4076793802049405392, -3345356375505022440,
+    -2983346525034927856, -860691631967231958, 1182934255886127544,
+    1847814050463011016, 2177327727835720531, 2830643537854262169,
+    3796741975233480872, 4115178125766777443, 5681478168544905931,
+    6601373596472566643, 7507060721942968483, 8399075790359081724,
+    8693463985226723168, -8878714635349349518, -8302665154208450068,
+    -8016688836872298968, -6606660893046293015, -4685533653050689259,
+    -4147400797238176981, -3880063495543823972, -3348786107499101689,
+    -1523767162380948706, -757361751448694408, 500013540394364858,
+    748580250866718886, 1242879168328830382, 1977374033974150939,
+    2944078676154940804, 3659926193048069267, 4368137639120453308,
+    4836135668995329356, 5532061633213252278, 6448918945643986474,
+    6902733635092675308, 7801388544844847127]
+}
+
+# Compute the carry separately to keep both sums within signed range.
+fn add64(a int, b int) int {
+  val lo = (a & 0xffffffff) + (b & 0xffffffff)
+  val hi = (a >> 32) + (b >> 32) + (lo >> 32)
+  return (hi << 32) | (lo & 0xffffffff)
+}
+
+fn logical(x int, n int) int {
+  return (x >> n) & (0x7fffffffffffffff >> (n - 1))
+}
+
+fn rotate_right(x int, n int) int {
+  return logical(x, n) | (x << (64 - n))
+}
+
+fn compress(mut state []int, k []int, data []byte, start int) {
+  var w = []int
+  for i in 16 {
+    var word = 0
+    for j in 8 { word = (word << 8) | int(data[start + 8 * i + j]) }
+    w:push(word)
+  }
+  for i in 16 .. 80 {
+    val x = w[i - 15]
+    val y = w[i - 2]
+    val s0 = rotate_right(x, 1) ^ rotate_right(x, 8) ^ logical(x, 7)
+    val s1 = rotate_right(y, 19) ^ rotate_right(y, 61) ^ logical(y, 6)
+    val next = add64(add64(w[i - 16], s0), add64(w[i - 7], s1))
+    w:push(next)
+  }
+  var a = state[0]
+  var b = state[1]
+  var c = state[2]
+  var d = state[3]
+  var e = state[4]
+  var f = state[5]
+  var g = state[6]
+  var h = state[7]
+  for i in 80 {
+    val sum1 = rotate_right(e, 14) ^ rotate_right(e, 18) ^ rotate_right(e, 41)
+    val choice = (e & f) ^ ((~e) & g)
+    val t1 = add64(add64(h, sum1), add64(choice, add64(k[i], w[i])))
+    val sum0 = rotate_right(a, 28) ^ rotate_right(a, 34) ^ rotate_right(a, 39)
+    val majority = (a & b) ^ (a & c) ^ (b & c)
+    h = g
+    g = f
+    f = e
+    e = add64(d, t1)
+    d = c
+    c = b
+    b = a
+    a = add64(t1, add64(sum0, majority))
+  }
+  for i, v in [a, b, c, d, e, f, g, h] { state[i] = add64(state[i], v) }
+}
+
+fn big_endian(mut out []byte, word int) {
+  for i in 8 { out:push(byte(word >> (56 - 8 * i))) }
+}
+
+pub fn sha512(data []byte) []byte {
+  var state = [
+    7640891576956012808, -4942790177534073029, 4354685564936845355,
+    -6534734903238641935, 5840696475078001361, -7276294671716946913,
+    2270897969802886507, 6620516959819538809]
+  val k = round_constants()
+  val blocks = data:len // 128
+  for i in blocks { compress(mut state, k, data, 128 * i) }
+  var tail = portion(data, blocks * 128, data:len)
+  tail:push(byte(128))
+  for tail:len % 128 != 112 { tail:push(byte(0)) }
+  big_endian(mut tail, data:len >> 61)
+  big_endian(mut tail, data:len << 3)
+  for i in tail:len // 128 { compress(mut state, k, tail, 128 * i) }
+  var out = []byte
+  for word in state { big_endian(mut out, word) }
+  return out
+}
+
+pub fn sha512_hex(data []byte) string { return hex_encode(sha512(data)) }
+
+pub fn hmac_sha512(key []byte, data []byte) []byte {
+  var normalized = key
+  if key:len > 128 { normalized = sha512(key) }
+  var inner = []byte
+  var outer = []byte
+  for i in 128 {
+    var b = byte(0)
+    if i < normalized:len { b = normalized[i] }
+    inner:push(b ^ byte(0x36))
+    outer:push(b ^ byte(0x5c))
+  }
+  append_bytes(mut inner, data)
+  append_bytes(mut outer, sha512(inner))
+  return sha512(outer)
+}
+
+pub fn hmac_sha512_hex(key []byte, data []byte) string { return hex_encode(hmac_sha512(key, data)) }

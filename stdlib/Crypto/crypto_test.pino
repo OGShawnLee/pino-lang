@@ -1,0 +1,170 @@
+from STD::Crypto import CryptoError, sha512_hex, hmac_sha512_hex, hkdf_extract, hkdf_expand, hkdf_sha256, pbkdf2_sha256, chacha20_block, chacha20_xor, poly1305_mac, seal, open, seal_random, open_random
+
+fn seq(start int, count int) []byte {
+  var out = []byte
+  for i in count { out:push(byte(start + i)) }
+  return out
+}
+
+fn fill(value int, n int) []byte { return []byte { len: n, init: byte(value) } }
+fn hex(s string) []byte { return hex_decode(s):unwrap() }
+
+test "SHA-512 empty" {
+  assert sha512_hex([]byte) == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+}
+
+test "SHA-512 abc and two-block padding" {
+  assert sha512_hex("abc":bytes()) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+  val data = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+  assert sha512_hex(data:bytes()) == "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+}
+
+test "RFC 4231 cases 1, 2 and 3" {
+  assert hmac_sha512_hex(fill(11, 20), "Hi There":bytes()) == "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
+  assert hmac_sha512_hex("Jefe":bytes(), "what do ya want for nothing?":bytes()) == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+  assert hmac_sha512_hex(fill(170, 20), fill(221, 50)) == "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb"
+}
+
+test "RFC 4231 case 6 hashes an oversized key" {
+  val data = "Test Using Larger Than Block-Size Key - Hash Key First":bytes()
+  assert hmac_sha512_hex(fill(170, 131), data) == "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"
+}
+
+test "RFC 5869 case 1" {
+  val prk = hkdf_extract(seq(0, 13), fill(11, 22))
+  assert prk == hex("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
+  val expected = hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+  assert hkdf_expand(prk, seq(240, 10), 42):unwrap() == expected
+  assert hkdf_sha256(seq(0, 13), fill(11, 22), seq(240, 10), 42):unwrap() == expected
+}
+
+test "RFC 5869 case 2" {
+  val prk = hkdf_extract(seq(96, 80), seq(0, 80))
+  assert prk == hex("06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244")
+  val expected = hex("b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87")
+  assert hkdf_expand(prk, seq(176, 80), 82):unwrap() == expected
+  assert hkdf_sha256(seq(96, 80), seq(0, 80), seq(176, 80), 82):unwrap() == expected
+}
+
+test "RFC 5869 case 3" {
+  val prk = hkdf_extract([]byte, fill(11, 22))
+  assert prk == hex("19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04")
+  val expected = hex("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8")
+  assert hkdf_expand(prk, []byte, 42):unwrap() == expected
+  assert hkdf_sha256([]byte, fill(11, 22), []byte, 42):unwrap() == expected
+}
+
+test "RFC 7914 section 11 two-block PBKDF2-SHA256" {
+  assert pbkdf2_sha256("passwd":bytes(), "salt":bytes(), 1, 64):unwrap() == hex("55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783")
+  assert pbkdf2_sha256("Password":bytes(), "NaCl":bytes(), 80000, 64):unwrap() == hex("4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d")
+}
+
+# RFC 6070 uses SHA-1. These SHA-256 results use the same password,
+# salt and iteration counts, cross-checked with hashlib.pbkdf2_hmac.
+test "PBKDF2-SHA256 iteration counts" {
+  val p = "password":bytes()
+  val s = "salt":bytes()
+  assert pbkdf2_sha256(p, s, 1, 32):unwrap() == hex("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")
+  assert pbkdf2_sha256(p, s, 2, 32):unwrap() == hex("ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
+  assert pbkdf2_sha256(p, s, 4096, 32):unwrap() == hex("c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a")
+}
+
+fn plaintext() []byte { return hex("4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e") }
+
+test "RFC 8439 section 2.3.2 block" {
+  val block = chacha20_block(seq(0, 32), 1, hex("000000090000004a00000000")):unwrap()
+  assert block == hex("10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e")
+}
+
+test "RFC 8439 section 2.4.2 encryption" {
+  val encrypted = chacha20_xor(seq(0, 32), 1, hex("000000000000004a00000000"), plaintext()):unwrap()
+  assert encrypted == hex("6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d")
+}
+
+test "RFC 8439 section 2.5.2 Poly1305" {
+  val key = hex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+  assert poly1305_mac(key, "Cryptographic Forum Research Group":bytes()):unwrap() == hex("a8061dc1305136c6c22b8baf0c0127a9")
+}
+
+test "RFC 8439 section 2.8.2 authenticated encryption" {
+  val key = seq(128, 32)
+  val nonce = hex("070000004041424344454647")
+  val aad = hex("50515253c0c1c2c3c4c5c6c7")
+  val packet = hex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")
+  assert seal(key, nonce, plaintext(), aad):unwrap() == packet
+  assert open(key, nonce, packet, aad):unwrap() == plaintext()
+}
+
+fn flip(data []byte, pos int) []byte {
+  var out = data
+  out[pos] = out[pos] ^ byte(1)
+  return out
+}
+
+test "reject one-bit changes to ciphertext, tag, AAD and nonce" {
+  val key = seq(0, 32)
+  val nonce = seq(32, 12)
+  val aad = "header":bytes()
+  val packet = seal(key, nonce, plaintext(), aad):unwrap()
+  assert open(key, nonce, flip(packet, 0), aad) == Result::Failure(CryptoError::AuthenticationFailed)
+  assert open(key, nonce, flip(packet, packet:len - 1), aad) == Result::Failure(CryptoError::AuthenticationFailed)
+  assert open(key, nonce, packet, flip(aad, 0)) == Result::Failure(CryptoError::AuthenticationFailed)
+  assert open(key, flip(nonce, 0), packet, aad) == Result::Failure(CryptoError::AuthenticationFailed)
+}
+
+test "empty plaintext and AAD" {
+  val key = fill(0, 32)
+  val nonce = fill(0, 12)
+  val packet = seal(key, nonce, []byte, []byte):unwrap()
+  assert packet == hex("4eb972c9a8fb3a1b382bb4d36f5ffad1")
+  assert open(key, nonce, packet, []byte):unwrap() == []byte
+}
+
+test "fresh random packets round trip" {
+  val key = seq(0, 32)
+  val a = seal_random(key, plaintext(), []byte):unwrap()
+  val b = seal_random(key, plaintext(), []byte):unwrap()
+  assert a:len == plaintext():len + 28
+  assert a != b
+  assert open_random(key, a, []byte):unwrap() == plaintext()
+  assert open_random(key, b, []byte):unwrap() == plaintext()
+  assert open_random(key, flip(a, 0), []byte) == Result::Failure(CryptoError::AuthenticationFailed)
+}
+
+test "key, nonce and packet sizes" {
+  val key = seq(0, 32)
+  val nonce = seq(0, 12)
+  assert seal(seq(0, 31), nonce, []byte, []byte) == Result::Failure(CryptoError::InvalidKeyLength)
+  assert seal(key, seq(0, 13), []byte, []byte) == Result::Failure(CryptoError::InvalidNonceLength)
+  assert open(key, nonce, seq(0, 15), []byte) == Result::Failure(CryptoError::CiphertextTooShort)
+  assert open_random(key, seq(0, 27), []byte) == Result::Failure(CryptoError::CiphertextTooShort)
+  assert poly1305_mac(seq(0, 33), []byte) == Result::Failure(CryptoError::InvalidKeyLength)
+}
+
+test "ChaCha20 never wraps the block counter" {
+  val key = seq(0, 32)
+  val nonce = seq(0, 12)
+  assert chacha20_block(key, -1, nonce) == Result::Failure(CryptoError::InvalidOutputLength)
+  assert chacha20_block(key, 4294967296, nonce) == Result::Failure(CryptoError::InvalidOutputLength)
+  assert chacha20_xor(key, 4294967295, nonce, fill(0, 64)):unwrap() == chacha20_block(key, 4294967295, nonce):unwrap()
+  assert chacha20_xor(key, 4294967295, nonce, fill(0, 65)) == Result::Failure(CryptoError::InvalidOutputLength)
+}
+
+test "derivation bounds" {
+  val key = seq(0, 32)
+  assert hkdf_expand(key, []byte, 8160):unwrap():len == 8160
+  assert hkdf_expand(key, []byte, 8161) == Result::Failure(CryptoError::InvalidOutputLength)
+  assert hkdf_expand(key, []byte, 0) == Result::Failure(CryptoError::InvalidOutputLength)
+  assert hkdf_expand([]byte, []byte, 1) == Result::Failure(CryptoError::InvalidKeyLength)
+  assert pbkdf2_sha256(key, []byte, 1, 1024):unwrap():len == 1024
+  assert pbkdf2_sha256(key, []byte, 1, 1025) == Result::Failure(CryptoError::InvalidOutputLength)
+  assert pbkdf2_sha256(key, []byte, 1, 0) == Result::Failure(CryptoError::InvalidOutputLength)
+  assert pbkdf2_sha256(key, []byte, 0, 1) == Result::Failure(CryptoError::InvalidIterations)
+  assert pbkdf2_sha256(key, []byte, 1000001, 1) == Result::Failure(CryptoError::InvalidIterations)
+}
+
+test "RFC 8439 Appendix A.3 vector 5 reduces before truncation" {
+  var key = fill(0, 32)
+  key[0] = byte(2)
+  assert poly1305_mac(key, fill(255, 16)):unwrap() == hex("03000000000000000000000000000000")
+}

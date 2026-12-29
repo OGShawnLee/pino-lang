@@ -1,0 +1,86 @@
+module Crypto
+
+# Each limb starts 26 bits after the previous one. The extra byte
+# holds the high bit of a complete 16-byte message block.
+fn limbs(data []byte) []int {
+  return [little_word(data, 0) & 0x3ffffff,
+    (little_word(data, 3) >> 2) & 0x3ffffff,
+    (little_word(data, 6) >> 4) & 0x3ffffff,
+    (little_word(data, 9) >> 6) & 0x3ffffff,
+    little_word(data, 13) & 0x3ffffff]
+}
+
+fn carry(mut h []int) {
+  for i in 0 .. 4 {
+    h[i + 1] = h[i + 1] + (h[i] >> 26)
+    h[i] = h[i] & 0x3ffffff
+  }
+  # 2^130 is congruent to 5 modulo the Poly1305 prime.
+  h[0] = h[0] + 5 * (h[4] >> 26)
+  h[4] = h[4] & 0x3ffffff
+}
+
+fn multiply(mut h []int, r []int) {
+  # At most five products per limb, each below 5 * 2^54.
+  var product = [0, 0, 0, 0, 0]
+  for i in 5 {
+    for j in 5 {
+      val n = i + j
+      if n < 5 {
+        product[n] = product[n] + h[i] * r[j]
+      } else {
+        product[n - 5] = product[n - 5] + 5 * h[i] * r[j]
+      }
+    }
+  }
+  carry(mut product)
+  carry(mut product)
+  h = product
+}
+
+fn finish(mut h []int, key []byte) []byte {
+  carry(mut h)
+  # h + 5 overflows bit 129 exactly when h >= 2^130 - 5.
+  # Select the reduced value with a mask, without branching on h.
+  var reduced = []int
+  var c = 5
+  for i in 5 {
+    val x = h[i] + c
+    reduced:push(x & 0x3ffffff)
+    c = x >> 26
+  }
+  val mask = -c
+  for i in 5 { h[i] = (h[i] & (~mask)) | (reduced[i] & mask) }
+  val words = [h[0] | (h[1] << 26), (h[1] >> 6) | (h[2] << 20),
+    (h[2] >> 12) | (h[3] << 14), (h[3] >> 18) | (h[4] << 8)]
+  var tag = []byte
+  var overflow = 0
+  for i in 4 {
+    val x = (words[i] & 0xffffffff) + little_word(key, 16 + 4 * i) + overflow
+    little_bytes(mut tag, x, 4)
+    overflow = x >> 32
+  }
+  return tag
+}
+
+pub fn poly1305_mac(one_time_key []byte, msg []byte) Result[[]byte, CryptoError] {
+  if one_time_key:len != 32 { return Result::Failure(CryptoError::InvalidKeyLength) }
+  var clamped = portion(one_time_key, 0, 16)
+  clamped:push(byte(0))
+  for i in 4 { clamped[4 * i + 3] = clamped[4 * i + 3] & byte(15) }
+  for i in 1 .. 4 { clamped[4 * i] = clamped[4 * i] & byte(252) }
+  val r = limbs(clamped)
+  var h = [0, 0, 0, 0, 0]
+  for i in (msg:len + 15) // 16 {
+    val start = 16 * i
+    var end = start + 16
+    if end > msg:len { end = msg:len }
+    var block = portion(msg, start, end)
+    block:push(byte(1))
+    for block:len < 17 { block:push(byte(0)) }
+    val m = limbs(block)
+    for j in 5 { h[j] = h[j] + m[j] }
+    multiply(mut h, r)
+  }
+  return Result::Success(finish(mut h, one_time_key))
+}

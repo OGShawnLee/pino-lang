@@ -1,0 +1,49 @@
+module Crypto
+
+fn padded(mut data []byte, part []byte) {
+  append_bytes(mut data, part)
+  for data:len % 16 != 0 { data:push(byte(0)) }
+}
+
+# The caller validates both lengths. Counter zero is reserved for the MAC.
+fn auth_tag(key []byte, nonce []byte, ciphertext []byte, aad []byte) []byte {
+  val otk = portion(stream_block(key, 0, nonce), 0, 32)
+  var data = []byte
+  padded(mut data, aad)
+  padded(mut data, ciphertext)
+  little_bytes(mut data, aad:len, 8)
+  little_bytes(mut data, ciphertext:len, 8)
+  return poly1305_mac(otk, data):unwrap()
+}
+
+pub fn seal(key []byte, nonce []byte, plaintext []byte, aad []byte) Result[[]byte, CryptoError] {
+  var ciphertext = chacha20_xor(key, 1, nonce, plaintext) or { return Result::Failure(err) }
+  val tag = auth_tag(key, nonce, ciphertext, aad)
+  append_bytes(mut ciphertext, tag)
+  return Result::Success(ciphertext)
+}
+
+pub fn open(key []byte, nonce []byte, ciphertext_and_tag []byte, aad []byte) Result[[]byte, CryptoError] {
+  val n = ciphertext_and_tag:len - 16
+  if n < 0 { return Result::Failure(CryptoError::CiphertextTooShort) }
+  validate(key, 1, nonce, n) or { return Result::Failure(err) }
+  val ciphertext = portion(ciphertext_and_tag, 0, n)
+  val tag = portion(ciphertext_and_tag, n, n + 16)
+  if not constant_time_eq(tag, auth_tag(key, nonce, ciphertext, aad)) {
+    return Result::Failure(CryptoError::AuthenticationFailed)
+  }
+  return chacha20_xor(key, 1, nonce, ciphertext)
+}
+
+pub fn seal_random(key []byte, plaintext []byte, aad []byte) Result[[]byte, CryptoError] {
+  if key:len != 32 { return Result::Failure(CryptoError::InvalidKeyLength) }
+  var nonce = random_bytes(12) or { return Result::Failure(CryptoError::RandomFailed) }
+  val sealed = seal(key, nonce, plaintext, aad) or { return Result::Failure(err) }
+  append_bytes(mut nonce, sealed)
+  return Result::Success(nonce)
+}
+
+pub fn open_random(key []byte, packet []byte, aad []byte) Result[[]byte, CryptoError] {
+  if packet:len < 28 { return Result::Failure(CryptoError::CiphertextTooShort) }
+  return open(key, portion(packet, 0, 12), portion(packet, 12, packet:len), aad)
+}
