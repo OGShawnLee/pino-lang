@@ -50,6 +50,9 @@ Curated from [neon-perf-verification-report.md](../.tickets/229-aegis/neon-perf-
 
 ## Resolved (recent)
 
+- **Normative Specs `D-209` (`STD::SQLite`) & `D-210` (`Romdeau / STD::Desktop`) Accepted (`851` Rules)** → `224-2` (`049a4616`, `spec/**`, `7/7` `SpecLintTests`, `Friction: None`).
+- **Daedalus Self-Host #1 (`Types` IDs 15–19, Scalar Predicates & Exact `u64` Magnitudes)** → `224a.1` (`4d1c6b12`, `self-host/`, `+240/-1` LOC, `10/10` FTLC/strict GCC + `56/56` bootstrap byte-identical, `Friction: None`).
+
 - **`STD::Crypto` Pure-Pino Modern Cryptography (SHA-512, HKDF, PBKDF2, RFC 8439 ChaCha20-Poly1305 AEAD — 33rd `STD::` Module)** → `227g` (`2efb6cad`, `20/20` FTLC & strict GCC `0` warnings/leaks, `~/.pino/stdlib/Crypto/` synced).
 
 - **Self-Host Velocity Pack (`ObjCache.pino` `4.8×–10.9×` Warm Builds, Kit Lookup, Scalar Hash & 56-Suite Bootstrap)** → `228a` (`da7e09b3`, `56/56` suites, Stage 0 promoted).
