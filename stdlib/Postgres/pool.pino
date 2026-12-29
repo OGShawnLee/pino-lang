@@ -53,15 +53,15 @@ pub struct PGLocalPool {
   fn owns(conn PGConn) bool {
     if self:closed or conn:owner != self:owner or conn:slot < 0 or conn:slot >= self:sockets:len { return false }
     val live = self:sockets[conn:slot] or { return false }
-    return live:lease == conn:lease and conn:snapshot():lease == conn:lease
+    return live:session:lease == conn:session:lease and conn:snapshot():lease == conn:session:lease
   }
 
   pub mut fn discard(conn PGConn) {
     if not self:owns(conn) { return }
     conn:close()
-    var s = conn:state:recv():unwrap()
+    var s = conn:session:state:recv():unwrap()
     s:lease += 1
-    conn:state:send(s)
+    conn:session:state:send(s)
     self:sockets[conn:slot] = Option::None
     self:open -= 1
   }
@@ -74,17 +74,17 @@ pub struct PGLocalPool {
       return
     }
     if status:status != "I" {
-      val tx = PGTx { conn: conn, epoch: status:epoch }
+      val tx = Transaction[Plain] { conn: conn:session, epoch: status:epoch }
       tx:rollback() or {
         self:discard(conn)
         return
       }
     }
     var next = conn
-    next:lease += 1
-    var s = conn:state:recv():unwrap()
-    s:lease = next:lease
-    conn:state:send(s)
+    next:session:lease += 1
+    var s = conn:session:state:recv():unwrap()
+    s:lease = next:session:lease
+    conn:session:state:send(s)
     self:sockets[conn:slot] = Option::Some(next)
     self:idle:push(conn:slot)
   }

@@ -1,23 +1,41 @@
 module Postgres
 
+interface Transport {
+  fn read_bytes(n int) Result[[]byte, IOError]
+  fn write_bytes(data []byte) Result[void, IOError]
+  fn close()
+}
+
+struct Plain {
+  socket TCPStream
+  fn read_bytes(n int) Result[[]byte, IOError] { return self:socket:read_bytes(n) }
+  fn write_bytes(data []byte) Result[void, IOError] { return self:socket:write_bytes(data) }
+  fn close() void { self:socket:close() }
+}
+
 pub fn connect_url(url string) Result[PGConn, PGError] { return connect(parse_url(url)?) }
 
 pub fn connect(cfg PGConfig) Result[PGConn, PGError] {
-  if not valid_config(cfg) { return Result::Failure(config_error()) }
+  if cfg:sslmode not in ["", "disable"] or not valid_config(cfg) { return Result::Failure(config_error()) }
   val started = monotonic_ms()
   val stream = tcp_connect("$(cfg:host):$(cfg:port)") or { return Result::Failure(io_error(str(err))) }
-  return open_stream(stream, cfg, started)
+  return open_plain(stream, cfg, started)
 }
 
 pub fn from_stream(stream TCPStream, cfg PGConfig) Result[PGConn, PGError] {
-  if not valid_config(cfg) {
+  if cfg:sslmode not in ["", "disable"] or not valid_config(cfg) {
     stream:close()
     return Result::Failure(config_error())
   }
-  return open_stream(stream, cfg, monotonic_ms())
+  return open_plain(stream, cfg, monotonic_ms())
 }
 
-fn open_stream(stream TCPStream, cfg PGConfig, started int) Result[PGConn, PGError] {
+fn open_plain(stream TCPStream, cfg PGConfig, started int) Result[PGConn, PGError] {
+  return Result::Success(PGConn { session: open_stream(Plain { socket: stream }, cfg, started)? })
+}
+
+@@Generic[S is Transport]
+fn open_stream(stream S, cfg PGConfig, started int) Result[Session[S], PGError] {
   var s = State { started: started, timeout_ms: cfg:connect_timeout_ms }
   login(mut s, stream, cfg) or {
     stream:close()
@@ -26,7 +44,7 @@ fn open_stream(stream TCPStream, cfg PGConfig, started int) Result[PGConn, PGErr
   s:timeout_ms = 0
   val state = channel[State](1)
   state:send(s)
-  return Result::Success(PGConn { stream: stream, state: state })
+  return Result::Success(Session[S] { stream: stream, state: state })
 }
 
 fn identifier(name string) Result[string, PGError] {
@@ -36,12 +54,11 @@ fn identifier(name string) Result[string, PGError] {
 
 # Connection copies refer to the same stream. Hold its token for the
 # complete request/response cycle, including the drain after an error.
-pub struct PGConn {
-  stream TCPStream
+@@Generic[S is Transport]
+struct Session {
+  stream S
   state Channel[State]
   mut lease int = 0
-  mut owner string = ""
-  mut slot int = -1
 
   fn snapshot() State {
     val s = self:state:recv():unwrap()
@@ -124,12 +141,6 @@ pub struct PGConn {
     return Result::Success(item)
   }
 
-  pub fn begin(iso PGIsolation) Result[PGTx, PGError] { return start_tx(self, iso) }
-
-  pub fn transaction(iso PGIsolation, body fn (PGTx) -> Result[void, PGError]) Result[void, PGError] {
-    return scoped(self:begin(iso)?, body)
-  }
-
   pub fn close() {
     var s = self:state:recv():unwrap()
     if not s:closed and self:lease == s:lease {
@@ -139,5 +150,30 @@ pub struct PGConn {
       s:status = "I"
     }
     self:state:send(s)
+  }
+}
+
+pub struct PGConn {
+  mut session Session[Plain]
+  mut owner string = ""
+  mut slot int = -1
+
+  fn snapshot() State { return self:session:snapshot() }
+  pub fn in_tx() bool { return self:session:in_tx() }
+  pub fn broken() bool { return self:session:broken() }
+  pub fn query_simple(sql string) Result[PGResult, PGError] { return self:session:query_simple(sql) }
+  pub fn query(sql string, params []PGValue) Result[PGResult, PGError] { return self:session:query(sql, params) }
+  pub fn exec(sql string, params []PGValue) Result[int, PGError] { return self:session:exec(sql, params) }
+  pub fn ping() Result[bool, PGError] { return self:session:ping() }
+  pub fn listen(channel string) Result[void, PGError] { return self:session:listen(channel) }
+  pub fn unlisten(channel string) Result[void, PGError] { return self:session:unlisten(channel) }
+  pub fn notify(channel string, payload string) Result[void, PGError] { return self:session:notify(channel, payload) }
+  pub fn poll_notification() Result[Option[PGNotification], PGError] { return self:session:poll_notification() }
+  pub fn close() { self:session:close() }
+
+  pub fn begin(iso PGIsolation) Result[PGTx, PGError] { return Result::Success(PGTx { tx: start_tx(self:session, iso)? }) }
+
+  pub fn transaction(iso PGIsolation, body fn (PGTx) -> Result[void, PGError]) Result[void, PGError] {
+    return scoped(self:begin(iso)?, body)
   }
 }

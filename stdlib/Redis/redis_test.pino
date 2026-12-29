@@ -1,4 +1,4 @@
-from STD::Redis import Config, Conn, Reply, RedisError, RespReader, encode_command, encode_bytes_command, connect, PoolConfig, LocalPool, SharedPool
+from STD::Redis import parse_url, Config, Conn, Reply, RedisError, RespReader, encode_command, encode_bytes_command, connect, PoolConfig, LocalPool, SharedPool
 
 fn port(listener TCPListener) int {
   return int(listener:local_addr():unwrap():split(":")[1]):unwrap()
@@ -75,6 +75,28 @@ test "one-byte reads decode nested RESP2, RESP3, binary blobs and premature EOF"
     else { panic("Accepted a truncated payload.") }
   }
   r:stream:close()
+  assert peer:join()
+}
+
+test "bulk and streamed blobs span multiple blocks and preserve the next reply" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val addr = listener:local_addr():unwrap()
+  val sb = string_builder(131072)
+  for 8192 { sb:write_str("0123456789abcdef") }
+  val value = sb:to_string()
+  val peer = spawn fn {
+    val s = tcp_connect(addr):unwrap()
+    s:write_bytes(bulk(value):bytes()):unwrap()
+    s:write_bytes("\$?\r\n;3\r\nabc\r\n;131072\r\n$value\r\n;0\r\n+OK\r\n":bytes()):unwrap()
+    s:close()
+    return true
+  }
+  var reader = RespReader { stream: listener:accept():unwrap(), read_size: 4093 }
+  listener:close()
+  assert reader:read():unwrap() == Reply::Bulk(value)
+  assert reader:read():unwrap() == Reply::Bulk("abc" + value)
+  assert reader:read():unwrap() == Reply::Simple("OK")
+  reader:stream:close()
   assert peer:join()
 }
 
@@ -405,32 +427,11 @@ test "SharedPool routes concurrent replies, times out before enqueue and drains 
   SharedPool::run(cfg, fn (pool SharedPool) { busy_clients(pool, listener) }):unwrap()
 }
 
-fn live_config(url string) Config {
-  assert url:starts_with("redis://")
-  val parts = url:byte_slice(8, url:byte_len):split("@")
-  assert parts:len == 1 or parts:len == 2
-  var user = ""
-  var password = ""
-  if parts:len == 2 {
-    val auth = parts[0]:split(":")
-    assert auth:len == 1 or auth:len == 2
-    if auth:len == 2 { user = url_decode(auth[0]):unwrap() }
-    password = url_decode(auth[auth:len - 1]):unwrap()
-  }
-  val path = parts[parts:len - 1]:split("/")
-  val address = path[0]:split(":")
-  assert path:len <= 2 and address:len <= 2
-  var db = 0
-  if path:len == 2 and path[1] != "" { db = int(path[1]):unwrap() }
-  val n = if address:len == 2 then int(address[1]):unwrap() else 6379
-  return Config { host: address[0], port: n, username: user, password: password, db: db }
-}
-
 test "live Redis only with PINO_REDIS_URL" {
   match env("PINO_REDIS_URL") {
     when Option::Some(url) {
       if url != "" {
-        val c = connect(live_config(url)) or { panic(str(err)) }
+        val c = connect(parse_url(url):unwrap()) or { panic(str(err)) }
         c:ping():unwrap()
         val replies = c:pipeline([["ECHO", "pino\r\n"], ["PING"]]):unwrap()
         assert replies == [Reply::Bulk("pino\r\n"), Reply::Simple("PONG")]

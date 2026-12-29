@@ -1,0 +1,117 @@
+module MySQL
+
+@@Generic[OptIn]
+struct Secure {
+  socket TLSStream
+  fn read_bytes(n int) Result[[]byte, IOError] { return self:socket:read_bytes(n) }
+  fn write_bytes(data []byte) Result[void, IOError] { return self:socket:write_bytes(data) }
+  fn close() void { self:socket:close() }
+  fn full_auth(password string) Result[[]byte, MySQLError] { return full_auth_password(password) }
+}
+
+pub fn full_auth_password(password string) Result[[]byte, MySQLError] {
+  if password:contains(str(rune(0))) { return Result::Failure(MySQLError::Auth("MySQL password cannot contain NUL.")) }
+  var data = password:bytes()
+  data:push(byte(0))
+  return Result::Success(data)
+}
+
+fn ssl_request(tcp TCPStream, cfg Config) Result[Greeting, MySQLError] {
+  var wire = Packets[Plain] { stream: Plain { socket: tcp } }
+  val hello = greeting(wire:response()?, cfg:database, true)?
+  wire:send(handshake_header(hello:flags))?
+  return Result::Success(hello)
+}
+
+# The compiler lowers ordinary module functions even when unused. A generic
+# entry point specializes only at a call site, keeping TLS out of TCP builds.
+@@Generic[OptIn]
+pub fn connect_tls(cfg Config) Result[TLSConn, MySQLError] {
+  val host = server_name(cfg:addr)?
+  val tcp = tcp_connect(cfg:addr) or { return Result::Failure(MySQLError::IO(str(err))) }
+  val hello = ssl_request(tcp, cfg) or {
+    tcp:close()
+    return Result::Failure(err)
+  }
+  val tls = tls_upgrade(tcp, host) or {
+    tcp:close()
+    return Result::Failure(MySQLError::IO("MySQL TLS handshake failed: $(str(err))"))
+  }
+  val secure = Secure[TLSStream] { socket: tls }
+  # Greeting and SSLRequest consumed sequence numbers 0 and 1.
+  var wire = Packets[Secure[TLSStream]] { stream: secure, seq: 2 }
+  val modern = authenticate(mut wire, cfg, hello) or {
+    tls:close()
+    return Result::Failure(err)
+  }
+  return Result::Success(TLSConn { session: Session[Secure[TLSStream]] { stream: secure, modern: modern, state: new_state() } })
+}
+
+pub struct TLSConn {
+  session Session[Secure[TLSStream]]
+
+  @@Generic[OptIn]
+  pub fn in_tx() bool { return self:session:in_tx() }
+  @@Generic[OptIn]
+  pub fn broken() bool { return self:session:broken() }
+  @@Generic[OptIn]
+  pub fn ping() Result[void, MySQLError] { return self:session:ping() }
+  @@Generic[OptIn]
+  pub fn query(sql string) Result[QueryResult, MySQLError] { return self:session:query(sql) }
+  @@Generic[OptIn]
+  pub fn query_params(sql string, params []Param) Result[QueryResult, MySQLError] { return self:session:query_params(sql, params) }
+  @@Generic[OptIn]
+  pub fn exec(sql string, params []Param) Result[QueryResult, MySQLError] { return self:session:exec(sql, params) }
+  @@Generic[OptIn]
+  pub fn close() { self:session:close() }
+
+  @@Generic[OptIn]
+  pub fn prepare(sql string) Result[TLSStmt, MySQLError] {
+    val stmt = self:session:prepare(sql)?
+    return Result::Success(TLSStmt { stmt: stmt })
+  }
+
+  @@Generic[OptIn]
+  pub fn begin() Result[TLSTx, MySQLError] { return self:start("") }
+
+  @@Generic[OptIn]
+  pub fn begin_with(level IsolationLevel) Result[TLSTx, MySQLError] { return self:start(isolation(level)) }
+
+  @@Generic[OptIn]
+  fn start(level string) Result[TLSTx, MySQLError] {
+    val tx = start_tx(self:session, level)?
+    return Result::Success(TLSTx { tx: tx })
+  }
+}
+
+pub struct TLSStmt {
+  stmt PreparedHandle[Secure[TLSStream]]
+
+  @@Generic[OptIn]
+  pub fn query(params []Param) Result[QueryResult, MySQLError] { return self:stmt:query(params) }
+  @@Generic[OptIn]
+  pub fn exec(params []Param) Result[QueryResult, MySQLError] { return self:stmt:exec(params) }
+  @@Generic[OptIn]
+  pub fn close() Result[void, MySQLError] { return self:stmt:close() }
+}
+
+pub struct TLSTx {
+  tx Transaction[Secure[TLSStream]]
+
+  @@Generic[OptIn]
+  pub fn query(sql string) Result[QueryResult, MySQLError] { return self:tx:query(sql) }
+  @@Generic[OptIn]
+  pub fn query_params(sql string, params []Param) Result[QueryResult, MySQLError] { return self:tx:query_params(sql, params) }
+  @@Generic[OptIn]
+  pub fn exec(sql string, params []Param) Result[QueryResult, MySQLError] { return self:tx:exec(sql, params) }
+  @@Generic[OptIn]
+  pub fn commit() Result[void, MySQLError] { return self:tx:commit() }
+  @@Generic[OptIn]
+  pub fn rollback() Result[void, MySQLError] { return self:tx:rollback() }
+  @@Generic[OptIn]
+  pub fn savepoint(name string) Result[void, MySQLError] { return self:tx:savepoint(name) }
+  @@Generic[OptIn]
+  pub fn rollback_to(name string) Result[void, MySQLError] { return self:tx:rollback_to(name) }
+  @@Generic[OptIn]
+  pub fn release_savepoint(name string) Result[void, MySQLError] { return self:tx:release_savepoint(name) }
+}

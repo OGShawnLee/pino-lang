@@ -1,0 +1,49 @@
+module Redis
+
+@@Generic[OptIn]
+struct Secure {
+  socket TLSStream
+  fn read_bytes(n int) Result[[]byte, IOError] { return self:socket:read_bytes(n) }
+  fn write_bytes(data []byte) Result[void, IOError] { return self:socket:write_bytes(data) }
+  fn close() void { self:socket:close() }
+}
+
+# The compiler lowers ordinary module functions even when unused. A generic
+# entry point specializes only at a call site, keeping TLS out of TCP builds.
+@@Generic[OptIn]
+pub fn connect_tls(url string) Result[TLSConn, RedisError] {
+  val cfg = parse_url(url)?
+  if not cfg:tls { return Result::Failure(RedisError::Protocol("Expected a rediss URL.")) }
+  val tls = tls_connect("$(cfg:host):$(cfg:port)", cfg:host) or {
+    return Result::Failure(RedisError::IO("Redis TLS connection failed: $(str(err))"))
+  }
+  val secure = Secure[TLSStream] { socket: tls }
+  return Result::Success(TLSConn { session: open_stream(secure, cfg)? })
+}
+
+pub struct TLSConn {
+  session Session[Secure[TLSStream]]
+
+  @@Generic[OptIn]
+  pub fn command(args []string) Result[Reply, RedisError] { return self:session:cmd(args) }
+  @@Generic[OptIn]
+  pub fn close() { self:session:close() }
+  @@Generic[OptIn]
+  pub fn cmd(args []string) Result[Reply, RedisError] { return self:session:cmd(args) }
+  @@Generic[OptIn]
+  pub fn cmd_bytes(args [][]byte) Result[Reply, RedisError] { return self:session:cmd_bytes(args) }
+  @@Generic[OptIn]
+  pub fn pipeline(commands [][]string) Result[[]Reply, RedisError] { return self:session:pipeline(commands) }
+  @@Generic[OptIn]
+  pub fn ping() Result[void, RedisError] { return self:session:ping() }
+  @@Generic[OptIn]
+  pub fn get(key string) Result[Option[string], RedisError] { return self:session:get(key) }
+  @@Generic[OptIn]
+  pub fn set(key string, value string) Result[void, RedisError] { return self:session:set(key, value) }
+  @@Generic[OptIn]
+  pub fn set_ex(key string, value string, ttl_sec int) Result[void, RedisError] { return self:session:set_ex(key, value, ttl_sec) }
+  @@Generic[OptIn]
+  pub fn set_nx_px(key string, value string, ttl_ms int) Result[bool, RedisError] { return self:session:set_nx_px(key, value, ttl_ms) }
+  @@Generic[OptIn]
+  pub fn del(keys []string) Result[int, RedisError] { return self:session:del(keys) }
+}

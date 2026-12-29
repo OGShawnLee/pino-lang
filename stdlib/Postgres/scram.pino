@@ -59,14 +59,16 @@ pub fn scram_proof(user string, password string, nonce string, challenge string)
   return Result::Success(SCRAMProof { response: "$final_bare,p=$(base64_encode(proof))", signature: hmac_sha256(server_key, transcript) })
 }
 
-fn authentication(mut s State, stream TCPStream, expected int) Result[string, PGError] {
+@@Generic[S is Transport]
+fn authentication(mut s State, stream S, expected int) Result[string, PGError] {
   var p = s:next(stream)?
   if p:tag == "E" { return Result::Failure(parse_error(p:data)) }
   if p:tag != "R" or p:number(4) != expected or p:failed { return Result::Failure(auth_error("Unexpected authentication step.")) }
   return Result::Success(text(p:take(p:remaining())))
 }
 
-fn sasl(mut s State, stream TCPStream, cfg PGConfig, mechanisms []byte) Result[void, PGError] {
+@@Generic[S is Transport]
+fn sasl(mut s State, stream S, cfg PGConfig, mechanisms []byte) Result[void, PGError] {
   var p = Packet { data: mechanisms }
   var found = false
   for {
@@ -90,7 +92,8 @@ fn sasl(mut s State, stream TCPStream, cfg PGConfig, mechanisms []byte) Result[v
   return proof:verify(authentication(mut s, stream, 12)?)
 }
 
-fn login(mut s State, stream TCPStream, cfg PGConfig) Result[void, PGError] {
+@@Generic[S is Transport]
+fn login(mut s State, stream S, cfg PGConfig) Result[void, PGError] {
   s:check_timeout()?
   startup(stream, cfg)?
   var authenticated = false

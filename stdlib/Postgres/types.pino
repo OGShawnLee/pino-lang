@@ -8,6 +8,7 @@ pub struct PGConfig {
   pub database string = ""
   pub application_name string = "pino"
   pub connect_timeout_ms int = 5000
+  pub sslmode string = ""
 }
 
 pub struct PGPoolConfig {
@@ -71,6 +72,7 @@ pub fn parse_url(url string) Result[PGConfig, PGError] {
   if address:len == 2 { port = decimal(address[1]) }
   var app = "pino"
   var timeout = 5000
+  var mode = ""
   if uri:len == 2 {
     for arg in uri[1]:split("&") {
       val pair = arg:split("=")
@@ -78,12 +80,15 @@ pub fn parse_url(url string) Result[PGConfig, PGError] {
       match pair[0] {
         when "application_name" { app = decode(pair[1])? }
         when "connect_timeout_ms" { timeout = decimal(pair[1]) }
-        when "sslmode" { if pair[1] != "disable" { return Result::Failure(config_error()) } }
+        when "sslmode" {
+          if mode != "" or pair[1] not in ["require", "disable"] { return Result::Failure(config_error()) }
+          mode = pair[1]
+        }
         else { return Result::Failure(config_error()) }
       }
     }
   }
-  val cfg = PGConfig { host: address[0], port: port, user: decode(login[0])?, password: password, database: decode(path[1])?, application_name: app, connect_timeout_ms: timeout }
+  val cfg = PGConfig { host: address[0], port: port, user: decode(login[0])?, password: password, database: decode(path[1])?, application_name: app, connect_timeout_ms: timeout, sslmode: mode }
   if not valid_config(cfg) { return Result::Failure(config_error()) }
   return Result::Success(cfg)
 }

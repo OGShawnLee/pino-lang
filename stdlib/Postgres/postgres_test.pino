@@ -7,7 +7,8 @@ test "PostgreSQL URL options, credentials and defaults" {
   assert cfg:connect_timeout_ms == 1200
   val defaults = parse_url("postgresql://u@localhost/db"):unwrap()
   assert defaults:port == 5432 and defaults:application_name == "pino" and defaults:connect_timeout_ms == 5000
-  for bad in ["mysql://u@h/d", "postgres://u@h:0/d", "postgres://u@h:65536/d", "postgres://u@h/d?sslmode=require", "postgres://u%00x@h/d"] {
+  assert connect_url("postgres://u@h/d?sslmode=require") is Result::Failure
+  for bad in ["mysql://u@h/d", "postgres://u@h:0/d", "postgres://u@h:65536/d", "postgres://u@h/d?sslmode=prefer", "postgres://u%00x@h/d"] {
     assert parse_url(bad) is Result::Failure
   }
 }

@@ -8,7 +8,8 @@ fn isolation(level IsolationLevel) string {
   }
 }
 
-fn start_tx(conn Conn, level string) Result[Tx, MySQLError] {
+@@Generic[S is Transport]
+fn start_tx(conn Session[S], level string) Result[Transaction[S], MySQLError] {
   if conn:in_tx() { return Result::Failure(MySQLError::Protocol("A transaction is already active.")) }
   if level != "" { conn:query("SET TRANSACTION ISOLATION LEVEL $level")? }
   conn:query("START TRANSACTION") or {
@@ -20,7 +21,7 @@ fn start_tx(conn Conn, level string) Result[Tx, MySQLError] {
     conn:invalidate()
     return Result::Failure(MySQLError::Protocol("MySQL did not start a transaction."))
   }
-  return Result::Success(Tx { conn: conn, epoch: s:epoch })
+  return Result::Success(Transaction[S] { conn: conn, epoch: s:epoch })
 }
 
 fn scoped(tx Tx, body fn (Tx) -> Result[void, MySQLError]) Result[void, MySQLError] {
@@ -41,8 +42,9 @@ fn identifier(name string) bool {
   return true
 }
 
-pub struct Tx {
-  conn Conn
+@@Generic[S is Transport]
+struct Transaction {
+  conn Session[S]
   epoch int
 
   fn active() Result[void, MySQLError] {
@@ -93,4 +95,17 @@ pub struct Tx {
   pub fn savepoint(name string) Result[void, MySQLError] { return self:checkpoint("SAVEPOINT", name) }
   pub fn rollback_to(name string) Result[void, MySQLError] { return self:checkpoint("ROLLBACK TO SAVEPOINT", name) }
   pub fn release_savepoint(name string) Result[void, MySQLError] { return self:checkpoint("RELEASE SAVEPOINT", name) }
+}
+
+pub struct Tx {
+  tx Transaction[Plain]
+
+  pub fn query(sql string) Result[QueryResult, MySQLError] { return self:tx:query(sql) }
+  pub fn query_params(sql string, params []Param) Result[QueryResult, MySQLError] { return self:tx:query_params(sql, params) }
+  pub fn exec(sql string, params []Param) Result[QueryResult, MySQLError] { return self:tx:exec(sql, params) }
+  pub fn commit() Result[void, MySQLError] { return self:tx:commit() }
+  pub fn rollback() Result[void, MySQLError] { return self:tx:rollback() }
+  pub fn savepoint(name string) Result[void, MySQLError] { return self:tx:savepoint(name) }
+  pub fn rollback_to(name string) Result[void, MySQLError] { return self:tx:rollback_to(name) }
+  pub fn release_savepoint(name string) Result[void, MySQLError] { return self:tx:release_savepoint(name) }
 }

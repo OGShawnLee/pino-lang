@@ -1,0 +1,58 @@
+from STD::Postgres import parse_url, connect_tls, connect, PGErrorKind, PGValue, PGIsolation
+
+test "SSL modes are explicit and never downgrade" {
+  val required = parse_url("postgres://u@localhost/db?sslmode=require"):unwrap()
+  assert required:sslmode == "require"
+  assert connect(required) is Result::Failure
+  val disabled = parse_url("postgres://u@localhost/db?sslmode=disable"):unwrap()
+  assert disabled:sslmode == "disable"
+  assert connect_tls(disabled) is Result::Failure
+  assert parse_url("postgres://u@localhost/db?sslmode=require&sslmode=disable") is Result::Failure
+}
+
+test "SSLRequest precedes startup and requires an affirmative response and verified TLS" {
+  for reply in ["N", "?", "", "S"] {
+    val listener = tcp_listen("127.0.0.1:0"):unwrap()
+    val addr = listener:local_addr():unwrap()
+    val client = spawn fn {
+      val url = "postgres://u:secret@$addr/db" + (if reply == "S" then "?sslmode=require" else "")
+      val c = connect_tls(parse_url(url):unwrap()) or { return err }
+      c:close()
+      panic("Unexpected TLS success.")
+    }
+    val peer = listener:accept():unwrap()
+    listener:close()
+    var request = []byte
+    for request:len < 8 {
+      val chunk = peer:read_bytes(8 - request:len):unwrap()
+      assert chunk:len > 0
+      for b in chunk { request:push(b) }
+    }
+    assert hex_encode(request) == "0000000804d2162f"
+    if reply != "" { peer:write_bytes(reply:bytes()):unwrap() }
+    if reply == "S" {
+      assert peer:read_bytes(8192):unwrap()[0] == byte(22)
+      peer:write_bytes("plaintext server response":bytes()):unwrap()
+    } else if reply != "" { assert peer:read_bytes(1):unwrap():len == 0 }
+    peer:close()
+    val e = client:join()
+    if reply == "S" { assert e:kind == PGErrorKind::IO and e:message:contains("TLS handshake") }
+    else { assert e:kind == PGErrorKind::Protocol and e:message:contains("SSLRequest") }
+    if reply == "N" { assert e:message:contains("rejected") }
+  }
+}
+
+fn live() {
+  val url = env("PINO_POSTGRES_TLS_URL") or { return }
+  if url == "" { return }
+  val c = connect_tls(parse_url(url):unwrap()):unwrap()
+  val result = c:query("SELECT $1::bigint", [PGValue::Int(42)]):unwrap()
+  assert result:rows[0]:get_int(0):unwrap() == 42
+  val tx = c:begin(PGIsolation::ReadCommitted):unwrap()
+  tx:exec("SELECT 1", []PGValue):unwrap()
+  tx:rollback():unwrap()
+  c:begin(PGIsolation::Serializable):unwrap():commit():unwrap()
+  c:close()
+}
+
+test "optional live PostgreSQL TLS query and transactions" { live() }

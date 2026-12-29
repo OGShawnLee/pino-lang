@@ -28,7 +28,27 @@ fn main {
 }
 ```
 
-The driver negotiates UTF-8 (`utf8mb4`), MySQL 4.1 protocol capabilities and optional EOF suppression. It supports `mysql_native_password`, the fast path of `caching_sha2_password` and server-requested switches between them. **TCP traffic is unencrypted.** Use a trusted local connection or a protected tunnel. Full SHA-2 authentication, including a cache miss, returns `MySQLError::Auth` because the driver lacks TLS. It never sends the password in clear text.
+The driver negotiates UTF-8 (`utf8mb4`), MySQL 4.1 protocol capabilities and optional EOF suppression. It supports `mysql_native_password`, `caching_sha2_password` and server-requested switches between them. **Plain TCP is unencrypted.** Use a trusted local connection or a protected tunnel. Plain `connect`, `from_stream` and the pools reject TLS configurations and return `MySQLError::Auth` if a server requests full SHA-2 authentication.
+
+## TLS connections
+
+Use `mysqls://app:password@db.example.com/shop` or `mysql://app:password@db.example.com/shop?tls=true` with percent-encoded credentials and database names. The default port is 3306. Supply a host matching the server certificate.
+
+```pino
+from STD::MySQL import parse_url, connect_tls, Param
+
+fn main {
+  val cfg = parse_url(env("PINO_MYSQL_TLS_URL"):unwrap()):unwrap()
+  val c = connect_tls(cfg) or { panic(str(err)) }
+  val reply = c:query_params("SELECT CAST(? AS SIGNED)", [Param::Int(42)])
+  c:close()
+  println(reply:unwrap():rows[0]:get_int(0):unwrap())
+}
+```
+
+`connect_tls(cfg)` always requires TLS, including for a manually built `Config`. It checks `CLIENT_SSL`, sends SSLRequest and verifies the certificate and hostname before sending the login response. On a `caching_sha2_password` cache miss it sends the NUL-terminated password inside the verified TLS stream. There is no plaintext fallback. Plain callers have no TLS runtime dependency.
+
+`TLSConn` supports `ping`, `query`, `query_params`, `exec`, `prepare` and `close`. Reuse a `TLSStmt` as shown below for a plain statement. For transactions call `begin()` or `begin_with(level)` and finish the returned `TLSTx` with `commit()` or `rollback()`. The callback and pool examples below use plain connections.
 
 `ping()` checks the connection. `close()` sends QUIT and closes the socket. Copies of a connection, its statements and its transactions share the socket and session state. Keep them on one thread. A server ERR carries `MySQLError::Server(code, sqlstate, message)`. Transport and malformed-packet failures invalidate the connection. Avoid retrying a write whose outcome is unknown.
 
@@ -128,3 +148,5 @@ pino test stdlib/MySQL/mysql_test.pino --cc ftlc --unity --strict --check-memory
 ```
 
 Default tests use ephemeral loopback listeners. A nonempty `PINO_MYSQL_URL` opts into a live `SELECT 1 + 1` and a prepared integer round trip. Use `mysql://user:pass@host:port/db` with percent-encoded credentials and database name. Leave the variable unset to skip the live connection.
+
+Run `pino test stdlib/MySQL/mysql_tls_test.pino --check-memory --strict` for offline TLS negotiation and password encoding tests. Set `PINO_MYSQL_TLS_URL` to include live queries, a prepared statement and read-only transactions.

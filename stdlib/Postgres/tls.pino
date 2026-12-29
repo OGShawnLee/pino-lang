@@ -1,0 +1,93 @@
+module Postgres
+
+@@Generic[OptIn]
+struct Secure {
+  socket TLSStream
+  fn read_bytes(n int) Result[[]byte, IOError] { return self:socket:read_bytes(n) }
+  fn write_bytes(data []byte) Result[void, IOError] { return self:socket:write_bytes(data) }
+  fn close() void { self:socket:close() }
+}
+
+fn ssl_request(tcp TCPStream) Result[void, PGError] {
+  val request = [byte(0), byte(0), byte(0), byte(8), byte(4), byte(210), byte(22), byte(47)]
+  tcp:write_bytes(request) or { return Result::Failure(io_error(str(err))) }
+  # Read exactly the one-byte response before handing the socket to TLS.
+  val reply = tcp:read_bytes(1) or { return Result::Failure(io_error(str(err))) }
+  if reply:len == 0 { return Result::Failure(protocol("Unexpected EOF during PostgreSQL SSLRequest.")) }
+  if reply[0] == byte('N') { return Result::Failure(protocol("PostgreSQL server rejected SSLRequest and does not support TLS.")) }
+  if reply[0] != byte('S') { return Result::Failure(protocol("Invalid PostgreSQL SSLRequest response.")) }
+  return Result::Success
+}
+
+# The compiler lowers ordinary module functions even when unused. A generic
+# entry point specializes only at a call site, keeping TLS out of TCP builds.
+@@Generic[OptIn]
+pub fn connect_tls(cfg PGConfig) Result[TLSConn, PGError] {
+  if cfg:sslmode not in ["", "require"] or not valid_config(cfg) { return Result::Failure(config_error()) }
+  val started = monotonic_ms()
+  val tcp = tcp_connect("$(cfg:host):$(cfg:port)") or { return Result::Failure(io_error(str(err))) }
+  ssl_request(tcp) or {
+    tcp:close()
+    return Result::Failure(err)
+  }
+  val tls = tls_upgrade(tcp, cfg:host) or {
+    tcp:close()
+    return Result::Failure(io_error("PostgreSQL TLS handshake failed: $(str(err))"))
+  }
+  val stream = Secure[TLSStream] { socket: tls }
+  return Result::Success(TLSConn { session: open_stream(stream, cfg, started)? })
+}
+
+pub struct TLSConn {
+  session Session[Secure[TLSStream]]
+
+  @@Generic[OptIn]
+  pub fn in_tx() bool { return self:session:in_tx() }
+  @@Generic[OptIn]
+  pub fn broken() bool { return self:session:broken() }
+  @@Generic[OptIn]
+  pub fn query_simple(sql string) Result[PGResult, PGError] { return self:session:query_simple(sql) }
+  @@Generic[OptIn]
+  pub fn query(sql string, params []PGValue) Result[PGResult, PGError] { return self:session:query(sql, params) }
+  @@Generic[OptIn]
+  pub fn exec(sql string, params []PGValue) Result[int, PGError] { return self:session:exec(sql, params) }
+  @@Generic[OptIn]
+  pub fn ping() Result[bool, PGError] { return self:session:ping() }
+  @@Generic[OptIn]
+  pub fn listen(channel string) Result[void, PGError] { return self:session:listen(channel) }
+  @@Generic[OptIn]
+  pub fn unlisten(channel string) Result[void, PGError] { return self:session:unlisten(channel) }
+  @@Generic[OptIn]
+  pub fn notify(channel string, payload string) Result[void, PGError] { return self:session:notify(channel, payload) }
+  @@Generic[OptIn]
+  pub fn poll_notification() Result[Option[PGNotification], PGError] { return self:session:poll_notification() }
+  @@Generic[OptIn]
+  pub fn close() { self:session:close() }
+
+  @@Generic[OptIn]
+  pub fn begin(iso PGIsolation) Result[TLSTx, PGError] {
+    val tx = start_tx(self:session, iso)?
+    return Result::Success(TLSTx { tx: tx })
+  }
+}
+
+pub struct TLSTx {
+  tx Transaction[Secure[TLSStream]]
+
+  @@Generic[OptIn]
+  pub fn query_simple(sql string) Result[PGResult, PGError] { return self:tx:query_simple(sql) }
+  @@Generic[OptIn]
+  pub fn query(sql string, params []PGValue) Result[PGResult, PGError] { return self:tx:query(sql, params) }
+  @@Generic[OptIn]
+  pub fn exec(sql string, params []PGValue) Result[int, PGError] { return self:tx:exec(sql, params) }
+  @@Generic[OptIn]
+  pub fn commit() Result[void, PGError] { return self:tx:commit() }
+  @@Generic[OptIn]
+  pub fn rollback() Result[void, PGError] { return self:tx:rollback() }
+  @@Generic[OptIn]
+  pub fn savepoint(name string) Result[void, PGError] { return self:tx:savepoint(name) }
+  @@Generic[OptIn]
+  pub fn rollback_to(name string) Result[void, PGError] { return self:tx:rollback_to(name) }
+  @@Generic[OptIn]
+  pub fn release_savepoint(name string) Result[void, PGError] { return self:tx:release_savepoint(name) }
+}

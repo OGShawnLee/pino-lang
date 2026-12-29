@@ -132,7 +132,8 @@ fn affected(tag string) int {
   return max(0, decimal(words[words:len - 1]))
 }
 
-fn exchange(mut s State, stream TCPStream, data []byte) Result[PGResult, PGError] {
+@@Generic[S is Transport]
+fn exchange(mut s State, stream S, data []byte) Result[PGResult, PGError] {
   write(stream, data)?
   val prepared = data[0] == byte('P')
   var expected = if prepared then "1" else ""

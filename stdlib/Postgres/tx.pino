@@ -14,7 +14,8 @@ pub fn transaction(mut conn PGConn, iso PGIsolation, body fn (PGTx) -> Result[vo
   return conn:transaction(iso, body)
 }
 
-fn start_tx(conn PGConn, iso PGIsolation) Result[PGTx, PGError] {
+@@Generic[S is Transport]
+fn start_tx(conn Session[S], iso PGIsolation) Result[Transaction[S], PGError] {
   if conn:in_tx() { return Result::Failure(protocol("A transaction is already active.")) }
   conn:query_simple("BEGIN ISOLATION LEVEL $(isolation(iso))")?
   val s = conn:snapshot()
@@ -22,7 +23,7 @@ fn start_tx(conn PGConn, iso PGIsolation) Result[PGTx, PGError] {
     conn:close()
     return Result::Failure(protocol("PostgreSQL did not start a transaction."))
   }
-  return Result::Success(PGTx { conn: conn, epoch: s:epoch })
+  return Result::Success(Transaction[S] { conn: conn, epoch: s:epoch })
 }
 
 fn scoped(tx PGTx, body fn (PGTx) -> Result[void, PGError]) Result[void, PGError] {
@@ -33,8 +34,9 @@ fn scoped(tx PGTx, body fn (PGTx) -> Result[void, PGError]) Result[void, PGError
   return tx:commit()
 }
 
-pub struct PGTx {
-  conn PGConn
+@@Generic[S is Transport]
+struct Transaction {
+  conn Session[S]
   epoch int
 
   fn active() Result[void, PGError] {
@@ -85,4 +87,17 @@ pub struct PGTx {
   pub fn savepoint(name string) Result[void, PGError] { return self:checkpoint("SAVEPOINT", name) }
   pub fn rollback_to(name string) Result[void, PGError] { return self:checkpoint("ROLLBACK TO SAVEPOINT", name) }
   pub fn release_savepoint(name string) Result[void, PGError] { return self:checkpoint("RELEASE SAVEPOINT", name) }
+}
+
+pub struct PGTx {
+  tx Transaction[Plain]
+
+  pub fn query_simple(sql string) Result[PGResult, PGError] { return self:tx:query_simple(sql) }
+  pub fn query(sql string, params []PGValue) Result[PGResult, PGError] { return self:tx:query(sql, params) }
+  pub fn exec(sql string, params []PGValue) Result[int, PGError] { return self:tx:exec(sql, params) }
+  pub fn commit() Result[void, PGError] { return self:tx:commit() }
+  pub fn rollback() Result[void, PGError] { return self:tx:rollback() }
+  pub fn savepoint(name string) Result[void, PGError] { return self:tx:savepoint(name) }
+  pub fn rollback_to(name string) Result[void, PGError] { return self:tx:rollback_to(name) }
+  pub fn release_savepoint(name string) Result[void, PGError] { return self:tx:release_savepoint(name) }
 }

@@ -6,6 +6,7 @@ pub struct Config {
   pub username string = ""
   pub password string = ""
   pub db int = 0
+  pub tls bool = false
 }
 
 pub struct PoolConfig {

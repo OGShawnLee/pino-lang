@@ -27,6 +27,25 @@ fn main {
 
 Keep a connection on one thread. Copies share the socket, unread data and close state. Check it with `ping()` and call `close()` when finished. An I/O or framing failure closes the connection. A write might have reached Redis even if its reply was lost.
 
+## TLS connections
+
+Use `connect_tls(url)` with a `rediss://` URL such as `rediss://app:password@cache.example.com:6380/2`. The default port is 6379 and the default database is 0. Percent-encode reserved characters in credentials. Use `rediss://:password@host` for password-only authentication.
+
+```pino
+from STD::Redis import connect_tls
+
+fn main {
+  val c = connect_tls(env("PINO_REDIS_TLS_URL"):unwrap()) or { panic(str(err)) }
+  val replies = c:pipeline([["PING"], ["GET", "profile:42"]])
+  c:close()
+  println(str(replies:unwrap()))
+}
+```
+
+The driver verifies the server certificate and hostname before sending AUTH or SELECT. `parse_url` accepts both `redis://` and `rediss://` and sets `Config:tls` for the latter. Plain `connect` and the pools reject encrypted configurations. Plain callers have no TLS runtime dependency.
+
+`TLSConn` exposes `command` (also `cmd`), `cmd_bytes`, `pipeline`, `ping`, `get`, `set`, `set_ex`, `set_nx_px`, `del` and `close`. The RESP2 and RESP3 reply rules below apply to both transports. The queue, subscription and pool examples use plain connections.
+
 ## Commands and replies
 
 Use `c:cmd(["GET", "key"])` for one command and `c:cmd_bytes(["ECHO":bytes(), data])` for arbitrary bytes. A single command converts a Redis error into `RedisError::Server`. A pipeline sends one buffer, reads every reply in order and keeps individual `Reply::Error` values in place. A pipeline provides no transaction isolation.
@@ -97,3 +116,5 @@ Defaults are four open and four idle connections, a 5000 ms acquisition timeout 
 ## Tests
 
 Run `pino test stdlib/Redis/redis_test.pino --unity --check-memory --strict` with `PINO_FAIL_ON_LEAK=1`. The mock peers bind ephemeral IPv4 loopback ports. Set `PINO_REDIS_URL` to a URL such as `redis://user:password@127.0.0.1:6379/0` to enable an additional read-only PING and ECHO check. Percent-encode reserved characters in credentials. An unset or empty variable skips that check.
+
+Run `pino test stdlib/Redis/redis_tls_test.pino --check-memory --strict` for offline TLS tests. Set `PINO_REDIS_TLS_URL` to include a live PING, HELLO 3 and a read-only pipeline.

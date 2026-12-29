@@ -94,6 +94,11 @@ pub struct Packet {
 }
 
 pub fn read_exact(stream TCPStream, n int) Result[[]byte, MySQLError] {
+  return receive_bytes(Plain { socket: stream }, n)
+}
+
+@@Generic[S is Transport]
+fn receive_bytes(stream S, n int) Result[[]byte, MySQLError] {
   if n < 0 or n > 1073741824 { return Result::Failure(MySQLError::Protocol("Invalid MySQL read size.")) }
   var data = []byte
   for data:len < n {
@@ -106,7 +111,8 @@ pub fn read_exact(stream TCPStream, n int) Result[[]byte, MySQLError] {
   return Result::Success(data)
 }
 
-fn send_bytes(stream TCPStream, data []byte) Result[void, MySQLError] {
+@@Generic[S is Transport]
+fn send_bytes(stream S, data []byte) Result[void, MySQLError] {
   stream:write_bytes(data) or { return Result::Failure(MySQLError::IO(str(err))) }
   return Result::Success
 }
@@ -119,6 +125,26 @@ pub struct Wire {
   pub mut fn reset() { self:seq = 0 }
 
   pub mut fn send(data []byte) Result[void, MySQLError] {
+    var wire = Packets[Plain] { stream: Plain { socket: self:stream }, seq: self:seq }
+    val result = wire:send(data)
+    self:seq = wire:seq
+    return result
+  }
+
+  pub mut fn receive() Result[[]byte, MySQLError] {
+    var wire = Packets[Plain] { stream: Plain { socket: self:stream }, seq: self:seq }
+    val result = wire:receive()
+    self:seq = wire:seq
+    return result
+  }
+}
+
+@@Generic[S is Transport]
+struct Packets {
+  stream S
+  mut seq int = 0
+
+  mut fn send(data []byte) Result[void, MySQLError] {
     var start = 0
     for {
       val n = min(0xffffff, data:len - start)
@@ -138,7 +164,7 @@ pub struct Wire {
   pub mut fn receive() Result[[]byte, MySQLError] {
     var data = []byte
     for {
-      var header = Packet { data: read_exact(self:stream, 4)? }
+      var header = Packet { data: receive_bytes(self:stream, 4)? }
       val n = header:le(3)
       if header:le(1) != self:seq {
         return Result::Failure(MySQLError::Protocol("Unexpected MySQL packet sequence."))
@@ -147,7 +173,7 @@ pub struct Wire {
       if n > 1073741824 - data:len {
         return Result::Failure(MySQLError::Protocol("MySQL packet exceeds 1 GiB."))
       }
-      val chunk = read_exact(self:stream, n)?
+      val chunk = receive_bytes(self:stream, n)?
       if data:len == 0 and n < 0xffffff { return Result::Success(chunk) }
       if data:len == 0 { data = chunk } else { append_bytes(mut data, chunk) }
       if n < 0xffffff { break }

@@ -27,18 +27,21 @@ fn frame(mut data []byte, tag byte, payload []byte) Result[void, PGError] {
   return Result::Success
 }
 
-fn write(stream TCPStream, data []byte) Result[void, PGError] {
+@@Generic[S is Transport]
+fn write(stream S, data []byte) Result[void, PGError] {
   stream:write_bytes(data) or { return Result::Failure(io_error(str(err))) }
   return Result::Success
 }
 
-fn send(stream TCPStream, tag byte, payload []byte) Result[void, PGError] {
+@@Generic[S is Transport]
+fn send(stream S, tag byte, payload []byte) Result[void, PGError] {
   var data = []byte
   frame(mut data, tag, payload)?
   return write(stream, data)
 }
 
-fn startup(stream TCPStream, cfg PGConfig) Result[void, PGError] {
+@@Generic[S is Transport]
+fn startup(stream S, cfg PGConfig) Result[void, PGError] {
   var data = []byte
   put(mut data, 196608, 4)
   val database = if cfg:database == "" then cfg:user else cfg:database
@@ -137,7 +140,8 @@ struct State {
     return Result::Success
   }
 
-  mut fn read(stream TCPStream, n int) Result[[]byte, PGError] {
+  @@Generic[S is Transport]
+  mut fn read(stream S, n int) Result[[]byte, PGError] {
     var data = []byte
     data:reserve(n)
     for data:len < n {
@@ -156,7 +160,8 @@ struct State {
     return Result::Success(data)
   }
 
-  mut fn receive(stream TCPStream) Result[Packet, PGError] {
+  @@Generic[S is Transport]
+  mut fn receive(stream S) Result[Packet, PGError] {
     var h = Packet { data: self:read(stream, 5)? }
     val tag = str(rune(h:number(1)))
     val size = h:number(4)
@@ -164,7 +169,8 @@ struct State {
     return Result::Success(Packet { tag: tag, data: self:read(stream, size - 4)? })
   }
 
-  mut fn next(stream TCPStream) Result[Packet, PGError] {
+  @@Generic[S is Transport]
+  mut fn next(stream S) Result[Packet, PGError] {
     for {
       var p = self:receive(stream)?
       match p:tag {

@@ -83,7 +83,7 @@ struct Greeting {
   nonce []byte
 }
 
-fn greeting(data []byte, database string) Result[Greeting, MySQLError] {
+fn greeting(data []byte, database string, secure bool) Result[Greeting, MySQLError] {
   var p = Packet { data: data }
   val version = p:le(1)
   p:nul_str()
@@ -105,13 +105,26 @@ fn greeting(data []byte, database string) Result[Greeting, MySQLError] {
   if not p:valid() or (caps & required) != required {
     return Result::Failure(MySQLError::Protocol("Missing MySQL 4.1 authentication capabilities."))
   }
+  if secure and (caps & 0x0800) == 0 {
+    return Result::Failure(MySQLError::Protocol("MySQL server does not advertise CLIENT_SSL."))
+  }
+  val ssl = if secure then 0x0800 else 0
   # Also negotiate LONG_PASSWORD, LONG_FLAG, TRANSACTIONS and DEPRECATE_EOF.
-  return Result::Success(Greeting { flags: required | (caps & 0x1002005), plugin: plugin, nonce: nonce })
+  return Result::Success(Greeting { flags: required | ssl | (caps & 0x1002005), plugin: plugin, nonce: nonce })
 }
 
 fn put_nul(mut data []byte, text string) {
   append_bytes(mut data, text:bytes())
   data:push(byte(0))
+}
+
+fn handshake_header(flags int) []byte {
+  var data = []byte
+  put_le(mut data, flags, 4)
+  put_le(mut data, 1073741824, 4)
+  data:push(byte(45))
+  for 23 { data:push(byte(0)) }
+  return data
 }
 
 fn handshake_response(cfg Config, hello Greeting) Result[[]byte, MySQLError] {
@@ -120,11 +133,7 @@ fn handshake_response(cfg Config, hello Greeting) Result[[]byte, MySQLError] {
     return Result::Failure(MySQLError::Auth("MySQL user and database cannot contain NUL."))
   }
   val token = scramble(hello:plugin, hello:nonce, cfg:password)?
-  var data = []byte
-  put_le(mut data, hello:flags, 4)
-  put_le(mut data, 1073741824, 4)
-  data:push(byte(45))
-  for 23 { data:push(byte(0)) }
+  var data = handshake_header(hello:flags)
   put_nul(mut data, cfg:user)
   put_bytes(mut data, token)
   if cfg:database != "" { put_nul(mut data, cfg:database) }
@@ -132,9 +141,8 @@ fn handshake_response(cfg Config, hello Greeting) Result[[]byte, MySQLError] {
   return Result::Success(data)
 }
 
-fn authenticate(stream TCPStream, cfg Config) Result[bool, MySQLError] {
-  var wire = Wire { stream: stream }
-  val hello = greeting(wire:response()?, cfg:database)?
+@@Generic[S is Transport]
+fn authenticate(mut wire Packets[S], cfg Config, hello Greeting) Result[bool, MySQLError] {
   wire:send(handshake_response(cfg, hello)?)?
   var plugin = hello:plugin
   var data = wire:response()?
@@ -151,9 +159,11 @@ fn authenticate(stream TCPStream, cfg Config) Result[bool, MySQLError] {
   }
   if plugin == "caching_sha2_password" and data:len == 2 and data[0] == byte(1) {
     if data[1] == byte(4) {
-      return Result::Failure(MySQLError::Auth("Full caching_sha2_password authentication requires TLS."))
-    }
-    if data[1] == byte(3) { data = wire:response()? }
+      # Only the upgraded transport can produce a full-auth response.
+      val password = wire:stream:full_auth(cfg:password)?
+      wire:send(password)?
+      data = wire:response()?
+    } else if data[1] == byte(3) { data = wire:response()? }
   }
   if data[0] != byte(0) { return Result::Failure(MySQLError::Auth("Unexpected MySQL authentication response.")) }
   parse_ok(data)?

@@ -49,6 +49,22 @@ pub struct RespReader {
   mut buf []byte = []byte
   mut pos int = 0
 
+  pub mut fn read() Result[Reply, RedisError] {
+    var reader = Decoder[Plain] { stream: Plain { socket: self:stream }, read_size: self:read_size, buf: self:buf, pos: self:pos }
+    val reply = reader:read()
+    self:buf = reader:buf
+    self:pos = reader:pos
+    return reply
+  }
+}
+
+@@Generic[S is Transport]
+struct Decoder {
+  stream S
+  read_size int = 16384
+  mut buf []byte = []byte
+  mut pos int = 0
+
   mut fn fill() Result[void, RedisError] {
     if self:pos < self:buf:len { return Result::Success }
     val data = self:stream:read_bytes(self:read_size) or { return Result::Failure(RedisError::IO(str(err))) }
@@ -85,6 +101,8 @@ pub struct RespReader {
     for remaining > 0 {
       self:fill()?
       val n = min(remaining, self:buf:len - self:pos)
+      # Grow only for bytes already received, even for streamed blobs.
+      data:reserve(data:len + n)
       for i in n { data:push(self:buf[self:pos + i]) }
       self:pos += n
       remaining -= n
@@ -178,7 +196,8 @@ pub struct RespReader {
   }
 }
 
-fn batch(mut reader RespReader, data []byte, count int) Result[[]Reply, RedisError] {
+@@Generic[S is Transport]
+fn batch(mut reader Decoder[S], data []byte, count int) Result[[]Reply, RedisError] {
   reader:stream:write_bytes(data) or { return Result::Failure(RedisError::IO(str(err))) }
   var replies = []Reply
   for count { replies:push(reader:read()?) }

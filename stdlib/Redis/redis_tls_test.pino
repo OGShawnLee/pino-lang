@@ -1,0 +1,46 @@
+from STD::Redis import parse_url, connect_tls, connect, RedisError, Reply
+
+test "rediss URL parsing, database selection and transport guards" {
+  val cfg = parse_url("rediss://u%40x:p%3Ass@cache.example:6380/4"):unwrap()
+  assert cfg:tls and cfg:username == "u@x" and cfg:password == "p:ss"
+  assert cfg:host == "cache.example" and cfg:port == 6380 and cfg:db == 4
+  assert connect(cfg) is Result::Failure
+  val defaults = parse_url("rediss://:secret@localhost"):unwrap()
+  assert defaults:username == "" and defaults:password == "secret"
+  assert defaults:port == 6379 and defaults:db == 0
+  assert not parse_url("redis://localhost/0"):unwrap():tls
+  assert connect_tls("redis://localhost") is Result::Failure
+  for bad in ["rediss://", "rediss://host:0", "rediss://host:65536", "rediss://host/-1", "rediss://u:bad%xx@host", "rediss://host/0?tls=false"] {
+    assert parse_url(bad) is Result::Failure
+  }
+}
+
+test "a plaintext peer sees ClientHello before any AUTH or SELECT" {
+  val listener = tcp_listen("127.0.0.1:0"):unwrap()
+  val url = "rediss://user:secret@$(listener:local_addr():unwrap())/2"
+  val client = spawn fn {
+    val c = connect_tls(url) or { return err }
+    c:close()
+    panic("Unexpected TLS success.")
+  }
+  val peer = listener:accept():unwrap()
+  listener:close()
+  assert peer:read_bytes(8192):unwrap()[0] == byte(22)
+  peer:write_bytes("-ERR plaintext Redis server\r\n":bytes()):unwrap()
+  peer:close()
+  val e = client:join()
+  if e is RedisError::IO(msg) { assert msg:contains("TLS") }
+  else { panic(str(e)) }
+}
+
+fn live() {
+  val url = env("PINO_REDIS_TLS_URL") or { return }
+  if url == "" { return }
+  val c = connect_tls(url):unwrap()
+  assert c:command(["PING"]):unwrap() == Reply::Simple("PONG")
+  c:cmd(["HELLO", "3"]):unwrap()
+  assert c:pipeline([["ECHO", "pino"], ["PING"]]):unwrap() == [Reply::Bulk("pino"), Reply::Simple("PONG")]
+  c:close()
+}
+
+test "optional live Redis TLS commands and RESP3 pipeline" { live() }

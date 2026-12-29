@@ -1,0 +1,43 @@
+module Redis
+
+fn invalid_url() RedisError { return RedisError::Protocol("Invalid Redis URL.") }
+
+fn decode(value string) Result[string, RedisError] {
+  val text = url_decode(value) or { return Result::Failure(invalid_url()) }
+  return Result::Success(text)
+}
+
+fn unsigned(value string) Result[int, RedisError] {
+  for b in value:bytes() { if b < byte('0') or b > byte('9') { return Result::Failure(invalid_url()) } }
+  val n = int(value) or { return Result::Failure(invalid_url()) }
+  return Result::Success(n)
+}
+
+pub fn parse_url(url string) Result[Config, RedisError] {
+  val parts = url:split("://")
+  if parts:len != 2 or parts[0] not in ["redis", "rediss"] or url:contains("#") or url:contains("?") {
+    return Result::Failure(invalid_url())
+  }
+  val path = parts[1]:split("/")
+  if path:len < 1 or path:len > 2 { return Result::Failure(invalid_url()) }
+  val authority = path[0]:split("@")
+  if authority:len < 1 or authority:len > 2 { return Result::Failure(invalid_url()) }
+  var user = ""
+  var password = ""
+  if authority:len == 2 {
+    val auth = authority[0]:split(":")
+    if auth:len < 1 or auth:len > 2 { return Result::Failure(invalid_url()) }
+    if auth:len == 2 { user = decode(auth[0])? }
+    password = decode(auth[auth:len - 1])?
+  }
+  val address = authority[authority:len - 1]:split(":")
+  if address:len < 1 or address:len > 2 or address[0] == "" or address[0]:contains(str(rune(0))) {
+    return Result::Failure(invalid_url())
+  }
+  var port = 6379
+  if address:len == 2 { port = unsigned(address[1])? }
+  if port < 1 or port > 65535 { return Result::Failure(invalid_url()) }
+  var db = 0
+  if path:len == 2 and path[1] != "" { db = unsigned(path[1])? }
+  return Result::Success(Config { host: address[0], port: port, username: user, password: password, db: db, tls: parts[0] == "rediss" })
+}

@@ -2,7 +2,29 @@
 
 A pure-Pino PostgreSQL v3.0 client for the native compiler. It uses the TCP prelude and requires no PostgreSQL client library.
 
-**Use a trusted local socket endpoint or a protected tunnel.** The driver uses unencrypted TCP and accepts server requests for cleartext or legacy MD5 passwords. It also supports [SCRAM-SHA-256](https://www.rfc-editor.org/rfc/rfc7677.html#section-3) with a fresh nonce, 4,096 to 1,000,000 iterations and constant-time server signature verification. It uses password bytes as supplied. Prepare non-ASCII passwords that require SASLprep before connecting. TLS and channel binding are unavailable.
+Use `connect_tls` for remote servers. Plain `connect`, `connect_url` and the pools send unencrypted traffic, including passwords when requested by the server. Use them only with a trusted local endpoint or protected tunnel.
+
+Both transports support cleartext and MD5 authentication and [SCRAM-SHA-256](https://www.rfc-editor.org/rfc/rfc7677.html#section-3) with a fresh nonce, 4,096 to 1,000,000 iterations and constant-time server signature verification. The driver uses password bytes as supplied. Prepare non-ASCII passwords that require SASLprep before connecting. SCRAM channel binding is unsupported.
+
+## TLS connections
+
+Set `PINO_POSTGRES_TLS_URL` to a URL such as `postgresql://app@db.example.com/shop?sslmode=require`. Use the hostname on the server certificate.
+
+```pino
+from STD::Postgres import connect_tls, parse_url, PGValue
+
+fn main {
+  val cfg = parse_url(env("PINO_POSTGRES_TLS_URL"):unwrap()):unwrap()
+  val c = connect_tls(cfg) or { panic(err:message) }
+  val reply = c:query("SELECT $1::bigint AS answer", [PGValue::Int(42)])
+  c:close()
+  println(reply:unwrap():rows[0]:get_int(0):unwrap())
+}
+```
+
+`connect_tls(cfg)` sends the PostgreSQL SSLRequest and verifies the certificate chain and hostname before startup. A refusal or failed handshake closes the socket. With `PGConfig:sslmode` omitted or empty, `connect_tls` requires TLS and `connect` uses plain TCP. Explicit `require` and `disable` must match the selected entry point. Plain callers have no TLS runtime dependency.
+
+`TLSConn` supports the query, notification and ping methods below. Use `begin(iso)` and finish the returned `TLSTx` with `commit()` or `rollback()`. Keep TLS handles on their owning thread. The callback and pool examples below use plain connections.
 
 ## Connect and query
 
@@ -21,7 +43,7 @@ fn main {
 }
 ```
 
-Alternatively call `connect(PGConfig { user: "app", database: "shop" })`. Defaults are `127.0.0.1`, port 5432, an empty password, the user's database, application name `pino` and `connect_timeout_ms = 5000`. The startup budget is checked between blocking operations. The TCP prelude's own deadlines apply during each call. URL options are `application_name`, `connect_timeout_ms` and `sslmode=disable`. Other SSL modes return a configuration error.
+Alternatively call `connect(PGConfig { user: "app", database: "shop" })`. Defaults are `127.0.0.1`, port 5432, an empty password, the user's database, application name `pino` and `connect_timeout_ms = 5000`. The startup budget is checked between blocking operations. The native network deadlines apply during each call. URL options are `application_name`, `connect_timeout_ms` and `sslmode` (`disable` or `require`). Other SSL modes return a configuration error.
 
 - Use `query_simple(sql)` for fixed SQL. For multiple commands it returns the last result. Use `query(sql, params)` for a single statement with separately bound values and `exec(sql, params)` for its affected row count. Placeholders represent values only. Keep SQL and identifiers under application control.
 - `PGValue` supports `Null`, `Bool`, `Int` (bigint), `Float` (double precision), `Text` and `Bytes` (binary bytea). Cast ambiguous NULLs in SQL. Results use text format with hex bytea. Numeric, temporal and unknown types remain text.
@@ -58,3 +80,5 @@ Use `PGLocalPool::new(PGPoolConfig { config: cfg })` on one thread. Call `acquir
 `PGSharedPool::run(cfg, body)` scopes 1 to 128 workers. Each worker owns at most one connection. Use `query_simple`, `query`, `exec` or `exec_tx` with a batch of `PGStatement` values. The acquisition timeout (default 5,000 ms) applies before enqueueing. Shutdown drains accepted requests, closes sockets and joins workers. Keep connection and transaction handles on their owning thread.
 
 Run `pino test stdlib/Postgres/postgres_test.pino --check-memory --strict` for offline and loopback tests. The live SELECT checks run only when `PINO_POSTGRES_URL` is set and nonempty.
+
+Run `pino test stdlib/Postgres/postgres_tls_test.pino --check-memory --strict` for SSLRequest and handshake tests. Set `PINO_POSTGRES_TLS_URL` to include a live bound query and read-only transactions.

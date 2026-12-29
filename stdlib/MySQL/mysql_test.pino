@@ -1,4 +1,4 @@
-from STD::MySQL import Config, MySQLError, sha1, scramble, Packet, Wire, put_lenenc, put_bytes, put_le, connect, from_stream, Param, Tx, IsolationLevel, PoolConfig, LocalPool, SharedPool, Statement
+from STD::MySQL import parse_url, Config, MySQLError, sha1, scramble, Packet, Wire, put_lenenc, put_bytes, put_le, connect, from_stream, Param, Tx, IsolationLevel, PoolConfig, LocalPool, SharedPool, Statement
 
 fn nonce() []byte { return "12345678901234567890":bytes() }
 fn native_token() string { return "0f8b9033e0897c0a8338ebe3dea9010dda47ab56" }
@@ -490,26 +490,11 @@ test "full-size frame has an empty terminator and a 16 MiB payload is reassemble
   assert sender:join()
 }
 
-fn live_config(url string) Config {
-  assert url:starts_with("mysql://")
-  val parts = url:byte_slice(8, url:byte_len):split("@")
-  assert parts:len == 2
-  val login_parts = parts[0]:split(":")
-  val host = parts[1]:split("/")
-  assert login_parts:len == 2 and host:len == 2 and host[0]:contains(":")
-  return Config {
-    addr: host[0],
-    user: url_decode(login_parts[0]):unwrap(),
-    password: url_decode(login_parts[1]):unwrap(),
-    database: url_decode(host[1]):unwrap()
-  }
-}
-
 test "live MySQL only with PINO_MYSQL_URL" {
   match env("PINO_MYSQL_URL") {
     when Option::Some(url) {
       if url != "" {
-        val c = connect(live_config(url)) or { panic(str(err)) }
+        val c = connect(parse_url(url):unwrap()) or { panic(str(err)) }
         assert c:query("SELECT 1 + 1"):unwrap():rows[0]:get_int(0):unwrap() == 2
         val result = c:query_params("SELECT CAST(? AS SIGNED)", [Param::Int(42)]):unwrap()
         assert result:rows[0]:get_int(0):unwrap() == 42

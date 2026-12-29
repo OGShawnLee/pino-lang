@@ -1,5 +1,18 @@
 module Redis
 
+interface Transport {
+  fn read_bytes(n int) Result[[]byte, IOError]
+  fn write_bytes(data []byte) Result[void, IOError]
+  fn close()
+}
+
+struct Plain {
+  socket TCPStream
+  fn read_bytes(n int) Result[[]byte, IOError] { return self:socket:read_bytes(n) }
+  fn write_bytes(data []byte) Result[void, IOError] { return self:socket:write_bytes(data) }
+  fn close() void { self:socket:close() }
+}
+
 # Aliases of a socket share its unread tail and lease, even when the
 # connection is returned to a LocalPool and checked out again.
 struct State {
@@ -62,7 +75,8 @@ fn arguments(name string, values []string) []string {
   return args
 }
 
-fn login(c Conn, cfg Config) Result[void, RedisError] {
+@@Generic[S is Transport]
+fn login(c Session[S], cfg Config) Result[void, RedisError] {
   if cfg:username != "" or cfg:password != "" {
     var args = ["AUTH"]
     if cfg:username != "" { args:push(cfg:username) }
@@ -78,10 +92,17 @@ fn login(c Conn, cfg Config) Result[void, RedisError] {
 }
 
 pub fn connect(cfg Config) Result[Conn, RedisError] {
+  if cfg:tls { return Result::Failure(RedisError::Protocol("Use connect_tls for rediss URLs.")) }
   val stream = tcp_connect("$(cfg:host):$(cfg:port)") or { return Result::Failure(RedisError::IO(str(err))) }
+  val plain = Plain { socket: stream }
+  return Result::Success(Conn { session: open_stream(plain, cfg)? })
+}
+
+@@Generic[S is Transport]
+fn open_stream(stream S, cfg Config) Result[Session[S], RedisError] {
   val token = channel[State](1)
   token:send(State {})
-  val c = Conn { stream: stream, state: token }
+  val c = Session[S] { stream: stream, state: token }
   login(c, cfg) or {
     c:close()
     return Result::Failure(err)
@@ -108,12 +129,11 @@ fn event(parts []Reply) Result[PubSubMessage, RedisError] {
   return Result::Success(PubSubMessage { channel: text(parts[1])?, payload: text(parts[2])? })
 }
 
-pub struct Conn {
-  stream TCPStream
+@@Generic[S is Transport]
+struct Session {
+  stream S
   state Channel[State]
   mut lease int = 0
-  mut owner string = ""
-  mut slot int = -1
 
   fn take() Result[State, RedisError] {
     val s = self:state:recv():unwrap()
@@ -131,7 +151,7 @@ pub struct Conn {
     self:state:send(s)
   }
 
-  fn finish(mut s State, reader RespReader, failed bool) {
+  fn finish(mut s State, reader Decoder[S], failed bool) {
     if failed {
       s:closed = true
       self:stream:close()
@@ -155,7 +175,7 @@ pub struct Conn {
       return Result::Failure(RedisError::Protocol("Unsubscribe before issuing commands."))
     }
     s:dirty = s:dirty or dirty
-    var reader = RespReader { stream: self:stream, buf: s:buf, pos: s:pos }
+    var reader = Decoder[S] { stream: self:stream, buf: s:buf, pos: s:pos }
     val result = batch(mut reader, data, count)
     self:finish(mut s, reader, result is Result::Failure)
     return result
@@ -321,7 +341,7 @@ pub struct Conn {
 
   fn change(kind string, channels []string) Result[void, RedisError] {
     var s = self:take()?
-    var reader = RespReader { stream: self:stream, buf: s:buf, pos: s:pos }
+    var reader = Decoder[S] { stream: self:stream, buf: s:buf, pos: s:pos }
     val result = change_subscriptions(mut reader, mut s, kind, channels)
     self:finish(mut s, reader, result is Result::Failure)
     return result
@@ -352,14 +372,15 @@ pub struct Conn {
       self:state:send(s)
       return Result::Failure(RedisError::Protocol("Subscribe before reading messages."))
     }
-    var reader = RespReader { stream: self:stream, buf: s:buf, pos: s:pos }
+    var reader = Decoder[S] { stream: self:stream, buf: s:buf, pos: s:pos }
     val reply = reader:read()
     self:finish(mut s, reader, reply is Result::Failure)
     return event(tuple(checked(reply?)?, 3)?)
   }
 }
 
-fn change_subscriptions(mut reader RespReader, mut s State, kind string, channels []string) Result[void, RedisError] {
+@@Generic[S is Transport]
+fn change_subscriptions(mut reader Decoder[S], mut s State, kind string, channels []string) Result[void, RedisError] {
   val args = arguments(kind:upper(), channels)
   reader:stream:write_bytes(encode_command(args)) or { return Result::Failure(RedisError::IO(str(err))) }
   var remaining = max(1, channels:len)
@@ -376,4 +397,42 @@ fn change_subscriptions(mut reader RespReader, mut s State, kind string, channel
     if channels:len == 0 and s:subscriptions > 0 { remaining = 1 }
   }
   return Result::Success
+}
+
+pub struct Conn {
+  mut session Session[Plain]
+  mut owner string = ""
+  mut slot int = -1
+
+  pub fn close() { self:session:close() }
+  pub fn cmd(args []string) Result[Reply, RedisError] { return self:session:cmd(args) }
+  pub fn cmd_bytes(args [][]byte) Result[Reply, RedisError] { return self:session:cmd_bytes(args) }
+  pub fn pipeline(commands [][]string) Result[[]Reply, RedisError] { return self:session:pipeline(commands) }
+  pub fn ping() Result[void, RedisError] { return self:session:ping() }
+  pub fn get(key string) Result[Option[string], RedisError] { return self:session:get(key) }
+  pub fn set(key string, value string) Result[void, RedisError] { return self:session:set(key, value) }
+  pub fn set_ex(key string, value string, ttl_sec int) Result[void, RedisError] { return self:session:set_ex(key, value, ttl_sec) }
+  pub fn set_nx_px(key string, value string, ttl_ms int) Result[bool, RedisError] { return self:session:set_nx_px(key, value, ttl_ms) }
+  pub fn del(keys []string) Result[int, RedisError] { return self:session:del(keys) }
+  pub fn expire(key string, ttl_sec int) Result[bool, RedisError] { return self:session:expire(key, ttl_sec) }
+  pub fn ttl(key string) Result[int, RedisError] { return self:session:ttl(key) }
+  pub fn incr(key string) Result[int, RedisError] { return self:session:incr(key) }
+  pub fn incr_by(key string, amount int) Result[int, RedisError] { return self:session:incr_by(key, amount) }
+  pub fn mget(keys []string) Result[[]Option[string], RedisError] { return self:session:mget(keys) }
+  pub fn scan_prefix(prefix string, count int) Result[[]string, RedisError] { return self:session:scan_prefix(prefix, count) }
+  pub fn invalidate_prefix(prefix string) Result[int, RedisError] { return self:session:invalidate_prefix(prefix) }
+  pub fn rate_limit_fixed_window(key string, limit int, window_sec int) Result[bool, RedisError] { return self:session:rate_limit_fixed_window(key, limit, window_sec) }
+  pub fn lpush(queue string, value string) Result[int, RedisError] { return self:session:lpush(queue, value) }
+  pub fn rpush(queue string, value string) Result[int, RedisError] { return self:session:rpush(queue, value) }
+  pub fn lpop(queue string) Result[Option[string], RedisError] { return self:session:lpop(queue) }
+  pub fn rpop(queue string) Result[Option[string], RedisError] { return self:session:rpop(queue) }
+  pub fn llen(queue string) Result[int, RedisError] { return self:session:llen(queue) }
+  pub fn blpop(queues []string, timeout_sec int) Result[Option[QueueItem], RedisError] { return self:session:blpop(queues, timeout_sec) }
+  pub fn xadd(stream string, id string, fields map[string, string]) Result[string, RedisError] { return self:session:xadd(stream, id, fields) }
+  pub fn xlen(stream string) Result[int, RedisError] { return self:session:xlen(stream) }
+  pub fn xread(stream string, last_id string, count int) Result[[]StreamEntry, RedisError] { return self:session:xread(stream, last_id, count) }
+  pub fn publish(channel string, msg string) Result[int, RedisError] { return self:session:publish(channel, msg) }
+  pub fn subscribe(channels []string) Result[void, RedisError] { return self:session:subscribe(channels) }
+  pub fn unsubscribe(channels []string) Result[void, RedisError] { return self:session:unsubscribe(channels) }
+  pub fn next_message() Result[PubSubMessage, RedisError] { return self:session:next_message() }
 }

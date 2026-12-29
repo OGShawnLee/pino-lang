@@ -10,8 +10,9 @@ struct Prepared {
   count int
 }
 
-fn command(stream TCPStream, code int, payload []byte) Result[Wire, MySQLError] {
-  var wire = Wire { stream: stream }
+@@Generic[S is Transport]
+fn command(stream S, code int, payload []byte) Result[Packets[S], MySQLError] {
+  var wire = Packets[S] { stream: stream }
   var packet = [byte(code)]
   packet:reserve(payload:len + 1)
   append_bytes(mut packet, payload)
@@ -19,7 +20,8 @@ fn command(stream TCPStream, code int, payload []byte) Result[Wire, MySQLError] 
   return Result::Success(wire)
 }
 
-fn stmt_close(stream TCPStream, id int) Result[void, MySQLError] {
+@@Generic[S is Transport]
+fn stmt_close(stream S, id int) Result[void, MySQLError] {
   var data = []byte
   put_le(mut data, id, 4)
   command(stream, 0x19, data)?
@@ -47,14 +49,16 @@ fn column(data []byte) Result[ColumnDef, MySQLError] {
   return Result::Success(ColumnDef { name: name, kind: kind, flags: flags, charset: charset })
 }
 
-fn metadata(mut wire Wire, n int, modern bool) Result[[]ColumnDef, MySQLError] {
+@@Generic[S is Transport]
+fn metadata(mut wire Packets[S], n int, modern bool) Result[[]ColumnDef, MySQLError] {
   var cols = []ColumnDef
   for n { cols:push(column(wire:response()?)?) }
   if n > 0 and not modern { parse_eof(wire:response()?)? }
   return Result::Success(cols)
 }
 
-fn prepare_stmt(stream TCPStream, sql string, modern bool) Result[Prepared, MySQLError] {
+@@Generic[S is Transport]
+fn prepare_stmt(stream S, sql string, modern bool) Result[Prepared, MySQLError] {
   var wire = command(stream, 0x16, sql:bytes())?
   var p = Packet { data: wire:response()? }
   val tag = p:le(1)
@@ -224,7 +228,8 @@ fn decode_row(data []byte, cols []ColumnDef, binary bool) Result[Row, MySQLError
   return Result::Success(Row { columns: cols, values: values })
 }
 
-fn read_result(mut wire Wire, binary bool, modern bool) Result[Reply, MySQLError] {
+@@Generic[S is Transport]
+fn read_result(mut wire Packets[S], binary bool, modern bool) Result[Reply, MySQLError] {
   val data = wire:response()?
   if data[0] == byte(0) {
     val status = parse_ok(data)?
@@ -248,7 +253,8 @@ fn read_result(mut wire Wire, binary bool, modern bool) Result[Reply, MySQLError
   }
 }
 
-fn run_command(stream TCPStream, code int, data []byte, modern bool) Result[Reply, MySQLError] {
+@@Generic[S is Transport]
+fn run_command(stream S, code int, data []byte, modern bool) Result[Reply, MySQLError] {
   var wire = command(stream, code, data)?
   if code == 0x0e {
     val status = parse_ok(wire:response()?)?

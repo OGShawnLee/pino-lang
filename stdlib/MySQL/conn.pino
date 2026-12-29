@@ -1,5 +1,22 @@
 module MySQL
 
+interface Transport {
+  fn read_bytes(n int) Result[[]byte, IOError]
+  fn write_bytes(data []byte) Result[void, IOError]
+  fn close()
+  fn full_auth(password string) Result[[]byte, MySQLError]
+}
+
+struct Plain {
+  socket TCPStream
+  fn read_bytes(n int) Result[[]byte, IOError] { return self:socket:read_bytes(n) }
+  fn write_bytes(data []byte) Result[void, IOError] { return self:socket:write_bytes(data) }
+  fn close() void { self:socket:close() }
+  fn full_auth(password string) Result[[]byte, MySQLError] {
+    return Result::Failure(MySQLError::Auth("Full caching_sha2_password authentication requires TLS."))
+  }
+}
+
 # Pino copies structs by value. The single state token follows the socket
 # across aliases, including statements, transactions and local pool leases.
 struct State {
@@ -11,28 +28,42 @@ struct State {
   mut statements int = 0
 }
 
+fn tls_required() MySQLError { return MySQLError::Protocol("Use connect_tls for encrypted MySQL connections.") }
+
 pub fn connect(cfg Config) Result[Conn, MySQLError] {
+  if cfg:tls { return Result::Failure(tls_required()) }
   val stream = tcp_connect(cfg:addr) or { return Result::Failure(MySQLError::IO(str(err))) }
   return from_stream(stream, cfg)
 }
 
+fn plain_login(stream Plain, cfg Config) Result[bool, MySQLError] {
+  if cfg:tls { return Result::Failure(tls_required()) }
+  var wire = Packets[Plain] { stream: stream }
+  val hello = greeting(wire:response()?, cfg:database, false)?
+  return authenticate(mut wire, cfg, hello)
+}
+
+fn new_state() Channel[State] {
+  val state = channel[State](1)
+  state:send(State {})
+  return state
+}
+
 pub fn from_stream(stream TCPStream, cfg Config) Result[Conn, MySQLError] {
-  val modern = authenticate(stream, cfg) or {
+  val plain = Plain { socket: stream }
+  val modern = plain_login(plain, cfg) or {
     stream:close()
     return Result::Failure(err)
   }
-  val state = channel[State](1)
-  state:send(State {})
-  return Result::Success(Conn { stream: stream, modern: modern, state: state })
+  return Result::Success(Conn { session: Session[Plain] { stream: plain, modern: modern, state: new_state() } })
 }
 
-pub struct Conn {
-  stream TCPStream
+@@Generic[S is Transport]
+struct Session {
+  stream S
   modern bool
   state Channel[State]
   mut lease int = 0
-  mut owner string = ""
-  mut slot int = -1
 
   fn snapshot() State {
     val s = self:state:recv():unwrap()
@@ -88,7 +119,7 @@ pub struct Conn {
     return self:run(3, sql:bytes())
   }
 
-  pub fn prepare(sql string) Result[Stmt, MySQLError] {
+  pub fn prepare(sql string) Result[PreparedHandle[S], MySQLError] {
     self:ready()?
     val info = prepare_stmt(self:stream, sql, self:modern) or { return Result::Failure(self:fault(err)) }
     var s = self:state:recv():unwrap()
@@ -96,7 +127,7 @@ pub struct Conn {
     self:state:send(s)
     val open = channel[bool](1)
     open:send(true)
-    return Result::Success(Stmt { conn: self, info: info, open: open })
+    return Result::Success(PreparedHandle[S] { conn: self, info: info, open: open })
   }
 
   pub fn query_params(sql string, params []Param) Result[QueryResult, MySQLError] {
@@ -124,24 +155,11 @@ pub struct Conn {
     s:in_tx = false
     self:state:send(s)
   }
-
-  pub fn begin() Result[Tx, MySQLError] { return start_tx(self, "") }
-
-  pub fn begin_with(level IsolationLevel) Result[Tx, MySQLError] {
-    return start_tx(self, isolation(level))
-  }
-
-  pub fn transaction(body fn (Tx) -> Result[void, MySQLError]) Result[void, MySQLError] {
-    return scoped(self:begin()?, body)
-  }
-
-  pub fn transaction_with(level IsolationLevel, body fn (Tx) -> Result[void, MySQLError]) Result[void, MySQLError] {
-    return scoped(self:begin_with(level)?, body)
-  }
 }
 
-pub struct Stmt {
-  conn Conn
+@@Generic[S is Transport]
+struct PreparedHandle {
+  conn Session[S]
   info Prepared
   open Channel[bool]
 
@@ -165,4 +183,50 @@ pub struct Stmt {
     self:conn:state:send(s)
     return Result::Success
   }
+}
+
+pub struct Conn {
+  mut session Session[Plain]
+  mut owner string = ""
+  mut slot int = -1
+
+  fn snapshot() State { return self:session:snapshot() }
+  fn ready() Result[void, MySQLError] { return self:session:ready() }
+  pub fn in_tx() bool { return self:session:in_tx() }
+  pub fn broken() bool { return self:session:broken() }
+  pub fn ping() Result[void, MySQLError] { return self:session:ping() }
+  pub fn query(sql string) Result[QueryResult, MySQLError] { return self:session:query(sql) }
+  pub fn query_params(sql string, params []Param) Result[QueryResult, MySQLError] { return self:session:query_params(sql, params) }
+  pub fn exec(sql string, params []Param) Result[QueryResult, MySQLError] { return self:session:exec(sql, params) }
+  pub fn close() { self:session:close() }
+
+  pub fn prepare(sql string) Result[Stmt, MySQLError] {
+    val stmt = self:session:prepare(sql)?
+    return Result::Success(Stmt { stmt: stmt })
+  }
+
+  pub fn begin() Result[Tx, MySQLError] { return self:start("") }
+
+  pub fn begin_with(level IsolationLevel) Result[Tx, MySQLError] { return self:start(isolation(level)) }
+
+  fn start(level string) Result[Tx, MySQLError] {
+    val tx = start_tx(self:session, level)?
+    return Result::Success(Tx { tx: tx })
+  }
+
+  pub fn transaction(body fn (Tx) -> Result[void, MySQLError]) Result[void, MySQLError] {
+    return scoped(self:begin()?, body)
+  }
+
+  pub fn transaction_with(level IsolationLevel, body fn (Tx) -> Result[void, MySQLError]) Result[void, MySQLError] {
+    return scoped(self:begin_with(level)?, body)
+  }
+}
+
+pub struct Stmt {
+  stmt PreparedHandle[Plain]
+
+  pub fn query(params []Param) Result[QueryResult, MySQLError] { return self:stmt:query(params) }
+  pub fn exec(params []Param) Result[QueryResult, MySQLError] { return self:stmt:exec(params) }
+  pub fn close() Result[void, MySQLError] { return self:stmt:close() }
 }

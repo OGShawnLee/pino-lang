@@ -1,0 +1,89 @@
+from STD::MySQL import parse_url, connect, connect_tls, MySQLError, full_auth_password, Wire, Param, put_le
+
+test "secure MySQL URL forms and plain connection guard" {
+  for url in ["mysqls://u:p%40ss@localhost/db", "mysql://u:p%40ss@localhost/db?tls=true"] {
+    val cfg = parse_url(url):unwrap()
+    assert cfg:tls and cfg:addr == "localhost:3306" and cfg:user == "u"
+    assert cfg:password == "p@ss" and cfg:database == "db"
+    assert connect(cfg) is Result::Failure
+  }
+  assert not parse_url("mysql://u@localhost:1234"):unwrap():tls
+  for bad in [
+    "mysqls://", "mysqls://@host", "mysqls://u@", "mysqls://u@h:", "mysqls://?tls=true", "mysqls:///",
+    "mysqls://u@h?", "mysqls://u@h:0", "mysqls://u@h?tls=false", "mysql://u:p%00@h", "mysqls://u@h:bad/db"
+  ] {
+    assert parse_url(bad) is Result::Failure
+  }
+}
+
+test "full caching_sha2_password uses one UTF-8 NUL-terminated payload" {
+  assert full_auth_password(""):unwrap() == [byte(0)]
+  val password = url_decode("p%C3%A4ss"):unwrap()
+  assert hex_encode(full_auth_password(password):unwrap()) == "70c3a4737300"
+  assert full_auth_password("bad$(str(rune(0)))password") is Result::Failure
+}
+
+fn hello(ssl bool) []byte {
+  val nul = str(rune(0))
+  var data = "$(str(rune(10)))8.0.36$(nul)":bytes()
+  put_le(mut data, 42, 4)
+  for b in "12345678$nul":bytes() { data:push(b) }
+  put_le(mut data, if ssl then 0xffff else 0xf7ff, 2)
+  data:push(byte(45))
+  put_le(mut data, 2, 2)
+  put_le(mut data, 264, 2)
+  data:push(byte(21))
+  for 10 { data:push(byte(0)) }
+  for b in "901234567890$(nul)caching_sha2_password$nul":bytes() { data:push(b) }
+  return data
+}
+
+test "CLIENT_SSL is mandatory and the sequence-one request contains no credentials" {
+  for ssl in [false, true] {
+    val listener = tcp_listen("127.0.0.1:0"):unwrap()
+    val addr = listener:local_addr():unwrap()
+    val client = spawn fn {
+      val cfg = parse_url("mysqls://u:secret@$addr/db"):unwrap()
+      val c = connect_tls(cfg) or { return err }
+      c:close()
+      panic("Unexpected TLS success.")
+    }
+    val peer = listener:accept():unwrap()
+    listener:close()
+    var w = Wire { stream: peer }
+    w:send(hello(ssl)):unwrap()
+    if ssl {
+      # Wire checks sequence 1. Flags, max packet size, charset and 23 reserved bytes.
+      val request = w:receive():unwrap()
+      assert hex_encode(request) == "0daa0801000000402d0000000000000000000000000000000000000000000000"
+      assert peer:read_bytes(8192):unwrap()[0] == byte(22)
+      peer:write_bytes("plaintext server response":bytes()):unwrap()
+    } else { assert peer:read_bytes(1):unwrap():len == 0 }
+    peer:close()
+    val e = client:join()
+    if ssl {
+      if e is MySQLError::IO(msg) { assert msg:contains("TLS handshake") }
+      else { panic(str(e)) }
+    } else {
+      if e is MySQLError::Protocol(msg) { assert msg:contains("CLIENT_SSL") }
+      else { panic(str(e)) }
+    }
+  }
+}
+
+fn live() {
+  val url = env("PINO_MYSQL_TLS_URL") or { return }
+  if url == "" { return }
+  val c = connect_tls(parse_url(url):unwrap()):unwrap()
+  assert c:query("SELECT 42"):unwrap():rows[0]:get_int(0):unwrap() == 42
+  val stmt = c:prepare("SELECT CAST(? AS SIGNED)"):unwrap()
+  assert stmt:exec([Param::Int(42)]):unwrap():rows[0]:get_int(0):unwrap() == 42
+  stmt:close():unwrap()
+  val tx = c:begin():unwrap()
+  tx:exec("SELECT 1", []Param):unwrap()
+  tx:rollback():unwrap()
+  c:begin():unwrap():commit():unwrap()
+  c:close()
+}
+
+test "optional live MySQL TLS queries, statements and transactions" { live() }

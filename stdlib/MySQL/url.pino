@@ -1,0 +1,39 @@
+module MySQL
+
+fn invalid_url() MySQLError { return MySQLError::Protocol("Invalid MySQL URL or address.") }
+
+fn server_name(addr string) Result[string, MySQLError] {
+  val parts = addr:split(":")
+  if parts:len != 2 or parts[0] == "" or addr:contains(str(rune(0))) { return Result::Failure(invalid_url()) }
+  for b in parts[1]:bytes() { if b < byte('0') or b > byte('9') { return Result::Failure(invalid_url()) } }
+  val port = int(parts[1]) or { return Result::Failure(invalid_url()) }
+  if port < 1 or port > 65535 { return Result::Failure(invalid_url()) }
+  return Result::Success(parts[0])
+}
+
+fn decode(value string) Result[string, MySQLError] {
+  val text = url_decode(value) or { return Result::Failure(invalid_url()) }
+  if text:contains(str(rune(0))) { return Result::Failure(invalid_url()) }
+  return Result::Success(text)
+}
+
+pub fn parse_url(url string) Result[Config, MySQLError] {
+  val parts = url:split("://")
+  if parts:len != 2 or parts[0] not in ["mysql", "mysqls"] or url:contains("#") { return Result::Failure(invalid_url()) }
+  val uri = parts[1]:split("?")
+  if uri:len < 1 or uri:len > 2 or (uri:len == 2 and uri[1] != "tls=true") { return Result::Failure(invalid_url()) }
+  val path = uri[0]:split("/")
+  if path:len < 1 or path:len > 2 { return Result::Failure(invalid_url()) }
+  val authority = path[0]:split("@")
+  if authority:len != 2 { return Result::Failure(invalid_url()) }
+  val auth = authority[0]:split(":")
+  if auth:len < 1 or auth:len > 2 or auth[0] == "" { return Result::Failure(invalid_url()) }
+  var addr = authority[1]
+  if not addr:contains(":") { addr += ":3306" }
+  server_name(addr)?
+  var password = ""
+  var database = ""
+  if auth:len == 2 { password = decode(auth[1])? }
+  if path:len == 2 { database = decode(path[1])? }
+  return Result::Success(Config { addr: addr, user: decode(auth[0])?, password: password, database: database, tls: parts[0] == "mysqls" or uri:len == 2 })
+}
