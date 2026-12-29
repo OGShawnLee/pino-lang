@@ -39,7 +39,6 @@ Curated from [neon-perf-verification-report.md](file:///C:/Users/OGSha/OneDrive/
 
 ## Open (Active Native Pino)
 
-- **Ticket `224-p3`:** `Driver.pino::runtime()` and `locate_compiler()` search cwd + `~/.pino/` but not `executable_path()`'s sibling directory (unlike `Modules.pino` for `stdlib/`); drafted in `.tickets/228a-...` (paused for strategic review).
 - **Ticket `227c`:** Passing a bare literal `[1]` directly to a generic parameter `[]T` (`non_empty_list([1])`) emits `PN3102` (expected `T`, found `int`); binding the list first succeeds.
 - **Ticket `205`:** `Checker/http_pool.pino` rejects `Channel:recv`/`try_recv` inside HTTP pool workers (`PN3605`), forcing concurrent services with shared channel-backed DB/Redis pools to split into an edge + core process (`env(...)` in HTTP pool resolved in `202c`).
 - **Tickets `200b` / `207b` / `209a`:** `Checker/concurrency.pino` rejects `Channel` inside captured structs/requests (3× recurring `PN3603` pre-join loop friction resolved in `202c`!).
@@ -49,6 +48,10 @@ Curated from [neon-perf-verification-report.md](file:///C:/Users/OGSha/OneDrive/
 - **Ticket `159`:** FTLC 0.4.26 on Windows returns `ENOSYS` from POSIX `fork()` in `pino_io.c`; worked around in `self-host` FTLC unity output via `posix_spawnp`.
 
 ## Resolved (recent — 0.6 Sprint)
+
+- **Self-Host Developer Velocity Pack (`ObjCache.pino` `4.8×–10.9×` Warm Builds, Executable-Relative Kit Discovery, Scalar `sh_hash`/`sh_pack_edge` & 56-Suite Bootstrap)** → `228a` (`da7e09b3`, `self-host/` + `tools/bootstrap-selfhost.ps1`, max module `648` LOC, `56/56` suites byte-identical SHA-256 `157FBC49...`, `0` warnings/leaks, Stage 0 promoted).
+
+- **Normative Spec `D-208` Accepted (Daedalus `i32`/`u32`/`u64`/`f32`/`f16`, `NUM-1..20`, `NUM-E1..E8`, `814` Rules)** → `224-1` (`03627174`, `spec/**`, `Friction: None`, `7/7` `SpecLintTests` in `519 ms`).
 
 - **Pure-Pino `STD::Plot` SVG Data Visualization Library (7 Chart Types, XML-Escaped, Light/Dark Themes — 32nd `STD::` Module)** → `227f` (`ac8a9fd8`, `stdlib/Plot/`, max `157` LOC, `13/13` FTLC & strict GCC `0` warnings/leaks, `~/.pino/stdlib/Plot/` synced).
 
