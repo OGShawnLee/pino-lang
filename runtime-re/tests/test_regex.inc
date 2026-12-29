@@ -34,6 +34,7 @@ static void check_ascii_run(PinoString pattern) {
     LIT("aaaaaaaa        a1        b2"), LIT("        a\0a\0        a"),
     LIT("aaaaaaa1\xf0\x9f\x98\x80\xc3\xa9\xc3\xa9" "ab12\0a")
   };
+  PinoString replacements[3] = {PINO_STR_EMPTY, LIT("<>"), LIT("$1\\\0\xc3\xa9")};
   for (size_t i = 0; i < sizeof texts / sizeof texts[0]; i++) {
     PinoString text = texts[i];
     const char* data = pino_str_data(&text);
@@ -65,11 +66,13 @@ static void check_ascii_run(PinoString pattern) {
     }
     pino_vec_string_release(all);
     pino_vec_string_release(expected);
-    a = pino_regex_replace(fast, text, LIT("<>"));
-    b = pino_regex_replace(ref, text, LIT("<>"));
-    CHECK(pino_str_eq(a, b));
-    pino_str_release(a);
-    pino_str_release(b);
+    for (size_t j = 0; j < sizeof replacements / sizeof replacements[0]; j++) {
+      a = pino_regex_replace(fast, text, replacements[j]);
+      b = pino_regex_replace(ref, text, replacements[j]);
+      CHECK(pino_str_eq(a, b) && pino_str_is_ascii(&a) == pino_str_is_ascii(&b));
+      pino_str_release(a);
+      pino_str_release(b);
+    }
   }
   pino_regex_release(fast);
   pino_regex_release(ref);
@@ -91,14 +94,35 @@ static void test_identifier_vectors(void) {
   PinoVec_string* none = pino_regex_find_all(ident, LIT("123::456"));
   CHECK(none == &pino_vec_string_empty && pino_stat_alloc_count == allocs);
   pino_vec_string_release(none);
+  PinoString miss = pino_str_from_bytes("012345678901234567890123", 24);
+  PinoString replacement = LIT("0123456789abcdef");
+  allocs = pino_stat_alloc_count;
+  PinoString kept = pino_regex_replace(ident, miss, replacement);
+  CHECK(pino_str_data(&kept) == pino_str_data(&miss) && miss.u.heap.owner->hdr.rc == 2);
+  pino_str_release(miss);
+  CHECK(str_is(kept, "012345678901234567890123"));
+  pino_str_release(kept);
+  PinoString small = pino_regex_replace(ident, LIT("123456abc"), replacement);
+  CHECK(pino_str_is_inline(&small) && pino_str_is_ascii(&small) && str_is(small, "1234560123456789abcdef"));
+  pino_str_release(small);
+  check_owned_string(pino_regex_replace(ident, LIT("abc"), PINO_STR_EMPTY), "");
+  CHECK(pino_stat_alloc_count == allocs);
 #ifdef PINO_STATS
   uint64_t reallocs = pino_stat_realloc_count;
 #endif
+  PinoString replaced = pino_regex_replace(ident, prefix, replacement);
+  CHECK(pino_stat_alloc_count == allocs + 1 && pino_str_is_ascii(&replaced));
+  CHECK(pino_str_len(&replaced) == 18 * MATCHES - 2 && replaced.u.heap.owner->cap == pino_str_len(&replaced));
+  CHECK(pino_str_data(&replaced)[pino_str_len(&replaced)] == '\0');
   PinoVec_string* all = pino_regex_find_all(ident, prefix);
   PinoVec_string* parts = pino_str_split(text, LIT("::"));
 #ifdef PINO_STATS
   CHECK(pino_stat_realloc_count == reallocs);
 #endif
+  PinoString general = pino_regex_replace(ref, prefix, replacement);
+  CHECK(pino_str_eq(replaced, general));
+  pino_str_release(general);
+  pino_str_release(replaced);
   PinoVec_string* expected = pino_regex_find_all(ref, prefix);
   CHECK(all->len == MATCHES && all->cap == MATCHES && expected->len == MATCHES);
   CHECK(parts->len == PIECES && parts->cap == PIECES);

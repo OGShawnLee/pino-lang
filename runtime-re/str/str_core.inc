@@ -378,6 +378,61 @@ static PinoStrBuf* str_append_heap(const PinoString* a, int64_t alen, int64_t to
   return buf;
 }
 
+static char* str_write_i64(char* end, int64_t v); /* str_format.inc */
+
+/* A span inside the visible string survives compaction and growth by
+ * offset. For other views into the same owner, keep the old buffer alive. */
+static size_t str_append_offset(const PinoString* s, const char* p, size_t n, bool* reuse) {
+  if (!*reuse || !n) return SIZE_MAX;
+  PinoStrBuf* owner = s->u.heap.owner;
+  if ((uintptr_t)p - (uintptr_t)owner->data > (uintptr_t)owner->cap) return SIZE_MAX;
+  size_t offset = (uintptr_t)p - (uintptr_t)s->u.heap.ptr;
+  size_t len = (size_t)s->u.heap.byte_len;
+  if (offset <= len && n <= len - offset) return offset;
+  *reuse = false;
+  return SIZE_MAX;
+}
+
+PinoString pino_str_append_lit_i64_lit(PinoString dst, const char* pre, size_t pre_len, int64_t val,
+                                       const char* suf, size_t suf_len) {
+  PinoStrBuf* owner = pino_str_is_inline(&dst) ? NULL : dst.u.heap.owner;
+  if (owner) PINO_DEBUG_CHECK(&owner->hdr, "pino_str_append_lit_i64_lit");
+  char digits[24];
+  char* num = str_write_i64(digits + sizeof digits, val);
+  size_t num_len = (size_t)(digits + sizeof digits - num);
+  size_t len = (size_t)pino_str_len(&dst);
+  size_t room = (size_t)PINO_STR_MAX_BYTES - len;
+  if (num_len > room || pre_len > room - num_len || suf_len > room - num_len - pre_len) {
+    pino_panic_cstr_at("The string is too long.", PINO_HERE);
+  }
+  size_t total = len + pre_len + num_len + suf_len;
+  bool ascii = str_part_ascii(&dst, (int64_t)len) && bytes_are_ascii(pre, (int64_t)pre_len) &&
+               bytes_are_ascii(suf, (int64_t)suf_len);
+  bool reuse = owner && owner->hdr.rc == 1;
+  PinoString result = PINO_STR_STATIC_INIT(NULL, 0);
+  char* out;
+  if (total <= PINO_STR_INLINE_MAX) {
+    reuse = false;
+    out = result.u.inl.buf;
+    if (len) memcpy(out, pino_str_data(&dst), len);
+    result.u.inl.tag = (uint8_t)(PINO_STR_TAG_INLINE | (ascii ? PINO_STR_TAG_ASCII : 0u) | total);
+  } else {
+    size_t pre_off = str_append_offset(&dst, pre, pre_len, &reuse);
+    size_t suf_off = str_append_offset(&dst, suf, suf_len, &reuse);
+    PinoStrBuf* buf = str_append_heap(&dst, (int64_t)len, (int64_t)total, ascii, reuse);
+    out = buf->data;
+    if (pre_off != SIZE_MAX) pre = out + pre_off;
+    if (suf_off != SIZE_MAX) suf = out + suf_off;
+    result = pino_str_make_heap(buf, out, (int64_t)total);
+  }
+  if (pre_len) memcpy(out + len, pre, pre_len);
+  memcpy(out + len + pre_len, num, num_len);
+  if (suf_len) memcpy(out + len + pre_len + num_len, suf, suf_len);
+  out[total] = '\0';
+  if (!reuse) pino_str_release(dst);
+  return result;
+}
+
 PinoString pino_str_append_owned_n(PinoString a, const PinoString* parts, int64_t count) {
   if (count <= 0) return a;
   PinoStrBuf* owner = pino_str_is_inline(&a) ? NULL : a.u.heap.owner;

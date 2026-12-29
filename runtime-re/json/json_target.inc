@@ -1,4 +1,5 @@
 /* D-208 typed JSON number spans. Included by pino_json.c under PINO_NUMERIC. */
+#include "../pino_numeric.h"
 
 typedef char pino_json_assert_f32_is_4[(sizeof(float) == 4) ? 1 : -1];
 
@@ -75,6 +76,23 @@ static bool json_target_float(const char* src, size_t len, bool half, uint32_t* 
     if (pos == len || !json_target_digit(src[pos])) return false;
   }
 
+  uint32_t sign = neg ? (half ? 0x8000u : 0x80000000u) : 0u;
+  /* The complete integer fits in uint64_t before rounding. Check this
+   * before consuming any exponent, including an explicit e0. */
+  if (pos == len && !fraction && n <= 19) {
+    uint64_t value = 0;
+    for (int i = 0; i < n; i++) value = value * 10 + digits[i];
+    if (half) {
+      if (value >= 65520u) return false;
+      *bits = sign | pino_u64_to_f16(value);
+    } else {
+      float f = pino_u64_to_f32(value);
+      memcpy(bits, &f, sizeof f);
+      *bits |= sign;
+    }
+    return true;
+  }
+
   if (pos < len && (src[pos] == 'e' || src[pos] == 'E')) {
     pos++;
     bool negative_exp = pos < len && src[pos] == '-';
@@ -89,7 +107,6 @@ static bool json_target_float(const char* src, size_t len, bool half, uint32_t* 
   }
   if (pos != len) return false;
 
-  uint32_t sign = neg ? (half ? 0x8000u : 0x80000000u) : 0u;
   int64_t sci_exp = exp10 + n - 1;
   if (!n || sci_exp < (half ? -8 : -46)) {
     *bits = sign;

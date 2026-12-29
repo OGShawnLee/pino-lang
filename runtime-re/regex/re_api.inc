@@ -514,7 +514,49 @@ static void re_out_append(ReOutBuf* b, const char* p, int64_t n, bool src_ascii)
   b->len += n;
 }
 
+/* Replacement bytes are literal. ASCII runs never match empty, so both
+ * passes can advance directly to the end of each greedy match. */
+static PinoString re_ascii_run_replace(const ReAsciiRun* run, const PinoString* text, const PinoString* repl) {
+  const char* data = pino_str_data(text);
+  size_t len = (size_t)pino_str_len(text);
+  size_t start, end = 0, matched = 0, count = 0;
+  while (find_ascii_run(run, data, len, end, false, &start, &end)) {
+    matched += end - start;
+    count++;
+  }
+  if (!count) return pino_str_retain(*text);
+
+  size_t kept = len - matched;
+  size_t width = (size_t)pino_str_len(repl);
+  if (width > ((size_t)PINO_STR_MAX_BYTES - kept) / count) {
+    pino_panic_cstr_at("The string is too long.", PINO_HERE);
+  }
+  size_t total = kept + count * width;
+  if (!total) return PINO_STR_EMPTY;
+  const char* replacement = pino_str_data(repl);
+  char inl[PINO_STR_INLINE_CAP];
+  PinoStrBuf* buf = total > PINO_STR_INLINE_MAX ? pino_strbuf_alloc((int64_t)total) : NULL;
+  char* dst = buf ? buf->data : inl;
+  size_t pos = 0;
+  while (find_ascii_run(run, data, len, pos, false, &start, &end)) {
+    if (start > pos) {
+      memcpy(dst, data + pos, start - pos);
+      dst += start - pos;
+    }
+    if (width) {
+      memcpy(dst, replacement, width);
+      dst += width;
+    }
+    pos = end;
+  }
+  if (pos < len) memcpy(dst, data + pos, len - pos);
+  if (!buf) return pino_str_make_inline(inl, total);
+  if (pino_str_is_ascii(text) && pino_str_is_ascii(repl)) return pino_strbuf_seal_ascii(buf, (int64_t)total);
+  return pino_strbuf_seal(buf, (int64_t)total);
+}
+
 PinoString pino_regex_replace(const PinoRegex* r, PinoString text, PinoString repl) {
+  if (r->prog->ascii_run) return re_ascii_run_replace(r->prog->ascii_run, &text, &repl);
   ReScan scan = re_scan_init(r->prog);
   const char* text_data = pino_str_data(&text);
   int64_t text_byte_len = pino_str_len(&text);

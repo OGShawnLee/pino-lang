@@ -507,7 +507,59 @@ static void test_utf8_swar_boundaries(void) {
   CHECK(pino_stat_alloc_count - allocs_before == pino_stat_dealloc_count - frees_before);
 }
 
+static void test_string_append_lit_i64_lit(void) {
+  uint64_t allocs = pino_stat_alloc_count;
+  PinoString s = pino_str_append_lit_i64_lit(PINO_STR_EMPTY, "[", 1, INT64_MIN, "]", 1);
+  CHECK(str_is(s, "[-9223372036854775808]") && pino_str_is_inline(&s) && pino_str_is_ascii(&s));
+  CHECK(pino_stat_alloc_count == allocs && pino_str_data(&s)[22] == '\0');
+  s = pino_str_append_lit_i64_lit(s, NULL, 0, 0, NULL, 0);
+  CHECK(str_is(s, "[-9223372036854775808]0") && pino_stat_alloc_count == allocs + 1);
+  CHECK(s.u.heap.owner->used == 23 && pino_str_is_ascii(&s));
+
+  /* Both borrowed spans must survive growth of the unique destination. */
+  const char* data = pino_str_data(&s);
+#ifdef PINO_STATS
+  uint64_t reallocs = pino_stat_realloc_count;
+#endif
+  s = pino_str_append_lit_i64_lit(s, data, 2, INT64_MAX, data + 21, 2);
+  CHECK(str_is(s, "[-9223372036854775808]0[-9223372036854775807]0"));
+  CHECK(s.u.heap.owner->used == 46 && s.u.heap.owner->hdr.rc == 1);
+#ifdef PINO_STATS
+  CHECK(pino_stat_realloc_count == reallocs + 1);
+#endif
+  PinoString saved = pino_str_retain(s);
+  s = pino_str_append_lit_i64_lit(s, "(", 1, -5, "\xc3\xa9", 2);
+  CHECK(s.u.heap.owner != saved.u.heap.owner && saved.u.heap.owner->hdr.rc == 1);
+  CHECK(str_is(saved, "[-9223372036854775808]0[-9223372036854775807]0") && pino_str_is_ascii(&saved));
+  CHECK(!pino_str_is_ascii(&s) && pino_str_rune_len(s) == 50);
+  CHECK(!memcmp(pino_str_data(&s) + 46, "(-5\xc3\xa9", 6));
+  pino_str_release(saved);
+  pino_str_release(s);
+
+  s = pino_str_append_lit_i64_lit(LIT("a"), "\xc3\xa9", 2, 0, "!", 1);
+  CHECK(pino_str_is_inline(&s) && !pino_str_is_ascii(&s) && str_is(s, "a\xc3\xa9" "0!"));
+  s = pino_str_append_lit_i64_lit(s, pino_str_data(&s), 3, 7, pino_str_data(&s) + 4, 1);
+  CHECK(str_is(s, "a\xc3\xa9" "0!a\xc3\xa9" "7!") && !pino_str_is_ascii(&s));
+  pino_str_release(s);
+
+  /* Compact a unique slice, rebase both views and reuse spare capacity. */
+  PinoStrBuf* buf = pino_strbuf_alloc(128);
+  memcpy(buf->data, "skip:abcdefghijklmnopqrstuvwx", 29);
+  PinoString full = pino_strbuf_seal_ascii(buf, 29);
+  s = pino_str_slice_from(&full, 5, 24);
+  pino_str_release(full);
+  allocs = pino_stat_alloc_count;
+  data = pino_str_data(&s);
+  s = pino_str_append_lit_i64_lit(s, data + 1, 3, 42, data + 21, 3);
+  CHECK(s.u.heap.owner == buf && str_is(s, "abcdefghijklmnopqrstuvwxbcd42vwx"));
+  s = pino_str_append_lit_i64_lit(s, "<", 1, -123, ">", 1);
+  CHECK(s.u.heap.owner == buf && str_is(s, "abcdefghijklmnopqrstuvwxbcd42vwx<-123>"));
+  CHECK(pino_stat_alloc_count == allocs && pino_str_data(&s)[pino_str_len(&s)] == '\0');
+  pino_str_release(s);
+}
+
 static void test_string_append_owned(void) {
+  test_string_append_lit_i64_lit();
   /* 1. Empty left / empty right */
   PinoString e1 = pino_str_append_owned(PINO_STR_EMPTY, LIT("abc"));
   CHECK(str_is(e1, "abc") && !pino_str_is_inline(&e1) && e1.u.heap.owner == NULL);

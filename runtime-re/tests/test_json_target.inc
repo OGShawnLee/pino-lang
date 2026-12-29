@@ -76,6 +76,36 @@ static void test_json_target_integers(void) {
   CHECK(!pino_json_parse_u64_span("-1", 2, &wide) && wide == UINT64_MAX);
 }
 
+/* An explicit zero exponent forces the exact decimal conversion for
+ * the same value. Compare signed zeros, rounded bits and failure writes. */
+static void check_json_integer_float(const char* s, size_t len) {
+  char decimal[32];
+  memcpy(decimal, s, len);
+  memcpy(decimal + len, "e0", 2);
+  uint16_t h = 123, ref_h = 123;
+  bool ok = pino_json_parse_f16_span(s, len, &h);
+  bool expected = pino_json_parse_f16_span(decimal, len + 2, &ref_h);
+  CHECK(ok == expected && h == ref_h && (ok || h == 123));
+  float f = 0, ref_f = 0;
+  CHECK(pino_json_parse_f32_span(s, len, &f) &&
+        pino_json_parse_f32_span(decimal, len + 2, &ref_f) && test_f32_bits(f) == test_f32_bits(ref_f));
+}
+
+static void test_json_integer_floats(void) {
+  for (int i = -65525; i <= 65525; i++) {
+    PinoString s = pino_i64_to_str(i);
+    check_json_integer_float(pino_str_data(&s), (size_t)pino_str_len(&s));
+    pino_str_release(s);
+  }
+  static const char* const cases[] = {
+      "-0", "16777215", "16777216", "16777217", "-16777219", "1000000000000000000",
+      "9999999999999999999", "-9999999999999999999", "10000000000000000000", "18446744073709551616",
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+    check_json_integer_float(cases[i], strlen(cases[i]));
+  }
+}
+
 static void test_json_target_rounding(void) {
   static const struct { const char* s; uint16_t bits; } halves[] = {
       {"0", 0}, {"-0", 0x8000}, {"-0.0", 0x8000}, {"-0E+9999999999999999999999", 0x8000},
@@ -199,6 +229,7 @@ static void test_json_target(void) {
   uint64_t before = pino_stat_alloc_count;
   test_json_target_syntax();
   test_json_target_integers();
+  test_json_integer_floats();
   test_json_target_rounding();
   test_json_target_tails();
   test_json_target_round_trips();
