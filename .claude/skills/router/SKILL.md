@@ -75,4 +75,5 @@ Use the [ticket](../ticket/SKILL.md) skill to create `.tickets/<id>-<slug>/` (`t
 - Commits: English, Conventional Commits (`feat`, `fix`, `refactor`, `test`, `docs`, `progress`), with detailed bodies.
 - Emitted C must compile cleanly with TCC 0.9.27 and `gcc -O2`.
 - Keep `PROGRESS.md` short: a finished ticket gets one bullet of 3–5 lines. Long verification notes belong in the ticket's changelog or the archive.
+- User-facing language guides under `docs/guide/` must follow [pino-prose](../pino-prose/SKILL.md).
 - Report updates concisely, naming each ticket by its folder.

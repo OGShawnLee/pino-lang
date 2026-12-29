@@ -36,7 +36,7 @@ Read these, but never edit them:
 
 ## Principles for the site
 
-The owner wants the "AI-slop" feel gone: the generic, overhyped look left by earlier AI-made versions.
+The owner wants the "AI-slop" feel gone: the generic, overhyped look left by earlier AI-made versions. All site copy, README prose, and editorial pages must follow [pino-prose](../pino-prose/SKILL.md).
 - **Plain, specific words.** Say what Pino does, with real code, real numbers and real limits. No "revolutionary", "blazingly fast", "seamless" or "unleash". Don't claim more than the README claims.
 - **Show, don't tell.** A short, runnable example beats a paragraph. Error messages are a feature; show one.
 - **Light, like the language:** fast to load, works on a modest laptop and a phone, no heavy frameworks or animations for their own sake. Check that the layout holds at phone width.
