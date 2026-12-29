@@ -14,7 +14,7 @@ Full history is archived in [archive/](archive/): [Nov 19–23](archive/PROGRESS
   - Features live: `D-200` directory modules (`<= 664` LOC max), `D-198` snapshot concurrency (`spawn`/`Task[T]`/`Channel[T]`), `D-201` compile-time typed `@@JSON`, `D-202` concurrent HTTP pool, `D-203` `STD::<Module>`, `D-204` bitwise & binary TCP, `D-205` native `pino sql`, `D-206` opt-in `TLSStream`/`https://`, `D-207` `pino.toml` workspaces + LSP, sound reachability pruning (`224-p2`, `-60.8%` C), centralized `NativeDeps.pino` (`224-p1`), native release kit (`224-p3`), and content-hashed `ObjCache.pino` (`228a`, **`4.8×–10.9×`** faster warm builds + executable-relative kit lookup).
   - `pino-csharp-re/` is **FROZEN** after `144` (`6,556/6,556` `.NET` tests, `Pino.Wasm` Playground v0.5). Only `SpecLintTests` runs on `.NET` when regenerating `spec/rules.json`.
 - **Runtime C99 (`runtime-re/`, synced to `~/.pino/runtime-re/`):** 100% modularized (`<= 712` LOC across all `.c`/`.inc`, `77` files UTF-8/LF), **10,510,955** C checks (`80/80` GCC+TCC compile checks, `allocs=58,493 == frees=58,493`, `0` leaks). Includes complete opt-in Daedalus C99 runtime (`PINO_NUMERIC`: `224b.1` + `224b.6` + `224c.2`) and Operation Aegis P1 hardening (`229j` + `229l`).
-- **Standard Library (`stdlib/`, synced to `~/.pino/stdlib/`):** **32 pure-Pino `STD::` modules (0 C FFI):** `REST` (+6 middleware), `Postgres` (+StartTLS), `MySQL` (+StartTLS), `Redis` (+`rediss://`), `WS`, `JWT`, `Env`, `Log`, `Cache`, `TOML`, `CSV`, `S3`, `CLI`, `Metrics`, `Webhook`, `SSE`, `AI`, `Jobs`, `GZIP`, `Math`, `Stats`, `DataFrame`, `Tensor`, `Plot` (SVG), `Search`, `TUI`, `Template`, `Validate`, `Time`, `YAML`, `URL`, `Diff`.
+- **Standard Library (`stdlib/`, synced to `~/.pino/stdlib/`):** **33 pure-Pino `STD::` modules (0 C FFI):** `REST` (+6 middleware), `Postgres` (+StartTLS), `MySQL` (+StartTLS), `Redis` (+`rediss://`), `WS`, `JWT`, `Crypto` (SHA-512/HKDF/PBKDF2/ChaCha20-Poly1305 AEAD), `Env`, `Log`, `Cache`, `TOML`, `CSV`, `S3`, `CLI`, `Metrics`, `Webhook`, `SSE`, `AI`, `Jobs`, `GZIP`, `Math`, `Stats`, `DataFrame`, `Tensor`, `Plot` (SVG), `Search`, `TUI`, `Template`, `Validate`, `Time`, `YAML`, `URL`, `Diff`.
 - **Spec & Guides:** **`814`** normative rules (`spec/rules.json`, `7/7` `SpecLintTests`), `D-200`..`D-208` accepted (`D-209` SQLite & `D-210` Romdeau open). Bilingual slow-paced `pino-prose` guides live in `docs/guide/*.md` (EN) + `docs/guide/es/*.md` (ES, Astro 7 i18n slug parity, `130/130` snippets verified natively).
 - **Security (Operation Aegis):** 141 files / 31,981 LOC audited (`229a`–`229d`), independently verified by Gemini Neon High (`229v`, `0` hallucinations), and fully patched (`229i`–`229l`) — **0 P0 Critical and 0 P1 High open**.
 - **Benchmarks (Windows x64 i3-N305):**
@@ -22,7 +22,7 @@ Full history is archived in [archive/](archive/): [Nov 19–23](archive/PROGRESS
   - Post-Aegis sanity (`8b80f72c`, 0% perf penalty): `regex` `0.93 ms`, `string-build` `1.11 ms`, `lexer` `1.17 ms`, `nbody` `1.64 ms`, `fib` `2.15 ms`, `word-count` `3.53 ms`, `sort` `3.61 ms`, `spectral-norm` `3.97 ms`, `binary-trees` `7.59 ms`, `mandelbrot` `10.48 ms`; binaries `280–407 KB`, RSS `4.3–5.9 MB`, FTLC compile `241–328 ms`.
   - Data Science vs Python 3.14 (`164eb62a`): beats Python 4/4 (`40.4×` matmul, `15.2×` kmeans, `8.8×` MLP, `2.81×` ETL).
   - Concurrent REST vs Go 1.27.1 (`25d6714e`, 378k reqs): `43,035` GET / `43,238` POST RPS, `6.21 MB` RSS (`8.3×` less), `554 KB` bin (`12×` smaller).
-- **In flight:** Astra Wave #2 — **`224a.1`** (Daedalus Self-Host #1: `Types`/`Tokens`/`Checker/fixed`, Astra High) and **`227g`** (`STD::Crypto` pure-Pino SHA-512/HKDF/PBKDF2/ChaCha20-Poly1305 AEAD, Astra Medium).
+- **In flight:** Astra Wave #2 — **`224a.1`** (Daedalus Self-Host #1: `Types`/`Tokens`/`Checker/fixed`, Astra High) and **`227h`** (`STD::HTML` pure-Pino typed SSR component engine, Astra Medium).
 
 ## Architecture decisions (accepted)
 
@@ -33,6 +33,8 @@ Full history is archived in [archive/](archive/): [Nov 19–23](archive/PROGRESS
 - **D-208 (Daedalus):** explicit-cast `i32`/`u32`/`u64`/`f32`/`f16`, wrapping fixed-int arithmetic, `f16` computes in `f32`, dense native vectors, canonical same-width NaN/±0 map/set keys, exact-precision `@@JSON`, opt-in `PINO_NUMERIC`.
 
 ## Done (recent)
+
+- **227g `STD::Crypto` Pure-Pino Modern Cryptography (33rd `STD::` Module)** (`2efb6cad`, Astra Medium): SHA-512, HMAC-SHA512, HKDF-SHA256, PBKDF2-SHA256, RFC 8439 ChaCha20-Poly1305 AEAD + `seal_random`/`open_random` (`7` files, max `133` LOC lib / `170` test, 0 C FFI, `20/20` FTLC & strict GCC in `780 ms`, `0` warnings/leaks, verified against official NIST/RFC vectors incl. RFC 8439 Appendix A.3 #5).
 
 - **228a Self-Host Developer Velocity Pack** (`da7e09b3`, Astra High): `ObjCache.pino` (`128` LOC, atomic rename, **`4.80×`** GCC medium / **`10.90×`** GCC high / **`4.29×`** TCC warm builds), executable-relative kit lookup in `Driver.pino`, scalar `sh_hash` + `sh_pack_edge`, and **56/56** bootstrap suites (`495` tests, byte-identical Stage 2/3, Stage 0 promoted).
 - **224-1 Normative Spec `D-208` Accepted (Daedalus)** (`03627174`, Astra Medium): accepted `D-208`, added `spec/features/numeric.md` (`NUM-1..20`, `NUM-E1..E8`) matching C99 `PINO_NUMERIC`, regenerated `spec/rules.json` (`786 → 814`, `7/7` `SpecLintTests`).

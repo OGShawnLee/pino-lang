@@ -50,6 +50,8 @@ Curated from [neon-perf-verification-report.md](../.tickets/229-aegis/neon-perf-
 
 ## Resolved (recent)
 
+- **`STD::Crypto` Pure-Pino Modern Cryptography (SHA-512, HKDF, PBKDF2, RFC 8439 ChaCha20-Poly1305 AEAD — 33rd `STD::` Module)** → `227g` (`2efb6cad`, `20/20` FTLC & strict GCC `0` warnings/leaks, `~/.pino/stdlib/Crypto/` synced).
+
 - **Self-Host Velocity Pack (`ObjCache.pino` `4.8×–10.9×` Warm Builds, Kit Lookup, Scalar Hash & 56-Suite Bootstrap)** → `228a` (`da7e09b3`, `56/56` suites, Stage 0 promoted).
 - **Normative Spec `D-208` Accepted (Daedalus, `814` Rules)** → `224-1` (`03627174`, `7/7` `SpecLintTests`).
 - **`STD::Plot` Pure-Pino SVG Data Viz (32nd `STD::` Module)** → `227f` (`ac8a9fd8`, `13/13` FTLC & strict GCC, `~/.pino/stdlib/Plot/` synced).
