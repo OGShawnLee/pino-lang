@@ -11,8 +11,8 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 - **Ticket `163` / `181` / `213` — Workspace parse cache, shared LSP project snapshot (`LSP/{imports,server}.pino`), once-per-source path normalization (`Modules.pino`) & mtime-aware directory export cache**: avoid reparsing shared dependencies and repeated workspace manifest walks per LSP edit.
 - **Ticket `206b` — Zero-extra-copy `sh_tls_text` (`CEmitter/tls.pino`)**: saves 1 buffer copy per full TLS text read.
 - **Ticket `202e` — Separate flat-JSON cursor/error frame in `json_flat.pino` (`self-host/modules/CEmitter/`)**: shrinks flat decoder stack in mixed flat+nested programs.
-- **Ticket `218c` — `STD::Redis` `RespReader:payload` per-block `reserve` (`stdlib/Redis/resp.pino`) & zero-copy UTF-8 validation predicate for `STD::WS` `send_text`**.
-- **Ticket `220b` — Cache thread state once in `regex_scan_all`/`pino_regex_replace` (`re_api.inc`) & rune-count prepass for empty-delim non-ASCII `pino_str_split` (`str_format.inc`)** *(dispatched in `221b`)*.
+- **Ticket `218c` — Zero-copy UTF-8 validation predicate for `STD::WS` `send_text`** (`STD::Redis` `RespReader:payload` per-block `reserve` resolved in `223b`).
+- **Ticket `221b` — Count prepass for dense `ReAsciiRun` `find_all` (`re_api.inc`) & non-overlapping prepass for multi-byte `pino_str_split` (`str_format.inc`)**.
 - **Ticket `201o` — Zero-copy `tls_posix_fill()` BIO (`tls_posix.inc`)**: remaining POSIX TLS optimization.
 - **Ticket `220a` (`self-host/modules/CEmitter/` — Dispatched in `221a`):** wire `pino_str_append_owned_n`, `is_keyword` `static inline`, `Role::Local` borrowed `ShRec` & unique `mut` vector specialization (`lexer`/`quicksort`), zero-RC `word-count` probes + outer `split` fusion, fast leaf `sh_dec_u`, non-negative `%`, multi-branch/param FBIP!
 
@@ -26,6 +26,13 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 - **Ticket `159`:** FTLC 0.4.26 on Windows returns `ENOSYS` from POSIX `fork()` in `pino_io.c`; worked around in `self-host` FTLC unity output via `posix_spawnp`.
 
 ## Resolved (recent — 0.6 Sprint)
+
+- **Production Cloud DB TLS Pack (`STD::Postgres` & `STD::MySQL` StartTLS + Full `caching_sha2_password` TLS, `STD::Redis` `rediss://` + Block Reserve)** → `223b` (`55988b0f`, `stdlib/{Postgres,MySQL,Redis}/`, `0/0/0` `PINO_TLS` hits on plain suites, `12/12` FTLC & strict GCC runs `0` warnings/leaks, `~/.pino/stdlib/` synced).
+- **Data Science Pack #2 — Pure-Pino `STD::DataFrame`, `STD::Tensor` (2-Layer MLP `100%` XOR) & Pino vs Python 3.14 Benchmark (`41.5×` matmul)** → `222b` (`348f4962`, `stdlib/{DataFrame,Tensor}/` + `benchmarks/data-science-vs-python/`, max `201` LOC, `12/12` FTLC/TCC/strict GCC `0` warnings/leaks, `~/.pino/stdlib/` synced — **23 `STD::` modules**).
+
+- **Data Science Pack #1 — Pure-Pino `STD::Math` & `STD::Stats` (LinAlg, LU/Cholesky/QR, FFT, OLS/Ridge/KMeans, Welch/Bootstrap — max 192 LOC, 0 C FFI)** → `222a` (`beca6d84`, `stdlib/{Math,Stats}/`, `15/15` FTLC/TCC/strict GCC `0` warnings/leaks, `~/.pino/stdlib/` synced — **21 `STD::` modules**).
+
+- **Operation Overdrive Runtime Pass 31 (Direct `ReAsciiRun` Count `-53.6%` `218 µs`, Cached Regex TLS `3,921 → 1`, Exact UTF-8 Split `-54.1%` & `pino_str_append_i64` `-62.6%`)** → `221b` (`efcc2c2a`, `runtime-re/`, `67` files UTF-8/LF, `62/62` checks, `3,551,435` checks, `allocs=58,037 == frees=58,037`, `0` warnings/leaks).
 
 - **Operation Overdrive Pass 2 (`self-host/`: True Perceus FBIP `reset`/`reuse`, `static inline` Helpers, Hoare & Invariant-Bound Range BCE, Flat 2-Field `ShVU`, SWAR `sh_split_vec` & `word-count` GCC Fix)** → `220a` (`25d6714e`, `self-host/`, `40/40` suites in `78.7 s`, FBIP `0` new allocs / `0` `rc_inc`, `0` warnings/leaks, Stage 0 promoted; Pino-GCC compute geomean `0.668×` of Rust 1.92 = **1.50× faster than Rust overall**!).
 
