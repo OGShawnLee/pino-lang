@@ -1,0 +1,105 @@
+from STD::Tensor import Tensor, LinearLayer, MLP2, from_flat, full, zeros, ones, arange, numel, at, reshape, transpose_2d, add, sub, mul, scale, broadcast_add_row, sum_all, mean_all, sum_rows, sum_cols, argmax_rows, matmul, relu, sigmoid, relu_backward, sigmoid_backward, softmax_rows, mse_loss, mse_grad, cross_entropy_loss, softmax_cross_entropy_grad
+
+fn near(a float, b float) bool { return abs(a - b) < 0.000000001 }
+
+test "rank, row-major strides, reshape and indexing" {
+  val v = arange(0.0, 12.0, 1.0):unwrap()
+  val x = reshape(v, [2, 3, 2]):unwrap()
+  assert x:strides == [6, 2, 1] and numel(x) == 12
+  assert at(x, [1, 1, 0]):unwrap() == 8.0
+  assert at(x, [0, 3, 0]) is Result::Failure
+  assert at(x, [1]) is Result::Failure
+  assert reshape(x, [2, 2]) is Result::Failure
+  assert transpose_2d(x) is Result::Failure
+  assert zeros([2, -1]) is Result::Failure
+  assert from_flat([2], [1.0]) is Result::Failure
+}
+
+test "matrix operations, broadcasting and reductions" {
+  val x = reshape(arange(1.0, 7.0, 1.0):unwrap(), [2, 3]):unwrap()
+  val t = transpose_2d(x):unwrap()
+  assert t:shape == [3, 2] and t:data == [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+  assert matmul(x, t):unwrap():data == [14.0, 32.0, 32.0, 77.0]
+  assert matmul(x, x) is Result::Failure
+  val b = from_flat([3], [1.0, 2.0, 3.0]):unwrap()
+  val y = broadcast_add_row(x, b):unwrap()
+  assert y:data == [2.0, 4.0, 6.0, 5.0, 7.0, 9.0]
+  assert broadcast_add_row(x, reshape(b, [1, 3]):unwrap()):unwrap():data == y:data
+  assert broadcast_add_row(x, t) is Result::Failure
+  assert sum_all(x) == 21.0 and mean_all(x) == 3.5
+  assert sum_rows(x):unwrap():data == [6.0, 15.0]
+  assert sum_cols(x):unwrap():data == [5.0, 7.0, 9.0]
+  assert argmax_rows(x):unwrap() == [2, 2]
+  assert add(x, x):unwrap():data == scale(x, 2.0):data
+  assert sub(y, x):unwrap():data == [1.0, 2.0, 3.0, 1.0, 2.0, 3.0]
+  assert mul(x, full([2, 3], 2.0):unwrap()):unwrap():data == scale(x, 2.0):data
+  assert add(x, t) is Result::Failure
+}
+
+test "activations, stable classification and loss gradients" {
+  val x = from_flat([1, 3], [-1.0, 0.0, 2.0]):unwrap()
+  val g = ones([1, 3]):unwrap()
+  assert relu(x):data == [0.0, 0.0, 2.0]
+  assert relu_backward(x, g):unwrap():data == [0.0, 0.0, 1.0]
+  assert sigmoid(x):data[1] == 0.5 and sigmoid_backward(x, g):unwrap():data[1] == 0.25
+  assert near(mse_loss(x, g):unwrap(), 2.0)
+  assert near(mse_grad(x, g):unwrap():data[0], -4.0 / 3.0)
+  val logits = from_flat([2, 2], [1000.0, -1000.0, 0.0, 0.0]):unwrap()
+  assert softmax_rows(logits):unwrap():data == [1.0, 0.0, 0.5, 0.5]
+  assert near(cross_entropy_loss(logits, [1, 0]):unwrap(), (2000.0 + log(2.0)) / 2.0)
+  assert softmax_cross_entropy_grad(logits, [1, 0]):unwrap():data == [0.5, -0.5, -0.25, 0.25]
+  assert cross_entropy_loss(logits, [0, 2]) is Result::Failure
+}
+
+fn shifted(x Tensor, i int, delta float) Tensor {
+  var data = x:data
+  data[i] += delta
+  return from_flat(x:shape, data):unwrap()
+}
+
+fn objective(w Tensor, b Tensor, x Tensor) float {
+  val layer = LinearLayer { weights: w, bias: b }
+  return cross_entropy_loss(layer:forward(x):unwrap(), [0, 1]):unwrap()
+}
+
+test "linear backward agrees with centered differences for every parameter and input" {
+  val x = from_flat([2, 3], [0.1, 0.5, -0.3, 0.4, 0.8, 0.2]):unwrap()
+  val layer = LinearLayer::init_seeded(3, 2, 72):unwrap()
+  val w = layer:weights
+  val b = layer:bias
+  val logits = layer:forward(x):unwrap()
+  val grad = layer:backward(x, softmax_cross_entropy_grad(logits, [0, 1]):unwrap()):unwrap()
+  val h = 0.000001
+  for i in numel(w) {
+    val plus = objective(shifted(w, i, h), b, x)
+    val minus = objective(shifted(w, i, -h), b, x)
+    assert abs((plus - minus) / (2.0 * h) - grad:weights:data[i]) < 0.00001
+  }
+  for i in numel(b) {
+    val plus = objective(w, shifted(b, i, h), x)
+    val minus = objective(w, shifted(b, i, -h), x)
+    assert abs((plus - minus) / (2.0 * h) - grad:bias:data[i]) < 0.00001
+  }
+  for i in numel(x) {
+    val plus = objective(w, b, shifted(x, i, h))
+    val minus = objective(w, b, shifted(x, i, -h))
+    assert abs((plus - minus) / (2.0 * h) - grad:input:data[i]) < 0.00001
+  }
+}
+
+fn train(data []float, labels []int) []int {
+  val x = from_flat([labels:len, 2], data):unwrap()
+  var net = MLP2::init_seeded(2, 16, 2, 42):unwrap()
+  for _ in 300 { net:train_step(x, labels, 0.2):unwrap() }
+  return net:predict_classes(x):unwrap()
+}
+
+test "deterministic XOR reaches full accuracy" {
+  val labels = [0, 1, 1, 0]
+  assert train([0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0], labels) == labels
+}
+
+test "linearly separable points reach full accuracy" {
+  val labels = [0, 0, 0, 1, 1, 1]
+  assert train([-2.0, 0.0, -1.0, 1.0, -1.0, -1.0, 2.0, 0.0, 1.0, 1.0, 1.0, -1.0], labels) == labels
+}

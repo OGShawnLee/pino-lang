@@ -1,0 +1,159 @@
+module Tensor
+
+import STD::Math
+
+pub struct Tensor {
+  pub shape []int
+  pub strides []int
+  pub data []float
+}
+
+fn size(shape []int) Result[int, string] {
+  var n = 1
+  for d in shape {
+    if d <= 0 or n > 1152921504606846975 // d { return Result::Failure("Invalid tensor dimensions.") }
+    n *= d
+  }
+  return Result::Success(n)
+}
+
+pub fn from_flat(shape []int, data []float) Result[Tensor, string] {
+  var n = size(shape)?
+  if n != data:len { return Result::Failure("Data length does not match shape.") }
+  var strides = []int
+  for d in shape {
+    n = n // d
+    strides:push(n)
+  }
+  return Result::Success(Tensor { shape: shape, strides: strides, data: data })
+}
+
+fn filled(n int, value float) []float {
+  var out = []float
+  out:reserve(n)
+  for _ in n { out:push(value) }
+  return out
+}
+
+pub fn full(shape []int, value float) Result[Tensor, string] {
+  val n = size(shape)?
+  return from_flat(shape, filled(n, value))
+}
+
+pub fn zeros(shape []int) Result[Tensor, string] { return full(shape, 0.0) }
+pub fn ones(shape []int) Result[Tensor, string] { return full(shape, 1.0) }
+
+pub fn arange(start float, stop float, step float) Result[Tensor, string] {
+  val data = Math::arange(start, stop, step)
+  return from_flat([data:len], data)
+}
+
+pub fn numel(x Tensor) int { return x:data:len }
+
+pub fn at(x Tensor, indices []int) Result[float, string] {
+  if indices:len != x:shape:len { return Result::Failure("Index rank mismatch.") }
+  var pos = 0
+  for i, index in indices {
+    if index < 0 or index >= x:shape[i] { return Result::Failure("Index out of bounds.") }
+    pos += index * x:strides[i]
+  }
+  return Result::Success(x:data[pos])
+}
+
+pub fn reshape(x Tensor, shape []int) Result[Tensor, string] { return from_flat(shape, x:data) }
+
+pub fn transpose_2d(x Tensor) Result[Tensor, string] {
+  if x:shape:len != 2 { return Result::Failure("Expected a matrix.") }
+  val rows = x:shape[0]
+  val cols = x:shape[1]
+  var out = []float
+  out:reserve(numel(x))
+  for j in cols {
+    for i in rows { out:push(x:data[i * cols + j]) }
+  }
+  return from_flat([cols, rows], out)
+}
+
+fn like(x Tensor, data []float) Tensor { return Tensor { shape: x:shape, strides: x:strides, data: data } }
+
+pub fn add(a Tensor, b Tensor) Result[Tensor, string] {
+  if a:shape != b:shape { return Result::Failure("Shape mismatch.") }
+  var out = []float
+  out:reserve(numel(a))
+  for i in numel(a) { out:push(a:data[i] + b:data[i]) }
+  return Result::Success(like(a, out))
+}
+
+pub fn sub(a Tensor, b Tensor) Result[Tensor, string] {
+  if a:shape != b:shape { return Result::Failure("Shape mismatch.") }
+  var out = []float
+  out:reserve(numel(a))
+  for i in numel(a) { out:push(a:data[i] - b:data[i]) }
+  return Result::Success(like(a, out))
+}
+
+pub fn mul(a Tensor, b Tensor) Result[Tensor, string] {
+  if a:shape != b:shape { return Result::Failure("Shape mismatch.") }
+  var out = []float
+  out:reserve(numel(a))
+  for i in numel(a) { out:push(a:data[i] * b:data[i]) }
+  return Result::Success(like(a, out))
+}
+
+pub fn scale(x Tensor, factor float) Tensor { return like(x, Math::vec_scale(x:data, factor)) }
+
+pub fn broadcast_add_row(x Tensor, bias Tensor) Result[Tensor, string] {
+  if x:shape:len != 2 { return Result::Failure("Expected a matrix.") }
+  val n = x:shape[1]
+  if bias:shape != [n] and bias:shape != [1, n] { return Result::Failure("Expected one bias per column.") }
+  var out = []float
+  out:reserve(numel(x))
+  for i in x:shape[0] {
+    for j in n { out:push(x:data[i * n + j] + bias:data[j]) }
+  }
+  return Result::Success(like(x, out))
+}
+
+pub fn sum_all(x Tensor) float {
+  var total = 0.0
+  for v in x:data { total += v }
+  return total
+}
+
+pub fn mean_all(x Tensor) float { return sum_all(x) / float(numel(x)) }
+
+# Reduce each row to one value.
+pub fn sum_rows(x Tensor) Result[Tensor, string] {
+  if x:shape:len != 2 { return Result::Failure("Expected a matrix.") }
+  val n = x:shape[1]
+  var out = []float
+  for i in x:shape[0] {
+    var total = 0.0
+    for j in n { total += x:data[i * n + j] }
+    out:push(total)
+  }
+  return from_flat([x:shape[0]], out)
+}
+
+pub fn sum_cols(x Tensor) Result[Tensor, string] {
+  if x:shape:len != 2 { return Result::Failure("Expected a matrix.") }
+  val n = x:shape[1]
+  var out = filled(n, 0.0)
+  for i in x:shape[0] {
+    for j in n { out[j] += x:data[i * n + j] }
+  }
+  return from_flat([n], out)
+}
+
+pub fn argmax_rows(x Tensor) Result[[]int, string] {
+  if x:shape:len != 2 { return Result::Failure("Expected a matrix.") }
+  val n = x:shape[1]
+  var out = []int
+  for i in x:shape[0] {
+    val base = i * n
+    var best = 0
+    for j in 1 .. n { if x:data[base + j] > x:data[base + best] { best = j } }
+    out:push(best)
+  }
+  return Result::Success(out)
+}

@@ -1,0 +1,139 @@
+module DataFrame
+
+pub union Column {
+  Ints([]int)
+  Floats([]float)
+  Strings([]string)
+  Bools([]bool)
+}
+
+pub struct NamedColumn {
+  pub name string
+  pub col Column
+}
+
+pub struct DataFrame {
+  pub columns []NamedColumn
+  pub rows int
+}
+
+pub fn empty() DataFrame { return DataFrame { columns: []NamedColumn, rows: 0 } }
+pub fn height(df DataFrame) int { return df:rows }
+pub fn width(df DataFrame) int { return df:columns:len }
+
+fn length(col Column) int {
+  match col {
+    when Column::Ints(xs) { return xs:len }
+    when Column::Floats(xs) { return xs:len }
+    when Column::Strings(xs) { return xs:len }
+    when Column::Bools(xs) { return xs:len }
+  }
+}
+
+pub fn from_columns(columns []NamedColumn) Result[DataFrame, string] {
+  if columns:len == 0 { return Result::Success(empty()) }
+  val n = length(columns[0]:col)
+  var seen = map[string, bool]
+  for item in columns {
+    val name = item:name
+    if name:trim() == "" or name in seen { return Result::Failure("Invalid or duplicate column '$name'.") }
+    if length(item:col) != n { return Result::Failure("Column lengths differ.") }
+    seen[name] = true
+  }
+  return Result::Success(DataFrame { columns: columns, rows: n })
+}
+
+pub fn column_names(df DataFrame) []string {
+  var names = []string
+  for item in df:columns { names:push(item:name) }
+  return names
+}
+
+pub fn column(df DataFrame, name string) Result[Column, string] {
+  for item in df:columns { if item:name == name { return Result::Success(item:col) } }
+  return Result::Failure("Missing column '$name'.")
+}
+
+pub fn select(df DataFrame, names []string) Result[DataFrame, string] {
+  var columns = []NamedColumn
+  for name in names {
+    val col = column(df, name)?
+    columns:push(NamedColumn { name: name, col: col })
+  }
+  if columns:len == 0 { return Result::Success(DataFrame { columns: columns, rows: df:rows }) }
+  return from_columns(columns)
+}
+
+pub fn drop(df DataFrame, names []string) Result[DataFrame, string] {
+  var remove = map[string, bool]
+  for name in names {
+    if column(df, name) is Result::Failure { return Result::Failure("Missing column '$name'.") }
+    remove[name] = true
+  }
+  var columns = []NamedColumn
+  for item in df:columns { if not (item:name in remove) { columns:push(item) } }
+  return Result::Success(DataFrame { columns: columns, rows: df:rows })
+}
+
+pub fn with_column(df DataFrame, name string, col Column) Result[DataFrame, string] {
+  if (df:rows != 0 or width(df) != 0) and length(col) != df:rows { return Result::Failure("Column lengths differ.") }
+  var columns = df:columns
+  val item = NamedColumn { name: name, col: col }
+  for i in columns:len {
+    if columns[i]:name == name {
+      columns[i] = item
+      return from_columns(columns)
+    }
+  }
+  columns:push(item)
+  return from_columns(columns)
+}
+
+fn take(col Column, indices []int) Column {
+  match col {
+    when Column::Ints(xs) {
+      var out = []int
+      out:reserve(indices:len)
+      for i in indices { out:push(xs[i]) }
+      return Column::Ints(out)
+    }
+    when Column::Floats(xs) {
+      var out = []float
+      out:reserve(indices:len)
+      for i in indices { out:push(xs[i]) }
+      return Column::Floats(out)
+    }
+    when Column::Strings(xs) {
+      var out = []string
+      out:reserve(indices:len)
+      for i in indices { out:push(xs[i]) }
+      return Column::Strings(out)
+    }
+    when Column::Bools(xs) {
+      var out = []bool
+      out:reserve(indices:len)
+      for i in indices { out:push(xs[i]) }
+      return Column::Bools(out)
+    }
+  }
+}
+
+fn gather(df DataFrame, indices []int) DataFrame {
+  var columns = []NamedColumn
+  for item in df:columns {
+    columns:push(NamedColumn { name: item:name, col: take(item:col, indices) })
+  }
+  return DataFrame { columns: columns, rows: indices:len }
+}
+
+pub fn slice(df DataFrame, start int, count int) DataFrame {
+  val lo = min(df:rows, max(0, start))
+  val n = min(df:rows - lo, max(0, count))
+  var indices = []int
+  indices:reserve(n)
+  for i in n { indices:push(lo + i) }
+  return gather(df, indices)
+}
+
+pub fn head(df DataFrame, n int) DataFrame { return slice(df, 0, n) }
+pub fn tail(df DataFrame, n int) DataFrame { return slice(df, df:rows - max(0, n), n) }

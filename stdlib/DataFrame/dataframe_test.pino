@@ -1,0 +1,89 @@
+from STD::DataFrame import DataFrame, Column, NamedColumn, empty, from_columns, height, width, column_names, column, select, drop, with_column, head, tail, slice, from_csv, to_csv, render, filter_rows, sort_by, group_by_agg, inner_join, left_join, describe
+
+fn sample() DataFrame {
+  return from_csv("id,name,price,ok\n2,b,2.5,true\n1,a,3.5,false\n3,a,1.5,true"):unwrap()
+}
+
+fn active(df DataFrame, i int) bool {
+  match column(df, "ok"):unwrap() {
+    when Column::Bools(xs) { return xs[i] }
+    else { return false }
+  }
+}
+
+test "CSV inference, escaping, empty cells and round trip" {
+  val df = sample()
+  assert height(df) == 3 and width(df) == 4
+  assert column(df, "id"):unwrap() is Column::Ints
+  assert column(df, "name"):unwrap() is Column::Strings
+  assert column(df, "price"):unwrap() is Column::Floats
+  assert column(df, "ok"):unwrap() is Column::Bools
+  val text = "name,x\r\n\"A,B\",1\r\n\"a\"\"b\","
+  val parsed = from_csv(text):unwrap()
+  assert column(parsed, "x"):unwrap() is Column::Strings
+  assert to_csv(parsed) == text
+  assert to_csv(from_csv(to_csv(df)):unwrap()) == to_csv(df)
+  assert from_csv("x,x\n1,2") is Result::Failure
+  assert from_csv("x,y\n1") is Result::Failure
+  assert from_csv("") is Result::Failure
+}
+
+test "projection, replacement, slicing and shape validation" {
+  val df = sample()
+  assert width(empty()) == 0
+  assert column_names(select(df, ["name", "id"]):unwrap()) == ["name", "id"]
+  assert column_names(drop(df, ["ok", "price"]):unwrap()) == ["id", "name"]
+  val replaced = with_column(df, "id", Column::Ints([8, 9, 10])):unwrap()
+  assert width(replaced) == 4 and to_csv(head(replaced, 1)):contains("8,b")
+  assert width(with_column(df, "num", Column::Ints([1, 2, 3])):unwrap()) == 5
+  assert to_csv(tail(df, 2)) == to_csv(slice(df, 1, 5))
+  assert height(slice(df, 9, 1)) == 0
+  assert select(df, ["absent"]) is Result::Failure
+  assert drop(df, ["absent"]) is Result::Failure
+  assert with_column(df, "x", Column::Ints([1])) is Result::Failure
+  val a = NamedColumn { name: "a", col: Column::Bools([true]) }
+  val b = NamedColumn { name: "b", col: Column::Ints([1, 2]) }
+  assert from_columns([a, b]) is Result::Failure
+  assert from_columns([a, a]) is Result::Failure
+}
+
+test "filtering and stable sorting across all four types" {
+  val df = sample()
+  assert height(filter_rows(df, active)) == 2
+  assert to_csv(head(sort_by(df, "id", true):unwrap(), 1)):contains("1,a")
+  assert to_csv(head(sort_by(df, "price", false):unwrap(), 1)):contains("1,a")
+  assert to_csv(sort_by(df, "name", true):unwrap()):contains("1,a,3.5,false\r\n3,a")
+  assert to_csv(sort_by(df, "ok", false):unwrap()):contains("2,b,2.5,true\r\n3,a")
+  assert sort_by(df, "missing", true) is Result::Failure
+}
+
+test "hash aggregation preserves first appearance" {
+  val df = sample()
+  assert to_csv(group_by_agg(df, "name", "price", "count"):unwrap()) == "name,count\r\nb,1\r\na,2"
+  assert to_csv(group_by_agg(df, "name", "price", "sum"):unwrap()):contains("a,5.0")
+  assert to_csv(group_by_agg(df, "name", "price", "mean"):unwrap()):contains("a,2.5")
+  assert to_csv(group_by_agg(df, "name", "price", "min"):unwrap()):contains("a,1.5")
+  assert to_csv(group_by_agg(df, "name", "price", "max"):unwrap()):contains("a,3.5")
+  assert height(group_by_agg(df, "id", "id", "sum"):unwrap()) == 3
+  assert group_by_agg(df, "id", "name", "sum") is Result::Failure
+}
+
+test "many-to-many joins, missing keys and suffixes" {
+  val a = from_csv("id,v\n1,a\n2,b\n1,c"):unwrap()
+  val b = from_csv("id,v\n1,4\n1,5\n3,6"):unwrap()
+  val inner = inner_join(a, b, "id"):unwrap()
+  assert to_csv(inner) == "id,v,v_right\r\n1,a,4\r\n1,a,5\r\n1,c,4\r\n1,c,5"
+  val outer = left_join(a, b, "id"):unwrap()
+  assert height(outer) == 5 and to_csv(outer):contains("2,b,\r\n")
+  assert column(outer, "v_right"):unwrap() is Column::Strings
+  assert inner_join(a, b, "missing") is Result::Failure
+  assert height(inner_join(a, a, "v"):unwrap()) == 3
+}
+
+test "numeric descriptions and aligned rendering" {
+  val stats = describe(sample()):unwrap()
+  assert stats:len == 2 and stats[0]:name == "id" and stats[0]:stats:mean == 2.0
+  assert stats[1]:stats:p50 == 2.5
+  val df = from_csv("x,y\n1,ab\n2,c"):unwrap()
+  assert render(df, 1) == "+---+----+\n| x | y  |\n+---+----+\n| 1 | ab |\n+---+----+\n1 more rows"
+}

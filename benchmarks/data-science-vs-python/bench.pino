@@ -1,0 +1,113 @@
+import STD::Math
+import STD::Stats
+from STD::DataFrame import Column, DataFrame, from_csv, filter_rows, group_by_agg, inner_join, column
+from STD::Tensor import MLP2, from_flat
+
+fn matmul_128() int {
+  var a = []float
+  var b = []float
+  for i in 16384 {
+    a:push(float(i * 7 % 19 - 9))
+    b:push(float(i * 3 % 13 - 6))
+  }
+  val left = Math::from_flat(128, 128, a):unwrap()
+  val right = Math::from_flat(128, 128, b):unwrap()
+  val product = Math::matmul(left, right):unwrap()
+  var check = 0
+  for i, v in product:data { check += int(v) * (i % 97 + 1) }
+  return check
+}
+
+fn keep(df DataFrame, i int) bool {
+  match df:columns[1]:col {
+    when Column::Ints(xs) { return xs[i] >= 25 }
+    else { return false }
+  }
+}
+
+fn dataframe_etl() int {
+  var lines = ["key,amount"]
+  for i in 10000 { lines:push("$(i % 64),$(i * 17 % 101)") }
+  val df = from_csv(lines:join("\n")):unwrap()
+  val grouped = group_by_agg(filter_rows(df, keep), "key", "amount", "sum"):unwrap()
+  var lookup = ["key,weight"]
+  for i in 64 { lookup:push("$i,$(i + 1)") }
+  val weights = from_csv(lookup:join("\n")):unwrap()
+  val joined = inner_join(grouped, weights, "key"):unwrap()
+  var totals = []float
+  match column(joined, "sum"):unwrap() {
+    when Column::Floats(xs) { totals = xs }
+    else { panic("Expected sums.") }
+  }
+  var check = 0
+  match column(joined, "weight"):unwrap() {
+    when Column::Ints(xs) {
+      for i in joined:rows { check += int(totals[i]) * xs[i] }
+    }
+    else { panic("Expected weights.") }
+  }
+  return check
+}
+
+fn stats_kmeans() int {
+  var data = []float
+  var y = []float
+  for i in 4000 {
+    val a = float((i % 4) * 100 + i % 11)
+    val b = float(i * 7 % 13)
+    val c = float(i * 5 % 17)
+    val d = float(i * 3 % 19)
+    data:push(a)
+    data:push(b)
+    data:push(c)
+    data:push(d)
+    y:push(3.0 + 2.0 * a - b + 4.0 * c - 5.0 * d)
+  }
+  val x = Math::from_flat(4000, 4, data):unwrap()
+  val fit = Stats::ols_fit(x, y):unwrap()
+  val k = if args():len == 0 then 4 else int(args()[0]):unwrap()
+  val clusters = Stats::kmeans_fit(x, k, 20, 42):unwrap()
+  var check = int(round(fit:intercept * 1000.0)) + int(round(clusters:inertia * 1000.0))
+  for j, beta in fit:coefficients { check += int(round(beta * 1000.0)) * (j + 1) }
+  for i, label in clusters:assignments { check += (i + 1) * label }
+  return check
+}
+
+fn mlp_train() int {
+  var data = []float
+  var labels = []int
+  for i in 128 {
+    val a = i % 2
+    val b = (i // 2) % 2
+    data:push(float(a))
+    data:push(float(b))
+    labels:push(a ^ b)
+  }
+  val x = from_flat([128, 2], data):unwrap()
+  var net = MLP2::init_seeded(2, 16, 2, 42):unwrap()
+  var loss = 0.0
+  for _ in 100 { loss = net:train_step(x, labels, 0.2):unwrap() }
+  val pred = net:predict_classes(x):unwrap()
+  var check = int(round(loss * 1000000.0))
+  for i, label in pred { check += (i + 1) * label }
+  return check
+}
+
+fn measure(name string, workload fn () -> int, repetitions int) {
+  val expected = workload()
+  for _ in 3 {
+    val start = monotonic_ms()
+    for _ in repetitions {
+      if workload() != expected { panic("Nondeterministic checksum.") }
+    }
+    val elapsed = monotonic_ms() - start
+    println("$name $(float(elapsed) / float(repetitions)) $expected")
+  }
+}
+
+fn main {
+  measure("matmul_128", matmul_128, 12)
+  measure("dataframe_etl", dataframe_etl, 2)
+  measure("stats_kmeans", stats_kmeans, 5)
+  measure("mlp_train", mlp_train, 1)
+}

@@ -1,0 +1,201 @@
+module Tensor
+
+import STD::Math
+
+# Reuse Math's contiguous i-k-j kernel without converting individual elements.
+pub fn matmul(a Tensor, b Tensor) Result[Tensor, string] {
+  if a:shape:len != 2 or b:shape:len != 2 { return Result::Failure("Expected two matrices.") }
+  val x = Math::from_flat(a:shape[0], a:shape[1], a:data)?
+  val y = Math::from_flat(b:shape[0], b:shape[1], b:data)?
+  val out = Math::matmul(x, y)?
+  return from_flat([out:rows, out:cols], out:data)
+}
+
+pub fn relu(x Tensor) Tensor {
+  var out = []float
+  out:reserve(numel(x))
+  for v in x:data { out:push(Math::relu(v)) }
+  return like(x, out)
+}
+
+pub fn relu_backward(x Tensor, grad Tensor) Result[Tensor, string] {
+  if x:shape != grad:shape { return Result::Failure("Gradient shape mismatch.") }
+  var out = []float
+  out:reserve(numel(x))
+  for i in numel(x) { out:push(if x:data[i] > 0.0 then grad:data[i] else 0.0) }
+  return Result::Success(like(x, out))
+}
+
+pub fn sigmoid(x Tensor) Tensor {
+  var out = []float
+  out:reserve(numel(x))
+  for v in x:data { out:push(Math::sigmoid(v)) }
+  return like(x, out)
+}
+
+pub fn sigmoid_backward(x Tensor, grad Tensor) Result[Tensor, string] {
+  if x:shape != grad:shape { return Result::Failure("Gradient shape mismatch.") }
+  var out = []float
+  out:reserve(numel(x))
+  for i in numel(x) {
+    val y = Math::sigmoid(x:data[i])
+    out:push(grad:data[i] * y * (1.0 - y))
+  }
+  return Result::Success(like(x, out))
+}
+
+pub fn mse_loss(pred Tensor, target Tensor) Result[float, string] {
+  if pred:shape != target:shape { return Result::Failure("Target shape mismatch.") }
+  var total = 0.0
+  for i in numel(pred) {
+    val d = pred:data[i] - target:data[i]
+    total += d * d
+  }
+  return Result::Success(total / float(numel(pred)))
+}
+
+pub fn mse_grad(pred Tensor, target Tensor) Result[Tensor, string] {
+  val diff = sub(pred, target)?
+  return Result::Success(scale(diff, 2.0 / float(numel(pred))))
+}
+
+fn peak(x Tensor, start int, n int) float {
+  var top = x:data[start]
+  for j in 1 .. n { top = max(top, x:data[start + j]) }
+  return top
+}
+
+pub fn softmax_rows(x Tensor) Result[Tensor, string] {
+  if x:shape:len != 2 { return Result::Failure("Expected a matrix.") }
+  val n = x:shape[1]
+  var out = []float
+  out:reserve(numel(x))
+  for i in x:shape[0] {
+    val start = i * n
+    val top = peak(x, start, n)
+    var total = 0.0
+    for j in n {
+      val e = pow(2.718281828459045, x:data[start + j] - top)
+      total += e
+      out:push(e)
+    }
+    for j in n { out[start + j] /= total }
+  }
+  return Result::Success(like(x, out))
+}
+
+fn valid_labels(x Tensor, labels []int) bool {
+  if x:shape:len != 2 or labels:len != x:shape[0] { return false }
+  for y in labels { if y < 0 or y >= x:shape[1] { return false } }
+  return true
+}
+
+# Work in shifted logit space even when the target probability underflows.
+pub fn cross_entropy_loss(x Tensor, labels []int) Result[float, string] {
+  if not valid_labels(x, labels) { return Result::Failure("Invalid class labels.") }
+  val n = x:shape[1]
+  var loss = 0.0
+  for i, y in labels {
+    val start = i * n
+    val top = peak(x, start, n)
+    var total = 0.0
+    for j in n { total += pow(2.718281828459045, x:data[start + j] - top) }
+    loss += (top - x:data[start + y]) + log(total)
+  }
+  return Result::Success(loss / float(labels:len))
+}
+
+pub fn softmax_cross_entropy_grad(x Tensor, labels []int) Result[Tensor, string] {
+  if not valid_labels(x, labels) { return Result::Failure("Invalid class labels.") }
+  val probs = softmax_rows(x)?
+  var data = probs:data
+  for i, y in labels { data[i * x:shape[1] + y] -= 1.0 }
+  return Result::Success(scale(like(x, data), 1.0 / float(labels:len)))
+}
+
+pub struct Gradients {
+  pub input Tensor
+  pub weights Tensor
+  pub bias Tensor
+}
+
+pub struct LinearLayer {
+  pub mut weights Tensor
+  pub mut bias Tensor
+
+  pub static fn init_seeded(inputs int, outputs int, seed int) Result[LinearLayer, string] {
+    val count = size([inputs, outputs])?
+    val limit = sqrt(6.0 / float(inputs + outputs))
+    var state = abs(seed % 2147483646) + 1
+    var data = []float
+    data:reserve(count)
+    for _ in count {
+      state = state * 48271 % 2147483647
+      data:push((2.0 * float(state) / 2147483647.0 - 1.0) * limit)
+    }
+    val w = from_flat([inputs, outputs], data)?
+    val b = zeros([outputs])?
+    return Result::Success(LinearLayer { weights: w, bias: b })
+  }
+
+  pub fn forward(x Tensor) Result[Tensor, string] {
+    val output = matmul(x, self:weights)?
+    return broadcast_add_row(output, self:bias)
+  }
+
+  pub fn backward(x Tensor, grad Tensor) Result[Gradients, string] {
+    if x:shape:len != 2 or self:weights:shape:len != 2 or x:shape[1] != self:weights:shape[0] or grad:shape != [x:shape[0], self:weights:shape[1]] {
+      return Result::Failure("Incompatible input or upstream gradient.")
+    }
+    val xt = transpose_2d(x)?
+    val wt = transpose_2d(self:weights)?
+    val dx = matmul(grad, wt)?
+    val dw = matmul(xt, grad)?
+    val db = sum_cols(grad)?
+    return Result::Success(Gradients { input: dx, weights: dw, bias: db })
+  }
+
+  pub mut fn sgd_update(grad Gradients, rate float) Result[void, string] {
+    if rate < 0.0 { return Result::Failure("Negative learning rate.") }
+    val w = sub(self:weights, scale(grad:weights, rate))?
+    val b = sub(self:bias, scale(grad:bias, rate))?
+    self:weights = w
+    self:bias = b
+    return Result::Success
+  }
+}
+
+pub struct MLP2 {
+  pub mut hidden LinearLayer
+  pub mut output LinearLayer
+
+  pub static fn init_seeded(inputs int, hidden int, classes int, seed int) Result[MLP2, string] {
+    val first = LinearLayer::init_seeded(inputs, hidden, seed)?
+    val second = LinearLayer::init_seeded(hidden, classes, seed % 2147483646 + 1)?
+    return Result::Success(MLP2 { hidden: first, output: second })
+  }
+
+  pub fn forward(x Tensor) Result[Tensor, string] {
+    val z = self:hidden:forward(x)?
+    return self:output:forward(relu(z))
+  }
+
+  pub fn predict_classes(x Tensor) Result[[]int, string] {
+    val logits = self:forward(x)?
+    return argmax_rows(logits)
+  }
+
+  pub mut fn train_step(x Tensor, labels []int, rate float) Result[float, string] {
+    val z = self:hidden:forward(x)?
+    val h = relu(z)
+    val logits = self:output:forward(h)?
+    val loss = cross_entropy_loss(logits, labels)?
+    val dy = softmax_cross_entropy_grad(logits, labels)?
+    val second = self:output:backward(h, dy)?
+    val dz = relu_backward(z, second:input)?
+    val first = self:hidden:backward(x, dz)?
+    self:hidden:sgd_update(first, rate)?
+    self:output:sgd_update(second, rate)?
+    return Result::Success(loss)
+  }
+}

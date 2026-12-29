@@ -1,0 +1,111 @@
+module DataFrame
+
+import STD::CSV
+
+fn infer(values []string) Column {
+  if values:len == 0 { return Column::Strings(values) }
+  for v in values { if v == "" { return Column::Strings(values) } }
+  var ints = []int
+  for v in values {
+    match int(v) {
+      when Result::Success(x) { ints:push(x) }
+      else { break }
+    }
+  }
+  if ints:len == values:len { return Column::Ints(ints) }
+  var floats = []float
+  for v in values {
+    match float(v) {
+      when Result::Success(x) { floats:push(x) }
+      else { break }
+    }
+  }
+  if floats:len == values:len { return Column::Floats(floats) }
+  var flags = []bool
+  for v in values {
+    if v != "true" and v != "false" { return Column::Strings(values) }
+    flags:push(v == "true")
+  }
+  return Column::Bools(flags)
+}
+
+pub fn from_csv(text string) Result[DataFrame, string] {
+  val rows = CSV::parse(text)?
+  if rows:len == 0 { return Result::Failure("Missing CSV header.") }
+  val names = rows[0]
+  for i in 1 .. rows:len {
+    if rows[i]:len != names:len { return Result::Failure("Incorrect field count at row $i.") }
+  }
+  var columns = []NamedColumn
+  for j in names:len {
+    var values = []string
+    values:reserve(rows:len - 1)
+    for i in 1 .. rows:len { values:push(rows[i][j]) }
+    columns:push(NamedColumn { name: names[j], col: infer(values) })
+  }
+  return from_columns(columns)
+}
+
+fn cell(col Column, i int) string {
+  match col {
+    when Column::Ints(xs) { return str(xs[i]) }
+    when Column::Floats(xs) { return str(xs[i]) }
+    when Column::Bools(xs) { return str(xs[i]) }
+    when Column::Strings(xs) { return xs[i] }
+  }
+}
+
+pub fn to_csv(df DataFrame) string {
+  if width(df) == 0 { return "" }
+  var rows = [column_names(df)]
+  for i in df:rows {
+    var row = []string
+    for item in df:columns { row:push(cell(item:col, i)) }
+    rows:push(row)
+  }
+  return CSV::stringify(rows)
+}
+
+fn repeat_char(c string, n int) string {
+  var out = ""
+  for _ in n { out += c }
+  return out
+}
+
+fn printable(s string) string {
+  return s:replace("\r", "\\r"):replace("\n", "\\n"):replace("\t", "\\t")
+}
+
+pub fn render(df DataFrame, max_rows int) string {
+  if width(df) == 0 { return "" }
+  val n = min(df:rows, max(0, max_rows))
+  var widths = []int
+  var header = []string
+  for item in df:columns {
+    val name = printable(item:name)
+    header:push(name)
+    widths:push(name:len)
+  }
+  var rows = [header]
+  for i in n {
+    var row = []string
+    for j, item in df:columns {
+      val s = printable(cell(item:col, i))
+      widths[j] = max(widths[j], s:len)
+      row:push(s)
+    }
+    rows:push(row)
+  }
+  var bars = []string
+  for w in widths { bars:push(repeat_char("-", w + 2)) }
+  val border = "+" + bars:join("+") + "+"
+  var lines = [border]
+  for i, row in rows {
+    var parts = []string
+    for j, s in row { parts:push(s + repeat_char(" ", widths[j] - s:len)) }
+    lines:push("| " + parts:join(" | ") + " |")
+    if i == 0 or i == n { lines:push(border) }
+  }
+  if n < df:rows { lines:push("$(df:rows - n) more rows") }
+  return lines:join("\n")
+}
