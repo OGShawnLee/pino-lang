@@ -1,0 +1,192 @@
+module Stats
+
+pub struct Summary {
+  pub count int
+  pub mean float
+  pub std float
+  pub min float
+  pub p25 float
+  pub p50 float
+  pub p75 float
+  pub max float
+}
+
+pub struct MinMax {
+  pub min float
+  pub max float
+}
+
+pub struct Histogram {
+  pub edges []float
+  pub counts []int
+}
+
+# Neumaier compensated summation.
+pub fn sum(xs []float) float {
+  var total = 0.0
+  var correction = 0.0
+  for x in xs {
+    val next = total + x
+    if abs(total) >= abs(x) { correction += (total - next) + x }
+    else { correction += (x - next) + total }
+    total = next
+  }
+  return total + correction
+}
+
+pub fn mean(xs []float) Result[float, string] {
+  if xs:len == 0 { return Result::Failure("Empty sample.") }
+  return Result::Success(sum(xs) / float(xs:len))
+}
+
+fn centered_squares(xs []float, center float) float {
+  var total = 0.0
+  for x in xs {
+    val d = x - center
+    total += d * d
+  }
+  return total
+}
+
+pub fn variance(xs []float) Result[float, string] {
+  val center = mean(xs)?
+  return Result::Success(centered_squares(xs, center) / float(xs:len))
+}
+
+pub fn variance_sample(xs []float) Result[float, string] {
+  if xs:len < 2 { return Result::Failure("Need at least two observations.") }
+  val center = mean(xs)?
+  return Result::Success(centered_squares(xs, center) / float(xs:len - 1))
+}
+
+pub fn std_dev(xs []float) Result[float, string] {
+  val v = variance(xs)?
+  return Result::Success(sqrt(v))
+}
+
+pub fn std_dev_sample(xs []float) Result[float, string] {
+  val v = variance_sample(xs)?
+  return Result::Success(sqrt(v))
+}
+
+pub fn min_max(xs []float) Result[MinMax, string] {
+  if xs:len == 0 { return Result::Failure("Empty sample.") }
+  var lo = xs[0]
+  var hi = xs[0]
+  for x in xs {
+    lo = min(lo, x)
+    hi = max(hi, x)
+  }
+  return Result::Success(MinMax { min: lo, max: hi })
+}
+
+# Merge indices so ranks can be scattered back to their original positions.
+fn merge_order(xs []float, mut idx []int, mut scratch []int, lo int, hi int) {
+  if hi - lo < 2 { return }
+  val mid = lo + (hi - lo) // 2
+  merge_order(xs, mut idx, mut scratch, lo, mid)
+  merge_order(xs, mut idx, mut scratch, mid, hi)
+  if xs[idx[mid - 1]] <= xs[idx[mid]] { return }
+  var i = lo
+  var j = mid
+  for k in lo .. hi {
+    if j == hi or (i < mid and xs[idx[i]] <= xs[idx[j]]) {
+      scratch[k] = idx[i]
+      i += 1
+    } else {
+      scratch[k] = idx[j]
+      j += 1
+    }
+  }
+  for k in lo .. hi { idx[k] = scratch[k] }
+}
+
+fn order(xs []float) []int {
+  var idx = []int
+  var scratch = []int
+  idx:reserve(xs:len)
+  scratch:reserve(xs:len)
+  for i in xs:len {
+    idx:push(i)
+    scratch:push(0)
+  }
+  merge_order(xs, mut idx, mut scratch, 0, xs:len)
+  return idx
+}
+
+fn percentile(xs []float, idx []int, q float) float {
+  val pos = q * float(xs:len - 1)
+  val i = int(floor(pos))
+  val t = pos - float(i)
+  return xs[idx[i]] * (1.0 - t) + xs[idx[int(ceil(pos))]] * t
+}
+
+pub fn quantile(xs []float, q float) Result[float, string] {
+  if xs:len == 0 or not (q >= 0.0 and q <= 1.0) { return Result::Failure("Expected data and a quantile in [0, 1].") }
+  return Result::Success(percentile(xs, order(xs), q))
+}
+
+pub fn median(xs []float) Result[float, string] { return quantile(xs, 0.5) }
+
+pub fn iqr(xs []float) Result[float, string] {
+  if xs:len == 0 { return Result::Failure("Empty sample.") }
+  val idx = order(xs)
+  return Result::Success(percentile(xs, idx, 0.75) - percentile(xs, idx, 0.25))
+}
+
+pub fn summary(xs []float) Result[Summary, string] {
+  val center = mean(xs)?
+  val idx = order(xs)
+  val sd = sqrt(centered_squares(xs, center) / float(xs:len))
+  return Result::Success(Summary {
+    count: xs:len, mean: center, std: sd,
+    min: xs[idx[0]], p25: percentile(xs, idx, 0.25),
+    p50: percentile(xs, idx, 0.5), p75: percentile(xs, idx, 0.75),
+    max: xs[idx[xs:len - 1]]
+  })
+}
+
+pub fn histogram(xs []float, bins int) Result[Histogram, string] {
+  if bins < 1 { return Result::Failure("Expected a positive bin count.") }
+  val bounds = min_max(xs)?
+  var lo = bounds:min
+  var hi = bounds:max
+  if lo == hi {
+    lo -= 0.5
+    hi += 0.5
+  }
+  val width = (hi - lo) / float(bins)
+  if width <= 0.0 { return Result::Failure("Bin width too small.") }
+  var counts = []int
+  var edges = []float
+  for i in bins {
+    counts:push(0)
+    edges:push(lo + float(i) * width)
+  }
+  edges:push(hi)
+  for x in xs {
+    var i = min(bins - 1, int((x - lo) / width))
+    if i > 0 and x < edges[i] { i -= 1 }
+    if i + 1 < bins and x >= edges[i + 1] { i += 1 }
+    counts[i] += 1
+  }
+  return Result::Success(Histogram { edges: edges, counts: counts })
+}
+
+fn normalize(xs []float, offset float, divisor float) []float {
+  var out = []float
+  out:reserve(xs:len)
+  for x in xs { out:push(if divisor == 0.0 then 0.0 else (x - offset) / divisor) }
+  return out
+}
+
+pub fn zscore_normalize(xs []float) Result[[]float, string] {
+  val center = mean(xs)?
+  val sd = sqrt(centered_squares(xs, center) / float(xs:len))
+  return Result::Success(normalize(xs, center, sd))
+}
+
+pub fn minmax_normalize(xs []float) Result[[]float, string] {
+  val bounds = min_max(xs)?
+  return Result::Success(normalize(xs, bounds:min, bounds:max - bounds:min))
+}

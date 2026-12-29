@@ -1,0 +1,109 @@
+module Math
+
+val pi = 3.141592653589793
+
+pub fn simpson(f fn (float) -> float, a float, b float, n int) Result[float, string] {
+  if n <= 0 or n % 2 != 0 { return Result::Failure("Expected a positive even interval count.") }
+  val h = (b - a) / float(n)
+  var total = f(a) + f(b)
+  for i in 1 .. n {
+    val weight = if i % 2 == 0 then 2.0 else 4.0
+    total += weight * f(a + float(i) * h)
+  }
+  return Result::Success(total * h / 3.0)
+}
+
+pub fn bisect(f fn (float) -> float, a float, b float, tol float, max_iter int) Result[float, string] {
+  if a >= b or tol <= 0.0 or max_iter <= 0 { return Result::Failure("Invalid bisection parameters.") }
+  var lo = a
+  var hi = b
+  val left = f(lo)
+  val right = f(hi)
+  if left == 0.0 { return Result::Success(lo) }
+  if right == 0.0 { return Result::Success(hi) }
+  if (left < 0.0) == (right < 0.0) { return Result::Failure("Root not bracketed.") }
+  for _ in max_iter {
+    val mid = lo * 0.5 + hi * 0.5
+    val value = f(mid)
+    if value == 0.0 or hi * 0.5 - lo * 0.5 <= tol { return Result::Success(mid) }
+    if (value < 0.0) == (left < 0.0) { lo = mid } else { hi = mid }
+  }
+  return Result::Failure("Bisection did not converge.")
+}
+
+# Abramowitz and Stegun 7.1.26.
+pub fn erf(x float) float {
+  if x == 0.0 { return 0.0 }
+  val t = 1.0 / (1.0 + 0.3275911 * abs(x))
+  val p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
+  val value = 1.0 - p * exponential(-x * x)
+  return if x < 0.0 then -value else value
+}
+
+pub fn normal_cdf(x float) float { return 0.5 * (1.0 + erf(x / sqrt(2.0))) }
+
+# Lanczos g = 7, with reflection below one half.
+pub fn lgamma(x float) float {
+  if x <= 0.0 and x == floor(x) { return -log(0.0) }
+  if x < 0.5 { return log(pi) - log(abs(sin(pi * x))) - lgamma(1.0 - x) }
+  val c = [676.5203681218851, -1259.1392167224028, 771.3234287776531, -176.6150291621406, 12.507343278686905, -0.13857109526572012, 0.000009984369578019572, 0.00000015056327351493116]
+  var total = 0.9999999999998099
+  for i in c:len { total += c[i] / (x + float(i)) }
+  val t = x + 6.5
+  return 0.9189385332046727 + (x - 0.5) * log(t) - t + log(total)
+}
+
+pub struct ComplexVec {
+  pub re []float
+  pub im []float
+}
+
+fn transform(re []float, im []float, inverse bool) Result[ComplexVec, string] {
+  val n = re:len
+  if n == 0 or n != im:len or (n & (n - 1)) != 0 { return Result::Failure("Expected equal power-of-two lengths.") }
+  var real = filled(n, 0.0)
+  var imag = filled(n, 0.0)
+  # Copy in bit-reversed order.
+  var j = 0
+  for i in n {
+    real[j] = re[i]
+    imag[j] = im[i]
+    var bit = n >> 1
+    for (j & bit) != 0 {
+      j ^= bit
+      bit >>= 1
+    }
+    j |= bit
+  }
+  var width = 2
+  for width <= n {
+    val angle = (if inverse then 2.0 else -2.0) * pi / float(width)
+    val half = width // 2
+    for k in half {
+      val c = cos(angle * float(k))
+      val s = sin(angle * float(k))
+      var p = k
+      for p < n {
+        val q = p + half
+        val u = c * real[q] - s * imag[q]
+        val v = s * real[q] + c * imag[q]
+        real[q] = real[p] - u
+        imag[q] = imag[p] - v
+        real[p] += u
+        imag[p] += v
+        p += width
+      }
+    }
+    width *= 2
+  }
+  if inverse {
+    for i in n {
+      real[i] /= float(n)
+      imag[i] /= float(n)
+    }
+  }
+  return Result::Success(ComplexVec { re: real, im: imag })
+}
+
+pub fn fft(re []float, im []float) Result[ComplexVec, string] { return transform(re, im, false) }
+pub fn ifft(re []float, im []float) Result[ComplexVec, string] { return transform(re, im, true) }

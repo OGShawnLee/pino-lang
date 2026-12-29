@@ -1,0 +1,105 @@
+import STD::Stats
+import STD::Math
+
+fn near(a float, b float) bool { return abs(a - b) < 0.000000001 }
+
+test "moments, interpolation and summary" {
+  val x = [4.0, 1.0, 3.0, 2.0]
+  assert Stats::sum(x) == 10.0 and Stats::mean(x):unwrap() == 2.5
+  assert Stats::variance(x):unwrap() == 1.25
+  assert near(Stats::variance_sample(x):unwrap(), 5.0 / 3.0)
+  assert near(Stats::std_dev(x):unwrap(), sqrt(1.25))
+  assert near(Stats::std_dev_sample(x):unwrap(), sqrt(5.0 / 3.0))
+  assert Stats::median(x):unwrap() == 2.5 and Stats::iqr(x):unwrap() == 1.5
+  assert Stats::quantile(x, 0.25):unwrap() == 1.75
+  assert Stats::quantile(x, 1.0):unwrap() == 4.0
+  val s = Stats::summary(x):unwrap()
+  assert s:count == 4 and s:mean == 2.5 and near(s:std, sqrt(1.25))
+  assert s:min == 1.0 and s:max == 4.0
+  assert s:p25 == 1.75 and s:p50 == 2.5 and s:p75 == 3.25
+  assert Stats::variance([1000000001.0, 1000000003.0]):unwrap() == 1.0
+  assert Stats::sum([10000000000000000.0, 1.0, -10000000000000000.0]) == 1.0
+}
+
+test "histogram endpoints and scaling" {
+  val x = [1.0, 2.0, 3.0]
+  val h = Stats::histogram(x, 2):unwrap()
+  assert h:edges == [1.0, 2.0, 3.0] and h:counts == [1, 2]
+  assert Stats::minmax_normalize(x):unwrap() == [0.0, 0.5, 1.0]
+  val z = Stats::zscore_normalize(x):unwrap()
+  assert near(Stats::mean(z):unwrap(), 0.0) and near(Stats::variance(z):unwrap(), 1.0)
+  assert Stats::zscore_normalize([2.0, 2.0]):unwrap() == [0.0, 0.0]
+}
+
+test "population covariance, Pearson and tied Spearman ranks" {
+  val x = [1.0, 2.0, 3.0, 4.0]
+  val y = [8.0, 6.0, 4.0, 2.0]
+  assert Stats::covariance(x, y):unwrap() == -2.5
+  assert near(Stats::pearson(x, y):unwrap(), -1.0)
+  assert near(Stats::spearman([1.0, 2.0, 2.0, 4.0], x):unwrap(), sqrt(0.9))
+  assert near(Stats::spearman([2.0, 1.0, 2.0, 4.0], [3.0, 4.0, 3.0, 1.0]):unwrap(), -1.0)
+}
+
+test "OLS with and without an intercept" {
+  val x = Math::from_rows([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [2.0, 3.0]]):unwrap()
+  val y = [3.0, 5.0, -2.0, 0.0, -8.0]
+  val model = Stats::ols_fit(x, y):unwrap()
+  assert near(model:intercept, 3.0) and model:r2 > 0.999999 and near(model:rmse, 0.0)
+  assert near(model:coefficients[0], 2.0) and near(model:coefficients[1], -5.0)
+  val fitted = Stats::predict(model, x):unwrap()
+  for i in y:len { assert near(fitted[i], y[i]) }
+  val through = Stats::ols_fit_with_intercept(x, [0.0, 2.0, -5.0, -3.0, -11.0], false):unwrap()
+  assert through:intercept == 0.0 and near(through:r2, 1.0)
+  assert Stats::predict(model, Math::eye(3):unwrap()) is Result::Failure
+}
+
+test "ridge shrinks collinear coefficients without penalizing the intercept" {
+  val x = Math::from_rows([[-1.0, -1.0], [0.0, 0.0], [1.0, 1.0]]):unwrap()
+  val y = [1.0, 3.0, 5.0]
+  assert Stats::ols_fit(x, y) is Result::Failure
+  val model = Stats::ridge_fit(x, y, 4.0):unwrap()
+  assert near(model:intercept, 3.0)
+  assert near(model:coefficients[0], 0.5) and near(model:coefficients[1], 0.5)
+  assert Stats::ridge_fit(x, y, -1.0) is Result::Failure
+}
+
+test "seeded k-means recovers three separated groups" {
+  val x = Math::from_rows([[0.0, -1.0], [0.0, 1.0], [20.0, 19.0], [20.0, 21.0], [-20.0, 19.0], [-20.0, 21.0]]):unwrap()
+  val fit = Stats::kmeans_fit(x, 3, 20, 42):unwrap()
+  val labels = fit:assignments
+  assert labels == Stats::kmeans_fit(x, 3, 20, 42):unwrap():assignments
+  assert labels[0] != labels[2] and labels[2] != labels[4] and labels[0] != labels[4]
+  for i in 3 {
+    val c = labels[2 * i]
+    assert c == labels[2 * i + 1]
+    assert fit:centroids:data[2 * c] == x:data[4 * i]
+    assert fit:centroids:data[2 * c + 1] == x:data[4 * i + 1] + 1.0
+  }
+  assert near(fit:inertia, 6.0)
+  assert Stats::kmeans_fit(x, 7, 20, 42) is Result::Failure
+}
+
+test "Welch separation, goodness of fit and bootstrap percentiles" {
+  val x = [1.0, 2.0, 3.0, 4.0, 5.0]
+  val result = Stats::welch_t_test(x, [11.0, 12.0, 13.0, 14.0, 15.0]):unwrap()
+  assert near(result:t, -10.0) and near(result:df, 8.0) and result:p_value < 0.001
+  assert near(Stats::welch_t_test(x, x):unwrap():p_value, 1.0)
+  assert near(Stats::chi_square_gof([8.0, 12.0], [10.0, 10.0]):unwrap(), 0.8)
+  val ci = Stats::bootstrap_mean_ci(x, 1000, 0.05, 42):unwrap()
+  assert ci:lower < 3.0 and ci:upper > 3.0 and ci:lower >= 1.0 and ci:upper <= 5.0
+  assert ci:lower == Stats::bootstrap_mean_ci(x, 1000, 0.05, 42):unwrap():lower
+}
+
+test "invalid samples and dimensions" {
+  assert Stats::mean([]float) is Result::Failure
+  assert Stats::summary([]float) is Result::Failure
+  assert Stats::variance_sample([1.0]) is Result::Failure
+  assert Stats::quantile([1.0], 1.1) is Result::Failure
+  assert Stats::histogram([1.0], 0) is Result::Failure
+  assert Stats::pearson([1.0], [1.0, 2.0]) is Result::Failure
+  assert Stats::spearman([1.0, 1.0], [1.0, 2.0]) is Result::Failure
+  assert Stats::ols_fit(Math::eye(2):unwrap(), [1.0]) is Result::Failure
+  assert Stats::welch_t_test([1.0], [2.0]) is Result::Failure
+  assert Stats::chi_square_gof([1.0], [0.0]) is Result::Failure
+  assert Stats::bootstrap_mean_ci([]float, 100, 0.05, 4) is Result::Failure
+}

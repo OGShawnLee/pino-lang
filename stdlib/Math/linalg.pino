@@ -1,0 +1,141 @@
+module Math
+
+# Store L (implicit unit diagonal) and U in a single row-major buffer.
+struct LU {
+  data []float
+  perm []int
+  sign float
+}
+
+fn factorize(a Matrix) Result[LU, string] {
+  val n = a:rows
+  if not valid(a) or n != a:cols { return Result::Failure("Expected a square matrix.") }
+  var d = a:data
+  var perm = []int
+  for i in n { perm:push(i) }
+  var sign = 1.0
+  for k in n {
+    var p = k
+    for i in (k + 1) .. n {
+      if abs(d[i * n + k]) > abs(d[p * n + k]) { p = i }
+    }
+    if d[p * n + k] == 0.0 { return Result::Success(LU { data: d, perm: perm, sign: 0.0 }) }
+    if p != k {
+      sign = -sign
+      val old = perm[p]
+      perm[p] = perm[k]
+      perm[k] = old
+      for j in n {
+        val v = d[p * n + j]
+        d[p * n + j] = d[k * n + j]
+        d[k * n + j] = v
+      }
+    }
+    for i in (k + 1) .. n {
+      val multiplier = d[i * n + k] / d[k * n + k]
+      d[i * n + k] = multiplier
+      for j in (k + 1) .. n { d[i * n + j] -= multiplier * d[k * n + j] }
+    }
+  }
+  return Result::Success(LU { data: d, perm: perm, sign: sign })
+}
+
+fn solve(f LU, b []float) []float {
+  val n = b:len
+  var x = []float
+  x:reserve(n)
+  for i in n {
+    var v = b[f:perm[i]]
+    for j in i { v -= f:data[i * n + j] * x[j] }
+    x:push(v)
+  }
+  for k in n {
+    val i = n - 1 - k
+    var v = x[i]
+    for j in (i + 1) .. n { v -= f:data[i * n + j] * x[j] }
+    x[i] = v / f:data[i * n + i]
+  }
+  return x
+}
+
+pub fn lu_solve(a Matrix, b []float) Result[[]float, string] {
+  if a:rows != b:len { return Result::Failure("Right hand side length mismatch.") }
+  val f = factorize(a)?
+  if f:sign == 0.0 { return Result::Failure("Singular matrix.") }
+  return Result::Success(solve(f, b))
+}
+
+pub fn det(a Matrix) Result[float, string] {
+  val f = factorize(a)?
+  var value = f:sign
+  if value == 0.0 { return Result::Success(0.0) }
+  for i in a:rows { value *= f:data[i * a:cols + i] }
+  return Result::Success(value)
+}
+
+pub fn inv(a Matrix) Result[Matrix, string] {
+  val f = factorize(a)?
+  if f:sign == 0.0 { return Result::Failure("Singular matrix.") }
+  val n = a:rows
+  var out = zeros(n, n)?
+  var b = filled(n, 0.0)
+  for j in n {
+    b[j] = 1.0
+    val col = solve(f, b)
+    for i in n { out:data[i * n + j] = col[i] }
+    b[j] = 0.0
+  }
+  return Result::Success(out)
+}
+
+pub fn cholesky(a Matrix) Result[Matrix, string] {
+  val n = a:rows
+  if not valid(a) or n != a:cols { return Result::Failure("Expected a square matrix.") }
+  var l = filled(n * n, 0.0)
+  for i in n {
+    for j in i + 1 {
+      var v = a:data[i * n + j]
+      if v != a:data[j * n + i] { return Result::Failure("Expected a symmetric matrix.") }
+      for k in j { v -= l[i * n + k] * l[j * n + k] }
+      if i == j {
+        if v <= 0.0 { return Result::Failure("Matrix is not positive definite.") }
+        l[i * n + j] = sqrt(v)
+      } else { l[i * n + j] = v / l[j * n + j] }
+    }
+  }
+  return from_flat(n, n, l)
+}
+
+pub struct QR {
+  pub q Matrix
+  pub r Matrix
+}
+
+# Thin modified Gram-Schmidt with a second orthogonalization pass.
+pub fn qr(a Matrix) Result[QR, string] {
+  val m = a:rows
+  val n = a:cols
+  if not valid(a) or m < n { return Result::Failure("Expected at least as many rows as columns.") }
+  var q = a:data
+  var r = filled(n * n, 0.0)
+  var column = filled(m, 0.0)
+  for j in n {
+    for i in m { column[i] = q[i * n + j] }
+    val original = norm(column)
+    for _ in 2 {
+      for k in j {
+        var projection = 0.0
+        for i in m { projection += q[i * n + k] * column[i] }
+        r[k * n + j] += projection
+        for i in m { column[i] -= projection * q[i * n + k] }
+      }
+    }
+    val length = norm(column)
+    if length <= original * float(m) * 0.000000000000000222 { return Result::Failure("Rank deficient matrix.") }
+    r[j * n + j] = length
+    for i in m { q[i * n + j] = column[i] / length }
+  }
+  val orthogonal = from_flat(m, n, q)?
+  val triangular = from_flat(n, n, r)?
+  return Result::Success(QR { q: orthogonal, r: triangular })
+}

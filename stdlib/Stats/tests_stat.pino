@@ -1,0 +1,58 @@
+module Stats
+
+from STD::Math import normal_cdf
+
+pub struct TTestResult {
+  pub t float
+  pub df float
+  pub p_value float
+}
+
+pub fn welch_t_test(a []float, b []float) Result[TTestResult, string] {
+  val va = variance_sample(a)?
+  val vb = variance_sample(b)?
+  val u = va / float(a:len)
+  val v = vb / float(b:len)
+  val total = u + v
+  if total == 0.0 { return Result::Failure("Both samples have zero variance.") }
+  val ma = mean(a)?
+  val mb = mean(b)?
+  val t = (ma - mb) / sqrt(total)
+  val wa = u / total
+  val wb = v / total
+  val df = 1.0 / (wa * wa / float(a:len - 1) + wb * wb / float(b:len - 1))
+  # Two-sided large-sample normal approximation.
+  return Result::Success(TTestResult { t: t, df: df, p_value: 2.0 * normal_cdf(-abs(t)) })
+}
+
+pub fn chi_square_gof(observed []float, expected []float) Result[float, string] {
+  if observed:len == 0 or observed:len != expected:len { return Result::Failure("Expected equal nonempty count vectors.") }
+  var statistic = 0.0
+  for i in observed:len {
+    if observed[i] < 0.0 or expected[i] <= 0.0 { return Result::Failure("Invalid observed or expected count.") }
+    val d = observed[i] - expected[i]
+    statistic += d * d / expected[i]
+  }
+  return Result::Success(statistic)
+}
+
+pub struct ConfidenceInterval {
+  pub lower float
+  pub upper float
+}
+
+pub fn bootstrap_mean_ci(xs []float, resamples int, alpha float, seed int) Result[ConfidenceInterval, string] {
+  if xs:len == 0 or resamples <= 0 or not (alpha > 0.0 and alpha < 1.0) { return Result::Failure("Invalid sample, resample count or alpha.") }
+  var state = initial_state(seed)
+  var means = []float
+  means:reserve(resamples)
+  val n = float(xs:len)
+  for _ in resamples {
+    var total = 0.0
+    for _ in xs:len { total += xs[int(draw(mut state) * n)] }
+    means:push(total / n)
+  }
+  val idx = order(means)
+  val tail = alpha * 0.5
+  return Result::Success(ConfidenceInterval { lower: percentile(means, idx, tail), upper: percentile(means, idx, 1.0 - tail) })
+}

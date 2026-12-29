@@ -1,0 +1,138 @@
+module Math
+
+fn exponential(x float) float { return pow(2.718281828459045, x) }
+
+fn filled(n int, value float) []float {
+  var out = []float
+  out:reserve(n)
+  for _ in n { out:push(value) }
+  return out
+}
+
+pub fn dot(a []float, b []float) Result[float, string] {
+  if a:len != b:len { return Result::Failure("Vector lengths differ.") }
+  var total = 0.0
+  for i in a:len { total += a[i] * b[i] }
+  return Result::Success(total)
+}
+
+# Scale the running sum of squares to avoid overflow and underflow.
+pub fn norm(a []float) float {
+  var largest = 0.0
+  var squares = 0.0
+  for x in a {
+    val v = abs(x)
+    if v > largest {
+      val ratio = largest / v
+      squares = 1.0 + squares * ratio * ratio
+      largest = v
+    } else if v > 0.0 {
+      val ratio = v / largest
+      squares += ratio * ratio
+    }
+  }
+  return largest * sqrt(squares)
+}
+
+pub fn l1_norm(a []float) float {
+  var total = 0.0
+  for x in a { total += abs(x) }
+  return total
+}
+
+pub fn cosine_similarity(a []float, b []float) Result[float, string] {
+  if a:len != b:len { return Result::Failure("Vector lengths differ.") }
+  val na = norm(a)
+  val nb = norm(b)
+  if na == 0.0 or nb == 0.0 { return Result::Failure("Zero vector has no direction.") }
+  var total = 0.0
+  for i in a:len { total += (a[i] / na) * (b[i] / nb) }
+  return Result::Success(total)
+}
+
+pub fn axpy(alpha float, x []float, y []float) Result[[]float, string] {
+  if x:len != y:len { return Result::Failure("Vector lengths differ.") }
+  var out = []float
+  out:reserve(x:len)
+  for i in x:len { out:push(alpha * x[i] + y[i]) }
+  return Result::Success(out)
+}
+
+pub fn vec_add(a []float, b []float) Result[[]float, string] { return axpy(1.0, a, b) }
+pub fn vec_sub(a []float, b []float) Result[[]float, string] { return axpy(-1.0, b, a) }
+
+pub fn vec_scale(a []float, factor float) []float {
+  var out = []float
+  out:reserve(a:len)
+  for v in a { out:push(v * factor) }
+  return out
+}
+
+pub fn argmax(a []float) int {
+  var best = -1
+  for i in a:len { if best < 0 or a[i] > a[best] { best = i } }
+  return best
+}
+
+pub fn argmin(a []float) int {
+  var best = -1
+  for i in a:len { if best < 0 or a[i] < a[best] { best = i } }
+  return best
+}
+
+pub fn linspace(start float, stop float, n int) []float {
+  if n <= 0 { return []float }
+  if n == 1 { return [start] }
+  var out = []float
+  out:reserve(n)
+  for i in n - 1 {
+    val t = float(i) / float(n - 1)
+    out:push(start * (1.0 - t) + stop * t)
+  }
+  out:push(stop)
+  return out
+}
+
+pub fn arange(start float, stop float, step float) []float {
+  var out = []float
+  if step == 0.0 { return out }
+  var x = start
+  for (step > 0.0 and x < stop) or (step < 0.0 and x > stop) {
+    out:push(x)
+    val next = start + float(out:len) * step
+    if next == x { break }
+    x = next
+  }
+  return out
+}
+
+fn probabilities(x []float, logarithmic bool) []float {
+  if x:len == 0 { return []float }
+  val peak = x[argmax(x)]
+  var total = 0.0
+  var out = []float
+  out:reserve(x:len)
+  for v in x {
+    val weight = exponential(v - peak)
+    total += weight
+    out:push(weight)
+  }
+  if logarithmic {
+    val offset = log(total)
+    for i in x:len { out[i] = (x[i] - peak) - offset }
+  } else {
+    for i in x:len { out[i] /= total }
+  }
+  return out
+}
+
+pub fn softmax(x []float) []float { return probabilities(x, false) }
+pub fn log_softmax(x []float) []float { return probabilities(x, true) }
+
+pub fn sigmoid(x float) float {
+  val z = exponential(-abs(x))
+  return if x >= 0.0 then 1.0 / (1.0 + z) else z / (1.0 + z)
+}
+
+pub fn relu(x float) float { return max(0.0, x) }
+pub fn gelu(x float) float { return x * normal_cdf(x) }

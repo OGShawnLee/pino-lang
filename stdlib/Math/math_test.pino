@@ -1,0 +1,104 @@
+import STD::Math
+
+fn near(a float, b float) bool { return abs(a - b) < 0.000000001 }
+
+fn close_vector(a []float, b []float) bool {
+  if a:len != b:len { return false }
+  for i in a:len { if not near(a[i], b[i]) { return false } }
+  return true
+}
+
+test "vectors and sampling" {
+  val x = [3.0, -4.0]
+  val y = [2.0, 1.0]
+  assert Math::dot(x, y):unwrap() == 2.0
+  assert Math::norm(x) == 5.0 and Math::l1_norm(x) == 7.0
+  assert near(Math::cosine_similarity(x, x):unwrap(), 1.0)
+  assert Math::cosine_similarity(x, [0.0, 0.0]) is Result::Failure
+  assert Math::vec_add(x, y):unwrap() == [5.0, -3.0]
+  assert Math::vec_sub(x, y):unwrap() == [1.0, -5.0]
+  assert Math::vec_scale(x, 2.0) == [6.0, -8.0]
+  assert Math::axpy(2.0, x, y):unwrap() == [8.0, -7.0]
+  assert Math::dot(x, []float) is Result::Failure
+  assert Math::argmax(x) == 0 and Math::argmin(x) == 1
+  assert Math::linspace(1.0, 3.0, 3) == [1.0, 2.0, 3.0]
+  assert Math::arange(3.0, -1.0, -2.0) == [3.0, 1.0]
+}
+
+test "stable probabilities and scalar activations" {
+  val x = [1000.0, 1001.0]
+  val p = Math::softmax(x)
+  assert near(p[0] + p[1], 1.0) and near(p[1], 0.73105857863)
+  assert near(Math::log_softmax(x)[0], log(p[0]))
+  assert near(Math::log_softmax([-1000.0, 1000.0])[0], -2000.0)
+  assert Math::sigmoid(-1000.0) == 0.0 and Math::sigmoid(0.0) == 0.5
+  assert Math::relu(-1.0) == 0.0 and abs(Math::gelu(1.0) - 0.841344746) < 0.0000001
+}
+
+test "row-major operations and shape errors" {
+  var a = Math::ones(2, 3):unwrap()
+  Math::set(mut a, 0, 2, 2.0):unwrap()
+  assert Math::get(a, 0, 2):unwrap() == 2.0
+  assert Math::get(a, 0, 3) is Result::Failure
+  assert Math::matvec(a, [1.0, 2.0, 3.0]):unwrap() == [9.0, 6.0]
+  val t = Math::transpose(a):unwrap()
+  assert Math::matmul(a, t):unwrap():data == [6.0, 4.0, 4.0, 3.0]
+  val twice = Math::scale(a, 2.0):unwrap()
+  assert Math::add(a, a):unwrap():data == twice:data
+  assert Math::sub(twice, a):unwrap():data == a:data
+  assert Math::hadamard(a, a):unwrap():data[2] == 4.0
+  assert near(Math::frobenius_norm(a), 3.0)
+  assert Math::matmul(a, a) is Result::Failure
+  assert Math::zeros(-1, 2) is Result::Failure
+  assert Math::from_rows([[1.0], [2.0, 3.0]]) is Result::Failure
+  assert Math::from_flat(2, 2, [0.0]) is Result::Failure
+}
+
+test "pivoted solve, inverse and singularity" {
+  val a = Math::from_rows([[0.0, 2.0], [3.0, 4.0]]):unwrap()
+  assert Math::det(a):unwrap() == -6.0 and Math::trace(a):unwrap() == 4.0
+  assert close_vector(Math::lu_solve(a, [4.0, 11.0]):unwrap(), [1.0, 2.0])
+  val inverse = Math::inv(a):unwrap()
+  assert close_vector(Math::matmul(a, inverse):unwrap():data, Math::eye(2):unwrap():data)
+  val s = Math::ones(2, 2):unwrap()
+  assert Math::lu_solve(s, [1.0, 1.0]) is Result::Failure
+  assert Math::inv(s) is Result::Failure and Math::det(s):unwrap() == 0.0
+}
+
+test "Cholesky and thin QR reconstructions" {
+  val a = Math::from_rows([[4.0, 2.0], [2.0, 5.0]]):unwrap()
+  val l = Math::cholesky(a):unwrap()
+  assert close_vector(Math::matmul(l, Math::transpose(l):unwrap()):unwrap():data, a:data)
+  assert Math::cholesky(Math::ones(2, 2):unwrap()) is Result::Failure
+  val b = Math::from_rows([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]):unwrap()
+  val f = Math::qr(b):unwrap()
+  assert close_vector(Math::matmul(f:q, f:r):unwrap():data, b:data)
+  assert close_vector(Math::matmul(Math::transpose(f:q):unwrap(), f:q):unwrap():data, Math::eye(2):unwrap():data)
+  assert Math::qr(Math::ones(3, 2):unwrap()) is Result::Failure
+}
+
+fn square(x float) float { return x * x }
+fn root(x float) float { return x * x - 2.0 }
+
+test "integration, roots and special functions" {
+  assert near(Math::simpson(square, 0.0, 1.0, 10):unwrap(), 1.0 / 3.0)
+  assert Math::simpson(square, 0.0, 1.0, 3) is Result::Failure
+  assert near(Math::bisect(root, 0.0, 2.0, 0.00000000001, 60):unwrap(), sqrt(2.0))
+  assert Math::bisect(root, 2.0, 3.0, 0.01, 10) is Result::Failure
+  assert abs(Math::erf(-1.0) + 0.84270079295) < 0.00000015
+  assert abs(Math::normal_cdf(1.96) - 0.975002105) < 0.0000001
+  assert near(Math::lgamma(5.0), log(24.0))
+  assert near(Math::lgamma(-0.5), log(2.0 * sqrt(3.141592653589793)))
+}
+
+test "FFT sinusoid, complex round trip and lengths" {
+  val x = [0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0]
+  val z = Math::fft(x, Math::vec_scale(x, 0.0)):unwrap()
+  assert near(z:im[2], -4.0) and near(z:im[6], 4.0)
+  val y = [1.0, 2.0, -1.0, 0.5, 3.0, 1.0, 0.0, 2.0]
+  val f = Math::fft(x, y):unwrap()
+  val back = Math::ifft(f:re, f:im):unwrap()
+  assert close_vector(back:re, x) and close_vector(back:im, y)
+  assert Math::fft([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]) is Result::Failure
+  assert Math::fft(x, []float) is Result::Failure
+}

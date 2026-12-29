@@ -1,0 +1,180 @@
+module Stats
+
+from STD::Math import Matrix, valid, zeros, matvec, transpose, matmul, qr, lu_solve
+
+pub struct LinearModel {
+  pub coefficients []float
+  pub intercept float
+  pub r2 float
+  pub rmse float
+}
+
+pub fn predict(model LinearModel, x Matrix) Result[[]float, string] {
+  var out = matvec(x, model:coefficients)?
+  for i in out:len { out[i] += model:intercept }
+  return Result::Success(out)
+}
+
+fn coefficients(x Matrix, y []float, penalty float) Result[[]float, string] {
+  val n = x:cols
+  if penalty > 0.0 {
+    val xt = transpose(x)?
+    var gram = matmul(xt, x)?
+    for i in n { gram:data[i * n + i] += penalty }
+    val rhs = matvec(xt, y)?
+    return lu_solve(gram, rhs)
+  }
+  val f = qr(x)?
+  val qt = transpose(f:q)?
+  var beta = matvec(qt, y)?
+  for k in n {
+    val i = n - k - 1
+    var v = beta[i]
+    for j in (i + 1) .. n { v -= f:r:data[i * n + j] * beta[j] }
+    beta[i] = v / f:r:data[i * n + i]
+  }
+  return Result::Success(beta)
+}
+
+fn fit(x Matrix, y []float, penalty float, intercept bool) Result[LinearModel, string] {
+  if not valid(x) or x:rows != y:len or penalty < 0.0 { return Result::Failure("Invalid design, response length or penalty.") }
+  val n = x:cols
+  val center = mean(y)?
+  var design = x
+  var target = y
+  var means = []float
+  if intercept {
+    if penalty == 0.0 and x:rows <= n { return Result::Failure("Too few rows for an intercept.") }
+    for j in n {
+      var total = 0.0
+      for i in x:rows { total += x:data[i * n + j] }
+      means:push(total / float(x:rows))
+    }
+    for i in x:rows {
+      target[i] -= center
+      for j in n { design:data[i * n + j] -= means[j] }
+    }
+  }
+  val beta = coefficients(design, target, penalty)?
+  var offset = 0.0
+  if intercept {
+    offset = center
+    for j in n { offset -= beta[j] * means[j] }
+  }
+  val fitted = matvec(x, beta)?
+  var error = 0.0
+  for i in y:len {
+    val residual = y[i] - (fitted[i] + offset)
+    error += residual * residual
+  }
+  val total = centered_squares(y, center)
+  var score = if error == 0.0 then 1.0 else 0.0
+  if total > 0.0 { score = 1.0 - error / total }
+  return Result::Success(LinearModel { coefficients: beta, intercept: offset, r2: score, rmse: sqrt(error / float(y:len)) })
+}
+
+pub fn ols_fit(x Matrix, y []float) Result[LinearModel, string] { return fit(x, y, 0.0, true) }
+
+pub fn ols_fit_with_intercept(x Matrix, y []float, intercept bool) Result[LinearModel, string] {
+  return fit(x, y, 0.0, intercept)
+}
+
+pub fn ridge_fit(x Matrix, y []float, lambda float) Result[LinearModel, string] {
+  return fit(x, y, lambda, true)
+}
+
+pub struct KMeans {
+  pub centroids Matrix
+  pub assignments []int
+  pub inertia float
+}
+
+# Park-Miller state stays within signed 64-bit arithmetic.
+fn initial_state(seed int) int { return abs(seed % 2147483646) + 1 }
+
+fn draw(mut state int) float {
+  state = (state * 48271) % 2147483647
+  return float(state) / 2147483647.0
+}
+
+fn distance(x Matrix, i int, centers Matrix, c int) float {
+  var total = 0.0
+  for j in x:cols {
+    val d = x:data[i * x:cols + j] - centers:data[c * x:cols + j]
+    total += d * d
+  }
+  return total
+}
+
+# k-means++ samples each additional center by nearest squared distance.
+fn initialize(x Matrix, k int, seed int) Result[Matrix, string] {
+  var centers = zeros(k, x:cols)?
+  var state = initial_state(seed)
+  var choice = int(draw(mut state) * float(x:rows))
+  var nearest = []float
+  for _ in x:rows { nearest:push(0.0) }
+  for c in k {
+    for j in x:cols { centers:data[c * x:cols + j] = x:data[choice * x:cols + j] }
+    if c + 1 == k { break }
+    var total = 0.0
+    for i in x:rows {
+      val d = distance(x, i, centers, c)
+      if c == 0 or d < nearest[i] { nearest[i] = d }
+      total += nearest[i]
+    }
+    if total == 0.0 { return Result::Failure("Too few distinct points.") }
+    var threshold = draw(mut state) * total
+    for i in x:rows {
+      threshold -= nearest[i]
+      if threshold < 0.0 {
+        choice = i
+        break
+      }
+    }
+  }
+  return Result::Success(centers)
+}
+
+pub fn kmeans_fit(x Matrix, k int, max_iter int, seed int) Result[KMeans, string] {
+  if not valid(x) or k < 1 or k > x:rows or max_iter <= 0 { return Result::Failure("Invalid data, cluster count or iteration limit.") }
+  var centers = initialize(x, k, seed)?
+  var labels = []int
+  for _ in x:rows { labels:push(-1) }
+  var inertia = 0.0
+  # One final assignment makes inertia consistent even at the iteration limit.
+  for iteration in max_iter + 1 {
+    var changed = false
+    inertia = 0.0
+    for i in x:rows {
+      var best = 0
+      var cost = distance(x, i, centers, 0)
+      for c in 1 .. k {
+        val d = distance(x, i, centers, c)
+        if d < cost {
+          cost = d
+          best = c
+        }
+      }
+      if labels[i] != best { changed = true }
+      labels[i] = best
+      inertia += cost
+    }
+    if not changed or iteration == max_iter { break }
+    var counts = []int
+    for _ in k { counts:push(0) }
+    var totals = zeros(k, x:cols)?
+    for i in x:rows {
+      val c = labels[i]
+      counts[c] += 1
+      for j in x:cols { totals:data[c * x:cols + j] += x:data[i * x:cols + j] }
+    }
+    for c in k {
+      if counts[c] == 0 { continue }
+      for j in x:cols {
+        val pos = c * x:cols + j
+        centers:data[pos] = totals:data[pos] / float(counts[c])
+      }
+    }
+  }
+  return Result::Success(KMeans { centroids: centers, assignments: labels, inertia: inertia })
+}

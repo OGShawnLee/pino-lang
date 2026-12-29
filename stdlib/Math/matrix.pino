@@ -1,0 +1,135 @@
+module Math
+
+pub struct Matrix {
+  pub rows int
+  pub cols int
+  pub mut data []float
+}
+
+fn dimensions(rows int, cols int) bool {
+  return rows > 0 and cols > 0 and rows <= 1152921504606846975 // cols
+}
+
+pub fn valid(a Matrix) bool {
+  return dimensions(a:rows, a:cols) and a:data:len == a:rows * a:cols
+}
+
+pub fn from_flat(rows int, cols int, data []float) Result[Matrix, string] {
+  val a = Matrix { rows: rows, cols: cols, data: data }
+  if not valid(a) { return Result::Failure("Expected positive dimensions matching the data length.") }
+  return Result::Success(a)
+}
+
+pub fn from_rows(rows [][]float) Result[Matrix, string] {
+  if rows:len == 0 or rows[0]:len == 0 { return Result::Failure("Empty matrix.") }
+  val n = rows[0]:len
+  var data = []float
+  data:reserve(rows:len * n)
+  for row in rows {
+    if row:len != n { return Result::Failure("Ragged matrix.") }
+    for v in row { data:push(v) }
+  }
+  return from_flat(rows:len, n, data)
+}
+
+fn constant_matrix(rows int, cols int, value float) Result[Matrix, string] {
+  if not dimensions(rows, cols) { return Result::Failure("Invalid matrix dimensions.") }
+  return from_flat(rows, cols, filled(rows * cols, value))
+}
+
+pub fn zeros(rows int, cols int) Result[Matrix, string] { return constant_matrix(rows, cols, 0.0) }
+pub fn ones(rows int, cols int) Result[Matrix, string] { return constant_matrix(rows, cols, 1.0) }
+
+pub fn eye(n int) Result[Matrix, string] {
+  var a = zeros(n, n)?
+  for i in n { a:data[i * n + i] = 1.0 }
+  return Result::Success(a)
+}
+
+fn inside(a Matrix, i int, j int) bool {
+  return valid(a) and i >= 0 and i < a:rows and j >= 0 and j < a:cols
+}
+
+pub fn get(a Matrix, i int, j int) Result[float, string] {
+  if not inside(a, i, j) { return Result::Failure("Index out of bounds.") }
+  return Result::Success(a:data[i * a:cols + j])
+}
+
+pub fn set(mut a Matrix, i int, j int, value float) Result[void, string] {
+  if not inside(a, i, j) { return Result::Failure("Index out of bounds.") }
+  a:data[i * a:cols + j] = value
+  return Result::Success
+}
+
+pub fn transpose(a Matrix) Result[Matrix, string] {
+  if not valid(a) { return Result::Failure("Invalid matrix.") }
+  var out = zeros(a:cols, a:rows)?
+  for i in a:rows {
+    for j in a:cols { out:data[j * a:rows + i] = a:data[i * a:cols + j] }
+  }
+  return Result::Success(out)
+}
+
+fn same_shape(a Matrix, b Matrix) bool {
+  return valid(a) and valid(b) and a:rows == b:rows and a:cols == b:cols
+}
+
+pub fn add(a Matrix, b Matrix) Result[Matrix, string] {
+  if not same_shape(a, b) { return Result::Failure("Incompatible shapes.") }
+  return from_flat(a:rows, a:cols, vec_add(a:data, b:data)?)
+}
+
+pub fn sub(a Matrix, b Matrix) Result[Matrix, string] {
+  if not same_shape(a, b) { return Result::Failure("Incompatible shapes.") }
+  return from_flat(a:rows, a:cols, vec_sub(a:data, b:data)?)
+}
+
+pub fn scale(a Matrix, factor float) Result[Matrix, string] {
+  if not valid(a) { return Result::Failure("Invalid matrix.") }
+  return from_flat(a:rows, a:cols, vec_scale(a:data, factor))
+}
+
+pub fn hadamard(a Matrix, b Matrix) Result[Matrix, string] {
+  if not same_shape(a, b) { return Result::Failure("Incompatible shapes.") }
+  var data = []float
+  data:reserve(a:data:len)
+  for i in a:data:len { data:push(a:data[i] * b:data[i]) }
+  return from_flat(a:rows, a:cols, data)
+}
+
+pub fn matvec(a Matrix, x []float) Result[[]float, string] {
+  if not valid(a) or a:cols != x:len { return Result::Failure("Incompatible shapes.") }
+  var out = []float
+  out:reserve(a:rows)
+  for i in a:rows {
+    var total = 0.0
+    for j in a:cols { total += a:data[i * a:cols + j] * x[j] }
+    out:push(total)
+  }
+  return Result::Success(out)
+}
+
+pub fn matmul(a Matrix, b Matrix) Result[Matrix, string] {
+  if not valid(a) or not valid(b) or a:cols != b:rows { return Result::Failure("Incompatible shapes.") }
+  val n = b:cols
+  if not dimensions(a:rows, n) { return Result::Failure("Product too large.") }
+  var out = filled(a:rows * n, 0.0)
+  for i in a:rows {
+    val row = i * n
+    for k in a:cols {
+      val factor = a:data[i * a:cols + k]
+      val src = k * n
+      for j in n { out[row + j] += factor * b:data[src + j] }
+    }
+  }
+  return from_flat(a:rows, n, out)
+}
+
+pub fn trace(a Matrix) Result[float, string] {
+  if not valid(a) or a:rows != a:cols { return Result::Failure("Expected a square matrix.") }
+  var total = 0.0
+  for i in a:rows { total += a:data[i * a:cols + i] }
+  return Result::Success(total)
+}
+
+pub fn frobenius_norm(a Matrix) float { return norm(a:data) }

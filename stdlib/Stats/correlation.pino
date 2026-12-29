@@ -1,0 +1,46 @@
+module Stats
+
+fn paired(x []float, y []float, correlation bool) Result[float, string] {
+  if x:len != y:len or x:len == 0 { return Result::Failure("Expected equal nonempty samples.") }
+  val mx = mean(x)?
+  val my = mean(y)?
+  var xx = 0.0
+  var yy = 0.0
+  var xy = 0.0
+  for i in x:len {
+    val dx = x[i] - mx
+    val dy = y[i] - my
+    xy += dx * dy
+    if correlation {
+      xx += dx * dx
+      yy += dy * dy
+    }
+  }
+  if not correlation { return Result::Success(xy / float(x:len)) }
+  if xx == 0.0 or yy == 0.0 { return Result::Failure("Constant sample has undefined correlation.") }
+  return Result::Success(max(-1.0, min(1.0, xy / sqrt(xx) / sqrt(yy))))
+}
+
+pub fn covariance(x []float, y []float) Result[float, string] { return paired(x, y, false) }
+pub fn pearson(x []float, y []float) Result[float, string] { return paired(x, y, true) }
+
+fn ranks(xs []float) []float {
+  val idx = order(xs)
+  var out = []float
+  out:reserve(xs:len)
+  for _ in xs:len { out:push(0.0) }
+  var i = 0
+  for i < xs:len {
+    var j = i + 1
+    for j < xs:len and xs[idx[j]] == xs[idx[i]] { j += 1 }
+    val rank = float(i + j + 1) / 2.0
+    for k in i .. j { out[idx[k]] = rank }
+    i = j
+  }
+  return out
+}
+
+pub fn spearman(x []float, y []float) Result[float, string] {
+  if x:len != y:len { return Result::Failure("Sample lengths differ.") }
+  return pearson(ranks(x), ranks(y))
+}
