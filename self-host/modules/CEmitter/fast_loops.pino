@@ -44,7 +44,7 @@ fn is_step_inc_dec(f IRFunc, blk_id int, slot int, op_text string, target int) b
       val ra = f:insts[rhs:args[0]]
       val rb = f:insts[rhs:args[1]]
       val ra_ok = (ra:op == Op::Read and f:insts[ra:args[0]]:op == Op::Addr and f:insts[ra:args[0]]:aux == slot) or key_slot_of(f, rhs:args[0]) == slot
-      if not ra_ok or rb:op != Op::Literal or rb:typ != integer or rb:text != "1" { return false }
+      if not ra_ok or rb:op != Op::Literal or rb:typ != integer or rb:text != "1" or saw { return false }
       saw = true
     } else if x:op == Op::Store or x:op == Op::Move or x:op == Op::DropSlot or x:op == Op::Write or x:op == Op::Call or x:op == Op::Invoke or x:op == Op::Dispatch or x:op == Op::Method {
       return false
@@ -201,55 +201,62 @@ fn try_hoare_fast_loop(mut w Writer, f IRFunc, preds [][]int, head int, pre int,
   var bset = set[int]
   for b in blocks { bset:add(b) }
   if exit:no in bset { return }
-  # Check pre initializes i = lo, j = hi, and pivot = arr[mid] with no
-  # subsequent mutation or address escape of any captured slot.
+  # Pass 1: resolve lo_slot, hi_slot, pivot_id, pivot_slot, and their positions in pre.
   var lo_slot = -1
   var hi_slot = -1
+  var i_store_ci = -1
+  var j_store_ci = -1
   var pivot_id = -1
+  var pivot_ci = -1
   var pivot_slot = -1
-  for pid in f:blocks[pre]:code {
+  var pivot_store_ci = -1
+  for ci, pid in f:blocks[pre]:code {
     val px = f:insts[pid]
     if px:op == Op::Store and px:aux == i_slot {
       lo_slot = key_slot_of(f, px:args[0])
+      i_store_ci = ci
     } else if px:op == Op::Store and px:aux == j_slot {
       hi_slot = key_slot_of(f, px:args[0])
+      j_store_ci = ci
     } else if px:op == Op::Index and w:types:vector(f:insts[px:args[0]]:typ) and key_slot_of(f, px:args[0]) == slot {
       pivot_id = pid
+      pivot_ci = ci
       pivot_slot = -1
-    } else if px:op == Op::Store and px:args[0] == pivot_id and pivot_id >= 0 {
+      pivot_store_ci = -1
+    } else if px:op == Op::Store and pivot_id >= 0 and px:args[0] == pivot_id {
       pivot_slot = px:aux
-    } else {
-      if px:op == Op::Write and f:insts[px:args[0]]:op == Op::IndexAddr {
-        pivot_id = -1
-        pivot_slot = -1
-      } else if px:op == Op::Method and px:text == "swap" {
-        pivot_id = -1
-        pivot_slot = -1
-      }
-      if inst_touches_slot(f, px, i_slot) or inst_touches_slot(f, px, lo_slot) {
-        lo_slot = -1
-        pivot_id = -1
-        pivot_slot = -1
-      }
-      if inst_touches_slot(f, px, j_slot) or inst_touches_slot(f, px, hi_slot) {
-        hi_slot = -1
-        pivot_id = -1
-        pivot_slot = -1
-      }
-      if inst_touches_slot(f, px, pivot_slot) {
-        pivot_id = -1
-        pivot_slot = -1
-      }
-      if inst_touches_slot(f, px, slot) {
-        pivot_id = -1
-        pivot_slot = -1
-      }
+      pivot_store_ci = ci
     }
   }
   if lo_slot < 0 or hi_slot < 0 or pivot_id < 0 or pivot_slot < 0 { return }
+  if i_store_ci < 0 or j_store_ci < 0 or pivot_ci < 0 or pivot_store_ci <= pivot_ci { return }
+  if pivot_slot == lo_slot or pivot_slot == hi_slot or pivot_slot == i_slot or pivot_slot == j_slot { return }
   if f:slots[lo_slot]:typ != integer or f:slots[hi_slot]:typ != integer or f:slots[pivot_slot]:typ != integer { return }
   if f:slots[lo_slot]:cell or f:slots[hi_slot]:cell or f:slots[pivot_slot]:cell { return }
   if not is_mid_index(f, f:insts[pivot_id]:args[1], lo_slot, hi_slot) { return }
+  # Pass 2: verify no intervening or post-capture mutation/escape once all slots are resolved.
+  for ci, pid in f:blocks[pre]:code {
+    val px = f:insts[pid]
+    if ci > pivot_ci {
+      if (px:op == Op::Write and f:insts[px:args[0]]:op == Op::IndexAddr) or
+        (px:op == Op::Method and px:text == "swap") or
+        px:op == Op::Call or px:op == Op::Invoke or px:op == Op::Dispatch {
+          return
+        }
+      if inst_touches_slot(f, px, lo_slot) or inst_touches_slot(f, px, hi_slot) or inst_touches_slot(f, px, slot) {
+        return
+      }
+      if ci != pivot_store_ci and inst_touches_slot(f, px, pivot_slot) {
+        return
+      }
+    }
+    if ci > i_store_ci and (inst_touches_slot(f, px, i_slot) or inst_touches_slot(f, px, lo_slot)) {
+      return
+    }
+    if ci > j_store_ci and (inst_touches_slot(f, px, j_slot) or inst_touches_slot(f, px, hi_slot)) {
+      return
+    }
+  }
   if slot_mutated_in_blocks(f, blocks, lo_slot) or slot_mutated_in_blocks(f, blocks, hi_slot) or slot_mutated_in_blocks(f, blocks, pivot_slot) {
     return
   }
@@ -312,6 +319,19 @@ fn try_hoare_fast_loop(mut w Writer, f IRFunc, preds [][]int, head int, pre int,
     }
   }
   if saw_swap < 0 or not saw_inc or not saw_dec { return }
+  # Ensure head, h1, h2, and cmp_b contain no mutating or side-effecting
+  # instructions outside the validated condition reads ix1 and ix2.
+  for cb in [head, h1, h2, cmp_b] {
+    for id in f:blocks[cb]:code {
+      if (cb == h1 and id == ix1) or (cb == h2 and id == ix2) { continue }
+      val x = f:insts[id]
+      if x:op == Op::Write or x:op == Op::Call or x:op == Op::Invoke or x:op == Op::Dispatch or
+        x:op == Op::Method or x:op == Op::Store or x:op == Op::Move or x:op == Op::DropSlot or
+        x:op == Op::Index or x:op == Op::IndexAddr {
+          return
+        }
+    }
+  }
   # Ensure no other block inside the outer loop mutates i_slot, j_slot, or arr.
   for b in blocks {
     if b == head or b == h1 or b == h2 or b == b1_yes or b == b2_yes or b == cmp_b or b == sw_b { continue }

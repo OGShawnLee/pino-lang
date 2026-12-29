@@ -1235,8 +1235,29 @@ fn main { println(oob_neg_inv([1, 2, 3])) }
 """)
   val d02_inv_c = emit_c(d02_inv, true, false)
   assert d02_inv_c:contains("sh_bound(") and not d02_inv_c:contains("goto bf_")
+  val d02_sibling = lower_source("""
+fn sibling_oob(v []int) int {
+  var i = 0
+  var sum = 0
+  for i < v:len {
+    sum += v[i]
+    i += 1
+  }
+  i = -100
+  var j = i + 1
+  for j < v:len {
+    sum += v[j]
+    j += 1
+  }
+  return sum
+}
+fn main { println(sibling_oob([1, 2, 3])) }
+""")
+  val d02_sibling_c = emit_c(d02_sibling, true, false)
+  assert d02_sibling_c:contains("sh_bound(")
 
-  # AEGIS-D-03: mutating lo after i = lo must prevent stale Hoare fast loop.
+  # AEGIS-D-03: mutating lo after i = lo, mutating lo between pivot and i = lo,
+  # or mutating i in cmp_b must prevent stale Hoare fast loops.
   val d03 = lower_source("""
 fn hoare_stale(mut arr []int, lo_in int, hi int) {
   var lo = lo_in
@@ -1261,6 +1282,53 @@ fn main {
 """)
   val d03_c = emit_c(d03, true, false)
   assert not d03_c:contains("goto bf_") and d03_c:contains("sh_bound(")
+  val d03_pre_pivot = lower_source("""
+fn hoare_pre_pivot_oob(mut arr []int, hi int) {
+  var lo = 0
+  val pivot = arr[lo + (hi - lo) // 2]
+  lo = 2
+  var i = lo
+  var j = hi
+  for i <= j {
+    for arr[i] < pivot { i += 1 }
+    for arr[j] > pivot { j -= 1 }
+    if i <= j {
+      arr:swap(i, j)
+      i += 1
+      j -= 1
+    }
+  }
+}
+fn main {
+  var xs = [0, 100, 0]
+  hoare_pre_pivot_oob(mut xs, 2)
+}
+""")
+  val d03_pre_pivot_c = emit_c(d03_pre_pivot, true, false)
+  assert not d03_pre_pivot_c:contains("goto bf_") and d03_pre_pivot_c:contains("sh_bound(")
+  val d03_cmp_mut = lower_source("""
+fn hoare_cmp_mut_oob(mut arr []int, lo int, hi int) {
+  val pivot = arr[lo + (hi - lo) // 2]
+  var i = lo
+  var j = hi
+  for i <= j {
+    for arr[i] < pivot { i += 1 }
+    for arr[j] > pivot { j -= 1 }
+    i = -100
+    if i <= j {
+      arr:swap(i, j)
+      i += 1
+      j -= 1
+    }
+  }
+}
+fn main {
+  var xs = [1, 2, 3]
+  hoare_cmp_mut_oob(mut xs, 0, 2)
+}
+""")
+  val d03_cmp_mut_c = emit_c(d03_cmp_mut, true, false)
+  assert not d03_cmp_mut_c:contains("goto bf_") and d03_cmp_mut_c:contains("sh_bound(")
 
   # AEGIS-D-04: map reserve(INT64_MAX/2 + 4) must panic cleanly instead of wrapping.
   val d04 = lower_source("""
@@ -1276,7 +1344,7 @@ fn main {
     opts:opt = if cc == "gcc" then "high" else "low"
     opts:unity = true
     opts:memory = true
-    for pair in [d01_read, d01_write, d02_range, d02_inv, d03] {
+    for pair in [d01_read, d01_write, d02_range, d02_inv, d02_sibling, d03, d03_pre_pivot, d03_cmp_mut] {
       val r = execute(pair, "run", opts)
       assert r:code == 101 and r:stderr:contains("out of range")
     }
@@ -1320,7 +1388,7 @@ fn main {
 }
 """)
   val d05_d09_c = emit_c(d05_d09, true, false)
-  assert d05_d09_c:contains("sh_hash_seed_val") and d05_d09_c:contains("sh_hash_seed()")
+  assert d05_d09_c:contains("pino_str_hash_seed()") and d05_d09_c:contains("sh_hash_seed()") and not d05_d09_c:contains("sh_hash_seed_val")
   assert d05_d09_c:contains("if(PINO_UNLIKELY(!sh_p))") or not d05_d09_c:contains("fbip_0")
   assert not d05_d09_c:contains("sh_f1_own(")
   val expected = "23 k9 31 43 0\n"

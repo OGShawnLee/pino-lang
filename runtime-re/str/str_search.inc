@@ -448,6 +448,9 @@ int32_t pino_str_cmp(PinoString a, PinoString b) {
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <fcntl.h>
+#if defined(__TINYC__) && defined(PINO_THREADS)
+#include <pthread.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -522,7 +525,7 @@ uint64_t pino_str_hash_init_seed(void) {
     Sleep(0);
 #endif
   }
-#elif defined(__TINYC__) && defined(PINO_THREADS)
+#elif defined(__TINYC__) && defined(PINO_THREADS) && defined(_WIN32)
   static volatile long state = 0;
   for (;;) {
     long cur = InterlockedCompareExchange(&state, 0, 0);
@@ -535,6 +538,15 @@ uint64_t pino_str_hash_init_seed(void) {
     }
     Sleep(0);
   }
+#elif defined(__TINYC__) && defined(PINO_THREADS)
+  static pthread_mutex_t seed_mutex = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&seed_mutex);
+  if (pino_str_hash_seed_val == 0u) {
+    pino_str_hash_seed_val = str_hash_os_seed();
+  }
+  uint64_t s = pino_str_hash_seed_val;
+  pthread_mutex_unlock(&seed_mutex);
+  return s;
 #else
   if (pino_str_hash_seed_val == 0u) {
     pino_str_hash_seed_val = str_hash_os_seed();

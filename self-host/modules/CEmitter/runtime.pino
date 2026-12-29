@@ -284,36 +284,13 @@ SV sh_field(SV v,const char *name) {
   if (SH_IS("cap") || SH_IS("capacity")) return sh_int(3,v.u.o->cap);
   return sh_int(3,sh_len(v));
 }
-static uint64_t sh_hash_seed_val=0;
 static inline uint64_t sh_mix_raw(uint64_t x) {
   x=(x^(x>>30))*UINT64_C(0xbf58476d1ce4e5b9);
   x=(x^(x>>27))*UINT64_C(0x94d049bb133111eb);
   return x^(x>>31);
 }
 static inline uint64_t sh_hash_seed(void) {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
-  uint64_t s=__atomic_load_n(&sh_hash_seed_val,__ATOMIC_ACQUIRE);
-#else
-  uint64_t s=sh_hash_seed_val;
-#endif
-  if (PINO_UNLIKELY(!s)) {
-    uint64_t t=(uint64_t)pino_time();
-    uint64_t addr=(uint64_t)(uintptr_t)&sh_hash_seed_val;
-    uint64_t h=pino_str_hash(SH_S("pino-sh-seed"));
-    uint64_t cand=sh_mix_raw(h^addr^(t*UINT64_C(0x9e3779b97f4a7c15)));
-    if (!cand) cand=UINT64_C(0x243f6a8885a308d3);
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
-    uint64_t expected=0;
-    if (__atomic_compare_exchange_n(&sh_hash_seed_val,&expected,cand,0,__ATOMIC_RELEASE,__ATOMIC_ACQUIRE))
-      s=cand;
-    else
-      s=expected;
-#else
-    sh_hash_seed_val=cand;
-    s=cand;
-#endif
-  }
-  return s;
+  return pino_str_hash_seed();
 }
 uint64_t sh_mix(uint64_t x) {
   return sh_mix_raw(x^sh_hash_seed());

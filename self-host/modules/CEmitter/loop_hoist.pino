@@ -32,6 +32,22 @@ fn is_safe_len_slot(f IRFunc, stats SlotStats, ls int) bool {
     ls in stats:store_cnt and stats:store_cnt[ls] == 1
 }
 
+fn has_enclosing_nonneg_loop(f IRFunc, loops_list [][]int, loop_heads []int, loop_idx []int, pre int, la int) bool {
+  if la < 0 { return false }
+  var oi = 0
+  for oi < loop_idx:len {
+    if loop_idx[oi] == la {
+      val o_head = loop_heads[oi]
+      val o_blocks = loops_list[oi]
+      if pre != o_head and pre in o_blocks and f:blocks[o_head]:exit:no not in o_blocks {
+        return true
+      }
+    }
+    oi += 1
+  }
+  return false
+}
+
 # Compute monotonic non-negative indices bounded by `slot`'s invariant length
 # and mark matching Op::Index / Op::IndexAddr ops in w:loops:unchecked_views.
 fn plan_range_bce(
@@ -51,7 +67,6 @@ fn plan_range_bce(
       if id >= 0 and ls == slot { w:loops:len_exprs[id] = "$(name)n" }
     }
   }
-  var nonneg_slots = set[int]
   var loop_idx = []int
   var li = 0
   for li < loop_heads:len {
@@ -75,8 +90,9 @@ fn plan_range_bce(
       }
     }
     if not matches_len { loop_idx:push(-1) continue }
-    # Verify final initialization in preheader is >= 0 or outer_nonneg + 1.
+    # Verify final initialization in preheader is >= 0 or enclosing_nonneg + 1.
     var init_ok = false
+    var touched_in_pre = set[int]
     for pid in f:blocks[pre]:code {
       val px = f:insts[pid]
       if px:op == Op::Store and px:aux == idx_slot {
@@ -86,19 +102,27 @@ fn plan_range_bce(
         } else if src:op == Op::Binary and src:text == "+" {
           val la = key_slot_of(f, src:args[0])
           val rb = f:insts[src:args[1]]
-          if la >= 0 and la in nonneg_slots and rb:op == Op::Literal and rb:typ == integer and rb:text == "1" {
-            init_ok = true
-          } else {
-            init_ok = false
-          }
+          if la >= 0 and la != idx_slot and la not in touched_in_pre and
+            has_enclosing_nonneg_loop(f, loops_list, loop_heads, loop_idx, pre, la) and
+            rb:op == Op::Literal and rb:typ == integer and rb:text == "1" {
+              init_ok = true
+            } else {
+              init_ok = false
+            }
         } else {
           init_ok = false
         }
-      } else if (px:op == Op::Move or px:op == Op::DropSlot) and px:aux == idx_slot {
-        init_ok = false
+        touched_in_pre:add(idx_slot)
+      } else if px:op == Op::Store or px:op == Op::Move or px:op == Op::DropSlot {
+        touched_in_pre:add(px:aux)
+        if px:aux == idx_slot { init_ok = false }
       } else if px:op != Op::Read and px:op != Op::Keep {
         for arg in px:args {
-          if f:insts[arg]:op == Op::Addr and f:insts[arg]:aux == idx_slot { init_ok = false }
+          if f:insts[arg]:op == Op::Addr {
+            val s = f:insts[arg]:aux
+            touched_in_pre:add(s)
+            if s == idx_slot { init_ok = false }
+          }
         }
       }
     }
@@ -135,7 +159,6 @@ fn plan_range_bce(
     }
     if not mono_ok { loop_idx:push(-1) continue }
     loop_idx:push(idx_slot)
-    nonneg_slots:add(idx_slot)
     for b in blocks {
       if b == head { continue }
       val limit = if b in mut_pos then mut_pos[b] else f:blocks[b]:code:len
