@@ -12,19 +12,12 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 - **Ticket `206b` — Zero-extra-copy `sh_tls_text` (`CEmitter/tls.pino`)**: saves 1 buffer copy per full TLS text read.
 - **Ticket `202e` — Separate flat-JSON cursor/error frame in `json_flat.pino` (`self-host/modules/CEmitter/`)**: shrinks flat decoder stack in mixed flat+nested programs.
 - **Ticket `218c` — `STD::Redis` `RespReader:payload` per-block `reserve` (`stdlib/Redis/resp.pino`) & zero-copy UTF-8 validation predicate for `STD::WS` `send_text`**.
-- **Ticket `218e` — `ryu_write_digits` caller-scratch pointer (skip 17-byte copy) & `pino_json_write_string` immediate next-byte check after escape (`str_ryu.inc`, `json_write.inc`)**.
+- **Ticket `220b` — Cache thread state once in `regex_scan_all`/`pino_regex_replace` (`re_api.inc`) & rune-count prepass for empty-delim non-ASCII `pino_str_split` (`str_format.inc`)** *(dispatched in `221b`)*.
 - **Ticket `201o` — Zero-copy `tls_posix_fill()` BIO (`tls_posix.inc`)**: remaining POSIX TLS optimization.
-- **Ticket `218b` (`self-host/modules/CEmitter/` — Next Perf Pass `218f`):**
-  - Scalarize `row$head` fields in `loops.pino` (recovers `nbody` FTLC `2.29 -> 1.57 ms`!),
-  - Direct scalar `str(float)` / `str(bool)` / `str(rune)` in `intrinsics.pino` (calls `73 ns/op` Ryū directly with 0 `SV` boxing!),
-  - Skip `PINO_FRAME_PUSH`/`POP` in leaf/no-panic pure functions (`body.pino`),
-  - Read-only `Role::Param` vector BCE (`energy`) & `Role::Local` hoisted vectors (`loops.pino`),
-  - Extend `plan_strings` to struct fields/globals/vector slots (`strings.pino`) and `emit_union_variant` move-on-last-use to `Op::Struct`/`Tuple`/`Vector` (`unions.pino`),
-  - Wire `SSE`/`AI`/`Jobs`/`Gzip` suites into `tools/bootstrap-selfhost.ps1`!
+- **Ticket `220a` (`self-host/modules/CEmitter/` — Dispatched in `221a`):** wire `pino_str_append_owned_n`, `is_keyword` `static inline`, `Role::Local` borrowed `ShRec` & unique `mut` vector specialization (`lexer`/`quicksort`), zero-RC `word-count` probes + outer `split` fusion, fast leaf `sh_dec_u`, non-negative `%`, multi-branch/param FBIP!
 
 ## Open (Active Native Pino)
 
-- **Ticket `218e` / Workflow:** `tools/verify.ps1 -CRuntime` requires `tooling\tcc\tcc.exe` inside a fresh T3 worktree instead of auto-falling back to `$env:USERPROFILE\.pino\tooling\tcc\tcc.exe` when absent.
 - **Ticket `205`:** `Checker/http_pool.pino` rejects `Channel:recv`/`try_recv` inside HTTP pool workers (`PN3605`), forcing concurrent services with shared channel-backed DB/Redis pools to split into an edge + core process (`env(...)` in HTTP pool resolved in `202c`).
 - **Tickets `200b` / `207b` / `209a`:** `Checker/concurrency.pino` rejects `Channel` inside captured structs/requests (3× recurring `PN3603` pre-join loop friction resolved in `202c`!).
 - **Ticket `136`:** `pino check` writes diagnostics to `stdout` while `pino run` writes diagnostics to `stderr` (inconsistent stream convention across CLI subcommands).
@@ -33,6 +26,13 @@ Historical C# (`pino-csharp-re/`, frozen after `144`) and pre-175 items are arch
 - **Ticket `159`:** FTLC 0.4.26 on Windows returns `ENOSYS` from POSIX `fork()` in `pino_io.c`; worked around in `self-host` FTLC unity output via `posix_spawnp`.
 
 ## Resolved (recent — 0.6 Sprint)
+
+- **Operation Overdrive Pass 2 (`self-host/`: True Perceus FBIP `reset`/`reuse`, `static inline` Helpers, Hoare & Invariant-Bound Range BCE, Flat 2-Field `ShVU`, SWAR `sh_split_vec` & `word-count` GCC Fix)** → `220a` (`25d6714e`, `self-host/`, `40/40` suites in `78.7 s`, FBIP `0` new allocs / `0` `rc_inc`, `0` warnings/leaks, Stage 0 promoted; Pino-GCC compute geomean `0.668×` of Rust 1.92 = **1.50× faster than Rust overall**!).
+
+- **Operation Overdrive Runtime Pass 30 (Single-Pass HTTP `Connection: close`, Exact Empty-Delim `pino_str_split` `-46.5%`, `pino_str_append_owned_n` & `ReAsciiRun` Fast Regex `-75.5%`)** → `220b` (`3733763f`, `runtime-re/`, `67` files UTF-8/LF, `62/62` checks, `3,497,838` checks, `allocs=57,547 == frees=57,547`, `0` warnings/leaks).
+- **Operation Overdrive Pass 1 (`self-host/`: Unboxed Flat Value Unions `ShVU<t>`, Per-Loop `PINO_RESTRICT` + `swap`, Direct `split`/`join` `2.2×` Rust, Scalar `row$head`, Leaf Frame Elision & 40-Suite Bootstrap)** → `219a` (`7c050290`, `self-host/` + `tools/bootstrap-selfhost.ps1`, `40/40` suites in `86.9 s`, `0` warnings/leaks, Stage 0 promoted).
+
+- **Operation Overdrive Runtime Pass 29 (`TCP_NODELAY`, Zero-Clock & Zero-Memset Keep-Alive HTTP `223 ns`, SWAR `split`/`join` `2.43×`, `pino_rt.h <= 690` LOC & Worktree TCC Fallback)** → `219b` (`90d094a0`, `runtime-re/` + `tools/verify.ps1`, `67` files UTF-8/LF, `62/62` checks, `3,446,396` checks, `allocs=57,007 == frees=57,007`, `0` warnings/leaks).
 
 - **`self-host/` Core Perf Pass 12 — Operation 10/10 Sweep Over Rust & Go (`pino_str_append_owned` `16.7×`, Unboxed Slab Recursive Unions `11.4×` / `6.3×` Rust & Loop-Hoisted `PINO_RESTRICT` `mut []Struct`)** → `218b` (`41c54629`, `self-host/`, `301/301` across 36 suites in `59.9 s`, Stage 3 in `4.80 s`, `0` warnings/leaks, Stage 0 promoted; Pino-GCC compute geomean `0.72×` of Rust 1.92!).
 
