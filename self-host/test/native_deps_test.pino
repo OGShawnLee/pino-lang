@@ -70,7 +70,35 @@ test "POSIX dependencies and split compile arguments are ordered" {
   val flags = compile_args(p, "high", "rt", "app.c", "app")
   assert "-DPINO_THREADS" in flags and "-DPINO_TLS" in flags and "-DPINO_NUMERIC" in flags
   assert "-flto-partition=one" in flags and "-pthread" in flags
+  assert "-fwrapv" in flags and "-Wformat-security" in flags
+  assert "-fstack-protector-strong" in flags and "-D_FORTIFY_SOURCE=2" in flags
+  assert "-Wl,-z,relro,-z,now" in flags
   assert flags:join(" "):ends_with("rt/pino_numeric.c -lpthread -lssl -lcrypto -lm -o app")
+}
+
+test "GCC and Clang emit hardening flags per target and optimization level" {
+  for os in targets {
+    for cc in [CompilerKind::GCC, CompilerKind::Clang] {
+      val p = plan(os, cc, FeatureSet {}, false)
+      val low = compile_args(p, "low", "rt", "app.c", "app")
+      val med = compile_args(p, "medium", "rt", "app.c", "app")
+      val high = compile_args(p, "high", "rt", "app.c", "app")
+      for f in [low, med, high] {
+        assert "-fwrapv" in f and "-Wformat-security" in f
+        assert("-fstack-protector-strong" in f) == (os != HostOS::Windows or cc == CompilerKind::GCC)
+        assert("-Wl,-z,relro,-z,now" in f) == (os == HostOS::Linux)
+      }
+      assert "-D_FORTIFY_SOURCE=2" not in low
+      assert("-D_FORTIFY_SOURCE=2" in med) == (os == HostOS::Linux or os == HostOS::MacOS)
+      assert("-D_FORTIFY_SOURCE=2" in high) == (os == HostOS::Linux or os == HostOS::MacOS)
+    }
+  }
+  for cc in [CompilerKind::TCC, CompilerKind::FTLC] {
+    val p = plan(HostOS::Linux, cc, FeatureSet {}, false)
+    val f = compile_args(p, "high", "rt", "app.c", "app")
+    assert "-fwrapv" not in f and "-fstack-protector-strong" not in f
+    assert "-D_FORTIFY_SOURCE=2" not in f and "-Wl,-z,relro,-z,now" not in f
+  }
 }
 
 test "unavailable requested compilers fail even when a fallback is installed" {

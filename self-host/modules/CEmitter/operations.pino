@@ -277,7 +277,13 @@ SV sh_collection(const char *name,int t,SV **a,PinoLoc loc) {
   if (SH_IS("map") || SH_IS("filter") || SH_IS("find") || SH_IS("find_index") ||
       SH_IS("each") || SH_IS("any") || SH_IS("all") || SH_IS("count")) return sh_callback(name,t,*seq,*a[1],loc);
   o=sh_unique(seq);
-  if (SH_IS("reserve")) { sh_reserve(o,a[1]->u.i*(kind==SH_MAP ? 2 : 1)); return SH_ZERO; }
+  if (SH_IS("reserve")) {
+    int64_t want=a[1]->u.i;
+    if (want<=0) return SH_ZERO;
+    if (PINO_UNLIKELY(kind==SH_MAP && want>INT64_MAX/2)) pino_panic_cstr_at("Invalid capacity.",loc);
+    sh_reserve(o,kind==SH_MAP ? want*2 : want);
+    return SH_ZERO;
+  }
   if (SH_IS("clear")) {
     if (kind==SH_MAP) o->tag=0;
     if (kind==SH_MAP || kind==SH_SET) sh_forget(o);

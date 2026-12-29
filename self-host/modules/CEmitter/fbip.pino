@@ -70,6 +70,7 @@ fn fbip_payload_chain(
   val first_inst = f:insts[first_code[0]]
   if first_inst:op != Op::Payload or first_inst:args:len != 1 { return none }
   val scrut = first_inst:args[0]
+  val scrut_slot = key_slot_of(f, scrut)
   if scrut != own_scrut and (borrowed[scrut] or scrut in borrowed_vals) { return none }
   val t = f:insts[scrut]:typ
   if not a:unboxed_union(t) { return none }
@@ -110,7 +111,7 @@ fn fbip_payload_chain(
       }
       if x:op == Op::Store and pending_payload >= 0 and x:args:len == 1 and x:args[0] == pending_payload {
         val sl = x:aux
-        if f:slots[sl]:cell or f:slots[sl]:role != Role::Local or sl in seen_slots { return none }
+        if f:slots[sl]:cell or f:slots[sl]:role != Role::Local or sl in seen_slots or sl == scrut_slot { return none }
         seen_slots:add(sl)
         payloads:push(pending_payload)
         field_idxs:push(pending_field)
@@ -166,6 +167,7 @@ fn fbip_payload_chain(
     }
     if reused { continue }
     val exit = f:blocks[b]:exit
+    if exit:value == scrut { return none }
     if exit:kind == End::Return { cleanup:add(b) }
     for dst in successors(exit) {
       if dst == 0 or dst in chain_blocks { return none }
@@ -188,7 +190,7 @@ fn fbip_check_own_param(f IRFunc, a ABI, param_slot int) int {
   val sp = f:slots[param_slot]
   if sp:role != Role::Param or not sp:borrowed or sp:cell or not a:unboxed_union(sp:typ) { return -1 }
   for i, s in f:slots {
-    if i != param_slot and s:role == Role::Inout { return -1 }
+    if i != param_slot and (s:role == Role::Inout or (s:role == Role::Param and s:borrowed and s:typ == sp:typ)) { return -1 }
   }
   var scrut = -1
   for id, x in f:insts {
@@ -354,7 +356,7 @@ fn emit_fbip_reset(mut w Writer, f IRFunc, bi int) {
   val t = r:union_typ
   val u = describe_union(w:m, t)
   val scrut_expr = w:plan:values[r:scrut]
-  w:add("{ShU$t *sh_p=$scrut_expr;")
+  w:add("{ShU$t *sh_p=$scrut_expr;if(PINO_UNLIKELY(!sh_p))pino_panic_cstr_at(\"Null union.\",PINO_HERE);")
   for pi, fid in r:field_idxs {
     val ft = u:variant_fields[r:tag][fid]
     w:add("$(w:types:names[ft]) sh_fp$pi={0};")
@@ -406,6 +408,30 @@ fn fbip_overwrite(w Writer, f IRFunc, code []int, ci int, x IRInst, ps int) bool
   return ptr:op == Op::Addr and ptr:aux == load:aux
 }
 
+fn fbip_root_slot(f IRFunc, id int) int {
+  var cur = id
+  for cur >= 0 and cur < f:insts:len {
+    val x = f:insts[cur]
+    if x:op == Op::Field or x:op == Op::Payload or x:op == Op::Index {
+      if x:args:len == 0 { return -1 }
+      cur = x:args[0]
+      continue
+    }
+    return key_slot_of(f, cur)
+  }
+  return -1
+}
+
+fn fbip_args_disjoint(f IRFunc, x IRInst, ps int, arg_p int) bool {
+  val arg_slot = fbip_root_slot(f, arg_p)
+  for ai, other in x:args {
+    if ai == ps { continue }
+    if other == arg_p { return false }
+    if arg_slot >= 0 and fbip_root_slot(f, other) == arg_slot { return false }
+  }
+  return true
+}
+
 fn can_call_fbip_own(w Writer, f IRFunc, code []int, ci int, x IRInst) bool {
   if x:aux not in w:fbip:own_fns { return false }
   val ps = w:fbip:own_fns[x:aux]
@@ -413,8 +439,6 @@ fn can_call_fbip_own(w Writer, f IRFunc, code []int, ci int, x IRInst) bool {
   val arg_p = x:args[ps]
   if w:plan:borrowed[arg_p] and not fbip_overwrite(w, f, code, ci, x, ps) { return false }
   if arg_p in w:unions:borrowed_vals or arg_p in w:unions:moved_args { return false }
-  for ai, other in x:args {
-    if ai != ps and other == arg_p { return false }
-  }
+  if not fbip_args_disjoint(f, x, ps, arg_p) { return false }
   return immediate_dec_after(code, ci, arg_p, f)
 }

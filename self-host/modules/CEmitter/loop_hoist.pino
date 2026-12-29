@@ -3,6 +3,35 @@ module CEmitter
 from IR import IRFunc, Op, End, Role, MemberKind, successors
 from Types import integer
 
+struct SlotStats {
+  store_cnt map[int, int]
+  bad set[int]
+}
+
+fn collect_len_slot_stats(f IRFunc) SlotStats {
+  var store_cnt = map[int, int]
+  var bad = set[int]
+  for x in f:insts {
+    if x:op == Op::Store {
+      val s = x:aux
+      store_cnt[s] = (if s in store_cnt then store_cnt[s] else 0) + 1
+    } else if x:op == Op::Move or x:op == Op::DropSlot {
+      bad:add(x:aux)
+    } else if x:op != Op::Read and x:op != Op::Keep {
+      for arg in x:args {
+        if f:insts[arg]:op == Op::Addr { bad:add(f:insts[arg]:aux) }
+      }
+    }
+  }
+  return SlotStats { store_cnt: store_cnt, bad: bad }
+}
+
+fn is_safe_len_slot(f IRFunc, stats SlotStats, ls int) bool {
+  return ls >= 0 and ls < f:slots:len and ls not in stats:bad and
+    not f:slots[ls]:cell and f:slots[ls]:typ == integer and
+    ls in stats:store_cnt and stats:store_cnt[ls] == 1
+}
+
 # Compute monotonic non-negative indices bounded by `slot`'s invariant length
 # and mark matching Op::Index / Op::IndexAddr ops in w:loops:unchecked_views.
 fn plan_range_bce(
@@ -40,10 +69,13 @@ fn plan_range_bce(
     val bx = f:insts[bval]
     var matches_len = bval in len_slots and len_slots[bval] == slot
     if not matches_len and (bx:op == Op::Load or bx:op == Op::Borrow) and (-1 - bx:aux) in len_slots and len_slots[-1 - bx:aux] == slot {
-      matches_len = true
+      val bs = bx:aux
+      if bs >= 0 and not f:slots[bs]:cell and f:slots[bs]:typ == integer and not slot_mutated_in_blocks(f, blocks, bs) {
+        matches_len = true
+      }
     }
     if not matches_len { loop_idx:push(-1) continue }
-    # Verify initialization in preheader is >= 0 or outer_nonneg + 1.
+    # Verify final initialization in preheader is >= 0 or outer_nonneg + 1.
     var init_ok = false
     for pid in f:blocks[pre]:code {
       val px = f:insts[pid]
@@ -56,7 +88,17 @@ fn plan_range_bce(
           val rb = f:insts[src:args[1]]
           if la >= 0 and la in nonneg_slots and rb:op == Op::Literal and rb:typ == integer and rb:text == "1" {
             init_ok = true
+          } else {
+            init_ok = false
           }
+        } else {
+          init_ok = false
+        }
+      } else if (px:op == Op::Move or px:op == Op::DropSlot) and px:aux == idx_slot {
+        init_ok = false
+      } else if px:op != Op::Read and px:op != Op::Keep {
+        for arg in px:args {
+          if f:insts[arg]:op == Op::Addr and f:insts[arg]:aux == idx_slot { init_ok = false }
         }
       }
     }
@@ -69,8 +111,7 @@ fn plan_range_bce(
       val bcode = f:blocks[b]:code
       for ci, id in bcode {
         val x = f:insts[id]
-        if x:op == Op::Store and x:aux == idx_slot { mono_ok = false break }
-        if x:op == Op::Move and x:aux == idx_slot { mono_ok = false break }
+        if (x:op == Op::Store or x:op == Op::Move or x:op == Op::DropSlot) and x:aux == idx_slot { mono_ok = false break }
         if x:op == Op::Write and f:insts[x:args[0]]:op == Op::Addr and f:insts[x:args[0]]:aux == idx_slot {
           val exit_b = f:blocks[b]:exit
           if exit_b:kind != End::Jump or exit_b:yes != head { mono_ok = false break }
@@ -83,6 +124,11 @@ fn plan_range_bce(
             mono_ok = false break
           }
           if b not in mut_pos { mut_pos[b] = ci }
+        } else if x:op != Op::Read and x:op != Op::Keep {
+          for arg in x:args {
+            if f:insts[arg]:op == Op::Addr and f:insts[arg]:aux == idx_slot { mono_ok = false break }
+          }
+          if not mono_ok { break }
         }
       }
       if not mono_ok { break }
@@ -388,10 +434,10 @@ fn plan_triangular_row(
 # pointer for Role::Param) across all loops in a function when the vector's
 # length and identity are invariant throughout the entire function.
 fn plan_hoisted_vectors(mut w Writer, f IRFunc, preds [][]int, loops_list [][]int, loop_heads []int, loop_pres []int) {
+  val stats = collect_len_slot_stats(f)
   var writes = set[int]
   var reads = map[int, []int]
   var len_slots = map[int, int]
-  var len_slot_count = map[int, int]
   var seen_slots = set[int]
   var slots = []int
   for block in f:blocks {
@@ -424,10 +470,8 @@ fn plan_hoisted_vectors(mut w Writer, f IRFunc, preds [][]int, loops_list [][]in
               len_slots[id] = s
               for other in block:code {
                 val ox = f:insts[other]
-                if ox:op == Op::Store and ox:args[0] == id {
-                  val ls = ox:aux
-                  len_slot_count[ls] = (if ls in len_slot_count then len_slot_count[ls] else 0) + 1
-                  len_slots[-1 - ls] = s
+                if ox:op == Op::Store and ox:args[0] == id and is_safe_len_slot(f, stats, ox:aux) {
+                  len_slots[-1 - ox:aux] = s
                 }
               }
             }
@@ -459,10 +503,6 @@ fn plan_hoisted_vectors(mut w Writer, f IRFunc, preds [][]int, loops_list [][]in
         }
         when Op::Store {
           if w:types:vector(f:insts[x:args[0]]:typ) { return }
-          if (-1 - x:aux) in len_slots {
-            val prev = if x:aux in len_slot_count then len_slot_count[x:aux] else 0
-            if prev > 1 { len_slots:remove(-1 - x:aux) }
-          }
         }
         else {}
       }
@@ -561,6 +601,7 @@ fn plan_borrowed_rec_locals(mut w Writer, f IRFunc, item int, name string, snaps
 # Per-loop range BCE for Role::Local / Role::Param / Role::Inout loops hoisted
 # by plan_vectors (when the vector's length is read in pre with no mutation).
 fn plan_loop_local_bce(mut w Writer, f IRFunc, preds [][]int, head int, pre int, blocks []int, slot int, name string) {
+  val stats = collect_len_slot_stats(f)
   var len_slots = map[int, int]
   var mutated = false
   for id in f:blocks[pre]:code {
@@ -571,14 +612,27 @@ fn plan_loop_local_bce(mut w Writer, f IRFunc, preds [][]int, head int, pre int,
         mutated = false
       }
     } else if x:op == Op::Store and not mutated and x:args[0] in len_slots {
-      len_slots[-1 - x:aux] = slot
-    } else if x:op == Op::Store and x:aux == slot {
+      if is_safe_len_slot(f, stats, x:aux) {
+        len_slots[-1 - x:aux] = slot
+      }
+    } else if (x:op == Op::Store or x:op == Op::Move or x:op == Op::DropSlot) and x:aux == slot {
+      mutated = true
+      len_slots:clear()
+    } else if x:op == Op::Write and f:insts[x:args[0]]:op == Op::Addr and f:insts[x:args[0]]:aux == slot {
       mutated = true
       len_slots:clear()
     } else if x:op == Op::Call or x:op == Op::Invoke or x:op == Op::Dispatch or x:op == Op::Method {
       if x:op == Op::Method and x:text == "swap" { continue }
       mutated = true
       len_slots:clear()
+    } else if x:op == Op::Intrinsic {
+      for arg in x:args {
+        if f:insts[arg]:op == Op::Addr and f:insts[arg]:aux == slot {
+          mutated = true
+          len_slots:clear()
+          break
+        }
+      }
     }
   }
   if len_slots:len > 0 {

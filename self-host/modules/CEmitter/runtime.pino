@@ -182,7 +182,10 @@ void sh_reserve(ShObj *o,int64_t cap) {
   o->cap=cap;
 }
 int64_t sh_grow(ShObj *o) {
-  if (PINO_UNLIKELY(o->len==o->cap)) sh_reserve(o,o->cap ? 2*o->cap : 4);
+  if (PINO_UNLIKELY(o->len==o->cap)) {
+    if (PINO_UNLIKELY(o->cap>INT64_MAX/2)) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
+    sh_reserve(o,o->cap ? o->cap*2 : 4);
+  }
   return o->len++;
 }
 void sh_push(ShObj *o, SV v) { sh_put(o,sh_grow(o),v); }
@@ -281,10 +284,44 @@ SV sh_field(SV v,const char *name) {
   if (SH_IS("cap") || SH_IS("capacity")) return sh_int(3,v.u.o->cap);
   return sh_int(3,sh_len(v));
 }
+static uint64_t sh_hash_seed_val=0;
+static inline uint64_t sh_mix_raw(uint64_t x) {
+  x=(x^(x>>30))*UINT64_C(0xbf58476d1ce4e5b9);
+  x=(x^(x>>27))*UINT64_C(0x94d049bb133111eb);
+  return x^(x>>31);
+}
+static inline uint64_t sh_hash_seed(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+  uint64_t s=__atomic_load_n(&sh_hash_seed_val,__ATOMIC_ACQUIRE);
+#else
+  uint64_t s=sh_hash_seed_val;
+#endif
+  if (PINO_UNLIKELY(!s)) {
+    uint64_t t=(uint64_t)pino_time();
+    uint64_t addr=(uint64_t)(uintptr_t)&sh_hash_seed_val;
+    uint64_t h=pino_str_hash(SH_S("pino-sh-seed"));
+    uint64_t cand=sh_mix_raw(h^addr^(t*UINT64_C(0x9e3779b97f4a7c15)));
+    if (!cand) cand=UINT64_C(0x243f6a8885a308d3);
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    uint64_t expected=0;
+    if (__atomic_compare_exchange_n(&sh_hash_seed_val,&expected,cand,0,__ATOMIC_RELEASE,__ATOMIC_ACQUIRE))
+      s=cand;
+    else
+      s=expected;
+#else
+    sh_hash_seed_val=cand;
+    s=cand;
+#endif
+  }
+  return s;
+}
+uint64_t sh_mix(uint64_t x) {
+  return sh_mix_raw(x^sh_hash_seed());
+}
 static inline ShEntry *sh_entries(ShObj *o) { return (ShEntry *)o->a; }
 /* Zero marks a deleted native entry. Hash collisions still compare keys. */
 static inline uint64_t sh_entry_hash(PinoString key) {
-  uint64_t hash=pino_str_hash(key);
+  uint64_t hash=sh_mix(pino_str_hash(key));
   return hash ? hash : 1;
 }
 static inline bool sh_dead(ShObj *o,int64_t i) {
@@ -311,22 +348,18 @@ static void sh_compact(ShObj *o) {
  * appends. Capacities count individual slots and must stay even. */
 static void sh_map_room(ShObj *o) {
   if (o->len<o->cap) return;
-  if (o->tag && (int64_t)o->tag*16>=o->len) { sh_compact(o); return; }
+  if (o->tag && (uint64_t)o->tag*16>=(uint64_t)o->len) { sh_compact(o); return; }
   int64_t extra=o->tag ? ((o->cap/2+1)&~INT64_C(1)) : o->cap;
+  if (PINO_UNLIKELY(o->cap && extra>INT64_MAX-o->cap)) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
   sh_reserve(o,o->cap ? o->cap+extra : (o->elem==SH_STRING_INT ? 8 : 4));
 }
 bool sh_eq(SV a,SV b);
 /* The entries vector owns keys and fixes iteration order. Buckets contain
  * offsets plus one. Appends (including JSON) are indexed on the next lookup.
  * Copies start cold and compaction invalidates all offsets. */
-uint64_t sh_mix(uint64_t x) {
-  x=(x^(x>>30))*UINT64_C(0xbf58476d1ce4e5b9);
-  x=(x^(x>>27))*UINT64_C(0x94d049bb133111eb);
-  return x^(x>>31);
-}
 uint64_t sh_hash(SV v) {
-  if (v.t==8) return pino_str_hash(v.u.s);
-  if (v.t==9) return pino_str_hash(v.u.re->pattern);
+  if (v.t==8) return sh_mix(pino_str_hash(v.u.s));
+  if (v.t==9) return sh_mix(pino_str_hash(v.u.re->pattern));
   if (v.t==3 && v.u.i>=-9007199254740992LL && v.u.i<=9007199254740992LL)
     return sh_mix((uint64_t)v.u.i);
   if (v.t==3 || v.t==4) {
@@ -372,11 +405,23 @@ static inline size_t sh_bucket(ShIndex *idx,uint64_t hash) {
   while (idx->slots[bucket]) bucket=(bucket+1)&(idx->size-1);
   return bucket;
 }
+static size_t sh_table_size(size_t count) {
+  size_t size=16;
+  while (count>(size/4)*3) {
+    if (PINO_UNLIKELY(size>SIZE_MAX/2 || size*2>(SIZE_MAX-sizeof(ShIndex))/sizeof(int64_t)))
+      pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
+    size*=2;
+  }
+  if (PINO_UNLIKELY(size>(SIZE_MAX-sizeof(ShIndex))/sizeof(int64_t)))
+    pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
+  return size;
+}
 /* A copied or compacted table starts cold. Rebuild from saved hashes,
  * keeping at least one empty bucket for the terminating probe. */
 static ShIndex *sh_reindex(ShObj *o) {
-  size_t size=16;
-  while ((size_t)o->len/2+1>size*3/4) size*=2;
+  if (PINO_UNLIKELY(o->len<0 || (uint64_t)o->len/2>=SIZE_MAX))
+    pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
+  size_t size=sh_table_size((size_t)o->len/2+1);
   ShIndex *idx=o->extra.index;
   if (!idx || idx->size!=size) {
     sh_forget(o);
@@ -458,9 +503,8 @@ static inline int64_t *sh_map_at(SV *v,const PinoString *key,bool add,PinoLoc lo
 int64_t sh_lookup(ShObj *o,SV key,int stride) {
   size_t count=(size_t)o->len/stride;
   ShIndex *idx=o->extra.index;
-  if (!idx || idx->indexed<0 || count>idx->size*3/4) {
-    size_t size=16;
-    while (count>size*3/4) size*=2;
+  if (!idx || idx->indexed<0 || count>(idx->size/4)*3) {
+    size_t size=sh_table_size(count);
     if (!idx || idx->size!=size) {
       sh_forget(o);
       o->extra.index=idx=SH_ALLOC(sizeof *idx+size*sizeof(int64_t));

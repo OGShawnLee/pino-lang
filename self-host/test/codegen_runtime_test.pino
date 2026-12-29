@@ -1166,3 +1166,170 @@ test "scalar vector equality and membership respect the element type" {
   val nan = sqrt(-1.0)
   assert nan not in [nan] and [nan] != [nan]
 }
+
+test "Aegis P0/P1 BCE, Hoare, reserve overflow, keyed hash, and FBIP guards hold on FTLC, TCC, and strict GCC" {
+  # AEGIS-D-01: mutated len local must not bypass bounds checks (read and write).
+  val d01_read = lower_source("""
+fn oob_read(v []int) int {
+  var n = v:len
+  n += 100
+  var i = 0
+  var sum = 0
+  for i < n {
+    sum += v[i]
+    i += 1
+  }
+  return sum
+}
+fn main { println(oob_read([1, 2, 3])) }
+""")
+  val d01_read_c = emit_c(d01_read, true, false)
+  assert d01_read_c:contains("sh_bound(")
+  val d01_write = lower_source("""
+fn oob_write(mut v []int) {
+  var n = v:len
+  n += 100
+  var i = 0
+  for i < n {
+    v[i] = i
+    i += 1
+  }
+}
+fn main {
+  var xs = [1, 2, 3]
+  oob_write(mut xs)
+}
+""")
+  val d01_write_c = emit_c(d01_write, true, false)
+  assert d01_write_c:contains("sh_bound(")
+
+  # AEGIS-D-02: negative index via Op::Write in preheader must not bypass BCE
+  # for either range BCE or invariant-bound fast loops.
+  val d02_range = lower_source("""
+fn oob_neg(v []int) int {
+  var i = 0
+  i = -100
+  var sum = 0
+  for i < v:len {
+    sum += v[i]
+    i += 1
+  }
+  return sum
+}
+fn main { println(oob_neg([1, 2, 3])) }
+""")
+  val d02_range_c = emit_c(d02_range, true, false)
+  assert d02_range_c:contains("sh_bound(")
+  val d02_inv = lower_source("""
+fn oob_neg_inv(v []int) int {
+  var i = 0
+  i = -100
+  var sum = 0
+  for i < 2 {
+    sum += v[i]
+    i += 1
+  }
+  return sum
+}
+fn main { println(oob_neg_inv([1, 2, 3])) }
+""")
+  val d02_inv_c = emit_c(d02_inv, true, false)
+  assert d02_inv_c:contains("sh_bound(") and not d02_inv_c:contains("goto bf_")
+
+  # AEGIS-D-03: mutating lo after i = lo must prevent stale Hoare fast loop.
+  val d03 = lower_source("""
+fn hoare_stale(mut arr []int, lo_in int, hi int) {
+  var lo = lo_in
+  var i = lo
+  var j = hi
+  val pivot = arr[lo + (hi - lo) // 2]
+  lo = 0
+  for i <= j {
+    for arr[i] < pivot { i += 1 }
+    for arr[j] > pivot { j -= 1 }
+    if i <= j {
+      arr:swap(i, j)
+      i += 1
+      j -= 1
+    }
+  }
+}
+fn main {
+  var xs = [42]
+  hoare_stale(mut xs, -100, 0)
+}
+""")
+  val d03_c = emit_c(d03, true, false)
+  assert not d03_c:contains("goto bf_") and d03_c:contains("sh_bound(")
+
+  # AEGIS-D-04: map reserve(INT64_MAX/2 + 4) must panic cleanly instead of wrapping.
+  val d04 = lower_source("""
+fn main {
+  var m = map[string, int]
+  m:reserve(-1)
+  m:reserve(4611686018427387908)
+}
+""")
+  for cc in ["ftlc", "tcc", "gcc"] {
+    var opts = defaults()
+    opts:cc = cc
+    opts:opt = if cc == "gcc" then "high" else "low"
+    opts:unity = true
+    opts:memory = true
+    for pair in [d01_read, d01_write, d02_range, d02_inv, d03] {
+      val r = execute(pair, "run", opts)
+      assert r:code == 101 and r:stderr:contains("out of range")
+    }
+    val rm = execute(d04, "run", opts)
+    assert rm:code == 101 and rm:stderr:contains("Invalid capacity.")
+  }
+
+  # AEGIS-D-05 & AEGIS-D-09: keyed hash seed keeps deterministic insertion order,
+  # and FBIP guards reject aliasing borrowed union parameters safely.
+  val d05_d09 = lower_source("""
+union Box {
+  Empty
+  Item(string, Box)
+}
+fn drop_and_read(a Box, b Box) int {
+  return match b {
+    when Box::Item(_, _) -> match a {
+      when Box::Item(s, _) -> s:byte_len
+      when Box::Empty -> 0
+    }
+    when Box::Empty -> 0
+  }
+}
+fn main {
+  var m = map[string, int]
+  for i in 32 {
+    m["k" + str(i)] = i
+  }
+  m:remove("k0")
+  m:remove("k1")
+  m:remove("k2")
+  m:remove("k3")
+  m:remove("k4")
+  m:remove("k5")
+  m:remove("k6")
+  m:remove("k7")
+  m:remove("k8")
+  val keys = m:keys()
+  val b = Box::Item("a long payload string over twenty two bytes", Box::Empty)
+  println(m:len, keys[0], m["k31"], drop_and_read(b, b), drop_and_read(b, Box::Empty))
+}
+""")
+  val d05_d09_c = emit_c(d05_d09, true, false)
+  assert d05_d09_c:contains("sh_hash_seed_val") and d05_d09_c:contains("sh_hash_seed()")
+  assert d05_d09_c:contains("if(PINO_UNLIKELY(!sh_p))") or not d05_d09_c:contains("fbip_0")
+  assert not d05_d09_c:contains("sh_f1_own(")
+  val expected = "23 k9 31 43 0\n"
+  for cc in ["ftlc", "tcc", "gcc"] {
+    var opts = defaults()
+    opts:cc = cc
+    opts:opt = if cc == "gcc" then "high" else "low"
+    opts:unity = true
+    opts:memory = true
+    expect(execute(d05_d09, "run", opts), expected)
+  }
+}

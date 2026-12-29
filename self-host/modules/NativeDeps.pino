@@ -151,7 +151,16 @@ pub fn compile_args(plan BuildPlan, opt string, rt string, source string, exe st
   val cc = plan:effective
   var flags = ["-I", rt]
   if cc == CompilerKind::GCC or cc == CompilerKind::Clang {
-    for flag in ["-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror"] { flags:push(flag) }
+    for flag in ["-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-Wformat-security", "-fwrapv"] { flags:push(flag) }
+    if plan:target == HostOS::Linux or plan:target == HostOS::MacOS or (plan:target == HostOS::Windows and cc == CompilerKind::GCC) {
+      flags:push("-fstack-protector-strong")
+    }
+    if opt != "low" and (plan:target == HostOS::Linux or plan:target == HostOS::MacOS) {
+      flags:push("-D_FORTIFY_SOURCE=2")
+    }
+    if plan:target == HostOS::Linux {
+      flags:push("-Wl,-z,relro,-z,now")
+    }
     if opt == "high" {
       flags:push("-O3")
       flags:push("-flto")
