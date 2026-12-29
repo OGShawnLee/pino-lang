@@ -1,0 +1,230 @@
+from Checker import check, check_fixed_unit, real_literal, real_cast, real_minus, real_operation
+from Modules import load
+from Source import SourceFile, Severity
+from Types import decimal, f16_type, f32_type
+from Tokens import TokenKind
+
+# Source literals use decimal notation. The lexer does not accept exponents.
+val tiny = "0.0000000000000000000000000000000000000000000001"
+val sub = "0.000000000000000000000000000000000000000000001"
+val huge = "1000000000000000000000000000000000000000.0"
+val half_tie = "0.0000000298023223876953125"
+
+fn verify(text string, failures int, dest string) {
+  val result = check_fixed_unit(load(SourceFile::new("real.pino", text)))
+  val code = if dest == "" then "PN3501" else "PN3505"
+  val message = if dest == "" then "Division by Zero." else "This value cannot be converted to $dest."
+  var count = 0
+  for d in result:diagnostics {
+    if d:severity != Severity::Error { continue }
+    if d:code != code or d:message != message { panic("$text\n$(d:code) $(d:message)") }
+    count += 1
+  }
+  if count != failures { panic("$text\nExpected $failures errors, got $count") }
+}
+
+fn reject(dest string, expr string) {
+  verify("val n = $dest($expr)", 1, dest)
+}
+
+fn exact(dest string, expr string, expected string) {
+  verify("val n = $dest($expr) val q = $dest(1) // (n ^ $dest($expected))", 1, "")
+}
+
+test "decimal inputs round to nearest even binary64 before narrowing" {
+  val low = real_literal("1.00000000000000011102230246251565404236316680908203125")
+  assert low:hi == 0x3ff00000 and low:lo == 0
+  val high = real_literal("1.000000000000000111022302462515654042363166809082031251")
+  assert high:hi == 0x3ff00000 and high:lo == 1
+  val wide = real_literal("18446744073709551615.0")
+  assert wide:hi == 0x43f00000 and wide:lo == 0
+  assert real_literal("1_000.0_0"):hi == 0x408f4000
+}
+
+test "binary64 extremes survive long literal input and bootstrap arithmetic" {
+  var zeros = ""
+  for i in 323 { zeros += "0" }
+  val smallest = real_literal("0.$(zeros)5")
+  assert smallest:hi == 0 and smallest:lo == 1
+  assert real_literal("0.$(zeros)2"):lo == 0
+  val doubled = real_operation(decimal, TokenKind::Plus, smallest, smallest)
+  assert doubled:hi == 0 and doubled:lo == 2
+  val large = real_literal("1$(zeros:substring(0, 308)).0")
+  assert large:hi == 0x7fe1ccf3 and large:lo == 0x85ebc8a0
+  val overflow = real_operation(decimal, TokenKind::Plus, large, large)
+  assert overflow:hi == 0x7ff00000 and overflow:lo == 0
+  assert real_literal("1$zeros.0"):hi == 0x7ff00000
+}
+
+test "direct binary64 to half avoids an intermediate binary32 tie" {
+  val n = real_literal("1.0004883110523224")
+  assert real_cast(f16_type, n):lo == 0x3c01
+  assert real_cast(f16_type, real_cast(f32_type, n)):lo == 0x3c00
+  verify("val n = f16(1.0004883110523224) val q = f32(1) / (n - f16(1))", 0, "")
+  verify("val n = f16(f32(1.0004883110523224)) val q = f32(1) / (n - f16(1))", 1, "")
+}
+
+test "half ties, normal carry and signed overflow" {
+  assert real_cast(f16_type, real_literal("1.00048828125")):lo == 0x3c00
+  assert real_cast(f16_type, real_literal("1.00146484375")):lo == 0x3c02
+  assert real_cast(f16_type, real_literal("0.0000610053539276123046875")):lo == 0x0400
+  for value in ["65504.0", "65519.99"] {
+    assert real_cast(f16_type, real_literal(value)):lo == 0x7bff
+    exact("u32", "f16($value)", "65504")
+  }
+  val overflow = real_literal("65520.0")
+  assert real_cast(f16_type, overflow):lo == 0x7c00
+  assert real_cast(f16_type, real_minus(decimal, overflow)):lo == 0xfc00
+  reject("u32", "f16(65520.0)")
+  reject("i32", "f16(-65520.0)")
+}
+
+test "half subnormals and both signs of underflowed zero" {
+  val tie = real_literal(half_tie)
+  assert real_cast(f16_type, tie):lo == 0
+  assert real_cast(f16_type, real_minus(decimal, tie)):lo == 0x8000
+  assert real_cast(f16_type, real_literal("0.000000059604644775390625")):lo == 1
+  for expr in [half_tie, "-$half_tie", "0.00000001", "-0.0"] {
+    verify("val q = f16(1) / f16($expr)", 1, "")
+  }
+  verify("val q = f16(1) / f16(0.00000006)", 0, "")
+}
+
+test "binary32 subnormal, underflow, negative zero and cancellation" {
+  assert real_cast(f32_type, real_literal(tiny)):lo == 0
+  assert real_cast(f32_type, real_literal(sub)):lo == 1
+  verify("val q = f32(1) / f32($sub)", 0, "")
+  for op in ["/", "//", "%"] {
+    for z in ["f32($tiny)", "f32(-0.0)", "-f32(0.0)", "f32(1.0) - f32(1.0)", "f32($sub) / f32(2)"] {
+      verify("val q = f32(1) $op ($z)", 1, "")
+    }
+  }
+  verify("var n = f32(1) n /= f32(0) n //= -f32(0) n %= f32($tiny)", 3, "")
+}
+
+test "binary32 operations round each step, including division before floor" {
+  exact("i32", "f32(16777216) + f32(1) - f32(16777216)", "0")
+  exact("i32", "f32(16777216) + f32(3) - f32(16777216)", "4")
+  exact("i32", "f32(16777215) * f32(3) - f32(50331648)", "-4")
+  exact("i32", "f32(7) // f32(-2)", "-4")
+  exact("i32", "f32(-7) % f32(2)", "1")
+  exact("i32", "f32(7) % f32(-2)", "-1")
+  exact("i32", "f32(1) // f32(0.1)", "10")
+  exact("i32", "f32(1) % f32(0.1) * f32(100)", "9")
+}
+
+test "half unary and binary expressions promote to single precision" {
+  exact("i32", "-f16(3) + f32(4)", "1")
+  exact("i32", "f16(2048) + f16(1)", "2049")
+  exact("i32", "f16(65504) * f16(2)", "131008")
+  exact("i32", "f16(3) / f16(2) * f32(2)", "3")
+  exact("i32", "f16(-7) // f16(2)", "-4")
+  exact("i32", "f16(-7) % f16(2)", "1")
+  exact("i32", "f16(f16(2048) + f16(1))", "2048")
+}
+
+test "signed remainders, canonical converted NaNs and identity casts" {
+  val zero = real_literal("0.0")
+  val neg = real_minus(decimal, real_literal("2.0"))
+  val rem = real_operation(f32_type, TokenKind::Percent, neg, neg)
+  assert rem:lo == 0x80000000
+  val inf = real_cast(f32_type, real_literal(huge))
+  val nan = real_operation(f32_type, TokenKind::Star, zero, inf)
+  assert nan:lo == 0x7fc00000
+  val negative = real_minus(f32_type, nan)
+  assert real_cast(f32_type, negative):lo == 0xffc00000
+  assert real_cast(f16_type, negative):lo == 0x7e00
+  assert real_cast(decimal, negative):hi == 0x7ff80000
+}
+
+test "integer casts round directly even when a binary64 intermediary would lose the low bit" {
+  verify("val n = f32(u64(9223372586610589697)) val q = f32(1) / (n - f32(u64(9223373136366403584)))", 1, "")
+  verify("val n = f32(float(u64(9223372586610589697))) val q = f32(1) / (n - f32(u64(9223372036854775808)))", 1, "")
+  exact("i32", "f16(byte(255))", "255")
+  exact("i32", "f32(i32(-9))", "-9")
+  exact("u64", "float(u32(-1))", "4294967295")
+  reject("u64", "float(u64(-1))")
+  reject("i32", "f16(65520)")
+}
+
+test "checked casts truncate before checking signed and unsigned bounds" {
+  exact("u32", "-0.5", "0")
+  exact("u64", "-0.999999", "0")
+  exact("i32", "2147483647.9", "2147483647")
+  exact("i32", "-2147483648.9", "-2147483648")
+  exact("u32", "4294967295.9", "4294967295")
+  exact("i32", "f32(-3.75)", "-3")
+  verify("val q = u32(10) // u32(f16(0.5))", 1, "")
+  verify("val q = u64(10) % u64(-0.9)", 1, "")
+}
+
+test "checked 64-bit boundaries retain exact low and high limbs" {
+  exact("u64", "f32(18446742974197923840.0)", "18446742974197923840")
+  exact("u64", "18446744073709549568.0", "18446744073709549568")
+  exact("int", "f32(-9223372036854775808.0)", "-9223372036854775808")
+  reject("int", "f32(9223372036854775808.0)")
+  reject("u64", "f32(18446744073709551616.0)")
+  reject("u64", "18446744073709551616.0")
+  reject("int", "f32(-18446744073709551616.0)")
+}
+
+test "reject known out-of-range finite conversions" {
+  reject("i32", "2147483648.0")
+  reject("i32", "-2147483649.0")
+  reject("u32", "4294967296.0")
+  reject("u32", "-1.0")
+  reject("u64", "-1.0")
+  reject("u32", "f32(4294967295.0)")
+  reject("u64", "f16(-1.5)")
+}
+
+test "nonfinite constants are rejected without folding a subsequent trap" {
+  reject("i32", "f16(65520.0)")
+  reject("int", "f16(-65520.0)")
+  reject("i32", "f32($huge)")
+  reject("i32", "f32(0.0) * f32($huge)")
+  reject("u64", "f32($huge) - f32($huge)")
+  reject("u32", "f32($huge) / f32($huge)")
+  reject("i32", "f32($huge) % f32(2)")
+  verify("val n = u32(-1.0) val q = u32(1) // (n * u32(0))", 1, "u32")
+  verify("val n = i32(f32(1) / f32(0))", 1, "")
+}
+
+test "float calculations and widening retain binary64 precision" {
+  exact("i32", "(16777216.0 + 1.0) - 16777216.0", "1")
+  exact("i32", "float(f16(1.5)) * 2", "3")
+  exact("i32", "float(f32(1.5)) * 2.0", "3")
+  exact("i32", "7 / 2", "3")
+  verify("val n = 1.0 / (float(f32(-0.0)))", 1, "")
+  verify("val n = 1.0 % (1.0 - 1.0)", 1, "")
+  verify("val n = int(18446744073709551616.0)", 0, "")
+}
+
+test "immutable chains propagate while inner scopes and variables are independent" {
+  verify("""
+val a float = 1
+val b = f16((a))
+val z = (b - f16(1))
+if true { val z = f32(1) val x = f32(2) / z }
+if true { var z = f32(0) val y = f32(2) / z }
+val q = f32(2) / z
+""", 1, "")
+  verify("val a = f16(65520) val b = float(a) val n = i32(b)", 1, "i32")
+}
+
+test "mutable sources, parameters, user calls and shadowed constructors stay unknown" {
+  verify("var z = f32(0) val d = z val q = f32(2) / d", 0, "")
+  verify("var a = f16(65520) val n = i32(a)", 0, "")
+  verify("fn f(x f32) i32 { return i32(x * f32($huge)) }", 0, "")
+  verify("fn zero() f32 { return f32(0) } val q = f32(1) / zero()", 0, "")
+  verify("fn f16(x float) float { return 1.0 } val q = 1.0 / f16(0.0)", 0, "")
+  verify("fn i32(x f32) int { return 1 } val q = i32(f32($huge))", 0, "")
+  verify("val n = u32(f32(u32(0) << 32) * f32($huge))", 0, "")
+}
+
+test "fixed real checking does not change the public prelude" {
+  reject("i32", "f16(65520)")
+  val result = check(SourceFile::new("plain.pino", "val n = f16(1)"))
+  assert result:diagnostics[0]:code == "PN3001"
+  assert "f16" not in result:scopes[0]:names and "f32" not in result:scopes[0]:names
+}

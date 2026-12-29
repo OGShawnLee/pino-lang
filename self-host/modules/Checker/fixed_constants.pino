@@ -2,15 +2,15 @@ module Checker
 
 from AST import Expr, ExprKind
 from Tokens import TokenKind
-from Types import unknown, integer, octet, decimal, i32_type, u32_type, u64_type
+from Types import unknown, integer, octet, decimal, i32_type, u32_type, u64_type, type_name
 
 # Always store two unsigned limbs. Canonical sign extension of i32 makes
 # widening a cast of the same bits, even when the destination is unsigned.
 struct FixedConstant {
   known bool
   typ int
-  lo int
-  hi int
+  pub lo int
+  pub hi int
 
   fn zero() bool { return known and lo == 0 and hi == 0 }
   fn negative() bool { return (typ == integer or typ == i32_type) and hi >= 0x8000_0000 }
@@ -129,11 +129,12 @@ fn fixed_operation(op TokenKind, a FixedConstant, b FixedConstant, width int) Fi
   }
 }
 
-fn fixed_value(c State, id int, typ int) FixedConstant {
+fn fixed_value(mut c State, id int, typ int) FixedConstant {
   val e = c:a:exprs[id]
   val values = c:fixed_exprs[c:file]
   match e:kind {
     when ExprKind::Literal {
+      if typ == decimal { return real_literal(c:words[e:first]) }
       val bits = parse_u64_literal(c:words[e:first]) or { return no_constant }
       return fixed_bits(typ, bits:lo, bits:hi)
     }
@@ -146,18 +147,26 @@ fn fixed_value(c State, id int, typ int) FixedConstant {
       val sym = c:resolved[e:left]
       if sym < 0 or c:symbols[sym]:kind != Binding::Builtin or e:items:count != 1 { return no_constant }
       val name = c:symbols[sym]:name
-      if name != "int" and name != "byte" and fixed_constructor(c, sym) != typ { return no_constant }
+      if name != "int" and name != "byte" and name != "float" and fixed_constructor(c, sym) != typ { return no_constant }
       val src = values[c:a:args[e:items:start]:value]
-      if src:known { return fixed_bits(typ, src:lo, src:hi) }
+      if not src:known { return no_constant }
+      if is_real(typ) { return real_cast(typ, src) }
+      if not is_real(src:typ) { return fixed_bits(typ, src:lo, src:hi) }
+      if typ == octet or (typ == integer and src:typ == decimal) { return no_constant }
+      val n = truncate_real(typ, src)
+      if not n:known { c:error(e:first, "PN3505", "This value cannot be converted to $(type_name(c:types, typ)).") }
+      return n
     }
     when ExprKind::Unary {
       val src = values[e:left]
       if not src:known { return no_constant }
       val op = c:a:tokens[e:token]:kind
+      if op == TokenKind::Minus and is_real(typ) { return real_minus(typ, src) }
       if op == TokenKind::BitNot { return fixed_bits(typ, ~src:lo, ~src:hi) }
       if op == TokenKind::Minus { return fixed_negate(typ, src) }
     }
     when ExprKind::Binary {
+      if is_real(typ) { return real_operation(typ, c:a:tokens[e:token]:kind, values[e:left], values[e:right]) }
       return fixed_operation(c:a:tokens[e:token]:kind, values[e:left], values[e:right], c:types:numeric_bit_width(typ))
     }
     else {}
@@ -168,9 +177,8 @@ fn fixed_value(c State, id int, typ int) FixedConstant {
 # Called after type checking, including each node on the iterative binary
 # spine. The legacy vector-size checks still consume small nonnegative ints.
 fn fold_fixed(mut c State, id int, typ int) {
-  if typ == decimal { c:constants[id] = fold(c, id) return }
-  if typ != integer and typ != octet and not c:types:is_fixed_int(typ) { return }
-  val n = fixed_value(c, id, typ)
+  if typ != integer and typ != octet and typ != decimal and not c:types:is_fixed_numeric(typ) { return }
+  val n = fixed_value(mut c, id, typ)
   if not n:known { return }
   c:fixed_exprs[c:file][id] = n
   if (typ == integer or typ == octet) and n:hi == 0 and n:lo <= 1000000000 { c:constants[id] = n:lo }
@@ -178,10 +186,14 @@ fn fold_fixed(mut c State, id int, typ int) {
 
 fn remember_fixed_val(mut c State, sym int, id int) {
   val n = c:fixed_exprs[c:file][id]
-  if n:known and n:typ == c:symbols[sym]:typ { c:fixed_vals[sym] = n }
+  if not n:known { return }
+  val typ = c:symbols[sym]:typ
+  if n:typ == typ { c:fixed_vals[sym] = n }
+  else if typ == decimal and n:typ == integer { c:fixed_vals[sym] = real_cast(typ, n) }
 }
 
 fn check_fixed_divisor(mut c State, e Expr, op TokenKind) {
-  if op != TokenKind::SlashSlash and op != TokenKind::Percent { return }
-  if c:fixed_exprs[c:file][e:right]:zero() { c:error(e:token, "PN3501", "Division by Zero.") }
+  if op != TokenKind::Slash and op != TokenKind::SlashSlash and op != TokenKind::Percent { return }
+  val n = c:fixed_exprs[c:file][e:right]
+  if n:zero() or (is_real(n:typ) and unpack_real(n):zero()) { c:error(e:token, "PN3501", "Division by Zero.") }
 }

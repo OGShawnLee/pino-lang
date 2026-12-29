@@ -1,0 +1,253 @@
+module Checker
+
+from Types import integer, decimal, i32_type, u32_type, u64_type, f16_type, f32_type
+from Tokens import TokenKind
+
+# IEEE encodings occupy the low 16, 32 or 64 bits of a FixedConstant.
+# Keep the sign separate while packing so even binary64 fits a host int.
+fn is_real(typ int) bool { return typ == decimal or typ == f32_type or typ == f16_type }
+fn fraction_bits(typ int) int { return if typ == decimal then 52 else if typ == f32_type then 23 else 10 }
+fn real_bias(typ int) int { return if typ == decimal then 1023 else if typ == f32_type then 127 else 15 }
+fn sign_mask(typ int) int { return if typ == f16_type then 0x8000 else 0x8000_0000 }
+
+fn real_sign(n FixedConstant) bool {
+  val limb = if n:typ == decimal then n:hi else n:lo
+  return (limb & sign_mask(n:typ)) != 0
+}
+
+fn real_bits(typ int, sign bool, magnitude int) FixedConstant {
+  val mask = if sign then sign_mask(typ) else 0
+  if typ == decimal { return fixed_bits(typ, magnitude, (magnitude >> 32) | mask) }
+  return fixed_bits(typ, magnitude | mask, 0)
+}
+
+fn real_special(typ int, sign bool, nan bool) FixedConstant {
+  val width = fraction_bits(typ)
+  val inf = (2 * real_bias(typ) + 1) << width
+  if nan { return real_bits(typ, false, inf | (1 << (width - 1))) }
+  return real_bits(typ, sign, inf)
+}
+
+# Finite value = (-1)^sign * sig * 2^power. A special with nonzero
+# significand is a NaN. Decode subnormals without an implicit leading 1.
+struct RealParts {
+  sign bool
+  special bool
+  sig int
+  power int
+
+  fn nan() bool { return special and sig != 0 }
+  fn zero() bool { return not special and sig == 0 }
+}
+
+fn unpack_real(n FixedConstant) RealParts {
+  val width = fraction_bits(n:typ)
+  val bias = real_bias(n:typ)
+  val bits = if n:typ == decimal then ((n:hi & 0x7fff_ffff) << 32) | n:lo else n:lo & (sign_mask(n:typ) - 1)
+  val field = bits >> width
+  val special = field == 2 * bias + 1
+  val leading = 1 << width
+  var sig = bits & (leading - 1)
+  if field != 0 and not special { sig += leading }
+  return RealParts { sign: real_sign(n), special: special, sig: sig, power: (if field == 0 then 1 else field) - bias - width }
+}
+
+# Round sig * 2^power once, including any extra shift for subnormals.
+# Sticky records a nonzero tail below sig's last bit. Callers retaining
+# such a tail supply at least one guard bit beyond the target precision.
+fn pack_real(typ int, sign bool, sig int, power int, sticky bool) FixedConstant {
+  if sig == 0 { return real_bits(typ, sign, 0) }
+  var top = 0
+  var step = 32
+  for step > 0 {
+    if (sig >> (top + step)) != 0 { top += step }
+    step //= 2
+  }
+  val width = fraction_bits(typ)
+  val bias = real_bias(typ)
+  val exponent = top + power
+  if exponent > bias { return real_special(typ, sign, false) }
+  if exponent < -bias - width { return real_bits(typ, sign, 0) }
+  val field = if exponent + bias < 1 then 1 else exponent + bias
+  val shift = field - bias - width - power
+  var rounded = sig
+  if shift > 0 {
+    val halfway = 1 << (shift - 1)
+    val tail = sig & ((halfway - 1) | halfway)
+    rounded = sig >> shift
+    if tail > halfway or (tail == halfway and (sticky or (rounded & 1) != 0)) { rounded += 1 }
+  } else { rounded = sig << (-shift) }
+  # The leading bit and any rounding carry increment the exponent.
+  return real_bits(typ, sign, ((field - 1) << width) + rounded)
+}
+
+@@Testable fn real_cast(typ int, n FixedConstant) FixedConstant {
+  if n:typ == typ { return n }
+  if is_real(n:typ) {
+    val x = unpack_real(n)
+    if x:special { return real_special(typ, x:sign, x:nan()) }
+    return pack_real(typ, x:sign, x:sig, x:power, false)
+  }
+  val sign = n:negative()
+  val mag = if sign then fixed_negate(u64_type, n) else n
+  # Leave headroom for the sign of the bootstrap int, retaining 62 bits.
+  if mag:hi >= 0x4000_0000 {
+    val sig = (mag:hi << 30) | (mag:lo >> 2)
+    return pack_real(typ, sign, sig, 2, (mag:lo & 3) != 0)
+  }
+  return pack_real(typ, sign, (mag:hi << 32) | mag:lo, 0, false)
+}
+
+fn truncate_real(typ int, n FixedConstant) FixedConstant {
+  val x = unpack_real(n)
+  if x:special { return no_constant }
+  val exponent = x:power + fraction_bits(n:typ)
+  if exponent < 0 { return fixed_bits(typ, 0, 0) }
+  if exponent >= 64 { return no_constant }
+  var mag = fixed_bits(u64_type, x:sig, x:sig >> 32)
+  if x:power < 0 { mag = fixed_shift(mag, -x:power, false) }
+  else { mag = fixed_shift(mag, x:power, true) }
+  if typ == u64_type or typ == u32_type {
+    if x:sign or (typ == u32_type and mag:hi != 0) { return no_constant }
+  } else if typ == i32_type {
+    if mag:hi != 0 or mag:lo > (if x:sign then 0x8000_0000 else 0x7fff_ffff) { return no_constant }
+  } else if typ == integer {
+    if mag:hi >= 0x8000_0000 and not (x:sign and mag:hi == 0x8000_0000 and mag:lo == 0) { return no_constant }
+  } else { return no_constant }
+  if x:sign { return fixed_negate(typ, mag) }
+  return fixed_bits(typ, mag:lo, mag:hi)
+}
+
+# The lexer supplies unsigned decimal digits and a point. Avoid platform
+# strtod differences and its fixed input buffer. Every binary64 rounding
+# midpoint is a multiple of 2^-1075, so later decimal digits need one bit.
+@@Testable fn real_literal(text string) FixedConstant {
+  var whole = []int
+  var fraction = []int
+  var past_point = false
+  var sticky = false
+  for i in text:byte_len {
+    val ch = int(text:byte_at(i))
+    if ch == 95 { continue }
+    if ch == 46 { past_point = true continue }
+    val digit = ch - 48
+    if not past_point {
+      if digit == 0 and whole:len == 0 { continue }
+      if whole:len == 309 { return real_special(decimal, false, false) }
+      whole:push(digit)
+    } else if fraction:len < 1075 { fraction:push(digit) }
+    else if digit != 0 { sticky = true }
+  }
+  # Divide long whole parts by 64 until they fit in 18 decimal digits.
+  # The last division leaves at least 10^18 / 64 > 2^53.
+  var start = 0
+  var power = 0
+  for whole:len - start > 18 {
+    var carry = 0
+    for i in start .. whole:len {
+      val v = carry * 10 + whole[i]
+      whole[i] = v >> 6
+      carry = v & 63
+    }
+    if carry != 0 { sticky = true }
+    for whole[start] == 0 { start += 1 }
+    power += 6
+  }
+  var sig = 0
+  for i in start .. whole:len { sig = sig * 10 + whole[i] }
+  var end = fraction:len
+  for end > 0 and fraction[end - 1] == 0 { end -= 1 }
+  # Bring fractional bits into the significand until we have a guard bit.
+  for sig < (1 << 53) and end > 0 {
+    val step = if sig < (1 << 35) then 26 else 8
+    var carry = 0
+    for j in end {
+      val i = end - 1 - j
+      val v = (fraction[i] << step) + carry
+      fraction[i] = v % 10
+      carry = v // 10
+    }
+    sig = (sig << step) + carry
+    power -= step
+    for end > 0 and fraction[end - 1] == 0 { end -= 1 }
+  }
+  return pack_real(decimal, false, sig, power, sticky or end != 0)
+}
+
+@@Testable fn real_minus(typ int, n FixedConstant) FixedConstant {
+  val x = real_cast(typ, n)
+  if typ == decimal { return fixed_bits(typ, x:lo, x:hi ^ sign_mask(typ)) }
+  return fixed_bits(typ, x:lo ^ sign_mask(typ), 0)
+}
+
+# Exact powers of two transfer finite IEEE values to and from the
+# bootstrap binary64 type. No decimal formatting or unbounded int cast.
+fn real_number(x RealParts) float {
+  if x:special or x:zero() { return 0.0 }
+  var v = float(x:sig)
+  var power = x:power
+  for power >= 32 { v *= 4294967296.0 power -= 32 }
+  for power <= -32 { v *= 0.00000000023283064365386962890625 power += 32 }
+  if power > 0 { v *= float(1 << power) }
+  if power < 0 { v /= float(1 << (-power)) }
+  return if x:sign then -v else v
+}
+
+fn rounded_real(typ int, value float, negative_zero bool) FixedConstant {
+  if value == 0.0 { return real_bits(typ, negative_zero, 0) }
+  if value != value { return real_special(typ, false, true) }
+  val sign = value < 0.0
+  var v = if sign then -value else value
+  if v == v * 0.5 { return real_special(typ, sign, false) }
+  # Move the leading bit to position 52 before extracting the significand.
+  var power = 0
+  for v >= 9007199254740992.0 { v *= 0.00000000023283064365386962890625 power += 32 }
+  for v < 1048576.0 { v *= 4294967296.0 power -= 32 }
+  for v < 4503599627370496.0 { v *= 2.0 power -= 1 }
+  return pack_real(typ, sign, int(v), power, false)
+}
+
+# Binary32 products fit in 48 bits. For sums that could straddle a
+# rounding midpoint the overlapping bits fit in binary64. A quotient
+# of two 24-bit significands is either exactly halfway or separated
+# from halfway by more than a binary64 rounding error.
+@@Testable fn real_operation(typ int, op TokenKind, left FixedConstant, right FixedConstant) FixedConstant {
+  if not left:known or not right:known { return no_constant }
+  val a = unpack_real(real_cast(typ, left))
+  val b = unpack_real(real_cast(typ, right))
+  if (op == TokenKind::Slash or op == TokenKind::SlashSlash or op == TokenKind::Percent) and b:zero() { return no_constant }
+  if a:nan() or b:nan() { return real_special(typ, false, true) }
+  val opposite = a:sign != b:sign
+  val x = real_number(a)
+  val y = real_number(b)
+  match op {
+    when TokenKind::Plus, TokenKind::Minus {
+      val subtract = op == TokenKind::Minus
+      val sign = b:sign != subtract
+      if a:special and b:special and a:sign != sign { return real_special(typ, false, true) }
+      if a:special or b:special { return real_special(typ, if a:special then a:sign else sign, false) }
+      return rounded_real(typ, if subtract then x - y else x + y, a:sign and sign)
+    }
+    when TokenKind::Star {
+      if a:special or b:special { return real_special(typ, opposite, a:zero() or b:zero()) }
+      return rounded_real(typ, x * y, opposite)
+    }
+    when TokenKind::Slash, TokenKind::SlashSlash {
+      if a:special { return real_special(typ, opposite, b:special) }
+      if b:special { return real_bits(typ, opposite, 0) }
+      val quotient = rounded_real(typ, x / y, opposite)
+      if op == TokenKind::Slash { return quotient }
+      val q = unpack_real(quotient)
+      if q:special or q:zero() { return quotient }
+      return rounded_real(typ, floor(real_number(q)), false)
+    }
+    when TokenKind::Percent {
+      if a:special { return real_special(typ, false, true) }
+      if a:zero() { return real_bits(typ, b:sign, 0) }
+      if b:special { return real_cast(typ, if opposite then right else left) }
+      # Bootstrap % already uses fmod and one divisor-sign correction.
+      return rounded_real(typ, x % y, b:sign)
+    }
+    else { return no_constant }
+  }
+}

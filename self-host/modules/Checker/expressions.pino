@@ -236,7 +236,7 @@ fn check_combine(mut c State, e Expr, left int, right int) int {
   }
   if op != TokenKind::InKeyword and op != TokenKind::Not and (c:types:is_fixed_numeric(left) or c:types:is_fixed_numeric(right)) {
     val result = fixed_binary(mut c, e:token, op, left, right)
-    if c:types:is_fixed_int(result) { check_fixed_divisor(mut c, e, op) }
+    if c:types:is_fixed_numeric(result) { check_fixed_divisor(mut c, e, op) }
     return result
   }
   val shift = op == TokenKind::ShiftLeft or op == TokenKind::ShiftRight
@@ -283,7 +283,8 @@ fn check_combine(mut c State, e Expr, left int, right int) int {
     return boolean
   }
   if op == TokenKind::Slash or op == TokenKind::SlashSlash or op == TokenKind::Percent {
-    if c:constants[e:right] == 0 { c:error(e:token, "PN3501", if c:allow_fixed then "Division by Zero." else "Division by zero.") }
+    if c:allow_fixed { check_fixed_divisor(mut c, e, op) }
+    else if c:constants[e:right] == 0 { c:error(e:token, "PN3501", "Division by zero.") }
   }
   if left == unknown or right == unknown { return unknown }
   if op == TokenKind::Plus and ((left == text_type and (right == text_type or right == character)) or (left == character and right == text_type)) { return text_type }
