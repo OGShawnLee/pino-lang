@@ -82,6 +82,7 @@ fn kind(tag TypeTag) string {
 }
 
 pub struct Features {
+  mut plan Reachability
   pub mut json bool
   pub mut net bool
   pub mut uses_tls bool = false
@@ -95,12 +96,17 @@ pub struct Features {
 }
 
 pub fn features(m IRModule) Features {
-  var result = Features { json: false, net: false, http: false, http_pool: false, encoding: false, threads: false }
-  for info in m:types:types {
-    if info:kind == TypeTag::Resource and info:count > 0 { result:threads = true break }
-  }
-  for f in m:funcs {
+  # The driver needs link flags before it supplies the emission mode.
+  return program_features(m, m:tests:len > 0)
+}
+
+fn program_features(m IRModule, tests bool) Features {
+  val plan = reachability(m, tests)
+  var result = Features { plan: plan, json: false, net: false, http: false, http_pool: false, encoding: false, threads: false }
+  for id, f in m:funcs {
+    if not plan:live[id] { continue }
     for x in f:insts {
+      if x:op == Op::Closure and x:aux >= 0 { continue }
       if x:op == Op::Method and x:args:len == 2 and f:insts[x:args[1]]:typ == text_type {
         val rcv = f:insts[x:args[0]]:typ
         if x:text == "split" and rcv == text_type { result:str_split = true }
@@ -136,6 +142,11 @@ pub fn features(m IRModule) Features {
         result:encoding = true
       }
     }
+  }
+  result:plan:used = runtime_types(m, plan:used, result:json, result:http)
+  for t in result:plan:used {
+    val info = m:types:types[t]
+    if info:kind == TypeTag::Resource and info:count > 0 { result:threads = true break }
   }
   if result:uses_tls { result:net = true }
   return result
@@ -177,12 +188,13 @@ fn metadata(m IRModule, a ABI, options Features) string {
   var descriptors = ["const ShType sh_types[]={"]
   var methods = ["int sh_method_id(int t,const char *name){", "(void)name; switch(t){"]
   for id, info in m:types:types {
+    if id not in a:used { continue }
     var fields = []string
     var opened = false
     for member in m:defs[id]:members {
       val name = quote(member:name)
       if member:kind == MemberKind::Method {
-        if member:target < 0 { continue }
+        if member:target not in options:plan:methods { continue }
         if not opened { methods:push("case $id:") opened = true }
         methods:push("if(SH_IS($name)) return $(member:target);")
       } else {
@@ -222,7 +234,7 @@ fn metadata(m IRModule, a ABI, options Features) string {
     if info:kind == TypeTag::Resource and info:count > 0 {
       tag = if info:name == "Task" then "SH_TASK" else "SH_CHANNEL"
     }
-    descriptors:push("{$tag,$first,$second,$(info:count - 1),$(fields:len),$(quote(info:name)),$(quote(info:display)),$names,$tuple_types},")
+    descriptors:push("[$id]={$tag,$first,$second,$(info:count - 1),$(fields:len),$(quote(info:name)),$(quote(info:display)),$names,$tuple_types},")
   }
   descriptors:push("};")
   methods:push("default: break;} return -1; }")

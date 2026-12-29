@@ -1,14 +1,20 @@
 module CEmitter
 
-from IR import IRModule, Op
+from IR import IRModule
 
 pub fn emit_c(m IRModule, unity bool, tests bool) string {
-  return emit_with_features(m, unity, tests, features(m))
+  return emit_program(m, unity, tests, program_features(m, tests))
 }
 
 pub fn emit_with_features(m IRModule, unity bool, tests bool, options Features) string {
-  assert m:rc
-  val types = abi(m)
+  if not tests and m:tests:len > 0 { return emit_c(m, unity, false) }
+  return emit_program(m, unity, tests, options)
+}
+
+fn emit_program(source IRModule, unity bool, tests bool, options Features) string {
+  assert source:rc
+  val m = pruned_module(source, options:plan:live)
+  val types = abi(m, options:plan:used)
   val has_unions = types:union_order:len > 0
   var w = Writer {
     m: m, types: types, threads: options:threads, lines: []string, plan: empty_layout(), after: []string, serial: 0,
@@ -66,25 +72,12 @@ pub fn emit_with_features(m IRModule, unity bool, tests bool, options Features) 
   if options:str_join { w:add(string_join_helper()) }
   w:add(natives(options:threads, options:bytes_to_string, options:uses_tls))
   for i, g in m:globals { w:add("$(types:names[g:typ]) g$i;") }
-  var indirect = set[int]
-  var dispatched = set[string]
-  if m:entry >= 0 { indirect:add(m:entry) }
-  if options:http_pool {
-    for id in m:http_factories { indirect:add(id) }
-  }
+  val indirect = options:plan:indirect
   val own_fns = find_fbip_own_fns(m, types)
-  for i, f in m:funcs {
-    for x in f:insts {
-      if x:op == Op::Closure and x:aux >= 0 { indirect:add(x:aux) }
-      else if x:op == Op::Dispatch or (x:op == Op::Closure and x:args:len > 0) { dispatched:add(x:text) }
-    }
-  }
-  for d in m:defs {
-    for field in d:members { if field:target >= 0 and field:name in dispatched { indirect:add(field:target) } }
-  }
   val inline_fns = find_inline_fns(m, indirect)
   plan_unique_entries(mut w)
   for i, f in m:funcs {
+    if not options:plan:live[i] { continue }
     w:add(signature_named(i, f, types, "sh_f$i", i in inline_fns) + ";")
     if i in own_fns { w:add(signature_named(i, f, types, "sh_f$(i)_own", false) + ";") }
     if i in w:unique_entries { w:add(signature_named(i, f, types, "sh_f$(i)_uniq", i in inline_fns) + ";") }
@@ -99,6 +92,7 @@ pub fn emit_with_features(m IRModule, unity bool, tests bool, options Features) 
   val panic_fns = may_panic(m, types)
   var chunks = []string
   for i, f in m:funcs {
+    if not options:plan:live[i] { continue }
     if i in w:recursive_vec { emit_detaching_entry(mut w, i, f) }
     else { emit_body(mut w, i, f, panic_fns[i], own_fns, false, i in inline_fns, false) }
     chunks:push(w:lines:join("\n"))

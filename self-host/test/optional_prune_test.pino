@@ -1,0 +1,147 @@
+from CodegenSupport import lower_source, run, expect
+from CEmitter import emit_c, features, runtime_files
+
+test "an unused helper contributes no declarations, descriptors or optional runtimes" {
+  val m = lower_source("""
+struct Dormant { value string }
+fn unused(value Dormant) {
+  val task = spawn fn { return 37 }
+  val ch = channel[int](1)
+  println("dead sentinel", task:join(), ch, json_encode(value), uuid_v4())
+  println(http_get("bad"), tls_connect("bad", "bad"))
+  println(bytes_to_string([]byte), "a,b":split(","):join(","))
+}
+fn main { println("live sentinel") }
+""")
+  val flags = features(m)
+  assert not flags:threads and not flags:uses_tls and not flags:http and not flags:net
+  assert not flags:json and not flags:encoding and not flags:bytes_to_string
+  assert not flags:str_split and not flags:str_join
+  assert runtime_files(flags):len == 4
+  for unity in [false, true] {
+    val code = emit_c(m, unity, false)
+    assert code:contains("live sentinel")
+    for token in ["PINO_THREADS", "PINO_TLS", "pino_tls_", "Dormant", "dead sentinel", "SH_TASK", "SH_CHANNEL"] {
+      assert not code:contains(token)
+    }
+    for id, f in m:funcs {
+      if f:name == "unused" or f:name:starts_with("__lambda") { assert not code:contains("sh_f$id(") }
+    }
+  }
+}
+
+test "importing database or routing modules does not pull in optional dependencies" {
+  for name in ["MySQL", "Postgres", "REST"] {
+    val m = lower_source("import STD::$name\nfn main { println(tcp_connect(\"localhost:1\")) }")
+    assert m:paths:len > 1
+    val code = emit_c(m, true, false)
+    assert code:contains("pino_net.c")
+    for token in ["PINO_TLS", "pino_tls_", "PINO_THREADS", "middleware", "GZIP", "access_log", "connect_tls", "PGSharedPool"] {
+      assert not code:contains(token)
+    }
+  }
+}
+
+test "the test runner roots test bodies only in test mode" {
+  val m = lower_source("""
+fn main { println("ordinary entry") }
+test "worker" {
+  val task = spawn fn { return "task result" }
+  assert task:join() == "task result"
+}
+""")
+  val plain = emit_c(m, true, false)
+  assert not plain:contains("PINO_THREADS") and not plain:contains("task result")
+  val runner = emit_c(m, true, true)
+  assert runner:contains("PINO_THREADS") and runner:contains("task result")
+  assert emit_c(m, true, false) == plain
+}
+
+test "dynamic calls and bound methods retain only dispatched implementations" {
+  val m = lower_source("""
+interface Named { fn label() string fn suffix() string }
+struct Item {
+  text string
+  fn label() string { return text }
+  fn suffix() string { return "!" }
+  fn sibling() string { return "unused sibling" }
+}
+struct Other { fn label() string { return "unboxed sibling" } }
+fn display(v Named) string {
+  val method = v:suffix
+  return v:label() + method()
+}
+fn main { println(display(Item { text: "hello" })) }
+""")
+  val code = emit_c(m, false, false)
+  assert not code:contains("unused sibling") and not code:contains("unboxed sibling")
+  assert not code:contains("SH_IS(\"sibling\")")
+  expect(run(m, "run", "tcc", true, []string), "hello!\n")
+}
+
+test "tuple conversion can supply an interface receiver without a box instruction" {
+  val m = lower_source("""
+interface Named { fn label() string }
+struct Item { fn label() string { return "tuple" } }
+fn items() @(first Item, n int) { return @(first: Item {}, n: 3) }
+fn labels() @(first Named, n int) { return items() }
+fn main { val @(first, n) = labels() println(first:label()) }
+""")
+  expect(run(m, "run", "tcc", true, []string), "tuple\n")
+}
+
+test "pool switch includes reachable factories and excludes dead factories" {
+  val m = lower_source("""
+fn handle(req HTTPRequest) HTTPResponse {
+  return HTTPResponse { status: 200, headers: []HTTPHeader, body: "handler body" }
+}
+fn make() Result[fn (HTTPRequest) -> HTTPResponse, IOError] { return Result::Success(handle) }
+fn unused() Result[fn (HTTPRequest) -> HTTPResponse, IOError] { return Result::Failure(IOError::Gremlin("dead factory")) }
+fn dead() Result[void, IOError] { return http_serve_pool(":0", HTTPServerOptions {}, unused) }
+fn main() Result[void, IOError] { return http_serve_pool(":0", HTTPServerOptions {}, make) }
+""")
+  val code = emit_c(m, true, false)
+  assert m:http_factories:len == 2 and code:contains("handler body") and not code:contains("dead factory")
+  for id in m:http_factories {
+    assert code:contains("res=sh_call($id,NULL)") == (m:funcs[id]:name == "make")
+  }
+}
+
+struct Callback { apply fn (int) -> int }
+
+fn twice(n int) int { return n * 2 }
+
+fn capture(base int) Callback {
+  val f = twice
+  return Callback { apply: fn (n int) -> base + f(n) }
+}
+
+val saved = capture(7)
+
+@@Generic[T] fn identity(value T) T { return value }
+
+fn countdown(n int) int {
+  if n == 0 { return saved:apply(3) }
+  return countdown(n - 1)
+}
+
+test "global initialization, captured function values, recursion and spawn stay live" {
+  assert identity(countdown(5)) == 13
+  val seed = saved:apply(4)
+  val task = spawn fn { return identity(seed + 1) }
+  assert task:join() == 16
+}
+
+fn default_label() string { return "from decoder" }
+
+@@JSON(rename_all = "camelCase")
+struct Record {
+  display_name string = default_label()
+  @@JSON(skip = true) private_id int = 31
+}
+
+test "nested typed readers retain default helpers including skipped fields" {
+  val items = json_decode[[]Record]("[{}]"):unwrap()
+  assert items[0]:private_id == 31
+  assert json_encode(items) == "[{\"displayName\":\"from decoder\"}]"
+}

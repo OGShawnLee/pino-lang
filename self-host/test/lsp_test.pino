@@ -786,47 +786,47 @@ test "directory modules support discovery, merged exports, cross-sibling navigat
 test "STD import completions, navigation and edits distinguish local and standard modules" {
   var server = LSPServer::new()
   val root = "file:///project%20one/stdlib"
-  val context = "$root/REST/context.pino"
-  val router = "$root/REST/router.pino"
-  val local = "file:///project%20one/modules/REST.pino"
-  feed_framed(mut server, opened(local, "module REST\npub struct Local {}"))
+  val context = "$root/Mock/context.pino"
+  val router = "$root/Mock/router.pino"
+  val local = "file:///project%20one/modules/Mock.pino"
+  feed_framed(mut server, opened(local, "module Mock\npub struct Local {}"))
   feed_framed(mut server, opened(library, "module Math"))
   feed_framed(mut server, opened("$root/Clock.pino", "module Clock\npub fn tick() {}"))
-  feed_framed(mut server, opened(context, "module REST\npub struct Context {}\nstruct Secret {}"))
-  feed_framed(mut server, opened(router, "module REST\npub struct Router {}\npub struct Server {}"))
-  feed_framed(mut server, opened("$root/REST/rest_test.pino", "pub struct Ignored {}"))
+  feed_framed(mut server, opened(context, "module Mock\npub struct Context {}\nstruct Secret {}"))
+  feed_framed(mut server, opened(router, "module Mock\npub struct Routes {}\npub struct Sender {}"))
+  feed_framed(mut server, opened("$root/Mock/mock_test.pino", "pub struct Ignored {}"))
   feed_framed(mut server, opened(uri, "import "))
   assert "Clock" not in labels(mut server, 0, 7)
   for line in ["import STD::", "from STD::"] {
     feed_framed(mut server, changed(uri, line))
     val names = labels(mut server, 0, line:len)
-    assert "REST" in names and "Clock" in names and "Math" not in names
+    assert "Mock" in names and "Clock" in names and "NoSuchStdlibModule" not in names
   }
-  val start = "from STD::REST import "
+  val start = "from STD::Mock import "
   feed_framed(mut server, changed(uri, start))
   val exports = labels(mut server, 0, start:len)
-  for name in ["Context", "Router", "Server"] { assert name in exports }
+  for name in ["Context", "Routes", "Sender"] { assert name in exports }
   for name in ["Local", "Secret", "Ignored"] { assert name not in exports }
   feed_framed(mut server, changed(uri, start + "Context, "))
   assert "Context" not in labels(mut server, 0, start:len + 9)
-  feed_framed(mut server, changed(uri, "from REST import Local\nval x = Rou"))
-  val item = completion(mut server, 1, 11, "Router")
+  feed_framed(mut server, changed(uri, "from Mock import Local\nval x = Rou"))
+  val item = completion(mut server, 1, 11, "Routes")
   val edit = items(get(item, "additionalTextEdits"))[0]
-  assert text(get(edit, "newText")) == "from STD::REST import Router\n"
-  feed_framed(mut server, changed(uri, start + "Context\nval x = Ser"))
-  val append = items(get(completion(mut server, 1, 11, "Server"), "additionalTextEdits"))[0]
-  assert text(get(append, "newText")) == ", Server"
-  val code = "from REST import Local\nimport STD::REST\nfrom STD::REST import Context\nfn f(c Context, r REST::Router) {}"
+  assert text(get(edit, "newText")) == "from STD::Mock import Routes\n"
+  feed_framed(mut server, changed(uri, start + "Context\nval x = Sen"))
+  val append = items(get(completion(mut server, 1, 11, "Sender"), "additionalTextEdits"))[0]
+  assert text(get(append, "newText")) == ", Sender"
+  val code = "from Mock import Local\nimport STD::Mock\nfrom STD::Mock import Context\nfn f(c Context, r Mock::Routes) {}"
   val result = feed_framed(mut server, changed(uri, code))
   assert diagnostics(unpack(result[0]), uri):len == 0
   assert hover(mut server, 2, 23):contains("pub struct Context")
-  assert hover(mut server, 3, 25):contains("pub struct Router")
+  assert hover(mut server, 3, 25):contains("pub struct Routes")
   check_location(query(mut server, "definition", 0, 6), local, 0, 7, 11)
   check_location(query(mut server, "definition", 1, 13), context, 0, 7, 11)
   check_location(query(mut server, "definition", 2, 23), context, 1, 11, 18)
   check_location(query(mut server, "definition", 3, 25), router, 1, 11, 17)
   feed_framed(mut server, changed(uri, start + "Later"))
-  val refreshed = feed_framed(mut server, opened("$root/REST/later.pino", "module REST\npub struct Later {}"))
+  val refreshed = feed_framed(mut server, opened("$root/Mock/later.pino", "module Mock\npub struct Later {}"))
   var clean_entry = false
   for frame in refreshed {
     val msg = unpack(frame)

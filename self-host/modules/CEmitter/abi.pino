@@ -1,7 +1,7 @@
 module CEmitter
 
 from IR import IRModule, Op, MemberKind
-from Types import TypeTag, integer, decimal, character, text_type
+from Types import TypeTag, integer, decimal, character, text_type, regex_type
 
 # A vector's common header owns a contiguous array of the element's C
 # type. Tuples, interfaces, cells and union payloads keep their runtime tag.
@@ -193,54 +193,58 @@ fn effects(m IRModule) []bool {
   return dirty
 }
 
-fn reachable_types(m IRModule) set[int] {
-  var used = set[int]
-  var queue = []int
-  for g in m:globals {
-    if g:typ not in used { used:add(g:typ) queue:push(g:typ) }
+# Type dependencies can also expose method targets. Expand each newly
+# reached type once, including recursive records and union payloads.
+struct TypeUses {
+  mut used set[int]
+  mut queue []int
+
+  mut fn include(t int) {
+    if t in used { return }
+    used:add(t)
+    queue:push(t)
   }
-  for f in m:funcs {
-    if f:result not in used { used:add(f:result) queue:push(f:result) }
-    for s in f:slots {
-      if s:typ not in used { used:add(s:typ) queue:push(s:typ) }
-    }
-    for x in f:insts {
-      if x:typ not in used { used:add(x:typ) queue:push(x:typ) }
-    }
-  }
-  var head = 0
-  for head < queue:len {
-    val t = queue[head]
-    head += 1
+
+  mut fn expand(m IRModule, t int) {
     val info = m:types:types[t]
-    for i in info:count {
-      val arg = m:types:arg(t, i)
-      if arg not in used { used:add(arg) queue:push(arg) }
-    }
+    for i in info:count { self:include(m:types:arg(t, i)) }
     if info:kind == TypeTag::Struct {
       for member in m:defs[t]:members {
-        if member:kind == MemberKind::Field and member:typ not in used {
-          used:add(member:typ)
-          queue:push(member:typ)
-        }
+        if member:kind == MemberKind::Field { self:include(member:typ) }
       }
     } else if info:kind == TypeTag::Union {
       for member in m:defs[t]:members {
         if member:kind != MemberKind::Variant { continue }
         val fn_type = m:types:types[member:typ]
         if fn_type:kind != TypeTag::Function { continue }
-        for i in fn_type:count - 1 {
-          val ft = m:types:arg(member:typ, i)
-          if ft not in used { used:add(ft) queue:push(ft) }
-        }
+        for i in fn_type:count - 1 { self:include(m:types:arg(member:typ, i)) }
       }
     }
   }
-  return used
 }
 
-fn abi(m IRModule) ABI {
-  val used = reachable_types(m)
+# The runtime creates scalar values directly and refers to the JSON
+# and HTTP header descriptors even for typed codecs and client calls.
+fn runtime_types(m IRModule, live set[int], json bool, http bool) set[int] {
+  var types = TypeUses { used: live, queue: []int }
+  for t in regex_type + 1 { types:used:add(t) }
+  if json or http {
+    for t, info in m:types:types {
+      if (json and info:name == "JSON" and info:kind == TypeTag::Union) or (http and info:name == "HTTPResponse") {
+        types:include(t)
+      }
+    }
+  }
+  var head = 0
+  for head < types:queue:len {
+    val t = types:queue[head]
+    head += 1
+    types:expand(m, t)
+  }
+  return types:used
+}
+
+fn abi(m IRModule, used set[int]) ABI {
   var a = ABI { names: []string, vectors: []bool, effects: effects(m), records: []bool, value_unions: []bool, flat_vu: []int, unions: []bool, union_order: []int, managed: []bool, order: []int, sizes: []int, used: used }
   for t, info in m:types:types {
     var name = "SV"
@@ -282,8 +286,9 @@ fn layouts(m IRModule, a ABI, threads bool) string {
   var elems = set[int]
   var element = ["int sh_element(int t){switch(t){"]
   for t, info in m:types:types {
+    if t not in a:used { continue }
     if string_int_map(m, t) { element:push("case $t:return SH_STRING_INT;") }
-    if info:kind != TypeTag::Vector or t not in a:used { continue }
+    if info:kind != TypeTag::Vector { continue }
     lines:push("typedef ShObj PinoVec$t;")
     val item = m:types:arg(t, 0)
     if a:native(item) {
