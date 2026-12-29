@@ -26,14 +26,52 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Program failed with exit code $LASTEXITCODE" }
 }
 
-function Test-Kit {
+$abi = [IO.Path]::GetFullPath("$PSScriptRoot\..\..\runtime-re\webview")
+$flags = @('-std=c99', '-pedantic-errors', '-O2', '-Wall', '-Wextra', '-Werror')
+$adapter = 'pino_webview_win.dll'
+
+function Build-Adapter {
     $target = Invoke-Checked gcc @('-dumpmachine')
     if ($target -ne 'x86_64-w64-mingw32') { throw "Expected MinGW x64, found $target" }
-    $source = "$PSScriptRoot\probe_win.c"
     # MIDL emits MSVC pragmas and initialized extern IIDs. Treat only the SDK
     # as a system include so GCC 16 still enforces strict warnings on our C.
-    $flags = @('-std=c99', '-pedantic-errors', '-O2', '-Wall', '-Wextra', '-Werror', '-municode')
-    Invoke-Checked gcc ($flags + @('-isystem', $out, $source, '-lole32', '-o', "$work\probe.exe"))
+    Invoke-Checked gcc ($flags + @('-shared', '-DCOBJMACROS', '-isystem', $out, "-I$abi",
+        "$PSScriptRoot\win\host.c", '-lole32', '-luser32', '-lgdi32', '-lshell32', '-lshlwapi',
+        '-luuid', '-o', "$work\$adapter"))
+    [IO.File]::Copy("$work\$adapter", "$out\$adapter", $true)
+    $hashes[$adapter] = (Get-FileHash -LiteralPath "$out\$adapter" -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Test-Smoke([string]$Compiler, [string[]]$Options, [string]$Label) {
+    $exe = "$work\smoke-$Label.exe"
+    Invoke-Checked $Compiler ($Options + @("-I$abi", "$PSScriptRoot\win\smoke.c", '-luser32', '-o', $exe))
+    Write-Host "Running $Label WebView2 smoke..."
+    $start = [Diagnostics.ProcessStartInfo]::new($exe)
+    $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $true
+    $start.EnvironmentVariables['PINO_WEBVIEW_SMOKE_DLL'] = "$out\$adapter"
+    $start.EnvironmentVariables['TEMP'] = $work
+    $start.EnvironmentVariables['TMP'] = $work
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $process.StandardInput.Close()
+        if (!$process.WaitForExit(90000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            throw "$Label WebView2 smoke timed out"
+        }
+        if ($process.ExitCode -ne 0) { throw "$Label smoke failed with exit code $($process.ExitCode)" }
+        if (Get-ChildItem -LiteralPath $work -Filter 'pino-wv-*' -Force) {
+            throw "$Label left a WebView2 profile behind"
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Test-Kit {
+    $source = "$PSScriptRoot\probe_win.c"
+    Invoke-Checked gcc ($flags + @('-municode', '-isystem', $out, $source, '-lole32', '-o', "$work\probe.exe"))
     Invoke-Checked "$work\probe.exe" @("$out\WebView2Loader.dll")
 
     $tcc = $env:TCC
@@ -45,6 +83,8 @@ function Test-Kit {
     Invoke-Checked $tcc @('-Werror', '-DPROBE_ABI_ONLY', $source, '-o', "$work\abi.exe")
     Invoke-Checked "$work\abi.exe" @()
     Write-Host "TCC SDK-free WebView ABI v1 passed."
+    Test-Smoke gcc $flags 'GCC'
+    Test-Smoke $tcc @('-Werror') 'TCC'
 }
 
 if ($pin.abi_version -ne 1) { throw 'Expected WebView ABI v1' }
@@ -95,6 +135,7 @@ try {
     foreach ($file in $hashes.Keys) {
         [IO.File]::Copy("$work\$file", "$out\$file", $true)
     }
+    Build-Adapter
     if (!$SkipProbe) { Test-Kit }
 
     $record = [ordered]@{
