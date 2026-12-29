@@ -103,6 +103,11 @@ struct Writer {
   mut map_misses map[int, string]
   mut compound_reads map[int, int]
   mut cached_places map[int, Place]
+  mut nonneg []bool
+  mut recursive_vec set[int]
+  mut unique_entries set[int]
+  mut private_vec map[int, set[int]]
+  mut uniq_vecs set[int]
 
   mut fn add(line string) { if line != "" { lines:push(line) } }
 
@@ -184,8 +189,8 @@ struct Writer {
     }
     if string_int_map(m, t) {
       if id in map_hits { return Place { value: "(*sh_hit(&$base,$(map_hits[id]).pos))", boxed: false } }
-      if id in map_misses { return Place { value: "(*sh_insert(&$base,$index,$(map_misses[id])))", boxed: false } }
-      return Place { value: "(*sh_map_at(&$base,$index,$insert,loc))", boxed: false }
+      if id in map_misses { return Place { value: "(*sh_insert(&$base,&$index,$(map_misses[id])))", boxed: false } }
+      return Place { value: "(*sh_map_at(&$base,&$index,$insert,loc))", boxed: false }
     }
     val arg = self:boxed(f:insts[key]:typ, index)
     return Place { value: "(*sh_at(&$base,$arg,true,$insert,$(quote(x:text)),loc))", boxed: true }

@@ -281,6 +281,7 @@ fn binary(op string, t int, left int, right int, a string, b string, types ABI) 
   if left == text_type and right == text_type {
     if op == "==" { return "pino_str_eq($a,$b)" }
     if op == "!=" { return "!pino_str_eq($a,$b)" }
+    if op == "<" or op == "<=" or op == ">" or op == ">=" { return "(pino_str_cmp($a,$b)$(op)0)" }
     if op == "+" { return "pino_str_concat($a,$b)" }
   }
   if left == right and types:value_union(left) {
@@ -337,6 +338,7 @@ fn find_borrowed_str_reads(f IRFunc) set[int] {
       val ok = match x:op {
         when Op::Dec, Op::Keep, Op::Call, Op::Assert, Op::Interpolate -> true
         when Op::Binary -> x:text == "==" or x:text == "!=" or x:text == "in" or x:text == "not in"
+        when Op::Index, Op::IndexAddr -> x:args:len == 2 and x:args[1] == arg
         when Op::Field -> x:text == "len" or x:text == "byte_len"
         when Op::Method -> match x:text {
           when "byte_at", "substring", "starts_with", "ends_with", "index_of", "last_index_of", "contains", "split" -> true
@@ -350,10 +352,30 @@ fn find_borrowed_str_reads(f IRFunc) set[int] {
   return reads
 }
 
+# Iterative three-color DFS. Block numbering alone cannot distinguish
+# a loop from a jump to an earlier match arm or return trampoline.
+fn cfg_has_cycle(f IRFunc) bool {
+  if f:blocks:len == 0 { return false }
+  var color = []int { len: f:blocks:len, init: 0 }
+  var stack = [0]
+  for stack:len > 0 {
+    val b = stack[stack:len - 1]
+    stack:pop()
+    if b < 0 { color[-1 - b] = 2 continue }
+    if color[b] == 1 { return true }
+    if color[b] == 2 { continue }
+    color[b] = 1
+    stack:push(-1 - b)
+    val ex = f:blocks[b]:exit
+    if ex:yes >= 0 { stack:push(ex:yes) }
+    if ex:no >= 0 { stack:push(ex:no) }
+  }
+  return false
+}
+
 fn find_inline_fns(m IRModule, indirect set[int]) set[int] {
   val nf = m:funcs:len
   var callees = [][]int { len: nf, init: []int }
-  var has_loop = []bool { len: nf, init: false }
   var has_effect = []bool { len: nf, init: false }
   for fid, f in m:funcs {
     var seen_call = set[int]
@@ -367,20 +389,12 @@ fn find_inline_fns(m IRModule, indirect set[int]) set[int] {
         has_effect[fid] = true
       }
     }
-    for bi, blk in f:blocks {
-      val y = blk:exit:yes
-      val n = blk:exit:no
-      if (y >= 0 and y <= bi and f:blocks[y]:exit:kind != End::Return) or (n >= 0 and n <= bi and f:blocks[n]:exit:kind != End::Return) {
-        has_loop[fid] = true
-        break
-      }
-    }
   }
   var result = set[int]
   for fid, f in m:funcs {
     if fid in indirect { continue }
     val n_inst = f:insts:len
-    val pure_matcher = callees[fid]:len == 0 and not has_loop[fid] and not has_effect[fid] and f:slots:len <= 3 and n_inst <= 140
+    val pure_matcher = n_inst > 64 and n_inst <= 140 and f:slots:len <= 3 and callees[fid]:len == 0 and not has_effect[fid] and not cfg_has_cycle(f)
     if n_inst > 64 and not pure_matcher { continue }
     # DFS to ensure fid is not self- or mutually recursive.
     var visited = set[int]

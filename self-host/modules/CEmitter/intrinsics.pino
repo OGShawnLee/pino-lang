@@ -1,6 +1,6 @@
 module CEmitter
 
-from IR import IRFunc, IRInst
+from IR import IRFunc, IRInst, Op
 from Types import integer, decimal, boolean, octet, character, text_type, tcp_stream, tls_stream, file_type, string_builder_type
 
 fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int, a string, b string) bool {
@@ -105,7 +105,9 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
     val place = w:place(f, x:args[0], false, false)
     val seq = if place:boxed then "$(place:value).u.o" else place:value
     val typ = w:types:names[w:m:types:arg(left, 0)]
-    w:add("{ShObj *o=sh_mut($left,&$seq);$typ *data=($typ *)o->a;")
+    val base = f:insts[x:args[0]]
+    val obj = if base:op == Op::Addr and base:aux in w:uniq_vecs then seq else "sh_mut($left,&$seq)"
+    w:add("{ShObj *o=$obj;$typ *data=($typ *)o->a;")
     w:add("int64_t i=sh_check(o,$b,loc),j=sh_check(o,$(w:plan:values[x:args[2]]),loc);")
     w:add("$typ tmp=data[i];data[i]=data[j];data[j]=tmp;}")
     return true
@@ -114,7 +116,9 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
     val place = w:place(f, x:args[0], false, false)
     val seq = if place:boxed then "$(place:value).u.o" else place:value
     val typ = w:types:names[right]
-    w:add("{ShObj *o=sh_mut($left,&$seq);int64_t i=sh_grow(o);")
+    val base = f:insts[x:args[0]]
+    val obj = if base:op == Op::Addr and base:aux in w:uniq_vecs then seq else "sh_mut($left,&$seq)"
+    w:add("{ShObj *o=$obj;int64_t i=sh_grow(o);")
     w:assign(right, "(($typ *)o->a)[i]", b, true)
     w:add("}")
     return true

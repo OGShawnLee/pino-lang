@@ -479,7 +479,7 @@ fn plan_hoisted_vectors(mut w Writer, f IRFunc, preds [][]int, loops_list [][]in
   val name = "vec_$slot"
   val value = local(f, slot, w:types, w:plan:heap)
   val typ = w:types:names[item]
-  val obj = if slot in writes then "sh_mut($(s:typ),&$value)" else value
+  val obj = if slot in writes and slot not in w:uniq_vecs then "sh_mut($(s:typ),&$value)" else value
   val restrict = if slot in writes then " PINO_RESTRICT" else ""
   w:loops:hoisted[0] = "ShObj *$name=$obj;$typ *$restrict $(name)d=($typ *)$name->a;int64_t $(name)n=$name->len;(void)$(name)d;(void)$(name)n;"
   for id in reads[slot] { w:loops:views[id] = name }
@@ -494,14 +494,14 @@ fn plan_hoisted_vectors(mut w Writer, f IRFunc, preds [][]int, loops_list [][]in
     li += 1
   }
   plan_triangular_row(mut w, f, preds, loops_list, loop_heads, loop_pres, item, name, loop_idx)
-  if slot not in writes { plan_borrowed_rec_locals(mut w, f, item, name) }
+  if slot not in writes { plan_borrowed_rec_locals(mut w, f, item, name, set[int]) }
 }
 
 # For functions with a read-only hoisted vector view (e.g. `energy(bodies []Body)`),
 # keep immutable `val bi = bodies[i]` struct locals as `const ShRec *` pointers
 # rather than copying 56-byte aggregates onto the stack.
-fn plan_borrowed_rec_locals(mut w Writer, f IRFunc, item int, name string) {
-  if not w:types:records[item] or w:types:managed[item] { return }
+fn plan_borrowed_rec_locals(mut w Writer, f IRFunc, item int, name string, snapshots set[int]) {
+  if item >= 0 and (not w:types:records[item] or w:types:managed[item]) { return }
   var pinned = set[int]
   var bad = set[int]
   var store_idx = map[int, int]
@@ -511,10 +511,11 @@ fn plan_borrowed_rec_locals(mut w Writer, f IRFunc, item int, name string) {
     if x:op == Op::Addr { pinned:add(x:aux) }
     else if x:op == Op::Store {
       val s = x:aux
-      if f:slots[s]:role != Role::Local or f:slots[s]:typ != item or f:slots[s]:cell { continue }
+      if f:slots[s]:role != Role::Local or (item >= 0 and f:slots[s]:typ != item) or f:slots[s]:cell { continue }
       val src_id = x:args[0]
       val src = f:insts[src_id]
-      if src:op == Op::Index and src_id in w:loops:views and w:loops:views[src_id] == name and src_id not in w:loops:row_elems and src_id not in w:loops:row_scalar {
+      if src_id in snapshots or (src:op == Op::Index and src_id in w:loops:views and w:loops:views[src_id] == name and src_id not in w:loops:row_elems and src_id not in w:loops:row_scalar) {
+        if s in store_src { bad:add(s) }
         store_idx[id] = s
         store_src[s] = src_id
       } else {
@@ -526,12 +527,10 @@ fn plan_borrowed_rec_locals(mut w Writer, f IRFunc, item int, name string) {
       else { reads[s] = [id] }
     }
   }
-  var rec_read_ids = set[int]
   for st_id, s in store_idx {
     if s in pinned or s in bad or s not in reads { continue }
     val sreads = reads[s]
     var all_field = true
-    for rid in sreads { rec_read_ids:add(rid) }
     for ux in f:insts {
       for arg in ux:args {
         if arg in sreads and ux:op != Op::Field and ux:op != Op::Dec and ux:op != Op::Keep {
@@ -552,7 +551,7 @@ fn plan_borrowed_rec_locals(mut w Writer, f IRFunc, item int, name string) {
     }
     for fid, fx in f:insts {
       if fx:op == Op::Field and fx:args:len == 1 and fx:args[0] in sreads {
-        val off = offset(w:m, item, fx:text)
+        val off = offset(w:m, f:slots[s]:typ, fx:text)
         if w:plan:borrowed[fid] { w:plan:values[fid] = "(*rec_$s).f$off" }
       }
     }

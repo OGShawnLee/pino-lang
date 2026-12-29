@@ -1,9 +1,10 @@
 module CEmitter
 
 from IR import IRFunc, IRInst, Op, Role
-from Types import text_type
+from Types import text_type, integer
 
 struct StringPlan {
+  mut append_int map[int, int]
   mut append_bins set[int]
   mut append_lhs set[int]
   mut append_writes set[int]
@@ -19,6 +20,7 @@ struct StringPlan {
 
 fn empty_strings() StringPlan {
   return StringPlan {
+    append_int: map[int, int],
     append_bins: set[int],
     append_lhs: set[int],
     append_writes: set[int],
@@ -166,6 +168,18 @@ fn plan_strings(mut w Writer, f IRFunc, ptr_uses []int) {
       val is_inout = s:role == Role::Inout
       if not safe_str_overwrite_gap(f, code, li, bi, slot, is_inout) { continue }
       w:strings:append_bins:add(bin_id)
+      # Adjacent str(int) has no other consumer and the integer temporary
+      # is still live at this append. Do not defer across any instruction.
+      val rhs = f:insts[rhs_id]
+      if bi > 0 and code[bi - 1] == rhs_id and rhs:op == Op::Intrinsic and rhs:text == "str" and
+        rhs:args:len == 1 and f:insts[rhs:args[0]]:typ == integer and ptr_uses[rhs_id] == 2 {
+          val drop = dec_after_pos(f, code, bi, rhs_id)
+          if drop >= 0 {
+            w:strings:append_int[bin_id] = rhs:args[0]
+            w:strings:skip_insts:add(rhs_id)
+            w:strings:skip_insts:add(drop)
+          }
+        }
       w:strings:append_lhs:add(lhs_id)
       w:strings:append_writes:add(id)
       if lhs:op == Op::Read { w:strings:append_ptrs:add(lhs:args[0]) }
@@ -279,7 +293,8 @@ fn part_safe_for_append(w Writer, f IRFunc, code []int, pos_of map[int, int], p 
   val px = f:insts[p]
   if px:op == Op::Literal and w:plan:borrowed[p] { return true }
   if p not in pos_of { return false }
-  if (px:op == Op::Load or px:op == Op::Borrow or px:op == Op::Move) and px:aux == slot { return false }
+  # The runtime checks suffix aliases before growing the destination.
+  if px:op == Op::Move and px:aux == slot { return false }
   if (px:op == Op::Load or px:op == Op::Borrow) and w:plan:borrowed[p] {
     var k0 = pos_of[p] + 1
     for k0 < bin_i {
@@ -407,7 +422,7 @@ fn plan_fused_append_parts(mut w Writer, f IRFunc, ptr_uses []int) {
         w:strings:concat_drops:remove(concat_id)
       }
       # Defer any Op::Dec of a fused part between concat_id and bin_id until
-      # after the fused pino_str_append_owned sequence completes.
+      # after pino_str_append_owned_n finishes reading the borrowed array.
       var dk = cpos + 1
       for dk < bi {
         val did = code[dk]
@@ -432,17 +447,18 @@ fn plan_fused_append_parts(mut w Writer, f IRFunc, ptr_uses []int) {
 
 fn emit_append_parts(mut w Writer, f IRFunc, id int, lhs string, dst string) {
   val parts = w:strings:append_parts[id]
-  w:add("{PinoString sh_ap=$lhs;")
+  var items = []string
   for p in parts {
-    val expr = if p in w:strings:saved_parts then "sh_sv_$p" else w:plan:values[p]
-    w:add("sh_ap=pino_str_append_owned(sh_ap,$expr);")
+    items:push(if p in w:strings:saved_parts then "sh_sv_$p" else w:plan:values[p])
   }
+  val n = items:len
+  w:add("{PinoString sh_ps[$n]={$(items:join(","))};PinoString sh_ap=pino_str_append_owned_n($lhs,sh_ps,$n);")
   if id in w:strings:append_drops {
     for d in w:strings:append_drops[id] {
       val v = f:insts[d]:args[0]
-      if not w:plan:borrowed[v] {
-        val expr = if v in w:strings:saved_parts then "sh_sv_$v" else w:plan:values[v]
-        w:add(w:types:ref(text_type, expr, false))
+      if w:plan:borrowed[v] { continue }
+      for pi, p in parts {
+        if p == v { w:add(w:types:ref(text_type, "sh_ps[$pi]", false)) break }
       }
     }
   }

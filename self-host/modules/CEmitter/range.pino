@@ -1,0 +1,110 @@
+module CEmitter
+
+from IR import IRFunc, IRInst, Op, Role, End
+from Tokens import integer_value
+from Types import integer
+
+# -1 means unknown. Otherwise the value lies in [0, hi]. Arithmetic in
+# Pino wraps, so a sign proof must include an upper bound before + or *.
+fn range_hi(f IRFunc, x IRInst, hi []int, slots []int) int {
+  val max_int = 9223372036854775807
+  match x:op {
+    when Op::Literal { return if x:text:starts_with("-") then -1 else integer_value(x:text) }
+    when Op::Load, Op::Borrow, Op::Move { return slots[x:aux] }
+    when Op::Read {
+      val ptr = f:insts[x:args[0]]
+      if ptr:op == Op::Addr { return slots[ptr:aux] }
+    }
+    when Op::Binary {
+      val a = hi[x:args[0]]
+      val b = hi[x:args[1]]
+      val div = positive_int_div(f, x)
+      if div > 0 {
+        if x:text == "%" { return div - 1 }
+        if a >= 0 { return a // div }
+      }
+      if x:text == "&" { return if a >= 0 then a else b }
+      if a < 0 or b < 0 { return -1 }
+      if x:text == "+" and a <= max_int - b { return a + b }
+      if x:text == "*" and (b == 0 or a <= max_int // b) { return a * b }
+    }
+    else {}
+  }
+  return -1
+}
+
+# Recognize a single local initialized before the loop and advanced once,
+# on the latch, by i += 1. The true edge of i < bound dominates the latch,
+# so the increment cannot overflow even when bound is unknown.
+fn counted_bound(f IRFunc, head int, pre int, blocks []int, writes [][]int) int {
+  val ex = f:blocks[head]:exit
+  if ex:kind != End::Branch or ex:yes not in blocks or ex:no in blocks { return -1 }
+  val cond = f:insts[ex:value]
+  if cond:op != Op::Binary or cond:text != "<" { return -1 }
+  val slot = key_slot_of(f, cond:args[0])
+  if slot < 0 or writes[slot]:len != 2 { return -1 }
+  val init = writes[slot][0]
+  val step = writes[slot][1]
+  if init not in f:blocks[pre]:code or step not in f:blocks[blocks[1]]:code { return -1 }
+  if f:insts[init]:op != Op::Store or f:insts[step]:op != Op::Write { return -1 }
+  val add = f:insts[f:insts[step]:args[1]]
+  if add:op != Op::Binary or add:text != "+" { return -1 }
+  val inc = f:insts[add:args[1]]
+  val read = f:insts[add:args[0]]
+  if inc:op != Op::Literal or inc:text != "1" { return -1 }
+  if read:op != Op::Read or read:args[0] != f:insts[step]:args[0] { return -1 }
+  return slot
+}
+
+fn find_nonneg_vals(f IRFunc, heads []int, pres []int, loops [][]int) []bool {
+  var needed = false
+  for x in f:insts {
+    if positive_int_div(f, x) > 1 { needed = true break }
+  }
+  if not needed { return []bool }
+  var writes = [][]int { len: f:slots:len, init: []int }
+  var escaped = set[int]
+  for id, x in f:insts {
+    if x:op == Op::Store { writes[x:aux]:push(id) }
+    for ai, arg in x:args {
+      val ptr = f:insts[arg]
+      if ptr:op != Op::Addr { continue }
+      if ai == 0 and x:op == Op::Write { writes[ptr:aux]:push(id) }
+      else if x:op != Op::Read { escaped:add(ptr:aux) }
+    }
+  }
+  var bounds = map[int, int]
+  for li, head in heads {
+    val slot = counted_bound(f, head, pres[li], loops[li], writes)
+    if slot >= 0 { bounds[slot] = f:insts[f:blocks[head]:exit:value]:args[1] }
+  }
+  var hi = []int { len: f:insts:len, init: -1 }
+  var slots = []int { len: f:slots:len, init: -1 }
+  # Only publish complete proofs. A bounded number of rounds can lose
+  # precision on long dependency chains but never guesses a missing bound.
+  for 8 {
+    var changed = false
+    for id, x in f:insts {
+      if x:typ == integer { hi[id] = range_hi(f, x, hi, slots) }
+    }
+    for i, s in f:slots {
+      if s:typ != integer or s:cell or s:role != Role::Local or i in escaped or writes[i]:len == 0 { continue }
+      var upper = 0
+      for j, id in writes[i] {
+        val x = f:insts[id]
+        var h = hi[x:args[x:args:len - 1]]
+        if j == 1 and i in bounds {
+          h = hi[bounds[i]]
+          if h < 0 { h = 9223372036854775807 }
+        }
+        if h < 0 { upper = -1 break }
+        if h > upper { upper = h }
+      }
+      if upper != slots[i] { slots[i] = upper changed = true }
+    }
+    if not changed { break }
+  }
+  var result = []bool
+  for h in hi { result:push(h >= 0) }
+  return result
+}

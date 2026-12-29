@@ -5,6 +5,12 @@ from Types import integer, text_type
 
 struct LoopPlan {
   mut splits map[int, int]
+  mut span_splits set[int]
+  mut sub_splits map[int, int]
+  mut span_skip set[int]
+  mut string_items set[int]
+  mut string_slots set[int]
+  mut probe_moves set[int]
   mut before map[int, string]
   mut hoisted map[int, string]
   mut row_decls map[int, string]
@@ -34,6 +40,8 @@ struct LoopPlan {
 fn empty_loops() LoopPlan {
   return LoopPlan {
     splits: map[int, int],
+    span_splits: set[int], sub_splits: map[int, int], span_skip: set[int],
+    string_items: set[int], string_slots: set[int], probe_moves: set[int],
     before: map[int, string], hoisted: map[int, string],
     row_decls: map[int, string], row_load: map[int, string], row_store: map[int, string],
     row_elems: map[int, string], row_scalar: map[int, string], row_field_expr: map[int, string],
@@ -194,7 +202,7 @@ fn plan_vectors(mut w Writer, f IRFunc, preds [][]int, head int, pre int, blocks
     val name = "loop$(head)_$slot"
     val value = local(f, slot, w:types, w:plan:heap)
     val typ = w:types:names[item]
-    val obj = if slot in writes then "sh_mut($(s:typ),&$value)" else value
+    val obj = if slot in writes and slot not in w:uniq_vecs then "sh_mut($(s:typ),&$value)" else value
     val restrict = if slot in writes then " PINO_RESTRICT" else ""
     val init = "ShObj *$name=$obj;$typ *$restrict $(name)d=($typ *)$name->a;int64_t $(name)n=$name->len;(void)$(name)d;(void)$(name)n;"
     if pre in w:loops:before { w:loops:before[pre] += init }
@@ -218,7 +226,7 @@ fn plan_loops(mut w Writer, f IRFunc, uses []int) {
       if dst <= i and dst > 0 { heads:add(dst) }
     }
   }
-  if heads:len == 0 { return }
+  if heads:len == 0 { w:nonneg = find_nonneg_vals(f, []int, []int, [][]int) return }
   var addr_escaped = []bool { len: f:slots:len, init: false }
   var store_count = []int { len: f:slots:len, init: 0 }
   for x in f:insts {
@@ -254,6 +262,7 @@ fn plan_loops(mut w Writer, f IRFunc, uses []int) {
     loop_pres:push(pre)
     loops_list:push(blocks)
   }
+  w:nonneg = find_nonneg_vals(f, loop_heads, loop_pres, loops_list)
   if loop_heads:len > 0 {
     plan_hoisted_vectors(mut w, f, preds, loops_list, loop_heads, loop_pres)
     if 0 not in w:loops:hoisted {
@@ -263,6 +272,7 @@ fn plan_loops(mut w Writer, f IRFunc, uses []int) {
         li += 1
       }
     }
+    plan_snapshot_items(mut w, f, loop_heads, loops_list, uses, store_count, addr_escaped)
   }
 }
 
@@ -321,10 +331,22 @@ fn plan_elements(mut w Writer, f IRFunc) {
 fn plan_read_elems(mut w Writer, f IRFunc) {
   for block in f:blocks {
     var cur_first = -1
+    var cur_prefix = "r"
     var cur_view = ""
     var cur_key = -1
     for id in block:code {
       val x = f:insts[id]
+      if id in w:loops:elements {
+        val ef = w:loops:elements[id]
+        val eidx = f:insts[f:insts[id]:args[0]]:args[0]
+        if eidx in w:loops:views {
+          cur_first = ef
+          cur_prefix = "elem"
+          cur_view = w:loops:views[eidx]
+          cur_key = key_slot_of(f, f:insts[eidx]:args[1])
+        }
+        continue
+      }
       if x:op == Op::Index and (id in w:loops:row_scalar or id in w:loops:row_elems) { continue }
       if x:op == Op::Index and id in w:loops:views and id not in w:loops:row_scalar and id not in w:loops:row_elems and
         id not in w:loops:rec_skip_idx and w:types:records[x:typ] and w:plan:borrowed[id] {
@@ -334,17 +356,19 @@ fn plan_read_elems(mut w Writer, f IRFunc) {
             if cur_first >= 0 and cur_view == view and cur_key == kslot {
               w:loops:read_elems[id] = cur_first
               val old_val = w:plan:values[id]
-              w:plan:values[id] = "(*r$cur_first)"
+              val target = "(*$cur_prefix$cur_first)"
+              w:plan:values[id] = target
               for fid, fx in f:insts {
                 if fx:op == Op::Field and fx:args:len == 1 and fx:args[0] == id {
                   val off = offset(w:m, x:typ, fx:text)
                   if w:plan:values[fid] == "$old_val.f$off" {
-                    w:plan:values[fid] = "(*r$cur_first).f$off"
+                    w:plan:values[fid] = "$target.f$off"
                   }
                 }
               }
             } else {
               cur_first = id
+              cur_prefix = "r"
               cur_view = view
               cur_key = kslot
             }
@@ -429,10 +453,85 @@ fn plan_splits(mut w Writer, f IRFunc, uses []int) {
       else if use:op == Op::Dec { drops[ci] += 1 }
     }
   }
+  var fused_ids = []int
   for ci, c in cands {
     if not escapes[ci] and checks[ci] == 1 and items[ci] == 1 and drops[ci] > 0 and uses[c:src] == checks[ci] + items[ci] + drops[ci] {
       w:loops:splits[c:id] = c:id
       w:loops:splits[c:src] = c:id
+      fused_ids:push(c:id)
     }
+  }
+  if fused_ids:len < 2 { return }
+  # Nested split fusion: when an outer fused split yields `line` solely to
+  # feed an inner fused split (`line:split(" ")`), pass a zero-RC offset/len
+  # span into `sh_split_sub_start` instead of retaining/releasing every line.
+  var store_cnt = []int { len: f:slots:len, init: 0 }
+  var move_cnt = []int { len: f:slots:len, init: 0 }
+  var load_cnt = []int { len: f:slots:len, init: 0 }
+  var addr_cnt = []int { len: f:slots:len, init: 0 }
+  var store_id = []int { len: f:slots:len, init: -1 }
+  var dec_blocks = map[int, set[int]]
+  var block_of = []int { len: f:insts:len, init: -1 }
+  for bi, b in f:blocks {
+    for n in b:code {
+      block_of[n] = bi
+      val x = f:insts[n]
+      if x:op == Op::Store { store_cnt[x:aux] += 1 store_id[x:aux] = n }
+      else if x:op == Op::Move { move_cnt[x:aux] += 1 }
+      else if x:op == Op::Load or x:op == Op::Borrow { load_cnt[x:aux] += 1 }
+      else if x:op == Op::Addr { addr_cnt[x:aux] += 1 }
+      else if x:op == Op::Dec and x:args:len > 0 and x:args[0] in w:loops:splits {
+        val sp = w:loops:splits[x:args[0]]
+        if sp in dec_blocks { dec_blocks[sp]:add(bi) }
+        else { dec_blocks[sp] = set[int] { bi } }
+      }
+    }
+  }
+  for in_id in fused_ids {
+    val arg_id = f:insts[in_id]:args[0]
+    val ax = f:insts[arg_id]
+    if ax:op != Op::Move { continue }
+    val sl = ax:aux
+    if f:slots[sl]:cell or f:slots[sl]:role != Role::Local { continue }
+    if store_cnt[sl] != 1 or move_cnt[sl] != 1 or load_cnt[sl] != 0 or addr_cnt[sl] != 0 { continue }
+    if uses[arg_id] != 2 { continue }
+    val st = store_id[sl]
+    val out_idx = f:insts[st]:args[0]
+    val ox = f:insts[out_idx]
+    if ox:op != Op::Index or ox:args:len == 0 or ox:args[0] not in w:loops:splits or uses[out_idx] != 1 { continue }
+    val out_id = w:loops:splits[ox:args[0]]
+    if out_id == in_id or out_id in w:loops:span_splits or in_id in w:loops:sub_splits { continue }
+    if in_id not in dec_blocks or out_id not in dec_blocks { continue }
+    # Confirm out_id's Dec is not reachable from in_id's block before in_id's Dec.
+    val in_blk = block_of[in_id]
+    if block_of[out_idx] != in_blk or block_of[st] != in_blk or block_of[arg_id] != in_blk { continue }
+    val in_decs = dec_blocks[in_id]
+    val out_decs = dec_blocks[out_id]
+    var seen = []bool { len: f:blocks:len, init: false }
+    var todo = [in_blk]
+    seen[in_blk] = true
+    var head = 0
+    var nested = true
+    for head < todo:len {
+      val cur = todo[head]
+      head += 1
+      if cur in out_decs { nested = false break }
+      if cur in in_decs { continue }
+      for dst in successors(f:blocks[cur]:exit) {
+        if dst >= 0 and not seen[dst] { seen[dst] = true todo:push(dst) }
+      }
+    }
+    if not nested { continue }
+    var drop = -1
+    for n in f:blocks[in_blk]:code {
+      val nx = f:insts[n]
+      if nx:op == Op::Dec and nx:args[0] == arg_id { drop = n }
+    }
+    if drop < 0 { continue }
+    w:loops:span_splits:add(out_id)
+    w:loops:sub_splits[in_id] = out_id
+    w:loops:span_skip:add(st)
+    w:loops:span_skip:add(arg_id)
+    w:loops:span_skip:add(drop)
   }
 }

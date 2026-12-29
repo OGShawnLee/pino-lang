@@ -145,23 +145,42 @@ SV sh_strings(int t,PinoVec_string *list) {
 /* A split consumed only by foreach owns the source until the loop's
  * snapshot is dropped. Empty input yields no items, but a final separator
  * still yields its trailing empty field. */
-typedef struct { PinoString source; int64_t next, len; char delim; } ShSplit;
-static inline ShSplit sh_split_start(PinoString s,char delim) {
+typedef struct { PinoString source; int64_t base, next, len; char delim; bool owned; } ShSplit;
+static inline ShSplit sh_split_start_take(PinoString s,char delim) {
   int64_t n=pino_str_len(&s);
-  return (ShSplit){pino_str_retain(s),n ? 0 : -1,n,delim};
+  return (ShSplit){s,0,n ? 0 : -1,n,delim,true};
 }
-static inline PinoString sh_split_next(ShSplit *it) {
-  const char *data=pino_str_data(&it->source);
+static inline ShSplit sh_split_start(PinoString s,char delim) {
+  return sh_split_start_take(pino_str_retain(s),delim);
+}
+static inline ShSplit sh_split_sub_start(const ShSplit *p,int64_t off,int64_t len,char delim) {
+  return (ShSplit){p->source,p->base+off,len ? 0 : -1,len,delim,false};
+}
+static inline void sh_split_next_span(ShSplit *it,int64_t *off,int64_t *len) {
+  const char *data=pino_str_data(&it->source)+it->base;
   int64_t start=it->next,end=start;
   while (end<it->len && data[end]!=it->delim) end++;
   it->next=end==it->len ? -1 : end+1;
-  return pino_str_slice_from(&it->source,start,end-start);
+  *off=start;
+  *len=end-start;
 }
-static inline bool sh_set_has_string(SV set,PinoString key) {
+static inline PinoString sh_split_next(ShSplit *it) {
+  int64_t off=0,n=0;
+  sh_split_next_span(it,&off,&n);
+  return pino_str_slice_from(&it->source,it->base+off,n);
+}
+static inline PinoString sh_split_borrow(ShSplit *it) {
+  int64_t off,n;
+  sh_split_next_span(it,&off,&n);
+  off+=it->base;
+  if (n<=PINO_STR_INLINE_MAX) return pino_str_slice_from(&it->source,off,n);
+  return pino_str_make_heap(it->source.u.heap.owner,pino_str_data(&it->source)+off,n);
+}
+static inline bool sh_set_has_string(SV set,const PinoString *key) {
   ShObj *o=set.u.o;
-  if (o->len>16) return sh_find(set,sh_str(key))>=0;
+  if (o->len>16) return sh_find(set,sh_str(*key))>=0;
   for (int64_t i=0;i<o->len;i++)
-    if (sh_key_equal(&o->a[i].u.s,&key)) return true;
+    if (sh_key_equal(&o->a[i].u.s,key)) return true;
   return false;
 }
 SV sh_invoke(SV fn,int t,int n,SV **args,PinoLoc loc) {

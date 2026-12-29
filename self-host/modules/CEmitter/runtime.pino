@@ -419,15 +419,15 @@ static inline bool sh_key_equal(const PinoString *a,const PinoString *b) {
   }
   return pino_str_eq(*a,*b);
 }
-static inline ShProbe sh_probe(ShObj *o,PinoString key) {
+static inline ShProbe sh_probe(ShObj *o,const PinoString *key) {
   ShIndex *idx=o->extra.index;
   if (!idx || idx->indexed<0) idx=sh_reindex(o);
-  uint64_t hash=sh_entry_hash(key);
+  uint64_t hash=sh_entry_hash(*key);
   size_t mask=idx->size-1,bucket=hash&mask;
   while (idx->slots[bucket]) {
     int64_t i=idx->slots[bucket]-1;
     ShEntry *e=&sh_entries(o)[i];
-    if (e->hash==hash && sh_key_equal(&e->key,&key)) return (ShProbe){i,bucket,hash};
+    if (e->hash==hash && sh_key_equal(&e->key,key)) return (ShProbe){i,bucket,hash};
     bucket=(bucket+1)&mask;
   }
   return (ShProbe){-1,bucket,hash};
@@ -437,7 +437,7 @@ static inline int64_t *sh_hit(SV *v,int64_t pos) {
   if (o->hdr.rc!=1) o=sh_unique(v);
   return &sh_entries(o)[pos].value;
 }
-static int64_t *sh_insert(SV *v,PinoString key,ShProbe p) {
+static int64_t *sh_insert(SV *v,const PinoString *key,ShProbe p) {
   ShObj *o=sh_unique(v);
   sh_map_room(o);
   ShIndex *idx=o->extra.index;
@@ -448,22 +448,22 @@ static int64_t *sh_insert(SV *v,PinoString key,ShProbe p) {
   int64_t i=o->len/2;
   idx->slots[p.bucket]=i+1;
   ShEntry *e=&sh_entries(o)[i];
-  e->key=pino_str_retain(key);
+  e->key=pino_str_retain(*key);
   e->value=0;
   e->hash=p.hash;
   o->len+=2;
   return &e->value;
 }
 SV sh_show(SV v,bool nested);
-static inline int64_t sh_map_read(ShObj *o,PinoString key,PinoLoc loc) {
+static inline int64_t sh_map_read(ShObj *o,const PinoString *key,PinoLoc loc) {
   ShProbe p=sh_probe(o,key);
-  if (PINO_UNLIKELY(p.pos<0)) pino_panic_map_key(sh_show(sh_str(key),true).u.s,loc);
+  if (PINO_UNLIKELY(p.pos<0)) pino_panic_map_key(sh_show(sh_str(*key),true).u.s,loc);
   return sh_entries(o)[p.pos].value;
 }
-static inline int64_t *sh_map_at(SV *v,PinoString key,bool add,PinoLoc loc) {
+static inline int64_t *sh_map_at(SV *v,const PinoString *key,bool add,PinoLoc loc) {
   ShProbe p=sh_probe(v->u.o,key);
   if (p.pos>=0) return sh_hit(v,p.pos);
-  if (PINO_UNLIKELY(!add)) pino_panic_map_key(sh_show(sh_str(key),true).u.s,loc);
+  if (PINO_UNLIKELY(!add)) pino_panic_map_key(sh_show(sh_str(*key),true).u.s,loc);
   return sh_insert(v,key,p);
 }
 int64_t sh_lookup(ShObj *o,SV key,int stride) {
@@ -502,7 +502,7 @@ int64_t sh_find(SV v,SV key) {
     int64_t i=2*(int64_t)key.u.h.index;
     return i<o->len && o->a[i+1].t && o->a[i].u.h.gen==key.u.h.gen ? i : -1;
   }
-  if (o->elem==SH_STRING_INT) return 2*sh_probe(o,key.u.s).pos;
+  if (o->elem==SH_STRING_INT) return 2*sh_probe(o,&key.u.s).pos;
   if (o->elem) {
     for (int64_t i=0;i<o->len;i++) {
       SV x=sh_get(o,i);

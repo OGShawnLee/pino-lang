@@ -144,7 +144,22 @@ fn emit_union_helpers(m IRModule, a ABI, u UnionInfo, threads bool, mut lines []
   lines:push("static inline void sh_inc_u$t(ShU$t *p){if(p)pino_rc_inc(&p->hdr);}")
   # Iterative tail loop on the last self-recursive field prevents stack overflow
   # when dropping deep linear lists or skewed trees.
-  lines:push("static void sh_dec_u$t(ShU$t *p){")
+  var drop = "sh_dec_u$t"
+  if u:no_tag_field and not threads {
+    var leaf = []string
+    for i, ft in u:variant_fields[u:only_payload] {
+      if ft == t { leaf:push("!p->f$i") }
+      else if a:managed[ft] { leaf:clear() break }
+    }
+    if leaf:len > 0 {
+      # Keep RC telemetry and debug checks even on the inline leaf path.
+      drop = "sh_dec_u$(t)_slow"
+      lines:push("static void $drop(ShU$t *p);")
+      lines:push("static inline void sh_dec_u$t(ShU$t *p){if(!p)return;")
+      lines:push("if(p->hdr.rc==1 && $(leaf:join(" && "))){(void)pino_rc_dec(&p->hdr);SH_FREE(p,sizeof *p);return;}$drop(p);}")
+    }
+  }
+  lines:push("static void $drop(ShU$t *p){")
   lines:push("while(p && pino_rc_dec(&p->hdr)){ShU$t *next=NULL;")
   for pt in u:payload_tags {
     val ftypes = u:variant_fields[pt]

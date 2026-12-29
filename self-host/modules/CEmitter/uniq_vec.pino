@@ -1,0 +1,153 @@
+module CEmitter
+
+from IR import IRFunc, Op, Role, successors
+from Types import unit_type
+
+# The unique entry uses the ordinary ABI and emits the original IR, including
+# bounds checks. Only direct pushes, swaps and recursive forwarding may use
+# the address. A vector read must end before any mutation can observe an alias.
+fn unique_candidate(f IRFunc, fid int, a ABI) int {
+  if f:slots:len == 0 { return 0 }
+  val s = f:slots[0]
+  if s:role != Role::Inout or s:cell or not a:vector(s:typ) { return 0 }
+  var mutates = false
+  var recursive = false
+  var external = false
+  for blk in f:blocks {
+    for ci, id in blk:code {
+      val x = f:insts[id]
+      if x:aux == 0 {
+        if x:op == Op::Store or x:op == Op::Move or x:op == Op::DropSlot or x:op == Op::Borrow { return 0 }
+        if x:op == Op::Load {
+          # A temporary copy must be used solely by a single index and Dec.
+          var k = ci + 1
+          for k < blk:code:len {
+            val next = f:insts[blk:code[k]]
+            if next:op == Op::Index and next:args[0] == id { break }
+            if next:op != Op::Load and next:op != Op::Literal and next:op != Op::Binary { return 0 }
+            k += 1
+          }
+          if k == blk:code:len or not immediate_dec_after(blk:code, k, id, f) { return 0 }
+        }
+      }
+      if x:op == Op::Call and x:aux != fid { external = true }
+      if x:op == Op::Method and x:text != "push" and x:text != "swap" { external = true }
+      if x:op == Op::Intrinsic and not pure_scalar_intrinsic(f, x) { external = true }
+      match x:op {
+        when Op::Invoke, Op::Dispatch, Op::Closure, Op::Spawn, Op::Global, Op::GlobalAddr, Op::SetGlobal, Op::VectorInit { external = true }
+        else {}
+      }
+      for ai, arg in x:args {
+        val root = f:insts[arg]
+        if root:op != Op::Addr or root:aux != 0 { continue }
+        if ai != 0 { return 0 }
+        if x:op == Op::Method and (x:text == "push" or x:text == "swap") { mutates = true }
+        else if x:op == Op::Call and x:aux == fid { recursive = true }
+        else { return 0 }
+      }
+    }
+  }
+  if not mutates { return 0 }
+  if not recursive { return 1 }
+  # Recursive entries may detach at the public boundary even for callers
+  # passing a global. Rule out callbacks and alternate paths to that slot.
+  if external or f:result != unit_type { return 0 }
+  for i, p in f:slots {
+    if i != 0 and p:role != Role::Local and (p:role != Role::Param or not a:scalar(p:typ) or p:cell) { return 0 }
+  }
+  return 2
+}
+
+# A non-cell local initialized with fresh storage stays private until a
+# snapshot, move or unknown use of its address. Propagate those barriers
+# across every successor, including backedges. Returning the finished vector
+# after the last mutation is harmless.
+fn private_vectors(f IRFunc, a ABI, candidates set[int]) set[int] {
+  var slots = set[int]
+  var bad = set[int]
+  var fresh = map[int, int]
+  for x in f:insts {
+    if x:op != Op::Store { continue }
+    val s = f:slots[x:aux]
+    if s:role != Role::Local or s:cell or not a:vector(s:typ) { continue }
+    val src = f:insts[x:args[0]]
+    if x:aux in slots or (src:op != Op::Vector and (src:op != Op::VectorInit or src:args:len == 0)) { bad:add(x:aux) }
+    slots:add(x:aux)
+    fresh[x:args[0]] = x:aux
+  }
+  if slots:len == 0 { return slots }
+  # Reject even a fresh initializer if another use can retain it before
+  # the transfer to its local (including an explicit RC copy).
+  for blk in f:blocks {
+    if blk:exit:value in fresh { bad:add(fresh[blk:exit:value]) }
+    for id in blk:code {
+      val x = f:insts[id]
+      for arg in x:args {
+        if arg in fresh and (x:op != Op::Store or x:aux != fresh[arg]) {
+          bad:add(fresh[arg])
+          if x:op == Op::Store { bad:add(x:aux) }
+        }
+      }
+    }
+  }
+  var result = set[int]
+  for slot in slots {
+    if slot in bad { continue }
+    var writes = set[int]
+    var seen = set[int]
+    var todo = []int
+    var ok = true
+    for bi, blk in f:blocks {
+      var shared = false
+      for id in blk:code {
+        val x = f:insts[id]
+        if x:aux == slot and (x:op == Op::Load or x:op == Op::Borrow or x:op == Op::Move) { shared = true }
+        for ai, arg in x:args {
+          val root = f:insts[arg]
+          if root:op != Op::Addr or root:aux != slot { continue }
+          if shared or ai != 0 or not ((x:op == Op::Method and x:text == "push") or (x:op == Op::Call and x:aux in candidates)) { ok = false break }
+          writes:add(bi)
+        }
+        if not ok { break }
+      }
+      if not ok { break }
+      if shared { todo:push(bi) }
+    }
+    for ok and todo:len > 0 {
+      val b = todo[todo:len - 1]
+      todo:pop()
+      for dst in successors(f:blocks[b]:exit) {
+        if dst in writes { ok = false break }
+        if dst not in seen { seen:add(dst) todo:push(dst) }
+      }
+    }
+    if ok and writes:len > 0 { result:add(slot) }
+  }
+  return result
+}
+
+fn plan_unique_entries(mut w Writer) {
+  var candidates = set[int]
+  for id, f in w:m:funcs {
+    val kind = unique_candidate(f, id, w:types)
+    if kind > 0 { candidates:add(id) }
+    if kind == 2 { w:recursive_vec:add(id) w:unique_entries:add(id) }
+  }
+  if candidates:len == 0 { return }
+  for id, f in w:m:funcs {
+    val slots = private_vectors(f, w:types, candidates)
+    if slots:len == 0 { continue }
+    w:private_vec[id] = slots
+    for x in f:insts {
+      if x:op != Op::Call or x:aux not in candidates { continue }
+      val arg = f:insts[x:args[0]]
+      if arg:op == Op::Addr and arg:aux in slots { w:unique_entries:add(x:aux) }
+    }
+  }
+}
+
+fn emit_detaching_entry(mut w Writer, id int, f IRFunc) {
+  var args = []string
+  for i, s in f:slots { if s:role != Role::Local { args:push("p$i") } }
+  w:add("$(signature(id, f, w:types)){sh_mut($(f:slots[0]:typ),p0);sh_f$(id)_uniq($(args:join(",")));}")
+}

@@ -86,11 +86,13 @@ fn may_panic(m IRModule, a ABI) []bool {
   return dirty
 }
 
-fn emit_body(mut w Writer, id int, f IRFunc, framed bool, own_fns set[int], own_mode bool, is_inline bool) {
+fn emit_body(mut w Writer, id int, f IRFunc, framed bool, own_fns map[int, int], own_mode bool, is_inline bool, uniq_mode bool) {
   w:plan = layout(w:m, f, w:types)
-  val own_scrut = if own_mode then fbip_check_own_scrut(f, w:types) else -1
-  val sig = if own_mode then signature_named(id, f, w:types, "sh_f$(id)_own", false) else signature_named(id, f, w:types, "sh_f$id", is_inline)
-  emit_frame(mut w, id, f, framed, sig)
+  w:uniq_vecs = if id in w:private_vec then w:private_vec[id] else set[int]
+  if uniq_mode { w:uniq_vecs:add(0) }
+  val own_scrut = if own_mode then fbip_check_own_param(f, w:types, own_fns[id]) else -1
+  val name = if own_mode then "sh_f$(id)_own" else if uniq_mode then "sh_f$(id)_uniq" else "sh_f$id"
+  emit_frame(mut w, id, f, framed, signature_named(id, f, w:types, name, is_inline))
   var preds = []int { len: f:blocks:len, init: 0 }
   for block in f:blocks {
     if block:exit:yes >= 0 { preds[block:exit:yes] += 1 }
@@ -356,6 +358,7 @@ fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan], framed boo
     if i in w:loops:hoisted { w:add(w:loops:hoisted[i]) }
     if i in w:loops:row_decls { w:add(w:loops:row_decls[i]) }
     if i in w:loops:row_store { w:add(w:loops:row_store[i]) }
+    if i in w:fbip:cleanup { emit_fbip_frees(mut w, w:fbip:cleanup[i]) }
     if i in w:fbip:resets { emit_fbip_reset(mut w, f, i) }
     for j in limit {
       val n = block:code[j]
@@ -376,7 +379,7 @@ fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan], framed boo
       val fl = w:loops:fast_loops[fh]
       var ok_fast = true
       for fb in fl:blocks {
-        if fb in switches or fb in w:fbip:resets { ok_fast = false break }
+        if fb in switches or fb in w:fbip:resets or fb in w:fbip:cleanup { ok_fast = false break }
       }
       if ok_fast { w:add("if($(fl:guard))goto bf_$fh;") }
     }
@@ -398,7 +401,7 @@ fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan], framed boo
     var bset = set[int]
     for fb in fl:blocks {
       bset:add(fb)
-      if fb in switches or fb in w:fbip:resets { ok_fast = false break }
+      if fb in switches or fb in w:fbip:resets or fb in w:fbip:cleanup { ok_fast = false break }
     }
     if not ok_fast { continue }
     w:loops:fast_unchecked = fl:unchecked_ids

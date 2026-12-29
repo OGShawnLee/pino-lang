@@ -1,0 +1,70 @@
+module CEmitter
+
+from IR import IRFunc, Op, End, Role
+from Types import text_type
+
+# A foreach snapshot owns its storage through the loop, even if a write
+# detaches the original local. Only borrow the immutable iteration binding.
+# Exclude address-taken slots and uses outside the natural loop (including
+# exits where RC may already have dropped the snapshot).
+fn plan_snapshot_items(mut w Writer, f IRFunc, heads []int, loops [][]int, uses []int, stores []int, pinned []bool) {
+  var records = set[int]
+  for li, head in heads {
+    val ex = f:blocks[head]:exit
+    if ex:kind != End::Branch { continue }
+    val guard = f:insts[ex:value]
+    if guard:op != Op::HasNext { continue }
+    val vec = guard:args[0]
+    if not w:types:vector(f:insts[vec]:typ) or w:plan:borrowed[vec] { continue }
+    if ex:yes not in loops[li] { continue }
+    val body = f:blocks[ex:yes]:code
+    for ci, id in body {
+      val x = f:insts[id]
+      if x:op != Op::Index or not x:unchecked or x:args[0] != vec or uses[id] != 1 or ci + 1 >= body:len { continue }
+      if x:typ != text_type and (not w:types:records[x:typ] or w:types:managed[x:typ]) { continue }
+      val store = f:insts[body[ci + 1]]
+      if store:op != Op::Store or store:args[0] != id or id in w:loops:views { continue }
+      val s = store:aux
+      if f:slots[s]:role != Role::Local or f:slots[s]:cell or stores[s] != 1 or pinned[s] { continue }
+      var safe = true
+      for bi, blk in f:blocks {
+        for n in blk:code {
+          val use = f:insts[n]
+          if use:op == Op::Dec and use:args[0] == vec and bi in loops[li] { safe = false break }
+          if use:aux == s and (use:op == Op::Load or use:op == Op::Borrow or use:op == Op::Move) and bi not in loops[li] { safe = false break }
+        }
+        if not safe { break }
+      }
+      if not safe { continue }
+      if x:typ == text_type {
+        w:loops:string_items:add(id)
+        w:loops:string_slots:add(s)
+      } else { records:add(id) }
+    }
+  }
+  if records:len > 0 { plan_borrowed_rec_locals(mut w, f, -1, "", records) }
+  if w:loops:string_slots:len == 0 { return }
+  # A move into a probe is still a borrow. Other moves (e.g. assigning
+  # the best key to an outer variable) must first acquire their own RC.
+  for blk in f:blocks {
+    for ci, id in blk:code {
+      val x = f:insts[id]
+      if x:op != Op::Move or x:aux not in w:loops:string_slots { continue }
+      var probe = false
+      var k = ci + 1
+      for k < blk:code:len {
+        val u = f:insts[blk:code[k]]
+        if u:op == Op::Dec and u:args[0] == id {
+          if probe { w:loops:probe_moves:add(id) }
+          break
+        }
+        if id in u:args and u:op != Op::Keep {
+          if (u:op == Op::IndexAddr or u:op == Op::Index) and u:args[1] == id { probe = true }
+          else if u:op == Op::Binary and (u:text == "in" or u:text == "not in") and u:args[0] == id { probe = true }
+          else { break }
+        }
+        k += 1
+      }
+    }
+  }
+}
