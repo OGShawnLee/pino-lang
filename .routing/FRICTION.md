@@ -47,6 +47,8 @@ Curated from [neon-perf-verification-report.md](../.tickets/229-aegis/neon-perf-
   - `self-host/modules/Driver.pino` (`225f`): fast-path `stage_sqlite` single read/hash for private temp run directories (preserving exclusive publication on shared build dirs).
   - `runtime-re/json/json_parse.inc` & `CEmitter/json_events.pino` (`224c.3`): optional validated source-span callback to eliminate second scan on large `u64`/`f16` JSON arrays.
   - `self-host/modules/MCP.pino`: add `pino_stdlib_lookup` tool (list `STD::` modules & `pub` signatures from `~/.pino/stdlib`) and expand `pino_explain` beyond its 10 basic `PNxxxx` codes for external AI agents.
+  - `self-host/modules/Checker/state.pino` (`224c.4`): allocate per-file `FixedConstant` storage lazily instead of eagerly for every file in string-only module graphs.
+  - `self-host/modules/CEmitter/desktop.pino` & `json_serde.pino` (`226g`): fold `desktop_reachability` directly into `Worklist.scan` in `prune.pino`, and batch scalar appends in `sr_scalar` instead of byte-by-byte copies.
 
 ## Open Friction (Active Native Pino)
 
