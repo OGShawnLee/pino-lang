@@ -43,6 +43,10 @@ Curated from [neon-perf-verification-report.md](../.tickets/229-aegis/neon-perf-
   - `self-host/modules/CEmitter/operations.pino` (`224b.2`): typed fill fast-path in `sh_init` for constant pure scalar initializers.
   - `tools/asset-pack/main.c` (`226b`): versioned binary pack output mode (saves ~130 MiB temp I/O on 32 MiB asset packs vs ASCII C hex rows).
   - `self-host/modules/SQL/codegen.pino` (`225k`): reuse checked schema source text instead of reading each unmarked schema file twice.
+  - `self-host/modules/CEmitter/loop_hoist.pino` (`224b.5`): share `collect_len_slot_stats(f)` across `plan_hoisted_vectors` & `plan_loop_local_bce`, and record length stores single-pass instead of rescanning blocks.
+  - `self-host/modules/Driver.pino` (`225f`): fast-path `stage_sqlite` single read/hash for private temp run directories (preserving exclusive publication on shared build dirs).
+  - `runtime-re/json/json_parse.inc` & `CEmitter/json_events.pino` (`224c.3`): optional validated source-span callback to eliminate second scan on large `u64`/`f16` JSON arrays.
+  - `self-host/modules/MCP.pino`: add `pino_stdlib_lookup` tool (list `STD::` modules & `pub` signatures from `~/.pino/stdlib`) and expand `pino_explain` beyond its 10 basic `PNxxxx` codes for external AI agents.
 
 ## Open Friction (Active Native Pino)
 
