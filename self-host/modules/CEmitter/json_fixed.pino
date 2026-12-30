@@ -1,0 +1,54 @@
+module CEmitter
+
+from Types import integer, octet, i32_type, u32_type, u64_type, f32_type, f16_type
+
+# Flat records parse immediately. Event readers resolve duplicate keys first,
+# then parse the winning spans while sj_decode still owns the source bytes.
+# Both readers use SH_ZERO for a mismatch, distinct from any boxed zero.
+fn emit_json_fixed_readers(mut w Writer, readers set[int], flat set[int]) string {
+  var fields = set[int]
+  for t in flat { collect_codec(w:m, t, mut fields) }
+  var cases = []string
+  for t in i32_type .. (f16_type + 1) {
+    if t not in fields and t not in readers { continue }
+    val name = w:m:types:types[t]:name
+    w:add("""
+static SV sj_parse$t(SjInput *s,SjSpan span) {
+  $(fixed_name(t)) value;
+  if (!pino_json_parse_$(name)_span(s->base+span.num_start,span.num_len,&value)) return SH_ZERO;
+  return $(fixed_box(t, "value"));
+}
+""")
+    if t in fields { cases:push("case $t: x=sj_parse$t(f->input,span); break;") }
+  }
+  return cases:join("\n")
+}
+
+fn emit_json_number_writers(mut w Writer, writers set[int]) {
+  val raw = u64_type in writers or f32_type in writers or f16_type in writers
+  if raw or integer in writers or octet in writers or i32_type in writers or u32_type in writers {
+    w:add(json_int_writer())
+  }
+  if raw {
+    w:add("""
+static bool sj_write_token(PinoJsonWriter *w,PinoString token) {
+  bool ok=sj_write_bytes(w,pino_str_data(&token),(size_t)pino_str_len(&token));
+  pino_str_release(token);
+  return ok;
+}
+""")
+  }
+  if u64_type in writers {
+    w:add("static bool sj_write_u64(PinoJsonWriter *w,uint64_t v){return sj_write_token(w,pino_u64_to_str(v));}")
+  }
+}
+
+fn emit_json_fixed_writer(mut w Writer, t int) {
+  if t == u64_type { w:add("return sj_write_u64(w,v);") }
+  else if t == f16_type {
+    w:add("return (v&0x7c00u)!=0x7c00u && sj_write_token(w,pino_f16_to_str(v));")
+  } else if t == f32_type {
+    w:add("uint32_t bits;memcpy(&bits,&v,sizeof bits);")
+    w:add("return (bits&0x7f800000u)!=0x7f800000u && sj_write_token(w,pino_f32_to_str(v));")
+  } else { w:add("return sj_write_i64(w,(int64_t)v);") }
+}

@@ -1,0 +1,253 @@
+from Source import SourceFile, Severity
+from Modules import load
+from Checker import check_fixed_unit
+from Lowerer import lower
+from RCPasses import run_passes
+from IR import IRModule, verify_module
+from CEmitter import emit_c, emit_with_features, program_features
+from NativeDeps import HostOS, compiler_kind, plan_build, compile_args
+from Driver import kit_roots
+
+fn build(source string) IRModule {
+  val unit = load(SourceFile::new("fixed_json.pino", source))
+  val checked = check_fixed_unit(unit)
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error { panic("$(d:code) $(d:message) at $(d:span:start)") }
+  }
+  var m = lower(unit, checked)
+  run_passes(mut m)
+  for problem in verify_module(m) { panic(problem) }
+  return m
+}
+
+fn compiler(cc string, ext string) string {
+  val home = env("USERPROFILE") or { yield env("HOME") or { yield "" } }
+  for root in kit_roots(cwd():unwrap(), executable_path(), "$home/.pino") {
+    for path in ["$root/tooling/$cc/$cc$ext", "$root/tooling/$cc$ext", "$root/$cc$ext"] {
+      if file_exists(path) { return path }
+    }
+  }
+  return "$cc$ext"
+}
+
+# Feed exact IEEE encodings to the public json_encode call in separate
+# processes. Each failure must reach JSON-E5, including after buffer growth.
+fn panic_probe(m IRModule) string {
+  var ids = map[string, int]
+  for id, f in m:funcs { ids[f:name] = id }
+  return """
+int main(int argc,char **argv) {
+  if (argc==1) {
+    sh_f$(ids["run_cases"])();
+    return program_main(argc,argv);
+  }
+  int k=atoi(argv[1]);
+  const uint16_t halves[]={0x7e01,0x7c00,0xfc00};
+  const uint32_t singles[]={0x7fc00001u,0x7f800000u,0xff800000u};
+  if (k<3) sh_f$(ids["write_half"])(halves[k]);
+  else {
+    float x;
+    memcpy(&x,&singles[k-3],sizeof x);
+    sh_f$(ids["write_single"])(x);
+  }
+  return 1;
+}
+"""
+}
+
+# Windows may briefly keep the executable open after the child exits.
+fn remove_probe(path string) {
+  for 10 {
+    if remove_file(path):is_success() { return }
+    sleep_ms(25)
+  }
+  remove_file(path) or { panic("Cannot remove '$path'. $(str(err))") }
+}
+
+fn native(cc string, opt string, m IRModule, panics bool) {
+  val features = program_features(m, false)
+  val windows = (env("OS") or { yield "" }) == "Windows_NT"
+  val host = if windows then HostOS::Windows else HostOS::Linux
+  val plan = plan_build(host, compiler_kind(cc, opt), true, true, true, true, true, true, false, features:native_features()):unwrap()
+  assert not plan:redirected
+  var source = emit_with_features(m, plan, false, features)
+  if panics { source = source:replace("int main(int argc", "int program_main(int argc") + panic_probe(m) }
+  val ext = if windows then ".exe" else ""
+  val dir = if windows then env("TEMP"):unwrap() else temp_dir()
+  val base = "$dir/fixed-json-$(uuid_v4())"
+  val file = "$base.c"
+  val exe = "$base$ext"
+  write_file(file, source):unwrap()
+  val built = exec_process(compiler(cc, ext), compile_args(plan, opt, "runtime-re", file, exe)):unwrap()
+  remove_file(file):unwrap()
+  if built:exit_code != 0 or built:stderr != "" { panic("$cc $(built:stdout) $(built:stderr)") }
+  val result = exec_process(exe, []string):unwrap()
+  if result:exit_code != 0 or result:stderr != "" {
+    remove_probe(exe)
+    panic("$cc $opt exit $(result:exit_code) $(result:stdout) $(result:stderr)")
+  }
+  if panics {
+    for i in 6 {
+      val failure = exec_process(exe, [str(i)]):unwrap()
+      if failure:exit_code != 101 or not failure:stderr:contains("This value cannot be written as JSON.") or not failure:stderr:contains("fixed_json.pino:") {
+        remove_probe(exe)
+        panic("$cc panic $i exit $(failure:exit_code) $(failure:stderr)")
+      }
+    }
+  }
+  remove_probe(exe)
+}
+
+val schema = """
+struct Row {
+  @@JSON(omit_empty = true) signed i32 = i32(0)
+  @@JSON(omit_empty = true) small u32 = u32(0)
+  @@JSON(rename = "id", omit_empty = true) wide u64 = u64(0)
+  @@JSON(omit_empty = true) single f32 = f32(0)
+  @@JSON(omit_empty = true) half f16 = f16(0)
+  @@JSON(omit_empty = true) other Option[u64]
+  @@JSON(omit_empty = true) label string = ""
+  @@JSON(skip = true) hidden u64 = u64(18446744073709551615)
+}
+struct Envelope { row Row }
+fn nested(s string) string { return "{\\"row\\":" + s + "}" }
+fn both(s string) Row {
+  val flat = json_decode[Row](s):unwrap()
+  val tree = json_decode[Envelope](nested(s)):unwrap()
+  assert tree:row == flat
+  val encoded = json_encode(flat)
+  assert json_encode(tree) == nested(encoded)
+  assert json_decode[Row](encoded):unwrap() == flat
+  assert json_decode[Envelope](nested(encoded)):unwrap() == tree
+  return flat
+}
+fn reject(key string, typ string, bad string) {
+  val s = "{\\"" + key + "\\":" + bad + "}"
+  val message = "Expected " + typ + " for JSON field '" + key + "'."
+  assert json_decode[Row](s) == Result::Failure(message)
+  assert json_decode[Envelope](nested(s)) == Result::Failure(message)
+}
+"""
+
+val cases = [
+  """
+  for n in ["0", "9007199254740991", "9007199254740993", "9223372036854775808", "18446744073709551615"] {
+    val row = both("{\\"id\\":" + n + ",\\"other\\":" + n + "}")
+    assert json_encode(row:wide) == n and json_encode(row:other) == n
+  }
+""",
+  """
+  val low = both("{\\"signed\\":-2147483648,\\"small\\":0}")
+  assert low:signed == i32(-2147483648) and low:small == u32(0)
+  val high = both("{\\"signed\\":2147483647,\\"small\\":4294967295}")
+  assert high:signed == i32(2147483647) and high:small == u32(-1)
+""",
+  """
+  val row = both("{\\"half\\":1.0004883110523224,\\"single\\":1.0004883110523224}")
+  assert float(row:half) == 1.0009765625 and float(row:single) == 1.00048828125
+  assert json_encode(row:half) == "1.001"
+""",
+  """
+  val tie = both("{\\"half\\":1.00048828125,\\"single\\":1.000000059604644775390625}")
+  assert tie:half == f16(1) and tie:single == f32(1)
+  val above = both("{\\"half\\":1.00048828125000000001,\\"single\\":1.000000059604644775390626}")
+  assert above:half > f16(1) and above:single > f32(1)
+  assert json_encode(above:single) == "1.0000001"
+""",
+  """
+  val row = both("{\\"half\\":6.5504e4,\\"single\\":1e-5}")
+  assert json_encode(row:half) == "65500.0" and json_encode(row:single) == "1E-05"
+  val tiny = both("{\\"half\\":-1e-100,\\"single\\":-1e-100}")
+  assert json_encode(tiny:half) == "-0.0" and json_encode(tiny:single) == "-0.0"
+""",
+  """
+  val row = both("{\\"id\\":-1,\\"junk\\":[123,{\\"x\\":4e2},-0.2],\\"\\\\u0069d\\":18446744073709551615,\\"other\\":7,\\"other\\":null}")
+  assert row:wide == u64(-1) and row:other:is_none()
+  val next = both("{\\"label\\":\\"9876\\\\\\"54321\\",\\"\\\\u0069d\\":9007199254740993}")
+  assert next:wide == u64(9007199254740993) and next:label == "9876\\"54321"
+""",
+  """
+  val row = both("{\\"hidden\\":-1}")
+  assert row:hidden == u64(-1)
+  assert json_encode(row) == "{\\"signed\\":0,\\"small\\":0,\\"id\\":0,\\"single\\":0.0,\\"half\\":0.0}"
+""",
+  """
+  for bad in ["-0", "-1", "18446744073709551616", "1.0", "1e2", "null", "\\"123\\""] { reject("id", "u64", bad) }
+  reject("other", "u64", "-0")
+""",
+  """
+  for bad in ["2147483648", "-2147483649", "1.0", "1E2"] { reject("signed", "i32", bad) }
+  for bad in ["4294967296", "-0", "-1", "1.0", "1e2"] { reject("small", "u32", bad) }
+""",
+  """
+  for bad in ["65520.0", "-65520", "true"] { reject("half", "f16", bad) }
+  for bad in ["1e39", "-1e39", "[]"] { reject("single", "f32", bad) }
+  assert json_decode[u64]("-0") == Result::Failure("Expected u64.")
+  assert json_decode[Row]("{\\"id\\":-1,}") == Result::Failure("Invalid JSON.")
+""",
+  """
+  val input = "{\\"ids\\":[0,9007199254740991,9007199254740993,9223372036854775808,18446744073709551615],\\"samples\\":[1e-5,6.5504e4,-1e-100]}"
+  val batch = json_decode[Batch](input):unwrap()
+  assert batch:ids[4] == u64(-1) and batch:samples[1] == f16(65504)
+  assert json_encode(batch:samples) == "[1E-05,65500.0,-0.0]"
+  assert json_decode[Batch](json_encode(batch)):unwrap() == batch
+  assert json_decode[Batch]("{\\"ids\\":[0,1,-0]}") == Result::Failure("Expected u64 for JSON field 'ids'.")
+""",
+  """
+  val s = "{\\"a\\":18446744073709551615,\\"b\\":null}"
+  val values = json_decode[map[string, Option[Option[u64]]]](s):unwrap()
+  assert values["a"]:unwrap():unwrap() == u64(-1) and values["b"]:is_none()
+  assert json_encode(values) == s
+  assert json_encode(json_decode[JSON]("9007199254740993"):unwrap()) == "9007199254740992.0"
+"""
+]
+
+val batch_schema = "struct Batch { ids []u64 samples []f16 }\n"
+
+fn example(i int) {
+  native("tcc", "low", build(schema + batch_schema + "fn main {\n$(cases[i])\n}"), false)
+}
+
+test "all twenty unsigned digits in flat and nested options" { example(0) }
+test "signed and unsigned 32-bit endpoints" { example(1) }
+test "half avoids intermediate single rounding" { example(2) }
+test "both widths distinguish a midpoint from a decimal just above it" { example(3) }
+test "shortest tokens and signed underflow" { example(4) }
+test "skipped numbers and escaped keys keep the cursor aligned" { example(5) }
+test "defaults and omit_empty retain all five numeric zeros" { example(6) }
+test "unsigned syntax and range errors retain the renamed field" { example(7) }
+test "32-bit integer syntax and range errors" { example(8) }
+test "float overflow, root mismatches and syntax errors" { example(9) }
+test "dense vectors round-trip and release partial results" { example(10) }
+test "maps and nested options preserve precision while dynamic JSON stays binary64" { example(11) }
+
+test "flat only emits reachable span parsers and no events" {
+  val m = build("struct R { x Option[u64] } fn read(s string) { json_decode[R](s) }")
+  val c = emit_c(m, false, false)
+  assert c:contains("sj_flat_parse") and c:contains("pino_json_parse_u64_span")
+  assert not c:contains("SjEvent") and not c:contains("pino_json_parse_f16_span")
+}
+
+test "ordinary JSON remains independent of numeric support" {
+  val m = build("fn main { println(json_encode(json_decode[int](\"1\"):unwrap())) }")
+  val c = emit_c(m, true, false)
+  assert not c:contains("PINO_NUMERIC") and not c:contains("pino_numeric")
+}
+
+fn matrix(cc string, opt string) {
+  var source = schema + batch_schema + """
+fn write_half(x f16) { println(json_encode(Row { half: x, other: Option::None })) }
+fn write_single(x f32) { println(json_encode(Row { single: x, other: Option::None })) }
+"""
+  var calls = []string
+  for i, body in cases {
+    source += "fn sample$i() {\n$body\n}\n"
+    calls:push("sample$i()")
+  }
+  source += "fn run_cases() {\n$(calls:join("\n"))\n}"
+  native(cc, opt, build(source), true)
+}
+
+test "FTLC round-trips and all six nonfinite panics" { matrix("ftlc", "high") }
+test "TCC round-trips and all six nonfinite panics" { matrix("tcc", "low") }
+test "strict GCC round-trips and all six nonfinite panics" { matrix("gcc", "high") }

@@ -9,14 +9,14 @@ fn flat_record(m IRModule, t int) bool {
     if field:kind != MemberKind::Field or field:skip { continue }
     var ft = field:typ
     if m:types:types[ft]:name == "Option" { ft = m:types:arg(ft, 0) }
-    if ft != integer and ft != decimal and ft != text_type and ft != boolean and ft != octet { return false }
+    if ft != integer and ft != decimal and ft != text_type and ft != boolean and ft != octet and not fixed_type(ft) { return false }
   }
   return true
 }
 
 # A seen slot holding SH_ZERO means a mismatch. Defer diagnostics until
 # syntax is valid and all duplicates have replaced their earlier values.
-fn flat_callbacks() string {
+fn flat_callbacks(fixed_cases string) string {
   return """
 typedef struct {
   SjInput *input;
@@ -60,12 +60,18 @@ static bool sj_flat_string(void *ctx,const char *p,size_t n) {
 }
 static bool sj_flat_number(void *ctx,double v) {
   SjFlat *f=ctx;
-  int64_t i;
-  bool need_int=f->slot>=0 && (f->type==$integer || f->type==$octet);
-  bool integral=sj_integer(f->input,need_int ? &i : NULL);
+  SjSpan span=sj_number_span(f->input);
+  if (f->slot<0) return true;
   SV x=SH_ZERO;
-  if (f->type==$decimal) x=sh_float(v);
-  else if (integral && (f->type==$integer || (f->type==$octet && i>=0 && i<=255))) x=sh_int(f->type,i);
+  switch (f->type) {
+    case $decimal: x=sh_float(v); break;
+    case $integer: case $octet: {
+      int64_t i;
+      if (sj_integer(f->input,span,&i) && (f->type==$integer || (i>=0 && i<=255))) x=sh_int(f->type,i);
+      break;
+    }
+    $fixed_cases
+  }
   return sj_flat_store(f,x,false);
 }
 static bool sj_flat_begin(SjFlat *f,bool object) {

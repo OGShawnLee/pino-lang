@@ -128,7 +128,7 @@ fn json_eligible(mut c State, typ int) bool {
     }
     if id in seen { continue }
     seen:add(id)
-    if id == integer or id == decimal or id == boolean or id == octet or id == text_type { continue }
+    if id == integer or id == decimal or id == boolean or id == octet or id == text_type or c:types:is_fixed_numeric(id) { continue }
     val info = c:types:types[id]
     match info:kind {
       when TypeTag::Parameter {

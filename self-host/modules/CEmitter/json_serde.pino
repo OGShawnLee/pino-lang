@@ -52,7 +52,7 @@ static bool sj_write_bytes(PinoJsonWriter *w,const char *s,size_t n) {
   w->len=need;
   return true;
 }
-static bool sj_write_i64(PinoJsonWriter *w,int64_t v) {
+static inline bool sj_write_i64(PinoJsonWriter *w,int64_t v) {
   char buf[24];
   char *p=buf+sizeof(buf);
   uint64_t u=v<0 ? 0-(uint64_t)v : (uint64_t)v;
@@ -152,9 +152,10 @@ fn emit_codecs(mut w Writer) {
       w:add(json_events())
     }
   }
-  if flat:len > 0 { w:add(flat_callbacks()) }
+  val fixed_cases = emit_json_fixed_readers(mut w, readers, flat)
+  if flat:len > 0 { w:add(flat_callbacks(fixed_cases)) }
   for t in flat { emit_flat_decoder(mut w, t) }
-  if integer in writers or octet in writers { w:add(json_int_writer()) }
+  emit_json_number_writers(mut w, writers)
   for t in readers {
     if w:m:types:types[t]:name == "JSON" { w:add(json_subtree()) }
     w:add("bool sj_read$t(SjInput *,size_t,SV *,const PinoString *);")
@@ -182,7 +183,8 @@ fn emit_writer(mut w Writer, t int) {
   else if t == boolean { w:add("return pino_json_write_bool(w,v);") }
   else if t == integer or t == octet {
     w:add("return sj_write_i64(w,(int64_t)v);")
-  } else if info:name == "JSON" { w:add("return sh_write_json(w,v,d);") }
+  } else if fixed_type(t) { emit_json_fixed_writer(mut w, t) }
+  else if info:name == "JSON" { w:add("return sh_write_json(w,v,d);") }
   else if info:name == "Option" {
     val item = w:m:types:arg(t, 0)
     if a:value_union(t) {
@@ -248,9 +250,14 @@ fn emit_reader(mut w Writer, t int) {
     expect_event(mut w, "e->kind!=SJ_BOOL", "bool")
     w:add("*out=sh_bool(e->value!=0);")
   } else if t == integer or t == octet {
-    val bounds = if t == octet then " || e->u.num.i<0 || e->u.num.i>255" else ""
-    expect_event(mut w, "e->kind!=SJ_NUMBER || !e->u.num.integral$bounds", if t == octet then "byte" else "int")
-    w:add("*out=sh_int($t,e->u.num.i);")
+    val bounds = if t == octet then " || n<0 || n>255" else ""
+    w:add("int64_t n;")
+    expect_event(mut w, "e->kind!=SJ_NUMBER || !sj_integer(s,e->u.num.span,&n)$bounds", if t == octet then "byte" else "int")
+    w:add("*out=sh_int($t,n);")
+  } else if fixed_type(t) {
+    w:add("SV value=e->kind==SJ_NUMBER ? sj_parse$t(s,e->u.num.span) : SH_ZERO;")
+    expect_event(mut w, "!value.t", info:name)
+    w:add("*out=value;")
   } else if info:name == "JSON" { w:add("*out=sj_dynamic(a,i);") }
   else if info:name == "Option" {
     val item = w:m:types:arg(t, 0)

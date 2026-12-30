@@ -11,7 +11,7 @@ static void sj_type_mode(int t,uint8_t *mode,int *child_t);
 typedef struct {
   int kind;
   size_t end, value;
-  union { PinoString text; struct { double real; int64_t i; bool integral; } num; } u;
+  union { PinoString text; struct { double real; SjSpan span; } num; } u;
 } SjEvent;
 typedef struct {
   size_t event_idx;
@@ -28,6 +28,7 @@ typedef struct {
 """ else ""
   return """
 enum { SJ_T_SKIP = -1 };
+typedef struct { size_t num_start,num_len; } SjSpan;
 $types
 typedef struct {
 $state
@@ -42,9 +43,9 @@ static inline void sj_cursor_after_str(SjInput *s,const char *p,size_t n) {
     if (end>s->cursor) s->cursor=end;
   }
 }
-static bool sj_integer(SjInput *s,int64_t *out) {
-  /* The callback reports binary64. Recover the original integer token
-     from the validated input to avoid rounding beyond 2^53. */
+static SjSpan sj_number_span(SjInput *s) {
+  /* Every callback consumes one validated token, even in skipped subtrees.
+     Escaped strings may have been delivered from parser scratch space. */
   const char *p=s->cursor;
   while (p<s->limit && *p!='-' && (*p<'0' || *p>'9')) {
     if (*p++!='"') continue;
@@ -55,23 +56,28 @@ static bool sj_integer(SjInput *s,int64_t *out) {
     }
   }
   const char *start=p;
-  bool is_float=false;
   while (p<s->limit) {
     char c=*p;
-    if (c>='0' && c<='9') { p++; continue; }
-    if (c=='.' || c=='e' || c=='E') { is_float=true; p++; continue; }
-    if (c=='-' || c=='+') { p++; continue; }
-    break;
+    if ((c<'0' || c>'9') && c!='.' && c!='e' && c!='E' && c!='-' && c!='+') break;
+    p++;
   }
   s->cursor=p;
-  if (is_float || !out) return false;
+  SjSpan span={(size_t)(start-s->base),(size_t)(p-start)};
+  return span;
+}
+static inline bool sj_integer(SjInput *s,SjSpan span,int64_t *out) {
+  const char *start=s->base+span.num_start,*p=start+span.num_len;
   const char *q=start;
   bool neg=q<p && *q=='-';
   if (neg) q++;
   size_t digits=(size_t)(p-q);
-  if (digits>0 && digits<=18) {
+  if (!digits || digits>19) return false;
+  if (digits<=18) {
     int64_t acc=0;
-    for (;q<p;q++) acc=acc*10+(int64_t)(*q-'0');
+    for (;q<p;q++) {
+      if (*q<'0' || *q>'9') return false;
+      acc=acc*10+(int64_t)(*q-'0');
+    }
     *out=neg ? -acc : acc;
     return true;
   }
@@ -120,10 +126,11 @@ bool sj_bool(void *ctx,bool b) {
 }
 bool sj_number(void *ctx,double v) {
   SjInput *s=ctx;
+  SjSpan span=sj_number_span(s);
   if (s->skip_val) { if (!s->skip_depth) s->skip_val=false; return true; }
   SjEvent *e=sj_event(s,SJ_NUMBER);
   e->u.num.real=v;
-  e->u.num.integral=sj_integer(s,&e->u.num.i);
+  e->u.num.span=span;
   return true;
 }
 bool sj_string(void *ctx,const char *p,size_t n) {
@@ -226,7 +233,7 @@ SV sj_decode(int t,int root_t,PinoString text,SjReader read_value) {
   s.base=pino_str_data(&text); s.cursor=s.base; s.limit=s.base+pino_str_len(&text);
   const PinoJsonCallbacks cb={sj_null,sj_bool,sj_number,sj_string,sj_array,sj_end,sj_object,sj_key,sj_end};
   SV v=SH_ZERO;
-  if (!pino_json_parse_str(text,&cb,&s)) s.error=SH_S(PINO_JSON_INVALID_ERR);
+  if (!pino_json_parse_bytes(s.base,(size_t)(s.limit-s.base),&cb,&s)) s.error=SH_S(PINO_JSON_INVALID_ERR);
   else read_value(&s,0,&v,NULL);
   for (size_t k=0;k<s.count;k++) {
     SjEvent *e=&s.items[k];
