@@ -222,9 +222,10 @@ test "mutable sources, parameters, user calls and shadowed constructors stay unk
   verify("val n = u32(f32(u32(0) << 32) * f32($huge))", 0, "")
 }
 
-test "fixed real checking does not change the public prelude" {
-  reject("i32", "f16(65520)")
-  val result = check(SourceFile::new("plain.pino", "val n = f16(1)"))
-  assert result:diagnostics[0]:code == "PN3001"
-  assert "f16" not in result:scopes[0]:names and "f32" not in result:scopes[0]:names
+test "public floating constructors accept finite values and reject nonfinite integer casts" {
+  val bad = check(SourceFile::new("bad.pino", "val n = i32(f16(65520))"))
+  assert bad:diagnostics:len == 1 and bad:diagnostics[0]:code == "PN3505"
+  val result = check(SourceFile::new("plain.pino", "val h = f16(1) val n f32 = f32(h)"))
+  assert result:diagnostics:len == 0
+  assert "f16" in result:scopes[0]:names and "f32" in result:scopes[0]:names
 }

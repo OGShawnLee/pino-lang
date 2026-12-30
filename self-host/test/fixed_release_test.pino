@@ -1,0 +1,387 @@
+from Source import SourceFile, Severity
+from Modules import load
+from Checker import check_unit, check_local, Binding
+from Types import type_name
+from Driver import generate, execute, defaults
+from CEmitter import emit_c, program_features
+from CodegenSupport import expect
+from LSP import LSPServer, feed_framed, frame_message
+from MCP import handle_line
+
+val widths = ["i32", "u32", "u64", "f32", "f16"]
+
+test "NUM-1 and NUM-20 public and local checks publish the same constructors" {
+  for name in widths {
+    val unit = load(SourceFile::new("public.pino", "val sample $name = $name(1)"))
+    for result in [check_unit(unit), check_local(unit, "")] {
+      assert result:diagnostics:len == 0
+      val id = result:scopes[0]:names[name]
+      assert result:symbols[id]:kind == Binding::Builtin
+      val sample = result:scopes[result:files[0]:scope]:names["sample"]
+      assert type_name(result:types, result:symbols[sample]:typ) == name
+    }
+  }
+}
+
+fn reject(rule string, rows [][]string) {
+  for row in rows {
+    val result = check_unit(load(SourceFile::new("error.pino", row[0])))
+    var errors = []string
+    for d in result:diagnostics {
+      if d:severity == Severity::Error { errors:push(d:code) }
+    }
+    if errors:join(",") != row[1] {
+      panic("$rule expected $(row[1]) for $(row[0]), got $(str(errors))")
+    }
+  }
+}
+
+test "NUM-E1 and NUM-19 reject mixed widths and implicit half narrowing" {
+  reject("NUM-E1", [
+    ["val x = u32(1) + 1", "PN3203"],
+    ["val x = i32(1) == u32(1)", "PN3203"],
+    ["val x = f16(1) * f32(1)", "PN3203"],
+    ["val x f32 = 1.0", "PN3102"],
+    ["var h = f16(1) h += f16(2)", "PN3102"],
+    ["val xs = [u64(1), i32(2)]", "PN3102"],
+    ["fn f() i32 { return 1 }", "PN3411"],
+    ["val x = if true then f32(1) else f16(1)", "PN3103"],
+    ["@@Generic[T] fn f(a T, b T) {} f(i32(1), u32(1))", "PN3106,PN3102"]
+  ])
+}
+
+test "NUM-2 and NUM-E2 reserve large decimal magnitudes for direct u64 calls" {
+  reject("NUM-E2", [
+    ["val a = u64(18446744073709551616)", "PN3102"],
+    ["val a = 9223372036854775808", "PN3102"],
+    ["val a = -9223372036854775809", "PN3102"],
+    ["val a = u64(9223372036854775808 + 1)", "PN3102"],
+    ["fn u64(x int) int { return x } val a = u64(18446744073709551615)", "PN3102"]
+  ])
+}
+
+test "NUM-5 and NUM-E3 reject known nonfinite and out-of-range integer casts" {
+  reject("NUM-E3", [
+    ["val n = u32(-1.0)", "PN3505"],
+    ["val n = u64(18446744073709551616.0)", "PN3505"],
+    ["val n = i32(f32(2147483648))", "PN3505"],
+    ["val h = f16(65520) val n = int(h)", "PN3505"],
+    ["val inf = f16(65520) val n = i32(inf - inf)", "PN3505"]
+  ])
+}
+
+test "NUM-20 and NUM-E4 reject unsupported casts and operators" {
+  reject("NUM-E4", [
+    ["val n = -u64(1)", "PN3203"],
+    ["val n = i32(1) / i32(2)", "PN3203"],
+    ["val n = byte(f16(1))", "PN3102"],
+    ["val n = f32(true)", "PN3102"],
+    ["val n = u32('x')", "PN3102"],
+    ["val n = u64(\"1\")", "PN3102"],
+    ["val n = f16(1, 2)", "PN3205"],
+    ["val cast = f32", "PN3110"]
+  ])
+}
+
+test "NUM-E5 checks zero after wrapping and signed underflow" {
+  reject("NUM-E5", [
+    ["val z = u32(-1) + u32(1) val n = u32(4) // z", "PN3501"],
+    ["val n = f16(1) / f16(-0.000000001)", "PN3501"],
+    ["val n = f32(1) % f32(-0.0)", "PN3501"]
+  ])
+}
+
+test "NUM-E7 requires ordinary int counts and indices" {
+  reject("NUM-E7", [
+    ["val x = u64(1) << u32(2)", "PN3203"],
+    ["val x = [1] val y = x[i32(0)]", "PN3211"],
+    ["for i in 0 .. u64(3) {}", "PN3203"],
+    ["val q = channel[f32](u32(1))", "PN3102"]
+  ])
+}
+
+test "NUM-18 plain programs and shadowed names emit no numeric support" {
+  for source in ["fn main { println(3, 1.5) }", "fn main { val i32 = 1 println(i32) }",
+    "fn dead(x f16) u64 { return u64(x) } fn main { println(3) }"] {
+      val m = generate(load(SourceFile::new("plain.pino", source))):unwrap()
+      assert not program_features(m, false):numeric
+      for unity in [true, false] {
+        val c = emit_c(m, unity, false)
+        for name in ["PINO_NUMERIC", "pino_numeric", "sh_fixed_", "sh_u64(", "sh_box_f32(", "ShLegacyValue"] {
+          assert not c:contains(name)
+        }
+      }
+    }
+}
+
+# Each row exercises one width through the same public language features.
+val samples = [
+  ["i32", "-2147483648", "-2147483648"],
+  ["u32", "-1", "4294967295"],
+  ["u64", "((000_18_446_744_073_709_551_615))", "18446744073709551615"],
+  ["f32", "0.00001", "1E-05"],
+  ["f16", "-0.0", "-0.0"]
+]
+
+fn route(row []string) string {
+  val t = row[0]
+  val token = row[2]
+  return """
+struct Record_$t { kind Kind data $t }
+union Item_$t { Data(Record_$t) Empty }
+fn route_$t() {
+  val x $t = identity($t($(row[1])))
+  assert type(x) == "$t" and str(x) == "$token" and "\$x" == "$token"
+  val r = Record_$t { kind: Kind::Sample, data: x }
+  val message = Item_$t::Data(r)
+  match message {
+    when Item_$t::Data(v) { assert v:kind == Kind::Sample and v:data == x }
+    else { panic("missing data") }
+  }
+  val keys = set[$t] { x }
+  val lookup = map[$t, Kind] { x -> Kind::Sample }
+  assert x in keys and lookup[x] == Kind::Sample
+  var xs = []$t { len: 3, cap: 17 }
+  assert xs[1] == $t(0)
+  xs[1] = x
+  val q = channel[[]$t](1)
+  val task = spawn fn { return q:recv():unwrap() }
+  assert q:send(xs)
+  xs[1] = $t(3)
+  val copy = task:join()
+  assert copy:len == 3 and copy:cap == 17 and str(copy[1]) == "$token"
+  assert xs[1] == $t(3)
+  println(copy[1])
+}
+"""
+}
+
+val arithmetic = """
+fn arithmetic() {
+  val hi = u64(-1)
+  assert hi + u64(1) == u64(0) and hi > u64(9223372036854775808)
+  assert i32(hi) == i32(-1) and byte(hi) == byte(255) and int(hi) == -1
+  assert (i32(-2) >> 1) == i32(-1) and (u32(-1) >> 31) == u32(1)
+  assert (~u64(0) & (u64(1) << 63)) == u64(9223372036854775808)
+  assert i32(-7) // i32(3) == i32(-3) and i32(-7) % i32(3) == i32(2)
+  assert float(f16(1.0004883110523224)) == 1.0009765625
+  assert f16(f32(1.0004883110523224)) == f16(1)
+  assert u32(-0.5) == u32(0) and i32(f32(-2.75)) == i32(-2)
+  var h = f16(1)
+  val sum f32 = h + f16(2)
+  h = f16(sum)
+  assert h / f16(2) == f32(1.5)
+  assert f32(-7.5) // f32(3) == f32(-3) and f16(-7.5) % f16(3) == f32(1.5)
+  assert str(f32(6) % f32(-2)) == "-0.0"
+  var calls = 0
+  val idx = fn() int { calls += 1 return 0 }
+  var xs = [u32(-1)]
+  xs[idx()] += u32(2)
+  assert calls == 1 and xs[0] == u32(1)
+}
+fn shadow() {
+  val i32 = 1
+  val u64 = fn(x int) -> x + i32
+  assert u64(2) == 3
+}
+"""
+
+fn floating(t string) string {
+  return """
+fn keys_$t() {
+  val inf = $t(f16(65520))
+  val nan = $t(inf - inf)
+  assert str(inf) == "Infinity" and str(-inf) == "-Infinity" and str(nan) == "NaN"
+  val xs = [nan]
+  assert nan != nan and xs != xs and nan not in xs
+  val pos = $t(0)
+  val neg = $t(-0.0)
+  var s = set[$t] { pos, nan }
+  var m = map[$t, int] { pos -> 1, nan -> 2 }
+  s:add(neg)
+  s:add(nan)
+  m[neg] = 3
+  m[nan] = 4
+  assert s:len == 2 and neg in s and nan in s
+  assert m:len == 2 and m[pos] == 3 and m[nan] == 4
+}
+"""
+}
+
+val codecs = """
+struct Wire {
+  @@JSON(omit_empty = true) a i32
+  b u32
+  c u64
+  d f32
+  e f16
+}
+fn codecs() {
+  val s = "{\\"a\\":0,\\"b\\":4294967295,\\"c\\":18446744073709551615,\\"d\\":1.000000059604644775390626,\\"e\\":1.00048828125000000001}"
+  val r = json_decode[Wire](s):unwrap()
+  assert r:c == u64(-1) and r:d > f32(1) and r:e > f16(1)
+  val text = json_encode(r)
+  assert text == "{\\"a\\":0,\\"b\\":4294967295,\\"c\\":18446744073709551615,\\"d\\":1.0000001,\\"e\\":1.001}"
+  assert json_decode[[]Wire]("[" + text + "]"):unwrap() == [r]
+  for bad in ["-0", "1e2", "1.0", "18446744073709551616"] { assert json_decode[u64](bad):is_failure() }
+  assert json_decode[f16]("65520"):is_failure()
+}
+"""
+
+# big and zero are mutable locals so these cases reach the runtime checks.
+val failures = [
+  ["NUM-E3", "i32(f16(big))", "This value cannot be converted to i32."],
+  ["NUM-E5", "f32(1) / f32(zero)", "divide by zero"],
+  ["NUM-E6", "i32(-2147483648) // i32(-1)", "Integer division overflowed"],
+  ["NUM-E6", "i32(-2147483648) % i32(-1)", "Integer division overflowed"],
+  ["NUM-E7", "u32(1) << 32", "Shift count is outside the operand width."],
+  ["NUM-17", "json_encode(f16(big))", "This value cannot be written as JSON."]
+]
+
+fn release_program() string {
+  var code = "enum Kind { Sample Other }\n@@Generic[T] fn identity(x T) T { return x }\n"
+  code += arithmetic + codecs + floating("f16") + floating("f32")
+  for row in samples { code += route(row) }
+  code += "fn main {\n  var big = 65520\n  var zero = -0.0\n"
+  for i, row in failures {
+    code += "  if args():len > 0 and args()[0] == \"$i\" { println($(row[1])) return }\n"
+  }
+  for t in widths { code += "  route_$t()\n" }
+  return code + "  arithmetic() shadow() keys_f16() keys_f32() codecs()\n}\n"
+}
+
+fn remove_probe(path string) {
+  # The Windows loader can briefly retain the last child executable.
+  for 10 {
+    if remove_file(path):is_success() { return }
+    sleep_ms(25)
+  }
+  remove_file(path):unwrap()
+}
+
+fn native(cc string) {
+  val unit = load(SourceFile::new("release.pino", release_program()))
+  val m = generate(unit) or { panic(err) }
+  val features = program_features(m, false)
+  assert features:numeric and features:threads and features:json
+  val c = emit_c(m, true, false)
+  assert c:contains("#define PINO_NUMERIC 1") and c:contains("memcpy(node->raw,o->a,node->raw_bytes)")
+  var options = defaults()
+  options:cc = cc
+  options:opt = if cc == "tcc" then "low" else "high"
+  options:memory = true
+  options:unity = true
+  val windows = (env("OS") or { yield "" }) == "Windows_NT"
+  val dir = if windows then env("TEMP"):unwrap() else temp_dir()
+  val suffix = if windows then ".exe" else ""
+  val exe = "$dir/pino-release-$(uuid_v4())$suffix"
+  options:output = exe
+  expect(execute(m, "build", options), "")
+  val result = exec_process(exe, []string):unwrap()
+  var expected = ""
+  for row in samples { expected += row[2] + "\n" }
+  if result:exit_code != 0 or result:stderr != "" or result:stdout:replace("\r\n", "\n") != expected {
+    remove_probe(exe)
+    panic("$cc exit $(result:exit_code) $(result:stdout) $(result:stderr)")
+  }
+  for i, row in failures {
+    val failure = exec_process(exe, [str(i)]):unwrap()
+    if failure:exit_code != 101 or not failure:stderr:contains(row[2]) {
+      remove_probe(exe)
+      panic("$cc $(row[0]) exit $(failure:exit_code) $(failure:stderr)")
+    }
+  }
+  remove_probe(exe)
+}
+
+test "FTLC public arithmetic, snapshots, keys, JSON and panic cases" { native("ftlc") }
+test "TCC public arithmetic, snapshots, keys, JSON and panic cases" { native("tcc") }
+test "strict GCC high public arithmetic, snapshots, keys, JSON and panic cases" { native("gcc") }
+
+test "public test runner executes fixed-width source" {
+  val unit = load(SourceFile::new("public_test.pino", """
+test "half" { assert f16(1) + f16(2) == f32(3) }
+test "unsigned" { assert u64(-1) == u64(18446744073709551615) }
+"""))
+  var options = defaults()
+  options:cc = "tcc"
+  options:memory = true
+  options:strict = true
+  val result = execute(generate(unit):unwrap(), "test", options)
+  assert result:code == 0 and result:stderr == "" and result:stdout:contains("2 passed")
+}
+
+val document = "file:///release.pino"
+
+fn request(mut server LSPServer, method string, params string) string {
+  val id = if method == "didOpen" then "" else "\"id\":1,"
+  val message = """{"jsonrpc":"2.0",$(id)"method":"textDocument/$method","params":$params}"""
+  val replies = feed_framed(mut server, frame_message(message))
+  assert replies:len == 1
+  val start = replies[0]:index_of("\r\n\r\n") + 4
+  return replies[0]:substring(start, replies[0]:len - start)
+}
+
+fn open_source(mut server LSPServer, source string) {
+  val encoded = json_encode(source)
+  val params = """{"textDocument":{"uri":"$document","text":$encoded}}"""
+  val response = request(mut server, "didOpen", params)
+  assert response:contains("\"diagnostics\":[]")
+}
+
+fn position(line int, col int) string {
+  return """{"textDocument":{"uri":"$document"},"position":{"line":$line,"character":$col}}"""
+}
+
+struct Completion { label string kind float detail string }
+struct Suggestions { result []Completion }
+
+test "LSP distinguishes primitive names from callable constructors" {
+  var server = LSPServer::new()
+  open_source(mut server, "val n u32 = u32(1)")
+  for col in [6, 12] {
+    val reply = request(mut server, "completion", position(0, col))
+    val entries = json_decode[Suggestions](reply):unwrap():result
+    var found = set[string]
+    for item in entries {
+      if item:label not in widths { continue }
+      if col == 6 { assert item:kind == 22 and item:detail == item:label }
+      else { assert item:kind == 3 and item:detail == "fn $(item:label)(value number) $(item:label)" }
+      assert item:label not in found
+      found:add(item:label)
+    }
+    assert found:len == 5
+  }
+}
+
+test "LSP hover retains scalar and collection widths" {
+  var server = LSPServer::new()
+  var source = "val samples = []f32\nval lookup = map[u64, f16]\n"
+  for t in widths { source += "val v$t = $t(1)\n" }
+  open_source(mut server, source)
+  assert request(mut server, "hover", position(0, 5)):contains("val samples []f32")
+  assert request(mut server, "hover", position(1, 5)):contains("val lookup map[u64, f16]")
+  for i, t in widths { assert request(mut server, "hover", position(i + 2, 5)):contains("val v$t $t") }
+}
+
+test "LSP resolves a local constructor shadow and filters completion prefixes" {
+  var server = LSPServer::new()
+  open_source(mut server, "fn main {\n  val i32 = 1\n  val n = i32\n  val y = f16(n)\n}")
+  assert request(mut server, "hover", position(2, 11)):contains("val i32 int")
+  val local = request(mut server, "completion", position(2, 12))
+  val entries = json_decode[Suggestions](local):unwrap():result
+  assert entries:len == 1 and entries[0]:label == "i32" and entries[0]:kind == 6
+  val call = request(mut server, "completion", position(3, 12))
+  val narrowed = json_decode[Suggestions](call):unwrap():result
+  assert narrowed:len == 1 and narrowed[0]:label == "f16" and narrowed[0]:kind == 3
+}
+
+test "MCP uses public constructors and exact cast diagnostics" {
+  for source in ["val n = u64(18446744073709551615)", "val n = i32(f16(65520))"] {
+    val args = json_encode(map[string, string] { "code" -> source })
+    val message = """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pino_check","arguments":$args}}"""
+    val reply = handle_line(message):unwrap()
+    if source:contains("u64") { assert reply:contains("\"isError\":false") }
+    else { assert reply:contains("\"isError\":true") and reply:contains("PN3505") }
+  }
+}

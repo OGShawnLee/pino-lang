@@ -146,13 +146,17 @@ fn make_seed() State {
   c:open(-1)
   for id in (c:types:types:len - 1) {
     val typ = id + 1
-    # Reserve the IDs without publishing names until native support is ready.
+    # Numeric constructors have callable bindings. Resource handles stay private.
     if c:types:is_fixed_numeric(typ) or typ == desktop_app_type or sqlite_handle(typ) { continue }
     val name = c:types:types[typ]:name
     if typ != integer and typ != decimal and typ != octet and typ != character and typ != boolean { c:define(name, Binding::Type, -1, typ) }
   }
   visit_file(mut c, base, -1, map[string, int])
   define_builtins(mut c)
+  # The synthetic prelude has no file slot for constant folding. Enable it
+  # once the seed is complete, before checking any user or library file.
+  define_fixed_builtins(mut c)
+  c:allow_fixed = true
   return c
 }
 
@@ -161,32 +165,28 @@ fn make_seed() State {
 val seed = make_seed()
 
 pub fn check_unit(unit CompiledUnit) CheckResult {
-  return check_with_options(unit, false, false, "")
+  return check_with_options(unit, false, "")
 }
 
 # Only the local driver can opt in. Editor and MCP loads, including those
 # with plausible absolute file names, never acquire a packing capability.
 pub fn check_local(unit CompiledUnit, helper string) CheckResult {
-  return check_with_options(unit, false, true, helper)
+  return check_with_options(unit, true, helper)
 }
 
 @@Testable fn check_fixed_unit(unit CompiledUnit) CheckResult {
-  return check_with_options(unit, true, false, "")
+  return check_unit(unit)
 }
 
-fn check_with_options(unit CompiledUnit, allow_fixed bool, trusted bool, helper string) CheckResult {
+fn check_with_options(unit CompiledUnit, trusted bool, helper string) CheckResult {
   var c = seed
   c:project = unit:project
-  if allow_fixed {
-    c:allow_fixed = true
-    define_fixed_builtins(mut c)
-  }
   c:diagnostics = unit:diagnostics
   c:diagnostic_files = unit:diagnostic_files
   for i, m in unit:files {
     c:files:push(empty_file())
     c:file_modules:push(m:module_id)
-    if allow_fixed { c:fixed_exprs:push([]FixedConstant { len: m:tree:arena:exprs:len, init: no_constant }) }
+    c:fixed_exprs:push([]FixedConstant { len: m:tree:arena:exprs:len, init: no_constant })
   }
   for mod_id in unit:module_order {
     val desktop = desktop_module(unit, mod_id)

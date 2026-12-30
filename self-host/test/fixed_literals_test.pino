@@ -49,14 +49,17 @@ test "fixed primitives are distinct copy scalars with exact cast metadata" {
   assert fixed_primitive_id(table, "U64") == Types::unknown
 }
 
-test "seeded prelude keeps fixed types and constructors private" {
+test "public fixed types require explicit conversions and allow constructor shadowing" {
   val result = check(SourceFile::new("user.pino", "fn u64(x int) int { return x } val n = u64(1)"))
   assert result:diagnostics:len == 0
+  val n = result:scopes[result:files[0]:scope]:names["n"]
+  assert result:symbols[n]:typ == Types::integer
   val names = result:scopes[0]:names
   for name in ["i32", "u32", "u64", "f32", "f16"] {
-    assert name not in names
+    assert name in names
     val bad = check(SourceFile::new("bad.pino", "val n $name = 1"))
-    assert bad:diagnostics:len > 0 and bad:diagnostics[0]:code == "PN3003"
+    assert bad:diagnostics:len == 1 and bad:diagnostics[0]:code == "PN3102"
+    assert bad:diagnostics[0]:message == "Expected $name, found int."
   }
   for id in 8 .. 15 {
     val name = Types::type_name(result:types, id)

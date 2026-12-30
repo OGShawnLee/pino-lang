@@ -34,15 +34,17 @@ fn inferred(expr string, expected string) {
   if name != expected { panic("Expected $expected for $expr, found $name") }
 }
 
-test "opt-in seed is isolated across checks and constructor names stay private" {
+test "public checks and the test alias share fixed constructor bindings" {
   for name in fixed_names {
-    val result = good("val x $name = $name(1)")
+    val source = "val x $name = $name(1)"
+    val result = good(source)
     val id = result:scopes[0]:names[name]
     assert result:symbols[id]:kind == Binding::Builtin
-    val ordinary = check(SourceFile::new("ordinary.pino", "val x $name = $name(1)"))
-    assert name not in ordinary:scopes[0]:names
-    assert ordinary:diagnostics[0]:code == "PN3003"
-    assert ordinary:diagnostics[1]:code == "PN3001"
+    val ordinary = check(SourceFile::new("ordinary.pino", source))
+    assert ordinary:diagnostics:len == 0
+    assert ordinary:scopes[0]:names[name] == id
+    assert ordinary:symbols[id]:kind == Binding::Builtin
+    assert type_name(ordinary:types, ordinary:types:result(ordinary:symbols[id]:typ)) == name
   }
 }
 

@@ -162,6 +162,15 @@ struct Suggestions {
   }
 
   mut fn symbol(view Snapshot, label string, s Symbol, member bool) {
+    if s:kind == Binding::Builtin {
+      val types = view:c:types
+      val target = types:result(s:typ)
+      if types:is_fixed_numeric(target) and label == types:types[target]:name {
+        if expression { self:add(label, 3, "fn $label(value number) $label") }
+        else { self:add(label, 22, label) }
+        return
+      }
+    }
     val kind = match s:kind {
       when Binding::Field -> 5
       when Binding::Function -> if member then 2 else 3

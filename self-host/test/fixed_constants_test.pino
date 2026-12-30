@@ -190,11 +190,13 @@ val c = u32(2) // z
   verify("val z = i32(1) if true { val z = i32(0) val x = i32(1) // z } val y = i32(1) % z", 1)
 }
 
-test "public prelude and legacy safety checks remain isolated" {
-  verify("val q = i32(1) // i32(0)", 1)
-  val ordinary = check(SourceFile::new("ordinary.pino", "val q = 1 // 0"))
-  assert ordinary:diagnostics:len == 1
-  assert ordinary:diagnostics[0]:code == "PN3501"
-  assert ordinary:diagnostics[0]:message == "Division by zero."
-  for name in ["i32", "u32", "u64", "f32", "f16"] { assert name not in ordinary:scopes[0]:names }
+test "public checks diagnose constant zero divisors across numeric widths" {
+  for name in ["int", "i32", "u32", "u64", "f32", "f16"] {
+    val expr = if name == "int" then "1 // 0" else "$name(1) // $name(0)"
+    val result = check(SourceFile::new("ordinary.pino", "val q = $expr"))
+    assert name in result:scopes[0]:names
+    assert result:diagnostics:len == 1
+    assert result:diagnostics[0]:code == "PN3501"
+    assert result:diagnostics[0]:message == "Division by Zero."
+  }
 }
