@@ -40,11 +40,12 @@ so the results do not establish maximum server capacity.
 ## Reference run
 
 Windows 11 Home Single Language 10.0.26300 x64, Intel Core i3-N305
-(8 cores, 8 logical processors), 8 GiB RAM. Python 3.14.5, Pino 0.5.0
-(self-host), GCC 16.1.0 (MSYS2 UCRT64 Rev5), FTLC 0.4.26 (experimental
-Windows x64), GNU binutils 2.46 and Go 1.27.1 windows/amd64.
+(8 cores, 8 logical processors), 8 GiB RAM. Python 3.14.5, Pino unreleased
+v0.6.0 (`main` @ `68ea0417`, `pino 0.5.0 (self-host)`), GCC 16.1.0 (MSYS2
+UCRT64 Rev5), FTLC 0.4.26 (experimental Windows x64), GNU binutils 2.46 and
+Go 1.27.1 windows/amd64.
 
-The machine was shared with other processes and CPU affinity was unrestricted.
+The machine was idle during measurement with unrestricted CPU affinity.
 Build time includes one invocation per server with existing caches.
 The driver is built first, outside the measurements. Pino uses
 `pino build pino/main.pino --cc gcc --opt high --unity` or
@@ -57,6 +58,6 @@ All 360,000 timed requests and 18,000 warmups passed with zero HTTP errors.
 
 | Server | Build ms | KB | Peak MB | GET RPS | p50 ms | p99 ms | POST RPS | p50 ms | p99 ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Pino-GCC | 56165 | 516.0 | 6.33 | 21,795 | 0.1078 | 1.5112 | 19,633 | 0.1248 | 1.6703 |
-| Pino-FTLC | 1332 | 666.5 | 6.62 | 16,188 | 0.1220 | 2.6000 | 11,997 | 0.1309 | 3.2864 |
-| Go | 6720 | 6661.0 | 51.58 | 4,324 | 0.2931 | 10.8117 | 4,520 | 0.3910 | 7.7767 |
+| Pino-FTLC | 1080 | 731.5 | 6.52 | 57,541 | 0.0649 | 0.1312 | 52,413 | 0.0702 | 0.1526 |
+| Pino-GCC | 40570 | 579.0 | 6.12 | 47,543 | 0.0660 | 0.1910 | 47,744 | 0.0706 | 0.2120 |
+| Go | 9373 | 6661.0 | 52.09 | 29,521 | 0.0968 | 0.3504 | 32,558 | 0.1050 | 0.4423 |
