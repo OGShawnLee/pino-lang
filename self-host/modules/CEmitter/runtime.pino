@@ -5,7 +5,7 @@ from Types import tls_stream, u64_type, f32_type, f16_type
 # Direct calls and storage use the PIR type. SV is the interchange format
 # for dynamic operations, closures, interfaces and heterogeneous containers.
 
-fn prelude(threads bool, uses_tls bool, has_unions bool, numeric bool, sqlite bool) string {
+fn prelude(threads bool, uses_tls bool, has_unions bool, numeric bool, sqlite bool, webview bool) string {
   val arms = if numeric then " uint64_t u64; float f32;" else ""
   val number = if numeric then """
   if (v.t==$u64_type) return pino_u64_to_f64(v.u.u64);
@@ -148,7 +148,7 @@ $keep_tls
 #endif
   else if (v.t==12) pino_file_retain(v.u.ptr);
   else if (v.t==13) pino_sb_retain(v.u.ptr);
-""" + sqlite_refs(sqlite, "retain") + retain + u_copy + """
+""" + desktop_refs(webview, "retain") + sqlite_refs(sqlite, "retain") + retain + u_copy + """
   else if (sh_kind(v.t)>=SH_VECTOR) pino_rc_inc(&v.u.o->hdr);
   return v;
 }
@@ -163,7 +163,7 @@ $drop_tls
 #endif
   else if (v.t==12) pino_file_release(v.u.ptr);
   else if (v.t==13) pino_sb_release(v.u.ptr);
-""" + sqlite_refs(sqlite, "release") + release + u_drop + """
+""" + desktop_refs(webview, "release") + sqlite_refs(sqlite, "release") + release + u_drop + """
   else if (sh_kind(v.t)>=SH_VECTOR && pino_rc_dec(&v.u.o->hdr)) {
     ShObj *o=v.u.o;
     sh_items(o,0,false);

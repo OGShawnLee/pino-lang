@@ -131,13 +131,20 @@ fn emit_key_types(mut w Writer, readers set[int]) {
 fn emit_codecs(mut w Writer) {
   var readers = set[int]
   var writers = set[int]
+  var replies = set[int]
   var flat = set[int]
   for f in w:m:funcs {
     for x in f:insts {
       if x:op != Op::Intrinsic { continue }
-      if x:text == "json_decode" {
-        if flat_record(w:m, x:aux) { flat:add(x:aux) }
-        else { collect_codec(w:m, x:aux, mut readers) }
+      if x:text == "json_decode" or x:text == "__desktop_bind" {
+        var root = x:aux
+        if x:text == "__desktop_bind" {
+          val binding = w:m:desktop_bindings[x:aux]
+          root = binding:input_type
+          collect_codec(w:m, binding:output_type, mut replies)
+        }
+        if flat_record(w:m, root) { flat:add(root) }
+        else { collect_codec(w:m, root, mut readers) }
       }
       if x:text == "json_encode" { collect_codec(w:m, x:aux, mut writers) }
     }
@@ -155,6 +162,9 @@ fn emit_codecs(mut w Writer) {
   val fixed_cases = emit_json_fixed_readers(mut w, readers, flat)
   if flat:len > 0 { w:add(flat_callbacks(fixed_cases)) }
   for t in flat { emit_flat_decoder(mut w, t) }
+  for t in replies {
+    if w:types:scalar(t) { writers:add(t) }
+  }
   emit_json_number_writers(mut w, writers)
   for t in readers {
     if w:m:types:types[t]:name == "JSON" { w:add(json_subtree()) }
@@ -162,7 +172,12 @@ fn emit_codecs(mut w Writer) {
   }
   for t in writers { w:add("bool sj_write$t(PinoJsonWriter *,$(w:types:names[t]),int);") }
   for t in readers { emit_reader(mut w, t) }
-  for t in writers { emit_writer(mut w, t) }
+  for t in writers { emit_writer(mut w, t, false) }
+  if replies:len > 0 {
+    w:add(reply_writer())
+    for t in replies { w:add("static bool sr_write$t(ShReply *,$(w:types:names[t]),int);") }
+    for t in replies { emit_writer(mut w, t, true) }
+  }
 }
 
 fn present(m IRModule, a ABI, t int, v string) string {
@@ -174,40 +189,46 @@ fn present(m IRModule, a ABI, t int, v string) string {
   return "true"
 }
 
-fn emit_writer(mut w Writer, t int) {
+fn emit_writer(mut w Writer, t int, bounded bool) {
   val info = w:m:types:types[t]
   val a = w:types
-  w:add("bool sj_write$t(PinoJsonWriter *w,$(a:names[t]) v,int d){(void)d;")
-  if t == text_type { w:add("return pino_json_write_pino_str(w,v);") }
+  val call = if bounded then "sr_write" else "sj_write"
+  val json = if bounded then "sr_" else "pino_json_write_"
+  val head = if bounded then "static bool sr_write$t(ShReply" else "bool sj_write$t(PinoJsonWriter"
+  w:add("$head *w,$(a:names[t]) v,int d){(void)d;")
+  if t == text_type { w:add("return $(json)pino_str(w,v);") }
+  else if bounded and a:scalar(t) {
+    w:add("PinoJsonWriter tmp;pino_json_writer_init(&tmp);return sr_scalar(w,&tmp,sj_write$t(&tmp,v,d));")
+  }
   else if t == decimal { w:add("return pino_json_write_number(w,v);") }
   else if t == boolean { w:add("return pino_json_write_bool(w,v);") }
   else if t == integer or t == octet {
     w:add("return sj_write_i64(w,(int64_t)v);")
   } else if fixed_type(t) { emit_json_fixed_writer(mut w, t) }
-  else if info:name == "JSON" { w:add("return sh_write_json(w,v,d);") }
+  else if info:name == "JSON" { w:add(if bounded then "return sr_json(w,v,d);" else "return sh_write_json(w,v,d);") }
   else if info:name == "Option" {
     val item = w:m:types:arg(t, 0)
     if a:value_union(t) {
-      w:add("return v.tag ? pino_json_write_null(w) : sj_write$item(w,$(vu_payload_expr(a, t, 0, 0, item, "v")),d);")
+      w:add("return v.tag ? $(json)null(w) : $call$item(w,$(vu_payload_expr(a, t, 0, 0, item, "v")),d);")
     } else {
       val value = a:unbox(item, "v.u.o->a[0]", false)
-      w:add("return sh_tag(v) ? pino_json_write_null(w) : sj_write$item(w,$value,d);")
+      w:add("return sh_tag(v) ? $(json)null(w) : $call$item(w,$value,d);")
     }
   } else if info:kind == TypeTag::Vector {
     val item = w:m:types:arg(t, 0)
-    w:add("if(d>=PINO_JSON_MAX_DEPTH || !pino_json_write_array_begin(w))return false;")
-    w:add("for(int64_t i=0;i<v->len;i++){if(i && !pino_json_write_comma(w))return false;")
-    w:add("if(!sj_write$item(w,(($(a:names[item])*)v->a)[i],d+1))return false;}")
-    w:add("return pino_json_write_array_end(w);")
+    w:add("if(d>=PINO_JSON_MAX_DEPTH || !$(json)array_begin(w))return false;")
+    w:add("for(int64_t i=0;i<v->len;i++){if(i && !$(json)comma(w))return false;")
+    w:add("if(!$call$item(w,(($(a:names[item])*)v->a)[i],d+1))return false;}")
+    w:add("return $(json)array_end(w);")
   } else {
-    w:add("if(d>=PINO_JSON_MAX_DEPTH || !pino_json_write_object_begin(w))return false;")
+    w:add("if(d>=PINO_JSON_MAX_DEPTH || !$(json)object_begin(w))return false;")
     if info:kind == TypeTag::Map {
       val item = w:m:types:arg(t, 1)
       val native = string_int_map(w:m, t)
       val key = if native then "sh_entries(o)[i/2].key" else "o->a[i].u.s"
       val value = if native then "sh_entries(o)[i/2].value" else a:unbox(item, "o->a[i+1]", false)
-      w:add("ShObj *o=v.u.o;bool comma=false;for(int64_t i=0;i<o->len;i+=2){if(sh_dead(o,i))continue;if(comma && !pino_json_write_comma(w))return false;")
-      w:add("comma=true;if(!pino_json_write_pino_str(w,$key) || !pino_json_write_colon(w) || !sj_write$item(w,$value,d+1))return false;}")
+      w:add("ShObj *o=v.u.o;bool comma=false;for(int64_t i=0;i<o->len;i+=2){if(sh_dead(o,i))continue;if(comma && !$(json)comma(w))return false;")
+      w:add("comma=true;if(!$(json)pino_str(w,$key) || !$(json)colon(w) || !$call$item(w,$value,d+1))return false;}")
     } else {
       w:add("bool comma=false;(void)v;")
       var i = 0
@@ -218,14 +239,14 @@ fn emit_writer(mut w Writer, t int) {
         if field:skip { continue }
         val key = quote(field:wire)
         if field:omit { w:add("if($(present(w:m, a, field:typ, v))){") }
-        w:add("if(comma && !pino_json_write_comma(w))return false;")
-        w:add("comma=true;if(!pino_json_write_string(w,$key,sizeof($key)-1) || !pino_json_write_colon(w))return false;")
-        w:add("if(!sj_write$(field:typ)(w,$v,d+1))return false;")
+        w:add("if(comma && !$(json)comma(w))return false;")
+        w:add("comma=true;if(!$(json)string(w,$key,sizeof($key)-1) || !$(json)colon(w))return false;")
+        w:add("if(!$call$(field:typ)(w,$v,d+1))return false;")
         if field:omit { w:add("}") }
       }
       w:add("(void)comma;")
     }
-    w:add("return pino_json_write_object_end(w);")
+    w:add("return $(json)object_end(w);")
   }
   w:add("}")
 }
@@ -351,4 +372,64 @@ fn emit_record_reader(mut w Writer, t int) {
     j += 1
   }
   w:add("*out=v;")
+}
+
+# The envelope counts as one level. Charge every byte before the normal
+# writer reserves space, including expansion of escaped keys and strings.
+fn reply_writer() string {
+  return """
+typedef struct { PinoJsonWriter raw; bool oversized; } ShReply;
+static inline bool sr_room(ShReply *w,size_t n) {
+  if(n<=1048576u-w->raw.len) return true;
+  w->oversized=true;
+  return false;
+}
+static inline bool sr_scalar(ShReply *w,PinoJsonWriter *tmp,bool ok) {
+  if(ok && sr_room(w,tmp->len)) {
+    const char *p=tmp->buf ? tmp->buf->data : tmp->inline_buf;
+    for(size_t i=0;i<tmp->len;i++) if(!pino_json_write_char(&w->raw,p[i])) { ok=false; break; }
+  } else ok=false;
+  pino_json_writer_free(tmp);
+  return ok;
+}
+static inline bool sr_string(ShReply *w,const char *p,size_t n) {
+  if(!sr_room(w,n)) return false;
+  size_t size=n+2;
+  for(size_t i=0;i<n;i++) {
+    unsigned char c=(unsigned char)p[i];
+    if(c==34 || c==92 || c==8 || c==9 || c==10 || c==12 || c==13) size++;
+    else if(c<32) size+=5;
+  }
+  return sr_room(w,size) && pino_json_write_string(&w->raw,p,n);
+}
+static inline bool sr_pino_str(ShReply *w,PinoString s) {
+  return sr_string(w,pino_str_data(&s),(size_t)pino_str_len(&s));
+}
+static inline bool sr_null(ShReply *w) { return sr_room(w,4) && pino_json_write_null(&w->raw); }
+static inline bool sr_char(ShReply *w,char c) { return sr_room(w,1) && pino_json_write_char(&w->raw,c); }
+static inline bool sr_array_begin(ShReply *w) { return sr_char(w,'['); }
+static inline bool sr_array_end(ShReply *w) { return sr_char(w,']'); }
+static inline bool sr_object_begin(ShReply *w) { return sr_char(w,'{'); }
+static inline bool sr_object_end(ShReply *w) { return sr_char(w,'}'); }
+static inline bool sr_comma(ShReply *w) { return sr_char(w,','); }
+static inline bool sr_colon(ShReply *w) { return sr_char(w,':'); }
+static inline bool sr_json(ShReply *w,SV v,int d) {
+  int tag=sh_tag(v);
+  if(tag==0) return sr_null(w);
+  SV x=v.u.o->a[0];
+  if(tag==3) return sr_pino_str(w,x.u.s);
+  if(tag<3) {
+    PinoJsonWriter tmp;
+    pino_json_writer_init(&tmp);
+    return sr_scalar(w,&tmp,sh_write_json(&tmp,v,d));
+  }
+  if(d>=PINO_JSON_MAX_DEPTH || !sr_char(w,tag==4 ? '[' : '{')) return false;
+  for(int64_t i=0;i<x.u.o->len;i++) {
+    if(i && !sr_comma(w)) return false;
+    if(tag==5 && (!sr_pino_str(w,x.u.o->a[i++].u.s) || !sr_colon(w))) return false;
+    if(!sr_json(w,x.u.o->a[i],d+1)) return false;
+  }
+  return sr_char(w,tag==4 ? ']' : '}');
+}
+"""
 }

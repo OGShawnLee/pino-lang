@@ -113,7 +113,7 @@ pub fn features(m IRModule) Features {
 }
 
 pub fn program_features(m IRModule, tests bool) Features {
-  val plan = reachability(m, tests)
+  val plan = desktop_reachability(m, tests)
   var result = Features { plan: plan, json: false, net: false, http: false, http_pool: false, encoding: false, threads: false }
   for id, f in m:funcs {
     if not plan:live[id] { continue }
@@ -132,6 +132,10 @@ pub fn program_features(m IRModule, tests bool) Features {
         if receiver == tls_stream { result:uses_tls = true }
       }
       if x:op != Op::Intrinsic and x:op != Op::Closure { continue }
+      if x:op == Op::Intrinsic and x:text:starts_with("__desktop_") {
+        result:webview = true
+        if x:text == "__desktop_bind" { result:json = true }
+      }
       if x:op == Op::Intrinsic and x:text:starts_with("__sqlite_") { result:sqlite = true }
       if x:op == Op::Intrinsic and x:text == "embed_dir" { result:asset_ids:add(x:aux) }
       if x:text == "json_parse" or x:text == "json_stringify" or x:text == "json_encode" or x:text == "json_decode" { result:json = true }

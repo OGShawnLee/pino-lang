@@ -32,6 +32,7 @@ pub struct BuildPlan {
   pub mut link_libs []string
   pub mut sqlite_dll string = ""
   pub mut sqlite_hash string = ""
+  pub mut webview_dlls []DesktopDLL = []DesktopDLL
 }
 
 pub fn compiler_kind(cc string, opt string) CompilerKind {
@@ -228,6 +229,51 @@ pub fn format_link_recipe(plan BuildPlan) string {
 }
 
 pub val missing_sqlite = "This Pino installation has no SQLite engine for this target."
+
+pub val missing_webview = "This Pino installation needs the verified Windows x64 WebView2 adapter and loader."
+
+pub struct DesktopDLL {
+  pub name string
+  pub source string
+  pub digest string
+}
+
+struct DesktopManifest {
+  package string
+  version string
+  sha256 string
+  target string
+  abi_version int
+  probed bool
+  artifacts map[string, string]
+}
+
+# Never use the project directory, the application output or PATH as a kit.
+pub fn resolve_webview(plan BuildPlan, kit string, home string) Result[BuildPlan, string] {
+  if plan:target != HostOS::Windows or ("PINO_" + "WEBVIEW") not in plan:defines { return Result::Success(plan) }
+  val names = ["pino_webview_win.dll", "WebView2Loader.dll"]
+  for dir in ["$kit/lib/webview/win-x64", "$kit/lib/webview", "$kit/lib", "$home/cache/webview/win-x64"] {
+    if dir:replace("\\", "/"):index_of(":/") != 1 { continue }
+    if not file_exists("$dir/$(names[0])") and not file_exists("$dir/$(names[1])") { continue }
+    val manifest = if file_exists("$dir/build-manifest.json") then "build-manifest.json" else "kit-manifest.json"
+    val data = read_file("$dir/$manifest") or { return Result::Failure(missing_webview) }
+    val m = json_decode[DesktopManifest](data) or { return Result::Failure(missing_webview) }
+    if m:package != "Microsoft.Web.WebView2" or m:version != "1.0.4443.33" or m:target != "win-x64" or
+      m:sha256 != "a570cb0767db31c525040c4f889aa32cedbd71ff92d5fc2e0e98b85f9530d44b" or m:abi_version != 1 or not m:probed {
+        return Result::Failure(missing_webview)
+      }
+    var resolved = plan
+    for name in names {
+      val source = "$dir/$name"
+      if name not in m:artifacts { return Result::Failure(missing_webview) }
+      val digest = m:artifacts[name]:lower()
+      if not verified_engine(source, digest) { return Result::Failure(missing_webview) }
+      resolved:webview_dlls:push(DesktopDLL { name, source, digest })
+    }
+    return Result::Success(resolved)
+  }
+  return Result::Failure(missing_webview)
+}
 
 struct SQLiteSource {
   source_id string

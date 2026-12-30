@@ -9,7 +9,7 @@ from IR import verify_module, IRModule, print_module
 from RCPasses import run_passes
 from CEmitter import Features, program_features, emit_with_features
 from NativeDeps import HostOS, CompilerKind, BuildPlan, FeatureSet, needs_fallback, compiler_kind, compiler_name, plan_build, compile_args, link_obj_args
-from NativeDeps import resolve_sqlite, missing_sqlite, verified_engine
+from NativeDeps import resolve_sqlite, missing_sqlite, verified_engine, resolve_webview, missing_webview
 import ObjCache
 import Formatter
 import MCP
@@ -168,7 +168,10 @@ fn native_plan(action string, options Options, feat FeatureSet) Result[BuildPlan
   val tcc = (cc == CompilerKind::TCC or fallback) and (emitting or compiler("tcc") != "")
   val gcc = (cc == CompilerKind::GCC or (fallback and not tcc)) and (emitting or compiler("gcc") != "")
   val clang = cc == CompilerKind::Clang and (emitting or compiler("clang") != "")
-  val plan = plan_build(os, cc, tcc, gcc, clang, ftlc, options:unity, options:memory or action == "test", false, feat)?
+  var plan = plan_build(os, cc, tcc, gcc, clang, ftlc, options:unity, options:memory or action == "test", false, feat)?
+  if not emitting and feat:webview and os == HostOS::Windows {
+    plan = resolve_webview(plan, path_dir(executable_path():replace("\\", "/")), home())?
+  }
   if not emitting and feat:sqlite { return sqlite_plan(plan) }
   return Result::Success(plan)
 }
@@ -208,25 +211,28 @@ fn encoded_path(path string) string {
 }
 
 @@Testable fn stage_sqlite(plan BuildPlan, exe string) Result[void, string] {
-  val dll = path_join(path_dir(exe), "pino_sqlite3.dll")
+  return stage_dll(path_join(path_dir(exe), "pino_sqlite3.dll"), plan:sqlite_dll, plan:sqlite_hash, missing_sqlite)
+}
+
+fn stage_dll(dll string, source string, hash string, problem string) Result[void, string] {
   if file_exists(dll) {
-    if verified_engine(dll, plan:sqlite_hash) { return Result::Success }
-    return Result::Failure(missing_sqlite)
+    if verified_engine(dll, hash) { return Result::Success }
+    return Result::Failure(problem)
   }
-  val nonce = random_bytes(16) or { return Result::Failure(missing_sqlite) }
+  val nonce = random_bytes(16) or { return Result::Failure(problem) }
   val tmp = "$dll.$(hex_encode(nonce)).tmp"
-  val data = read_file(plan:sqlite_dll) or { return Result::Failure(missing_sqlite) }
-  write_file(tmp, data) or { remove(tmp) return Result::Failure(missing_sqlite) }
-  if not verified_engine(tmp, plan:sqlite_hash) { remove(tmp) return Result::Failure(missing_sqlite) }
+  val data = read_file(source) or { return Result::Failure(problem) }
+  write_file(tmp, data) or { remove(tmp) return Result::Failure(problem) }
+  if not verified_engine(tmp, hash) { remove(tmp) return Result::Failure(problem) }
   # A competing build may have won the move. Never overwrite its file.
   windows_file_op("[IO.File]::Move($(encoded_path(tmp)), $(encoded_path(dll)))")
   remove(tmp)
-  if not verified_engine(dll, plan:sqlite_hash) { return Result::Failure(missing_sqlite) }
+  if not verified_engine(dll, hash) { return Result::Failure(problem) }
   return Result::Success
 }
 
 @@Testable fn sqlite_run_dir() Result[string, string] {
-  val problem = "Cannot prepare a private SQLite application directory."
+  val problem = "Cannot prepare a private application directory."
   val base = home()
   if base:replace("\\", "/"):index_of(":/") != 1 { return Result::Failure(problem) }
   for dir in [base, "$base/tmp"] {
@@ -379,10 +385,11 @@ pub fn execute(m IRModule, action string, options Options) Output {
     write_file(options:output, code) or { return error("Cannot write C output. $(str(err))") }
     return ok("")
   }
-  if used:sqlite and plan:redirected { eprintln(plan:redirect_reason) }
-  if plan:sqlite_dll != "" and action != "build" {
+  if (used:sqlite or used:webview) and plan:redirected { eprintln(plan:redirect_reason) }
+  if (plan:sqlite_dll != "" or plan:webview_dlls:len > 0) and action != "build" {
     val dir = sqlite_run_dir() or { return error(err) }
     val output = compile_program(m, action, options, plan, code, "$dir/app")
+    for dll in plan:webview_dlls { remove("$dir/$(dll:name)") }
     clean_sqlite_run(dir)
     return output
   }
@@ -392,6 +399,12 @@ pub fn execute(m IRModule, action string, options Options) Output {
 fn compile_program(m IRModule, action string, options Options, plan BuildPlan, code string, path string) Output {
   val source = if options:emit_path == "" then "$path.c" else options:emit_path
   val exe = if action == "build" then options:output else path + suffix()
+  for dll in plan:webview_dlls {
+    if path_base(exe):lower() == dll:name:lower() or path_base(source):lower() == dll:name:lower() {
+      return error("Use a different file for output.")
+    }
+    stage_dll(path_join(path_dir(exe), dll:name), dll:source, dll:digest, missing_webview) or { return error(err) }
+  }
   if plan:sqlite_dll != "" {
     if path_base(exe):lower() == "pino_sqlite3.dll" or path_base(source):lower() == "pino_sqlite3.dll" {
       return error("Use a different file for output.")

@@ -1,0 +1,348 @@
+module CEmitter
+
+from IR import IRModule, IRFunc, IRTypeDef, DesktopBinding, Op, inst
+from Types import desktop_app_type, unit_type, text_type
+from RCPasses import run_passes
+
+# Project the two implicit edges onto the reachability graph only. They
+# belong to the binding site, so an unused registration roots nothing.
+fn desktop_reachability(m IRModule, tests bool) Reachability {
+  if m:desktop_bindings:len == 0 { return reachability(m, tests) }
+  var graph = m
+  for i, f in m:funcs {
+    for x in f:insts {
+      if x:op != Op::Intrinsic or x:text != "__desktop_bind" { continue }
+      val b = m:desktop_bindings[x:aux]
+      graph:funcs[i]:add(inst(Op::Call, m:funcs[b:handler]:result, "", b:handler, []int, x:line))
+      graph:funcs[i]:add(inst(Op::Intrinsic, unit_type, "json_decode", b:input_type, []int, x:line))
+    }
+  }
+  return reachability(graph, tests)
+}
+
+# The private handle is opaque to ordinary PIR ownership. Insert its
+# lifetime edges only in functions that actually project or construct it.
+fn desktop_ownership(mut m IRModule) {
+  val t = desktop_app_type
+  m:defs[t] = IRTypeDef { managed: true, members: m:defs[t]:members }
+  var pass = m
+  pass:rc = false
+  pass:funcs = []IRFunc
+  var ids = []int
+  for i, f in m:funcs {
+    for x in f:insts {
+      if x:typ != t { continue }
+      ids:push(i)
+      # Captured cells already have their own DropSlot from the first pass.
+      var scope = f
+      for j, s in f:slots {
+        if s:cell { scope:slots[j]:cell = false }
+      }
+      pass:funcs:push(scope)
+      break
+    }
+  }
+  for i, def in m:defs {
+    if def:managed and i != t { pass:defs[i] = IRTypeDef { managed: false, members: def:members } }
+  }
+  run_passes(mut pass)
+  for i, id in ids {
+    pass:funcs[i]:slots = m:funcs[id]:slots
+    m:funcs[id] = pass:funcs[i]
+  }
+}
+
+fn desktop_guard() string { return "PINO_" + "WEBVIEW" }
+
+fn desktop_refs(enabled bool, op string) string {
+  if not enabled { return "" }
+  return """
+#ifdef $(desktop_guard())
+  else if (v.t==$desktop_app_type) sh_desktop_$op(v.u.ptr);
+#endif
+""" + "\n"
+}
+
+fn desktop_context(m IRModule) string {
+  val n = m:desktop_bindings:len + 1
+  return """
+#ifdef $(desktop_guard())
+typedef struct {
+  PinoWebView *view;
+  size_t refs, count;
+  int bindings[$n];
+  PinoWebViewPending pending;
+  PinoWebViewBackendConfig cfg;
+  void (*deliver)(void *,uint64_t,const uint8_t *,size_t);
+  /* The host queues copies, so retain offsets, never borrowed pointers. */
+  struct { PinoWebViewRequest request; size_t offset; } queue[32];
+  size_t first, calls, bytes;
+  bool posting_busy;
+} ShDesktop;
+static void sh_desktop_retain(ShDesktop *a) {
+  a->refs++;
+  pino_webview_retain(a->view);
+}
+static void sh_desktop_release(ShDesktop *a) {
+  pino_webview_release(a->view);
+  if(!--a->refs) pino_dealloc(pino_cur_alloc,a,sizeof *a);
+}
+#endif
+"""
+}
+
+fn desktop_adapter(mut w Writer, b DesktopBinding) {
+  val f = w:m:funcs[b:handler]
+  val t = b:input_type
+  val out = b:output_type
+  val r = f:result
+  val a = w:types
+  val decode = if flat_record(w:m, t) then "sj_flat$t($r,text)" else "sj_decode($r,$t,text,sj_read$t)"
+  val arg = if by_pointer(f, 0, a) then "&req" else "req"
+  val tag = if a:value_union(r) then "res.tag" else "sh_tag(res)"
+  val msg = if a:value_union(r) then vu_payload_expr(a, r, 1, 0, text_type, "res") else "res.u.o->a[0].u.s"
+  val value = if a:value_union(r) then vu_payload_expr(a, r, 0, 0, out, "res") else a:unbox(out, "res.u.o->a[0]", false)
+  w:add("""
+static PinoWebViewIpcResult sh_desktop_call$(b:handler)(const PinoWebViewRequest *q,PinoString *reply) {
+  PinoString text=pino_str_make_heap(NULL,(const char *)q->args_ptr,(int64_t)q->args_len);
+  SV decoded=$decode;
+  if(sh_tag(decoded)) {
+    sh_drop(decoded);
+    return pino_webview_build_err_reply(q->id,"invalid_args","Invalid request.",reply);
+  }
+  $(a:names[t]) req=$(a:unbox(t, "decoded.u.o->a[0]", false));
+  $(a:names[r]) res=sh_f$(b:handler)($arg);
+  sh_drop(decoded);
+  PinoWebViewIpcResult status;
+  if($tag) {
+    PinoString msg=$msg;
+    size_t n=(size_t)pino_str_len(&msg);
+    if(n>=1048576u) status=$(desktop_guard())_OVERSIZED_OUTPUT;
+    else if(memchr(pino_str_data(&msg),0,n)) status=$(desktop_guard())_ENCODING_ERROR;
+    else {
+      char *s=SH_ALLOC(n+1);
+      memcpy(s,pino_str_data(&msg),n); s[n]=0;
+      status=pino_webview_build_err_reply(q->id,"handler_error",s,reply);
+      SH_FREE(s,n+1);
+    }
+  } else {
+    ShReply writer={0};
+    pino_json_writer_init(&writer.raw);
+    if(sr_write$out(&writer,$value,1)) {
+      PinoString json=pino_json_writer_finish(&writer.raw);
+      status=pino_webview_build_ok_reply(q->id,pino_str_data(&json),(size_t)pino_str_len(&json),reply);
+      pino_str_release(json);
+    } else {
+      pino_json_writer_free(&writer.raw);
+      status=writer.oversized ? $(desktop_guard())_OVERSIZED_OUTPUT : $(desktop_guard())_ENCODING_ERROR;
+    }
+  }
+  $(a:ref(r, "res", false))
+  return status;
+}
+""")
+}
+
+fn desktop_loader(unity bool) string {
+  val g = desktop_guard()
+  # The v1 host exposes only a setter. For split builds remember backend
+  # overrides installed in this translation unit without accessing host data.
+  val backend = if unity then "#define sh_desktop_backend wv_backend" else """
+static PinoWebViewBackendV1 sh_desktop_backend;
+static inline bool sh_desktop_override(const PinoWebViewBackendV1 *b) {
+  bool ok=pino_webview_set_test_backend(b);
+  sh_desktop_backend=ok ? *b : (PinoWebViewBackendV1){0};
+  return ok;
+}
+#define pino_webview_set_test_backend sh_desktop_override
+"""
+  return """
+$backend
+#ifdef _WIN32
+#include <windows.h>
+#ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0x00000100
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+static bool sh_desktop_load(void) {
+  const WCHAR suffix[]=L"pino_webview_win.dll";
+  size_t bytes=32768*sizeof(WCHAR);
+  WCHAR *path=SH_ALLOC(bytes);
+  DWORD n=GetModuleFileNameW(NULL,path,32768);
+  if(n>=32768) n=0;
+  while(n && path[n-1]!=92 && path[n-1]!='/') --n;
+  HMODULE library=NULL;
+  if(n && n+sizeof suffix/sizeof *suffix<=32768) {
+    memcpy(path+n,suffix,sizeof suffix);
+    library=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+  }
+  SH_FREE(path,bytes);
+  if(!library) return false;
+  FARPROC proc=GetProcAddress(library,"pino_webview_backend_v1");
+  const PinoWebViewBackendV1 *(*entry)(void)=NULL;
+  memcpy(&entry,&proc,sizeof entry);
+  const PinoWebViewBackendV1 *b=entry ? entry() : NULL;
+  if(b && b->abi_version==$(g)_ABI_VERSION && b->struct_size==sizeof *b && pino_webview_set_test_backend(b)) return true;
+  FreeLibrary(library);
+  return false;
+}
+#else
+static bool sh_desktop_load(void) { return false; }
+#endif
+"""
+}
+
+fn emit_desktop(mut w Writer, unity bool) {
+  val g = desktop_guard()
+  var handlers = set[int]
+  var entries = []string
+  for f in w:m:funcs {
+    for x in f:insts {
+      if x:op != Op::Intrinsic or x:text != "__desktop_bind" { continue }
+      val b = w:m:desktop_bindings[x:aux]
+      if b:handler not in handlers {
+        desktop_adapter(mut w, b)
+        handlers:add(b:handler)
+      }
+      entries:push("[$(x:aux)]={$(quote(b:name)),sh_desktop_call$(b:handler)},")
+    }
+  }
+  if entries:len == 0 { entries:push("{NULL,NULL}") }
+  w:add(desktop_loader(unity))
+  w:add("""
+typedef struct {
+  const char *name;
+  PinoWebViewIpcResult (*call)(const PinoWebViewRequest *,PinoString *);
+} ShBinding;
+static const ShBinding sh_desktop_table[]={
+$(entries:join("\n"))
+};
+static ShDesktop *sh_desktop_active;
+static PinoWebViewBackendV1 sh_desktop_native;
+
+/* v1 delivers only isolated top-frame messages. Keep the native token
+ * and admit before the host queues a reentrant delivery. */
+static PinoWebViewIpcOrigin sh_desktop_origin(uint64_t token) {
+  return (PinoWebViewIpcOrigin){$(g)_WINDOWS_ORIGIN,sizeof($(g)_WINDOWS_ORIGIN)-1,true,false,token};
+}
+static void sh_desktop_receive(void *ctx,uint64_t token,const uint8_t *p,size_t n) {
+  ShDesktop *a=sh_desktop_active;
+  if(!a || a->view!=ctx || pino_webview_state(a->view)!=$(g)_RUNNING) return;
+  PinoWebViewIpcOrigin sender=sh_desktop_origin(token);
+  PinoWebViewRequest q;
+  if(!pino_webview_parse_request(&sender,a->pending.session_token,p,n,&q)) return;
+  PinoWebViewIpcResult status=pino_webview_admit(&a->pending,&sender,q.id);
+  if(status==$(g)_DUPLICATE_ID) return;
+  if(status==$(g)_BUSY || a->calls==32 || n>4194304u-a->bytes) {
+    if(status==$(g)_IPC_OK) pino_webview_settle(&a->pending,&sender,q.id);
+    if(a->posting_busy) return;
+    PinoString busy=PINO_STR_EMPTY;
+    if(pino_webview_build_err_reply(q.id,"busy","The window is busy.",&busy)==$(g)_IPC_OK) {
+      a->posting_busy=true;
+      pino_webview_post(a->view,(const uint8_t *)pino_str_data(&busy),(size_t)pino_str_len(&busy),NULL);
+      a->posting_busy=false;
+      pino_str_release(busy);
+    }
+  } else if(status==$(g)_IPC_OK) {
+    size_t next=(a->first+a->calls++)%32;
+    a->queue[next].offset=(size_t)(q.args_ptr-p);
+    q.args_ptr=NULL;
+    a->queue[next].request=q;
+    a->bytes+=n;
+    a->deliver(ctx,token,p,n);
+  }
+}
+static int32_t sh_desktop_create(const PinoWebViewBackendConfig *cfg,void **handle) {
+  ShDesktop *a=sh_desktop_active;
+  a->cfg=*cfg;
+  pino_webview_pending_reset(&a->pending,cfg->session_token);
+  a->deliver=cfg->on_ipc_message;
+  a->cfg.on_ipc_message=sh_desktop_receive;
+  return sh_desktop_native.create(&a->cfg,handle);
+}
+static const ShBinding *sh_desktop_find(ShDesktop *a,const char *name) {
+  for(size_t i=0;i<a->count;i++) {
+    const ShBinding *b=&sh_desktop_table[a->bindings[i]];
+    if(!strcmp(b->name,name)) return b;
+  }
+  return NULL;
+}
+static void sh_desktop_ipc(PinoWebView *view,const uint8_t *data,size_t n,void *ctx) {
+  ShDesktop *a=ctx;
+  PinoWebViewIpcOrigin sender=sh_desktop_origin(a->cfg.session_token);
+  if(!a->calls) return;
+  PinoWebViewRequest q=a->queue[a->first].request;
+  size_t offset=a->queue[a->first].offset;
+  if(offset>n || q.args_len>n-offset) return;
+  q.args_ptr=data+offset;
+  const ShBinding *b=sh_desktop_find(a,q.method);
+  PinoString reply=PINO_STR_EMPTY;
+  PinoWebViewIpcResult status=b ? b->call(&q,&reply) :
+    pino_webview_build_err_reply(q.id,"unknown_method","Unknown method.",&reply);
+  if(status==$(g)_OVERSIZED_OUTPUT)
+    status=pino_webview_build_err_reply(q.id,"oversized_output","The reply exceeds 1 MiB.",&reply);
+  else if(status!=$(g)_IPC_OK)
+    status=pino_webview_build_err_reply(q.id,"encoding_error","Cannot encode the reply.",&reply);
+  if(pino_webview_settle(&a->pending,&sender,q.id) && status==$(g)_IPC_OK && pino_webview_state(view)==$(g)_RUNNING)
+    pino_webview_post(view,(const uint8_t *)pino_str_data(&reply),(size_t)pino_str_len(&reply),NULL);
+  a->bytes-=n;
+  a->first=(a->first+1)%32;
+  a->calls--;
+  pino_str_release(reply);
+}
+static inline SV sh_desktop_new(int t,PinoString title,int64_t width,int64_t height,SV assets) {
+  const ShAssetPack *pack=assets.u.ptr;
+  const PinoWebViewAsset *index=NULL;
+  const char *url=$(g)_WINDOWS_ORIGIN "/";
+  if(!pack || !pino_webview_resolve_asset(pack->entries,pack->count,"GET",url,strlen(url),false,&index))
+    return sh_wrap(t,1,sh_str(SH_S("Desktop requires index.html.")));
+  ShDesktop *a=SH_ALLOC(sizeof *a);
+  memset(a,0,sizeof *a);
+  a->refs=1;
+  PinoWebViewConfig cfg={title,width,height,pack->entries,pack->count,sh_desktop_ipc,a};
+  PinoWebViewStatus status={0};
+  if(!pino_webview_create(&cfg,&a->view,&status)) {
+    SH_FREE(a,sizeof *a);
+    return sh_wrap(t,1,sh_str(status.message));
+  }
+  pino_webview_status_drop(&status);
+  SV handle=SH_ZERO;
+  handle.t=$desktop_app_type;
+  handle.u.ptr=a;
+  return sh_wrap(t,0,handle);
+}
+static inline SV sh_desktop_bind(int t,SV app,int i) {
+  ShDesktop *a=app.u.ptr;
+  if(pino_webview_state(a->view)!=$(g)_CREATED)
+    return sh_wrap(t,1,sh_str(SH_S("Bind before starting the window.")));
+  if(sh_desktop_find(a,sh_desktop_table[i].name))
+    return sh_wrap(t,1,sh_str(SH_S("This name is already bound.")));
+  a->bindings[a->count++]=i;
+  return sh_wrap(t,0,SH_ZERO);
+}
+static inline SV sh_desktop_run(int t,SV app) {
+  ShDesktop *a=app.u.ptr;
+  if(sh_desktop_active || pino_webview_state(a->view)!=$(g)_CREATED)
+    return sh_wrap(t,1,sh_str(SH_S("Only one window can run, once.")));
+  if(!sh_desktop_backend.create && !sh_desktop_load()) {
+    pino_webview_close(a->view);
+    return sh_wrap(t,1,sh_str(SH_S("The WebView2 Runtime is unavailable.")));
+  }
+  sh_desktop_retain(a);
+  sh_desktop_active=a;
+  sh_desktop_native=sh_desktop_backend;
+  PinoWebViewBackendV1 bridge=sh_desktop_native;
+  bridge.create=sh_desktop_create;
+  pino_webview_set_test_backend(&bridge);
+  PinoWebViewStatus status={0};
+  bool ok=pino_webview_run(a->view,&status);
+  pino_webview_set_test_backend(&sh_desktop_native);
+  pino_webview_pending_reset(&a->pending,0);
+  sh_desktop_active=NULL;
+  sh_desktop_release(a);
+  if(!ok) return sh_wrap(t,1,sh_str(status.message));
+  pino_webview_status_drop(&status);
+  return sh_wrap(t,0,SH_ZERO);
+}
+""")
+}

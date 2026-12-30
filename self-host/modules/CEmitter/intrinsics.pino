@@ -127,6 +127,14 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
 }
 
 fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int, a string, b string) bool {
+  if x:text:starts_with("__desktop_") {
+    var args = [str(x:typ), a]
+    for i in 1 .. x:args:len { args:push(w:plan:values[x:args[i]]) }
+    if x:text == "__desktop_bind" { args:push(str(x:aux)) }
+    val call = "sh$(x:text:substring(1, x:text:len - 1))($(args:join(",")))"
+    w:add("$dst=$(w:types:unbox(x:typ, call, true));")
+    return true
+  }
   if x:text:starts_with("__sqlite_") {
     emit_sqlite(mut w, f, x, dst)
     return true

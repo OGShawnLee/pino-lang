@@ -1,0 +1,328 @@
+import Workspace
+from Source import SourceFile, Severity
+from Modules import load_with
+from Checker import check_local
+from Lowerer import lower
+from RCPasses import run_passes
+from IR import IRModule, verify_module
+from CEmitter import program_features, emit_c, emit_with_features
+from NativeDeps import CompilerKind, HostOS, plan_build, compile_args, resolve_webview
+from Driver import defaults, execute, kit_roots
+
+val windows = (env("OS") or { yield "" }) == "Windows_NT"
+val user = env("USERPROFILE") or { yield env("HOME") or { yield "" } }
+val api = "import STD::Desktop\n"
+val handlers = """
+struct Flat { text string }
+struct Request { item Flat count int = 7 note Option[string] }
+fn echo(x Flat) Result[Flat, string] { return Result::Success(x) }
+fn nested(x Request) Result[Request, string] { return Result::Success(x) }
+fn fail(x int) Result[int, string] { return Result::Failure("bad input") }
+fn huge(x string) Result[string, string] {
+  var s = x
+  for i in 20 { s += s }
+  return Result::Success(s)
+}
+fn bad(x float) Result[float, string] { return Result::Success(sqrt(x)) }
+fn items(x []int) Result[[]int, string] { return Result::Success(x) }
+fn install(a Desktop::App) Result[void, string] { return a:bind("echo", echo) }
+fn late(a Desktop::App) Result[void, string] { return a:bind("late", echo) }
+fn again(a Desktop::App) Result[void, string] { return a:run() }
+"""
+val program = """
+fn main() Result[void, string] {
+  var count = 0
+  val tick = fn() int { count += 1 return count }
+  val assets = embed_dir("web/")
+  val app = Desktop::new("IPC", 800, 600, assets)?
+  val other = Desktop::new("Other", 600, 400, assets)?
+  late(other)?
+  install(app)?
+  assert install(app):is_failure()
+  app:bind("nested", nested)?
+  app:bind("fail", fail)?
+  app:bind("huge", huge)?
+  app:bind("bad", bad)?
+  app:bind("items", items)?
+  app:run()?
+  assert late(app):is_failure() and again(app):is_failure()
+  assert tick() == 1
+  return Result::Success
+}
+"""
+
+fn build(dir string, tool string, code string) IRModule {
+  val source = SourceFile::new("$dir/main.pino", api + code)
+  val wrapper = SourceFile::new("$dir/stdlib/Desktop/app.pino", read_file("stdlib/Desktop/app.pino"):unwrap())
+  val unit = load_with(source, [wrapper])
+  val checked = check_local(unit, tool)
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error { panic("$(d:code) $(d:message) at $(d:span:start)") }
+  }
+  var m = lower(unit, checked)
+  run_passes(mut m)
+  for issue in verify_module(m) { panic(issue) }
+  return m
+}
+
+fn sample(code string) IRModule { return build("proj", "", code) }
+
+fn absent(m IRModule) {
+  val f = program_features(m, false)
+  assert not f:webview and not f:json
+  for unity in [true, false] {
+    val code = emit_c(m, unity, false)
+    for token in ["PINO_WEBVIEW", "pino_webview_", "sh_desktop_", "sh_asset_", "pino_json", "sj_read"] {
+      assert not code:contains(token)
+    }
+  }
+}
+
+test "unused import adds no desktop, asset or JSON support" { absent(sample("fn main {}")) }
+test "dead bindings do not root handlers or codecs" { absent(sample(handlers + "\nfn main {}")) }
+
+test "run alone links the host without JSON" {
+  val m = sample("fn start(app Desktop::App) { app:run() }")
+  val f = program_features(m, false)
+  assert f:webview and not f:json
+  val c = emit_c(m, true, false)
+  assert c:contains("pino_webview_run(") and not c:contains("pino_json")
+}
+
+test "app projections and copies use owner-local retention" {
+  val c = emit_c(sample(handlers), true, false)
+  assert c:contains("pino_webview_retain(") and c:contains("pino_webview_release(")
+}
+
+test "a reachable registration roots its handler and flat reader" {
+  val m = sample(handlers)
+  val b = m:desktop_bindings[0]
+  val c = emit_c(m, false, false)
+  assert c:contains("sj_flat$(b:input_type)(") and c:contains("sr_write$(b:output_type)(")
+  assert c:contains("res=sh_f$(b:handler)(")
+}
+
+test "two names for the same handler share one adapter" {
+  val c = emit_c(sample(handlers), true, false)
+  assert c:split("static PinoWebViewIpcResult sh_desktop_call"):len == 2
+}
+
+test "binding names remain closed over the live registrations" {
+  val m = sample(handlers + "\nfn main {} test \"only\" { val f = install }")
+  assert not program_features(m, false):webview
+  val c = emit_c(m, true, true)
+  assert c:contains("{\"echo\",sh_desktop_call") and not c:contains("{\"late\",sh_desktop_call")
+}
+
+test "nested request defaults survive pruning" {
+  val m = sample(handlers + "\nfn reg(a Desktop::App) { a:bind(\"nest\", nested) } fn main {} test \"only\" { val f = reg }")
+  val c = emit_c(m, false, true)
+  var initial = -1
+  for b in m:desktop_bindings {
+    if b:name == "nest" { initial = m:defs[b:input_type]:members[1]:initial }
+  }
+  assert initial >= 0 and c:contains("sj_decode(") and c:contains("=sh_f$initial();")
+}
+
+test "Windows loader resolves only beside the executable" {
+  val c = emit_c(sample(handlers), false, false)
+  assert c:contains("GetModuleFileNameW(NULL") and c:contains("LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)")
+  assert c:contains("b->abi_version==PINO_WEBVIEW_ABI_VERSION") and c:contains("b->struct_size==sizeof *b")
+}
+
+test "missing Windows kit fails only for desktop builds" {
+  for code in ["fn main {}", handlers] {
+    val f = program_features(sample(code), false)
+    val plan = plan_build(HostOS::Windows, CompilerKind::TCC, true, true, false, false, false, true, false, f:native_features()):unwrap()
+    assert resolve_webview(plan, "", ""):is_failure() == f:webview
+  }
+}
+
+fn folder() string {
+  val base = Workspace::absolute(if windows then env("TEMP"):unwrap() else temp_dir())
+  val dir = "$base/desktop-$(hex_encode(random_bytes(12):unwrap()))"
+  make_dir(dir):unwrap()
+  make_dir("$dir/web"):unwrap()
+  write_file("$dir/web/index.html", "test"):unwrap()
+  val cc = if windows then "gcc.exe" else "cc"
+  val built = exec_process(cc, ["-std=c99", "tools/asset-pack/main.c", "-o", "$dir/pack.exe"]):unwrap()
+  if built:exit_code != 0 { panic(built:stderr) }
+  return dir
+}
+
+fn clean(dir string) {
+  for file in ["pack.exe", "web/index.html", "app.c", "app.exe", "pino_webview_win.dll", "WebView2Loader.dll"] {
+    if file_exists("$dir/$file") { remove_file("$dir/$file"):unwrap() }
+  }
+  if windows {
+    val path = dir:replace("'", "''")
+    assert exec_process("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "[IO.Directory]::Delete('$path/web')\n[IO.Directory]::Delete('$path')"]):unwrap():exit_code == 0
+  } else { assert exec_process("rmdir", ["$dir/web", dir]):unwrap():exit_code == 0 }
+}
+
+fn staging() {
+  if not windows { return }
+  val dir = folder()
+  val m = build(dir, "$dir/pack.exe", """
+fn main() Result[void, string] {
+  val app = Desktop::new("A", 1, 1, embed_dir("web/"))?
+  return Result::Success
+}
+""")
+  var opts = defaults()
+  opts:cc = "tcc"
+  opts:memory = true
+  opts:output = "$dir/app.exe"
+  val out = execute(m, "build", opts)
+  if out:code != 0 { panic(out:stderr) }
+  val features = program_features(m, false):native_features()
+  val plan = plan_build(HostOS::Windows, CompilerKind::TCC, true, true, false, false, false, true, false, features):unwrap()
+  val kit = path_dir(executable_path():replace("\\", "/"))
+  val dlls = resolve_webview(plan, kit, "$user/.pino"):unwrap():webview_dlls
+  assert dlls:len == 2
+  for dll in dlls {
+    assert read_file("$dir/$(dll:name)"):unwrap() == read_file(dll:source):unwrap()
+  }
+  val run = execute(m, "run", opts)
+  clean(dir)
+  if run:code != 0 or run:stderr != "" { panic(run:stderr) }
+}
+
+# Generate C string literals for the fake browser's exact wire bytes.
+fn wire(s string) string { return json_stringify(JSON::String(s:replace("'", "\""))) }
+
+fn browser() string {
+  var actions = []string
+  for i, row in [
+    ["echo", "{'text':'abc'}", "{'text':'abc'}"],
+    ["nested", "{'item':{'text':'hi'}}", "{'item':{'text':'hi'},'count':7,'note':null}"],
+    ["nested", "{'item':{'text':'hi'},'note':'x'}", "{'item':{'text':'hi'},'count':7,'note':'x'}"],
+    ["items", "[1,2,3]", "[1,2,3]"],
+    ["late", "null", "unknown_method", "Unknown method."],
+    ["echo", "{'text':3}", "invalid_args", "Invalid request."],
+    ["nested", "{'item':{}}", "invalid_args", "Invalid request."],
+    ["fail", "7", "handler_error", "bad input"],
+    ["bad", "-1", "encoding_error", "Cannot encode the reply."],
+    ["huge", "'x'", "oversized_output", "The reply exceeds 1 MiB."]
+  ] {
+    val start = "{'v':1,'id':'$i',"
+    val request = start + "'method':'$(row[0])','args':$(row[1])}"
+    val reply = if row:len == 3 then start + "'ok':true,'value':$(row[2])}" else start + "'ok':false,'error':{'code':'$(row[2])','message':'$(row[3])'}}"
+    actions:push("check($(wire(request)),$(wire(reply)));")
+  }
+  for bad in ["{", "{'v':2,'id':'1','method':'fail','args':7}", "{'v':1,'id':'1','id':'1','method':'fail','args':7}", "{'v':1,'id':'1','method':'fail','args':7,'extra':7}"] {
+    actions:push("check($(wire(bad)),NULL);")
+  }
+  val duplicate = wire("{'v':1,'id':'33','method':'items','args':[42]}")
+  val batch = wire("{'v':1,'id':'%d','method':'items','args':[42]}")
+  val value = wire("{'v':1,'id':'%d','ok':true,'value':[42]}")
+  val busy = wire("{'v':1,'id':'31','ok':false,'error':{'code':'busy','message':'The window is busy.'}}")
+  return """
+static const PinoWebViewBackendConfig *cfg;
+static int posted,failed,drain,next_id;
+static const char *expected;
+static void send_ipc(const char *s,uint64_t token) {
+  cfg->on_ipc_message(cfg->host_ctx,token,(const uint8_t *)s,strlen(s));
+}
+static int32_t start_app(const PinoWebViewBackendConfig *c,void **out) {
+  cfg=c; *out=&posted;
+  if(c->asset_count!=1 || strcmp(c->assets[0].path,"index.html") || c->assets[0].size!=4) failed=1;
+  return 0;
+}
+static int32_t receive(void *h,uint64_t token,const uint8_t *s,size_t n) {
+  char buf[128];
+  if(drain==4) expected=$busy;
+  if(drain==5) {
+    snprintf(buf,sizeof buf,$value,next_id++);
+    expected=buf;
+  }
+  if(h!=&posted || token!=cfg->session_token || !expected || n!=strlen(expected) || memcmp(s,expected,n)) {
+    fprintf(stderr,"Unexpected reply: %.*s\\n",(int)n,s); failed=1;
+  }
+  posted++;
+  if(drain==1) {
+    drain=2;
+    send_ipc($duplicate,token);
+    send_ipc($duplicate,token);
+  } else if(drain==3) {
+    drain=4;
+    for(int i=0;i<32;i++) {
+      snprintf(buf,sizeof buf,$batch,i);
+      send_ipc(buf,token);
+    }
+    drain=5;
+  }
+  return 0;
+}
+static void check(const char *s,const char *reply) {
+  int before=posted;
+  expected=reply;
+  send_ipc(s,cfg->session_token);
+  if(posted!=before+(reply!=NULL)) { fprintf(stderr,"Wrong reply count for %s\\n",s); failed=1; }
+}
+static int32_t run_app(void *h) {
+  (void)h;
+  cfg->on_ready(cfg->host_ctx,cfg->session_token);
+  send_ipc($duplicate,cfg->session_token+1);
+  $(actions:join("\n  "))
+  int before=posted;
+  expected=$(wire("{'v':1,'id':'33','ok':true,'value':[42]}"));
+  drain=1;
+  send_ipc($duplicate,cfg->session_token);
+  if(posted!=before+2) failed=1;
+  drain=3;
+  send_ipc($duplicate,cfg->session_token);
+  if(next_id!=31 || posted!=before+35) failed=1;
+  drain=0;
+  cfg->on_closed(cfg->host_ctx,cfg->session_token);
+  check($duplicate,NULL);
+  return 0;
+}
+static void noop(void *h) { (void)h; }
+int main(int argc,char **argv) {
+#ifdef _WIN32
+  if(!sh_desktop_load()) return 4;
+#endif
+  PinoWebViewBackendV1 fake={1,sizeof fake,start_app,run_app,receive,noop,noop};
+  if(!pino_webview_set_test_backend(&fake)) return 3;
+  int status=program_main(argc,argv);
+  if(status) return status;
+  return failed || posted!=45;
+}
+"""
+}
+
+fn integration(cc CompilerKind, unity bool) {
+  val dir = folder()
+  val m = build(dir, "$dir/pack.exe", handlers + "\n" + program)
+  val f = program_features(m, false)
+  assert f:json and f:webview
+  val target = if windows then HostOS::Windows else HostOS::Linux
+  val plan = plan_build(target, cc, true, true, false, false, unity, true, false, f:native_features()):unwrap()
+  if windows {
+    val kit = path_dir(executable_path():replace("\\", "/"))
+    for dll in resolve_webview(plan, kit, "$user/.pino"):unwrap():webview_dlls {
+      write_file("$dir/$(dll:name)", read_file(dll:source):unwrap()):unwrap()
+    }
+  }
+  val c = emit_with_features(m, plan, false, f)
+  write_file("$dir/app.c", c:replace("int main(int argc", "int program_main(int argc") + browser()):unwrap()
+  var compiler = "gcc"
+  if cc == CompilerKind::TCC {
+    compiler = "tcc"
+    for root in kit_roots(cwd():unwrap(), executable_path(), "$user/.pino") {
+      val path = "$root/tooling/tcc/tcc.exe"
+      if file_exists(path) { compiler = path break }
+    }
+  }
+  val flags = compile_args(plan, "high", "runtime-re", "$dir/app.c", "$dir/app.exe")
+  val built = exec_process(compiler, flags):unwrap()
+  if built:exit_code != 0 or built:stderr != "" { clean(dir) panic("$(built:stdout) $(built:stderr)") }
+  val run = exec_process("$dir/app.exe", []string):unwrap()
+  clean(dir)
+  if run:exit_code != 0 or run:stderr != "" { panic("$(run:exit_code) $(run:stderr)") }
+}
+
+test "Windows build stages both verified libraries and private runs are clean" { staging() }
+test "TCC unity dispatch, errors, admission and teardown" { integration(CompilerKind::TCC, true) }
+test "strict GCC O3 split dispatch, errors, admission and teardown" { integration(CompilerKind::GCC, false) }

@@ -1,6 +1,7 @@
 module CEmitter
 
 from IR import IRModule
+from Assets import AssetFile
 from NativeDeps import BuildPlan, HostOS, CompilerKind, plan_build
 
 pub fn emit_c(m IRModule, unity bool, tests bool) string {
@@ -13,6 +14,16 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
 pub fn emit_with_features(source IRModule, plan BuildPlan, tests bool, options Features) string {
   assert source:rc
   var m = pruned_module(source, options:plan:live)
+  if options:webview {
+    desktop_ownership(mut m)
+    # The host indexes relative paths. PIR stores the leading URL slash.
+    for id in options:asset_ids {
+      for i, file in m:assets[id]:files {
+        val path = file:path:byte_slice(1, file:path:byte_len)
+        m:assets[id]:files[i] = AssetFile { path, mime: file:mime, blob: file:blob, digest: file:digest }
+      }
+    }
+  }
   if options:sqlite { sqlite_ownership(mut m) }
   val types = abi(m, options:plan:used)
   val has_unions = types:union_order:len > 0
@@ -50,8 +61,13 @@ pub fn emit_with_features(source IRModule, plan BuildPlan, tests bool, options F
       }
     }
   }
-  w:add(prelude(options:threads, options:uses_tls, has_unions, options:numeric, options:sqlite))
-  if options:asset_ids:len > 0 { emit_assets(mut w, options:asset_ids) }
+  if options:webview { w:add(desktop_context(m)) }
+  w:add(prelude(options:threads, options:uses_tls, has_unions, options:numeric, options:sqlite, options:webview))
+  if options:asset_ids:len > 0 or options:webview {
+    val start = w:lines:len
+    emit_assets(mut w, options:asset_ids)
+    if options:webview { w:lines[start] = "typedef PinoWebViewAsset ShAssetEntry;" }
+  }
   if options:numeric { w:add(fixed_helpers()) }
   w:add(metadata(m, types, options))
   w:add(layouts(m, types, options:threads))
@@ -81,6 +97,7 @@ pub fn emit_with_features(source IRModule, plan BuildPlan, tests bool, options F
     if i in w:unique_entries { w:add(signature_named(i, f, types, "sh_f$(i)_uniq", i in inline_fns) + ";") }
   }
   if options:json { emit_codecs(mut w) }
+  if options:webview { emit_desktop(mut w, plan:unity) }
   w:add("SV sh_call(int id,SV **args){ (void)args;switch(id){")
   for id in indirect { w:adapter(id, m:funcs[id]) }
   w:add("default: pino_panic_cstr_at(\"Missing function.\",PINO_HERE); return SH_ZERO; }}")
