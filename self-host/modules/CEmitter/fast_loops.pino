@@ -12,6 +12,13 @@ struct FastLoop {
   unchecked_ids set[int]
 }
 
+# A dense element may have any width. The induction variable and its
+# bound must both be Pino int before applying the signed range proofs.
+fn int_loop_comparison(f IRFunc, cond IRInst, op string) bool {
+  return cond:op == Op::Binary and cond:text == op and cond:args:len == 2 and
+    f:insts[cond:args[0]]:typ == integer and f:insts[cond:args[1]]:typ == integer
+}
+
 fn inst_touches_slot(f IRFunc, x IRInst, slot int) bool {
   if slot < 0 { return false }
   if (x:op == Op::Store or x:op == Op::Move or x:op == Op::DropSlot) and x:aux == slot { return true }
@@ -78,7 +85,7 @@ fn try_invariant_bound_fast_loop(mut w Writer, f IRFunc, preds [][]int, head int
   val exit = f:blocks[head]:exit
   if exit:kind != End::Branch or preds[exit:yes]:len != 1 or exit:no < 0 { return }
   val cond = f:insts[exit:value]
-  if cond:op != Op::Binary or cond:text != "<" or cond:args:len != 2 { return }
+  if not int_loop_comparison(f, cond, "<") { return }
   val idx_slot = key_slot_of(f, cond:args[0])
   if idx_slot < 0 or f:slots[idx_slot]:typ != integer or f:slots[idx_slot]:cell { return }
   var bset = set[int]
@@ -193,7 +200,7 @@ fn try_hoare_fast_loop(mut w Writer, f IRFunc, preds [][]int, head int, pre int,
   val exit = f:blocks[head]:exit
   if exit:kind != End::Branch or exit:no < 0 or preds[exit:yes]:len != 1 { return }
   val cond = f:insts[exit:value]
-  if cond:op != Op::Binary or cond:text != "<=" or cond:args:len != 2 { return }
+  if not int_loop_comparison(f, cond, "<=") { return }
   val i_slot = key_slot_of(f, cond:args[0])
   val j_slot = key_slot_of(f, cond:args[1])
   if i_slot < 0 or j_slot < 0 or i_slot == j_slot { return }

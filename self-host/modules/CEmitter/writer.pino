@@ -132,6 +132,19 @@ struct Writer {
     if copy { self:add(types:ref(t, dst, true)) }
   }
 
+  # Use the same native element type as the checked sh_slot path. A
+  # loop-local view can coexist with other accesses in the C function
+  # block, so reserve restrict on dense numbers for a whole-function view.
+  fn vector_view(f IRFunc, slot int, name string, writes bool, whole bool) string {
+    val t = f:slots[slot]:typ
+    val item = m:types:arg(t, 0)
+    val typ = types:names[item]
+    val value = local(f, slot, types, plan:heap)
+    val obj = if writes and slot not in uniq_vecs then "sh_mut($t,&$value)" else value
+    val restrict = if writes and (whole or not fixed_type(item)) then " PINO_RESTRICT" else ""
+    return "ShObj *$name=$obj;$typ *$restrict $(name)d=($typ *)$name->a;int64_t $(name)n=$name->len;(void)$(name)d;(void)$(name)n;"
+  }
+
   mut fn store(t int, place Place, src string) {
     if place:boxed {
       self:add("sh_store(&$(place:value),$(types:box(t, src)));")

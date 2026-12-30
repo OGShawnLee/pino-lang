@@ -77,7 +77,7 @@ fn plan_range_bce(
     val exit = f:blocks[head]:exit
     if exit:kind != End::Branch or preds[exit:yes]:len != 1 { loop_idx:push(-1) continue }
     val cond = f:insts[exit:value]
-    if cond:op != Op::Binary or cond:text != "<" or cond:args:len != 2 { loop_idx:push(-1) continue }
+    if not int_loop_comparison(f, cond, "<") { loop_idx:push(-1) continue }
     val idx_slot = key_slot_of(f, cond:args[0])
     if idx_slot < 0 or f:slots[idx_slot]:typ != integer or f:slots[idx_slot]:cell { loop_idx:push(-1) continue }
     val bval = cond:args[1]
@@ -224,7 +224,9 @@ fn plan_dominating_bounds(mut w Writer, f IRFunc, preds [][]int, head int, block
       for s in cur { out:add(s) }
       for id in f:blocks[b]:code {
         val x = f:insts[id]
-        if (x:op == Op::Index or x:op == Op::IndexAddr) and id in w:loops:views and w:loops:views[id] == view_name {
+        # IndexAddr is only a recipe. Its check runs when the place is
+        # resolved, possibly after another access on the right-hand side.
+        if x:op == Op::Index and id in w:loops:views and w:loops:views[id] == view_name {
           val kslot = key_slot_of(f, x:args[1])
           if kslot >= 0 { out:add(kslot) }
         } else if x:op == Op::Method and x:text == "swap" and id in w:loops:views and w:loops:views[id] == view_name {
@@ -261,7 +263,7 @@ fn plan_dominating_bounds(mut w Writer, f IRFunc, preds [][]int, head int, block
         val kslot = key_slot_of(f, x:args[1])
         if kslot >= 0 {
           if kslot in cur { w:loops:unchecked_views:add(id) }
-          else { cur:add(kslot) }
+          else if x:op == Op::Index { cur:add(kslot) }
         }
       } else if x:op == Op::Method and x:text == "swap" and id in w:loops:views and w:loops:views[id] == view_name {
         val ki = key_slot_of(f, x:args[1])
@@ -540,11 +542,7 @@ fn plan_hoisted_vectors(mut w Writer, f IRFunc, preds [][]int, loops_list [][]in
   if w:types:managed[item] { return }
   if slot not in reads or reads[slot]:len == 0 { return }
   val name = "vec_$slot"
-  val value = local(f, slot, w:types, w:plan:heap)
-  val typ = w:types:names[item]
-  val obj = if slot in writes and slot not in w:uniq_vecs then "sh_mut($(s:typ),&$value)" else value
-  val restrict = if slot in writes then " PINO_RESTRICT" else ""
-  w:loops:hoisted[0] = "ShObj *$name=$obj;$typ *$restrict $(name)d=($typ *)$name->a;int64_t $(name)n=$name->len;(void)$(name)d;(void)$(name)n;"
+  w:loops:hoisted[0] = w:vector_view(f, slot, name, slot in writes, true)
   for id in reads[slot] { w:loops:views[id] = name }
   val loop_idx = plan_range_bce(mut w, f, preds, loops_list, loop_heads, loop_pres, slot, name, len_slots, true)
   var li = 0

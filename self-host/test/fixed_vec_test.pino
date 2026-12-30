@@ -1,0 +1,318 @@
+from Source import SourceFile, Severity
+from Modules import load
+from Checker import check_fixed_unit
+from Lowerer import lower
+from RCPasses import run_passes
+from IR import IRModule, verify_module
+from CEmitter import emit_c, emit_with_features, program_features
+from NativeDeps import HostOS, compiler_kind, plan_build, compile_args
+from Driver import kit_roots
+
+val names = ["i32", "u32", "u64", "f32", "f16"]
+val native = ["int32_t", "uint32_t", "uint64_t", "float", "uint16_t"]
+
+fn build(source string) IRModule {
+  val unit = load(SourceFile::new("dense.pino", source))
+  val checked = check_fixed_unit(unit)
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error { panic("$(d:code) $(d:message) at $(d:span:start)") }
+  }
+  var m = lower(unit, checked)
+  run_passes(mut m)
+  for problem in verify_module(m) { panic(problem) }
+  return m
+}
+
+# Inspect the function alone, excluding the generic SV adapters and runtime.
+fn body(source string, name string) string {
+  val m = build(source)
+  val c = emit_c(m, true, false)
+  for id, f in m:funcs {
+    if f:name != name { continue }
+    for part in c:split(" sh_f$id(") {
+      val lines = part:split("\n")
+      if not lines[0]:ends_with("){") { continue }
+      var out = []string
+      for line in lines {
+        if line:ends_with("){") and (line:contains(" sh_f") or line:starts_with("int main(")) { break }
+        out:push(line)
+      }
+      return out:join("\n")
+    }
+  }
+  panic("Missing $name")
+}
+
+fn loops(t string) string {
+  return """
+fn bump_$t(mut v []$t) {
+  var i = 0
+  for i < v:len {
+    v[i] = $t(v[i] + $t(1))
+    i += 1
+  }
+}
+fn sum_$t(v []$t) int {
+  val n = v:len
+  var i = 0
+  var total = 0
+  for i < n {
+    total += int(v[i])
+    i += 1
+  }
+  return total
+}
+fn walk_$t(v []$t) int {
+  var total = 0
+  for x in v { total += int(x) }
+  for i, x in v { total += (i + 1) * int(x) }
+  return total
+}
+fn limit_$t(mut v []$t, n int) {
+  var i = 0
+  for i < n {
+    v[i] = $t(i)
+    i += 1
+  }
+}
+fn negative_$t(v []$t) int {
+  var i = 0
+  i = -1
+  var total = 0
+  for i < v:len {
+    total += int(v[i])
+    i += 1
+  }
+  return total
+}
+fn grow_$t(mut v []$t) {
+  var i = 0
+  for i < 32 {
+    v:push(v[i])
+    v[i] = $t(i)
+    i += 1
+  }
+}
+fn exercise_$t {
+  var v = [$t(1), $t(4), $t(7)]
+  val old = v
+  bump_$t(mut v)
+  assert sum_$t(old) == 12 and sum_$t(v) == 15
+  assert walk_$t(v) == 51
+  var empty = []$t
+  bump_$t(mut empty)
+  assert walk_$t(empty) == 0 and sum_$t(empty) == 0
+  limit_$t(mut v, 3)
+  assert walk_$t(v) == 11
+  var a = [$t(9)]
+  grow_$t(mut a)
+  assert a:len == 33 and a[31] == $t(31) and a[32] == $t(9)
+}
+"""
+}
+
+fn unboxed(c string) {
+  for token in ["sh_get(", "sh_put(", "sh_int(", "sh_box_", "sh_u64(", "sh_copy(", "sh_drop("] {
+    assert not c:contains(token)
+  }
+}
+
+fn check_views(i int) {
+  val t = names[i]
+  val typ = native[i]
+  val source = loops(t)
+  val update = body(source, "bump_$t")
+  val read = body(source, "sum_$t")
+  assert update:contains("$typ * PINO_RESTRICT vec_0d=($typ *)") and update:contains("=sh_mut(")
+  assert read:contains("$typ * vec_0d=($typ *)") and not read:contains("PINO_RESTRICT")
+  for c in [update, read] {
+    assert c:contains("int64_t vec_0n=") and c:contains("vec_0d[")
+    assert not c:contains("sh_bound(") and not c:contains("sh_slot(")
+    unboxed(c)
+  }
+  val walk = body(source, "walk_$t")
+  assert walk:contains("(($typ *)")
+  unboxed(walk)
+}
+
+test "i32 direct views and iteration" { check_views(0) }
+test "u32 direct views and iteration" { check_views(1) }
+test "u64 direct views and iteration" { check_views(2) }
+test "f32 direct views and iteration" { check_views(3) }
+test "f16 direct views and iteration" { check_views(4) }
+
+test "invariant int bound selects a checked fallback for every width" {
+  for t in names {
+    val c = body(loops(t), "limit_$t")
+    assert c:contains("<=vec_0n") and c:contains("goto bf_") and c:contains("sh_bound(vec_0n,")
+  }
+}
+
+test "negative start keeps the first bounds check" {
+  for t in names {
+    val c = body(loops(t), "negative_$t")
+    assert not c:contains("goto bf_") and c:contains("sh_bound(vec_0n,")
+  }
+}
+
+test "push can reallocate the backing store" {
+  for i, t in names {
+    val c = body(loops(t), "grow_$t")
+    assert not c:contains("PINO_RESTRICT") and not c:contains("ShObj *loop")
+    assert c:contains("sh_slot(") and c:contains("sizeof($(native[i]))")
+  }
+}
+
+val mixed = """
+enum Mode { Up Down Twice Keep }
+fn apply(modes []Mode, v []i32) i32 {
+  var total = i32(0)
+  for i, x in v {
+    val y = match x { when n if n < i32(0) -> -n else -> x }
+    total += match modes[i] {
+      when Mode::Up -> y + i32(1)
+      when Mode::Down -> y - i32(1)
+      when Mode::Twice -> y * i32(2)
+      when Mode::Keep -> y
+    }
+  }
+  return total
+}
+fn partition(mut v []i32, lo int, hi int) {
+  val pivot = v[lo + (hi - lo) // 2]
+  var i = lo
+  var j = hi
+  for i <= j {
+    for v[i] < pivot { i += 1 }
+    for v[j] > pivot { j -= 1 }
+    if i <= j { v:swap(i, j) i += 1 j -= 1 }
+  }
+}
+fn axpy(mut a []f32, b []f32) {
+  var i = 0
+  for i < a:len {
+    a[i] = a[i] + f32(2) * b[i]
+    i += 1
+  }
+}
+fn append(mut a []u64, n u64) { a:push(n) }
+fn extend_values(mut a []u64) {
+  for x in a { append(mut a, x) }
+}
+fn nested(rows [][]f16) int {
+  var n = 0
+  for row in rows { for i, x in row { n += int(x) + i } }
+  return n
+}
+fn delayed(mut a []i32, k int) {
+  for i in 2 {
+    a[k] =
+      a[k] + i32(i)
+  }
+}
+fn exercise {
+  assert apply([Mode::Up, Mode::Down, Mode::Twice, Mode::Keep], [i32(-3), i32(2), i32(4), i32(1)]) == i32(14)
+  var v = [i32(3), i32(2), i32(-1)]
+  partition(mut v, 0, 2)
+  assert v[0] == i32(-1) and v[2] == i32(3)
+  var a = [f32(1.5), f32(-2)]
+  val b = a
+  axpy(mut a, b)
+  assert a[0] == f32(4.5) and a[1] == f32(-6) and b[0] == f32(1.5) and b[1] == f32(-2)
+  var wide = [u64(-1), u64(7)]
+  extend_values(mut wide)
+  assert wide:len == 4 and wide[2] == u64(-1) and wide[3] == u64(7)
+  assert nested([[f16(2), f16(4)], []f16, [f16(5)]]) == 12
+  var singles = []f32 { len: 65536, init: f32(1) }
+  var halves = []f16 { len: 65536, init: f16(2) }
+  bump_f32(mut singles)
+  bump_f16(mut halves)
+  assert sum_f32(singles) == 131072 and sum_f16(halves) == 196608
+}
+"""
+
+fn fixtures() string {
+  var source = mixed
+  for t in names { source += "\n" + loops(t) }
+  return source
+}
+
+test "only Mode selects enum switch dispatch" {
+  val c = body(fixtures(), "apply")
+  assert c:split("switch("):len == 2 and c:contains("sh_cmp")
+}
+
+test "i32 pivot does not enter the legacy Hoare fast path" {
+  val c = body(fixtures(), "partition")
+  assert not c:contains("goto bf_") and c:contains("sh_bound(")
+}
+
+test "shared input and output detach before updating" {
+  val c = body(fixtures(), "axpy")
+  assert not c:contains("PINO_RESTRICT") and c:contains("sh_mut(")
+}
+
+test "a pending write cannot prove its right hand read is in range" {
+  val c = body(fixtures(), "delayed")
+  assert c:contains("=vec_0d[sh_bound(")
+}
+
+fn compiler(cc string, ext string) string {
+  val home = env("USERPROFILE") or { yield env("HOME") or { yield "" } }
+  for root in kit_roots(cwd():unwrap(), executable_path(), "$home/.pino") {
+    for path in ["$root/tooling/$cc/$cc$ext", "$root/tooling/$cc$ext", "$root/$cc$ext"] {
+      if file_exists(path) { return path }
+    }
+  }
+  return "$cc$ext"
+}
+
+fn matrix(cc string, opt string) {
+  var main = "fn main {\n  val argv = args()\n  var a = [i32(1)]\n  if argv:len > 0 {\n    if argv[0] == \"rhs\" { delayed(mut a, 1) }\n"
+  var calls = ["exercise()"]
+  var faults = ["rhs"]
+  for t in names {
+    main += """
+    if argv[0] == "neg_$t" { assert negative_$t([$t(1)]) == 0 }
+    if argv[0] == "end_$t" { var v = [$t(1)] limit_$t(mut v, 2) }
+"""
+    calls:push("exercise_$t()")
+    faults:push("neg_$t")
+    faults:push("end_$t")
+  }
+  val m = build(fixtures() + "\n$main\n  }\n  $(calls:join("\n  "))\n}")
+  val features = program_features(m, false)
+  val windows = (env("OS") or { yield "" }) == "Windows_NT"
+  val host = if windows then HostOS::Windows else HostOS::Linux
+  val plan = plan_build(host, compiler_kind(cc, opt), true, true, true, true, true, true, false, features:native_features()):unwrap()
+  assert not plan:redirected
+  val ext = if windows then ".exe" else ""
+  val dir = if windows then env("TEMP"):unwrap() else temp_dir()
+  val base = "$dir/fixed-vec-$(uuid_v4())"
+  val file = "$base.c"
+  val exe = "$base$ext"
+  write_file(file, emit_with_features(m, plan, false, features)):unwrap()
+  val built = exec_process(compiler(cc, ext), compile_args(plan, opt, "runtime-re", file, exe)):unwrap()
+  remove_file(file):unwrap()
+  if built:exit_code != 0 or built:stderr != "" { panic("$cc $(built:stdout) $(built:stderr)") }
+  val ok = exec_process(exe, []string):unwrap()
+  if ok:exit_code != 0 or ok:stderr != "" {
+    remove_file(exe):unwrap()
+    panic("$cc exit $(ok:exit_code) $(ok:stdout) $(ok:stderr)")
+  }
+  for fault in faults {
+    val result = exec_process(exe, [fault]):unwrap()
+    val index = if fault:starts_with("neg_") then -1 else 1
+    val line = mixed:split("      a[k] +")[0]:split("\n"):len
+    if result:exit_code != 101 or not result:stderr:contains("Index $index is out of range for a vector of length 1") or
+      (fault == "rhs" and not result:stderr:contains("dense.pino:$line:")) {
+        remove_file(exe):unwrap()
+        panic("$cc $fault exit $(result:exit_code) $(result:stderr)")
+      }
+  }
+  remove_file(exe):unwrap()
+}
+
+test "FTLC dense loops, snapshots, aliases and panics" { matrix("ftlc", "high") }
+test "TCC dense loops, snapshots, aliases and panics" { matrix("tcc", "low") }
+test "strict GCC O3 dense loops, snapshots, aliases and panics" { matrix("gcc", "high") }

@@ -2,7 +2,7 @@ module CEmitter
 
 from IR import IRModule, IRFunc, IRInst, Op, End
 from Tokens import integer_value
-from Types import TypeTag, integer, octet, character, text_type
+from Types import integer, octet, character, text_type
 
 # Follow false edges only through single-predecessor, side-effect-free
 # tests of the same SSA value. Guards and payload bindings keep their edges.
@@ -21,9 +21,11 @@ fn chain(m IRModule, a ABI, f IRFunc, start int, preds []int) Chain {
   var result = Chain { subject: obj, field: "", blocks: []int, cases: []string, fallback: start, skip: 0 }
   if obj < 0 { return result }
   val typ = f:insts[obj]:typ
-  val is_enum = m:types:types[typ]:kind == TypeTag::Enum
+  # i32 shares int32_t storage with enums. Only actual tags and the
+  # legacy literal domains below can become C switch cases.
+  if fixed_type(typ) { return result }
   val is_vu = a:value_union(typ)
-  val tags = is_enum or is_vu
+  val tags = a:enums[typ] or is_vu
   if is_vu { result:field = ".tag" }
   if not tags and typ != integer and typ != character and typ != octet { return result }
   var seen = set[string]

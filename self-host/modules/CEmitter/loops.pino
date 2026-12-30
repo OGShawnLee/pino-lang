@@ -200,11 +200,7 @@ fn plan_vectors(mut w Writer, f IRFunc, preds [][]int, head int, pre int, blocks
     for id in slot_reads { if id in w:loops:views { conflict = true break } }
     if conflict { continue }
     val name = "loop$(head)_$slot"
-    val value = local(f, slot, w:types, w:plan:heap)
-    val typ = w:types:names[item]
-    val obj = if slot in writes and slot not in w:uniq_vecs then "sh_mut($(s:typ),&$value)" else value
-    val restrict = if slot in writes then " PINO_RESTRICT" else ""
-    val init = "ShObj *$name=$obj;$typ *$restrict $(name)d=($typ *)$name->a;int64_t $(name)n=$name->len;(void)$(name)d;(void)$(name)n;"
+    val init = w:vector_view(f, slot, name, slot in writes, false)
     if pre in w:loops:before { w:loops:before[pre] += init }
     else { w:loops:before[pre] = init }
     for id in slot_reads { w:loops:views[id] = name }
