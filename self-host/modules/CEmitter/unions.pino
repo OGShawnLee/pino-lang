@@ -30,7 +30,7 @@ fn empty_union_plan() UnionPlan {
 
 fn rec_union_field_ok(m IRModule, owner int, ft int) bool {
   if ft == owner { return true }
-  if ft >= integer and ft <= character { return true }
+  if (ft >= integer and ft <= character) or fixed_type(ft) { return true }
   if ft == text_type { return true }
   return m:types:types[ft]:kind == TypeTag::Enum
 }
@@ -179,10 +179,13 @@ fn emit_union_helpers(m IRModule, a ABI, u UnionInfo, threads bool, mut lines []
     else "return p->tag;"
   lines:push("static inline int sh_tag_u$t(const ShU$t *p){$tag_body}")
   lines:push("static inline SV sh_box_u$t(ShU$t *p){SV v={0};v.t=$t;v.u.ptr=p;return v;}")
-  # Equality matches ShObj sh_eq: pointer identity short-circuits.
-  lines:push("static bool sh_eq_u$t(const ShU$t *a,const ShU$t *b){")
-  lines:push("if(a==b)return true;")
-  if u:null_tag >= 0 { lines:push("if(!a || !b)return false;") }
+  # A shared node may contain a NaN. The nullary arm remains reflexive.
+  val numeric = numeric_keys(a)
+  val param = if numeric then ",bool key_mode" else ""
+  val mode = if numeric then ",key_mode" else ""
+  lines:push("static bool sh_eq_u$t(const ShU$t *a,const ShU$t *b$param){")
+  if u:null_tag >= 0 { lines:push("if(!a || !b)return a==b;") }
+  lines:push(if numeric then "if(a==b && !sh_may_nan($t))return true;" else "if(a==b)return true;")
   if not u:no_tag_field { lines:push("if(a->tag!=b->tag)return false;") }
   for pt in u:payload_tags {
     if not u:no_tag_field { lines:push("if(a->tag==$pt){") }
@@ -190,7 +193,8 @@ fn emit_union_helpers(m IRModule, a ABI, u UnionInfo, threads bool, mut lines []
     for i, ft in u:variant_fields[pt] {
       val fa = union_field_path(u, pt, i, "a")
       val fb = union_field_path(u, pt, i, "b")
-      if ft == t { checks:push("sh_eq_u$t($fa,$fb)") }
+      if ft == t { checks:push("sh_eq_u$t($fa,$fb$mode)") }
+      else if m:types:is_fixed_float(ft) { checks:push(fixed_float_equal(ft, fa, fb)) }
       else if ft == text_type { checks:push("pino_str_eq($fa,$fb)") }
       else { checks:push("($fa==$fb)") }
     }
@@ -198,7 +202,7 @@ fn emit_union_helpers(m IRModule, a ABI, u UnionInfo, threads bool, mut lines []
     if not u:no_tag_field { lines:push("}") }
   }
   lines:push("return true;}")
-  # Hash matches operations.pino sh_hash byte-for-byte.
+  # Hash active fields through the same canonical hash as boxed keys.
   lines:push("static uint64_t sh_hash_u$t(const ShU$t *p){")
   lines:push("int tg=sh_tag_u$t(p);uint64_t h=(uint64_t)tg;")
   for pt in u:payload_tags {
@@ -284,8 +288,10 @@ fn emit_union_helpers(m IRModule, a ABI, u UnionInfo, threads bool, mut lines []
 }
 
 fn emit_union_dispatch(m IRModule, a ABI, threads bool) string {
-  if a:union_order:len == 0 { return "" }
+  val nan_types = emit_nan_types(m, a)
+  if a:union_order:len == 0 { return nan_types }
   var lines = ["void sh_append(PinoString *s,PinoString part);void sh_render(PinoString *s,SV v,bool nested);"]
+  if nan_types != "" { lines:push(nan_types) }
   var infos = []UnionInfo
   for t in a:union_order {
     val u = describe_union(m, t)
@@ -296,7 +302,9 @@ fn emit_union_dispatch(m IRModule, a ABI, threads bool) string {
   var inc = ["void sh_u_inc(int t,void *p){switch(t){"]
   var dec = ["void sh_u_dec(int t,void *p){switch(t){"]
   var tag = ["int sh_u_tag(int t,const void *p){switch(t){"]
-  var eq = ["bool sh_u_eq(int t,const void *a,const void *b){switch(t){"]
+  val param = if numeric_keys(a) then ",bool key_mode" else ""
+  val mode = if numeric_keys(a) then ",key_mode" else ""
+  var eq = ["bool sh_u_eq(int t,const void *a,const void *b$param){switch(t){"]
   var hash = ["uint64_t sh_u_hash(int t,const void *p){switch(t){"]
   var show = ["void sh_u_show(PinoString *s,int t,const void *p){switch(t){"]
   for u in infos {
@@ -304,7 +312,7 @@ fn emit_union_dispatch(m IRModule, a ABI, threads bool) string {
     inc:push("case $t:sh_inc_u$t(p);return;")
     dec:push("case $t:sh_dec_u$t(p);return;")
     tag:push("case $t:return sh_tag_u$t(p);")
-    eq:push("case $t:return sh_eq_u$t(a,b);")
+    eq:push("case $t:return sh_eq_u$t(a,b$mode);")
     hash:push("case $t:return sh_hash_u$t(p);")
     show:push("case $t:sh_show_u$t(s,p);return;")
   }

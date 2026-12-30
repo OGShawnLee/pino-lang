@@ -294,8 +294,9 @@ fn binary(op string, t int, left int, right int, a string, b string, types ABI) 
     if op == "!=" { return "!sh_eq_vu$left($a,$b)" }
   }
   if left == right and types:unboxed_union(left) {
-    if op == "==" { return "sh_eq_u$left($a,$b)" }
-    if op == "!=" { return "!sh_eq_u$left($a,$b)" }
+    val mode = if numeric_keys(types) then ",false" else ""
+    if op == "==" { return "sh_eq_u$left($a,$b$mode)" }
+    if op == "!=" { return "!sh_eq_u$left($a,$b$mode)" }
   }
   if left == right and types:enums[left] { return "$a$op$b" }
   return ""

@@ -1,0 +1,77 @@
+module CEmitter
+
+from IR import IRModule
+from Types import TypeTag, i32_type, u32_type, u64_type, f32_type, f16_type
+
+fn numeric_keys(a ABI) bool {
+  for t in i32_type .. (f16_type + 1) { if t in a:used { return true } }
+  return false
+}
+
+# Follow the same stored fields and variant payloads as ABI reachability.
+# Work backwards from the two floating leaves, so recursive types reach a
+# fixed point and a shared reference can still short-circuit unrelated types.
+fn emit_nan_types(m IRModule, a ABI) string {
+  if not numeric_keys(a) { return "" }
+  var parents = map[int, []int]
+  var floats = TypeUses { used: set[int], queue: []int }
+  for t in a:used {
+    val kind = m:types:types[t]:kind
+    if t == f16_type or t == f32_type or kind == TypeTag::Interface {
+      floats:include(t)
+      continue
+    }
+    if kind == TypeTag::Function or kind == TypeTag::Handle { continue }
+    var children = TypeUses { used: set[int], queue: []int }
+    children:expand(m, t)
+    for child in children:queue {
+      if child not in parents { parents[child] = []int }
+      parents[child]:push(t)
+    }
+  }
+  var head = 0
+  for head < floats:queue:len {
+    val child = floats:queue[head]
+    head += 1
+    if child in parents { for t in parents[child] { floats:include(t) } }
+  }
+  var cases = []string
+  for t in m:types:types:len {
+    if t in floats:used { cases:push("case $t:") }
+  }
+  if cases:len == 0 { return "static bool sh_may_nan(int t){(void)t;return false;}" }
+  return "static bool sh_may_nan(int t){switch(t){$(cases:join(""))return true;default:return false;}}"
+}
+
+# Hashing is only used for keys. Both float helpers discard NaN payloads
+# and zero signs without touching any stored value, including boxed halves.
+fn fixed_key_hash() string {
+  return """
+  if (v.t==$i32_type || v.t==$u32_type) return sh_mix((uint64_t)v.u.i);
+  if (v.t==$u64_type) return sh_mix(v.u.u64);
+  if (v.t==$f32_type) return sh_mix(pino_f32_hash_bits(v.u.f32));
+  if (v.t==$f16_type) return sh_mix(pino_f16_hash_bits((uint16_t)v.u.i));
+"""
+}
+
+fn fixed_float_equal(t int, a string, b string) string {
+  val key = if t == f16_type then "pino_f16_key_eq" else "pino_f32_key_eq"
+  return "(key_mode ? $key($a,$b) : $(fixed_binary(t, "==", a, b)))"
+}
+
+fn fixed_key_equal() string {
+  return """
+  if (a.t==$u64_type) return a.u.u64==b.u.u64;
+  if (a.t==$f32_type) return $(fixed_float_equal(f32_type, "a.u.f32", "b.u.f32"));
+  if (a.t==$f16_type) return $(fixed_float_equal(f16_type, "(uint16_t)a.u.i", "(uint16_t)b.u.i"));
+"""
+}
+
+fn fixed_key_declarations() string {
+  return """
+static bool sh_may_nan(int t);
+static bool sh_eq_mode(SV a,SV b,bool key_mode);
+bool sh_eq(SV a,SV b) { return sh_eq_mode(a,b,false); }
+static inline bool sh_key_eq(SV a,SV b) { return sh_eq_mode(a,b,true); }
+"""
+}

@@ -1,0 +1,268 @@
+from Source import SourceFile, Severity
+from Modules import load
+from Checker import check_fixed_unit
+from Lowerer import lower
+from RCPasses import run_passes
+from IR import IRModule, verify_module
+from CEmitter import emit_c, emit_with_features, program_features
+from NativeDeps import HostOS, compiler_kind, plan_build, compile_args
+from Driver import kit_roots
+from Types import i32_type, u32_type, u64_type, f16_type
+
+val definitions = """
+struct Sample { stamp byte x f32 y f16 }
+union Small { Item(f16) Empty }
+union Tagged { Item(Sample) Empty }
+union Boxed { Item([]f32, f16) Empty }
+union Chain { End Link(f16, f32, Chain) }
+fn pair(x f32, y f16) @(x f32, y f16) { return @(x, y) }
+"""
+
+# Each row gives a type, a key expression and a distinct finite key
+# expression for filling the tables. Substitute X and Y with two NaN/zero
+# encodings to exercise both equality relations on the same values.
+val keys = [
+  ["f32", "X", "f32(j)"],
+  ["f16", "Y", "f16(j)"],
+  ["[]f32", "[X, f32(3)]", "[f32(j)]"],
+  ["[]f16", "[Y, f16(3)]", "[f16(j)]"],
+  ["Sample", "Sample { stamp: byte(5), x: X, y: Y }", "Sample { stamp: byte(j), x: f32(j), y: f16(j) }"],
+  ["Small", "Small::Item(Y)", "Small::Item(f16(j))"],
+  ["Tagged", "Tagged::Item(Sample { stamp: byte(1), x: X, y: Y })", "Tagged::Item(Sample { stamp: byte(j), x: f32(j), y: f16(j) })"],
+  ["Boxed", "Boxed::Item([X], Y)", "Boxed::Item([f32(j)], f16(j))"],
+  ["Chain", "Chain::Link(f16(1), f32(2), Chain::Link(Y, X, Chain::End))", "Chain::Link(f16(j), f32(j), Chain::End)"],
+  ["[]Small", "[Small::Item(Y)]", "[Small::Item(f16(j))]"],
+  ["map[int, f32]", "map[int, f32] { 1 -> X }", "map[int, f32] { 1 -> f32(j) }"]
+]
+
+fn sample(row []string) string {
+  val t = row[0]
+  val first = row[1]:replace("X", "a"):replace("Y", "h")
+  val other = row[1]:replace("X", "b"):replace("Y", "k")
+  val pos = row[1]:replace("X", "f32(0.0)"):replace("Y", "f16(0.0)")
+  val neg = row[1]:replace("X", "f32(-0.0)"):replace("Y", "f16(-0.0)")
+  return """
+  val x = $first
+  val y = $other
+  val p = $pos
+  val q = $neg
+  assert x != x and x != y and x != $first
+  val zeros = [p]
+  assert p == q and q in zeros
+  val v = [x]
+  val alias = v
+  assert v != alias and v != [x] and v != [y] and x not in v
+  for n in [0, 9, 100] {
+    var s = set[$t] { x, p }
+    var m = map[$t, int] { x -> 11, p -> 22 }
+    var other_s = set[$t] { q, y }
+    var other_m = map[$t, int] { q -> 22, y -> 11 }
+    for i in n {
+      val j = i + 1
+      val entry = $(row[2])
+      s:add(entry)
+      m[entry] = j
+      other_s:add(entry)
+      other_m[entry] = j
+    }
+    assert s == other_s and m == other_m
+    assert y in s and q in s and y in m and q in m
+    assert m[y] == 11 and m[q] == 22
+    s:add(y)
+    s:add(q)
+    m[y] = 33
+    m[q] = 44
+    assert s:len == n + 2 and m:len == n + 2
+    assert m[x] == 33 and m[p] == 44 and m != other_m
+    val saved = m
+    assert m:remove(y):unwrap() == 33 and m:remove(q):unwrap() == 44
+    s:remove(y)
+    s:remove(q)
+    assert x not in s and p not in s and x not in m and p not in m
+    assert s:len == n and m:len == n and saved[x] == 33 and saved[p] == 44
+  }
+"""
+}
+
+fn values(t string, nan string) string {
+  return """
+  val x = $nan
+  val m = map[int, $t] { 7 -> x }
+  val alias = m
+  assert m != m and m != alias and m != map[int, $t] { 7 -> x }
+  assert map[int, $t] { 7 -> $t(0.0) } == map[int, $t] { 7 -> $t(-0.0) }
+  val nested = map[int, []$t] { 7 -> [x] }
+  assert nested != nested
+  val boxed = [Option::Some(x)]
+  assert boxed != boxed and Option::Some(x) not in boxed
+"""
+}
+
+fn integers(t string, high string) string {
+  return """
+  val hi = $t($high)
+  val last = $t(-1)
+  var s = set[$t] { hi, last }
+  var m = map[$t, int] { hi -> 7, last -> 8 }
+  var other = map[$t, int] { last -> 8, hi -> 7 }
+  for i in 257 {
+    s:add($t(i))
+    m[$t(i)] = i
+    other[$t(256 - i)] = 256 - i
+  }
+  assert hi != last and hi in s and last in s
+  assert m == other and m[hi] == 7 and m[last] == 8
+  assert s:len == 259 and m:len == 259
+  for i in 257 { assert $t(i) in s and m[$t(i)] == i }
+  s:remove(hi)
+  assert hi not in s and last in s and m:remove(last):unwrap() == 8
+  assert last not in m and hi in m
+"""
+}
+
+fn build(source string) IRModule {
+  val unit = load(SourceFile::new("keys.pino", source))
+  val checked = check_fixed_unit(unit)
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error { panic("$(d:code) $(d:message) at $(d:span:start)") }
+  }
+  var m = lower(unit, checked)
+  run_passes(mut m)
+  for problem in verify_module(m) { panic(problem) }
+  return m
+}
+
+fn compiler(cc string, ext string) string {
+  val home = env("USERPROFILE") or { yield env("HOME") or { yield "" } }
+  for root in kit_roots(cwd():unwrap(), executable_path(), "$home/.pino") {
+    for path in ["$root/tooling/$cc/$cc$ext", "$root/tooling/$cc$ext", "$root/$cc$ext"] {
+      if file_exists(path) { return path }
+    }
+  }
+  return "$cc$ext"
+}
+
+# Tuple syntax is return-only. Exercise the returned SV directly through
+# the same lookup routine used by indexed maps (stride 2) and sets (1).
+fn probe(pair int, calls []string) string {
+  return """
+#define CHECK(x) do { if (!(x)) { fprintf(stderr,"failure at %d: %s\\n",__LINE__,#x); return 1; } } while(0)
+static float single(uint32_t n) { float x; memcpy(&x,&n,4); return x; }
+int main(int argc,char **argv) {
+  float a=single(0x7fc01234U),b=single(0xffc05678U);
+  uint16_t h=0x7e55,k=0xfe99;
+  SV f=sh_box_f32(a),g=sh_box_f32(b),r=sh_int($f16_type,h),s=sh_int($f16_type,k);
+  CHECK(!sh_eq(f,g) && sh_key_eq(f,g) && sh_hash(f)==sh_hash(g));
+  CHECK(!sh_eq(r,s) && sh_key_eq(r,s) && sh_hash(r)==sh_hash(s));
+  CHECK(!sh_key_eq(f,r));
+  CHECK(sh_hash(sh_box_f32(-0.0f))==sh_hash(sh_box_f32(0.0f)));
+  CHECK(sh_hash(sh_int($f16_type,0x8000))==sh_hash(sh_int($f16_type,0)));
+  CHECK(sh_hash(sh_u64(UINT64_MAX))==sh_mix(UINT64_MAX));
+  CHECK(sh_hash(sh_u64(UINT64_C(1)<<63))==sh_mix(UINT64_C(1)<<63));
+  /* Find a real initial-bucket collision regardless of the hash seed. */
+  int tags[3]={$i32_type,$u32_type,$u64_type};
+  for (int t=0;t<3;t++) {
+    SV candidates[17],items[2];
+    int seen[16]={0};
+    for (int j=0;j<17;j++) {
+      candidates[j]=tags[t]==$u64_type ? sh_u64(UINT64_MAX-j) : sh_int(tags[t],j);
+      size_t slot=sh_hash(candidates[j])&15;
+      if (seen[slot]) {
+        items[0]=candidates[seen[slot]-1]; items[1]=candidates[j];
+        ShObj table;
+        memset(&table,0,sizeof table);
+        table.a=items; table.len=2;
+        CHECK(sh_lookup(&table,items[0],1)==0 && sh_lookup(&table,items[1],1)==1);
+        sh_forget(&table);
+        break;
+      }
+      seen[slot]=j+1;
+    }
+  }
+  SV x=sh_f$pair(a,0x8000),y=sh_f$pair(b,0);
+  CHECK(!sh_eq(x,x) && !sh_eq(x,y) && sh_key_eq(x,y) && sh_hash(x)==sh_hash(y));
+  for (int stride=1;stride<=2;stride++) {
+    SV items[2];
+    items[0]=x; items[1]=sh_int(3,7);
+    ShObj table;
+    memset(&table,0,sizeof table);
+    table.a=items; table.len=stride;
+    CHECK(sh_lookup(&table,y,stride)==0);
+    sh_forget(&table);
+  }
+  sh_drop(x); sh_drop(y);
+  $(calls:join("\n  "))
+  return program_main(argc,argv);
+}
+"""
+}
+
+fn execute(cc string, opt string, bodies []string) {
+  var source = definitions
+  for i, body in bodies {
+    source += "\nfn trial$i(a f32, b f32, h f16, k f16) {\n$body\n}\n"
+  }
+  val m = build(source)
+  var calls = []string
+  var pair = -1
+  for id, f in m:funcs {
+    if f:name == "pair" { pair = id }
+    if f:name:starts_with("trial") { calls:push("sh_f$id(a,b,h,k);") }
+  }
+  assert pair >= 0 and calls:len == bodies:len
+  val features = program_features(m, false)
+  val windows = (env("OS") or { yield "" }) == "Windows_NT"
+  val host = if windows then HostOS::Windows else HostOS::Linux
+  val plan = plan_build(host, compiler_kind(cc, opt), true, true, true, true, true, true, false, features:native_features()):unwrap()
+  assert not plan:redirected
+  val c = emit_with_features(m, plan, false, features)
+  val code = c:replace("int main(int argc", "int program_main(int argc") + probe(pair, calls)
+  val ext = if windows then ".exe" else ""
+  val dir = if windows then env("TEMP"):unwrap() else temp_dir()
+  val base = "$dir/fixed-keys-$(uuid_v4())"
+  val file = "$base.c"
+  val exe = "$base$ext"
+  write_file(file, code):unwrap()
+  val built = exec_process(compiler(cc, ext), compile_args(plan, opt, "runtime-re", file, exe)):unwrap()
+  remove_file(file):unwrap()
+  if built:exit_code != 0 or built:stderr != "" { panic("$cc $(built:stdout) $(built:stderr)") }
+  val result = exec_process(exe, []string):unwrap()
+  remove_file(exe):unwrap()
+  if result:exit_code != 0 or result:stderr != "" { panic("$cc exit $(result:exit_code) $(result:stdout) $(result:stderr)") }
+}
+
+fn matrix(cc string, opt string) {
+  var bodies = []string
+  for row in keys { bodies:push(sample(row)) }
+  bodies:push(values("f32", "a"))
+  bodies:push(values("f16", "h"))
+  bodies:push(integers("i32", "-2147483648"))
+  bodies:push(integers("u32", "2147483648"))
+  bodies:push(integers("u64", "9223372036854775808"))
+  execute(cc, opt, bodies)
+}
+
+fn key(i int) { execute("tcc", "low", [sample(keys[i])]) }
+
+test "f32 NaNs and zeros before and after rehash" { key(0) }
+test "f16 NaNs and zeros before and after rehash" { key(1) }
+test "dense f32 vectors distinguish membership and key matching" { key(2) }
+test "dense f16 vectors distinguish membership and key matching" { key(3) }
+test "structs compare and hash active fields" { key(4) }
+test "tagged half payloads use IEEE value equality" { key(5) }
+test "tagged records recurse into both floating widths" { key(6) }
+test "boxed unions recurse into vector payloads" { key(7) }
+test "recursive union aliases compare active nodes" { key(8) }
+test "vectors of tagged values retain both equality modes" { key(9) }
+test "a map used as an outer key remains findable" { key(10) }
+test "f32 map values retain IEEE equality" { execute("tcc", "low", [values("f32", "a")]) }
+test "f16 map values retain IEEE equality" { execute("tcc", "low", [values("f16", "h")]) }
+test "non-numeric programs omit key helpers" {
+  val code = emit_c(build("fn main { val m = map[int, int] { 1 -> 2 } assert 1 in m }"), false, false)
+  for marker in ["sh_eq_mode", "sh_key_eq(", "sh_may_nan", "pino_f16_key_eq", "pino_f32_key_eq"] {
+    assert not code:contains(marker)
+  }
+}
+test "TCC full key and value matrix" { matrix("tcc", "low") }
+test "FTLC full key and value matrix" { matrix("ftlc", "high") }
+test "strict GCC O3 LTO full key and value matrix" { matrix("gcc", "high") }

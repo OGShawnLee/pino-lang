@@ -12,16 +12,15 @@ fn prelude(threads bool, uses_tls bool, has_unions bool, numeric bool) string {
   if (v.t==$f32_type) return v.u.f32;
   if (v.t==$f16_type) return pino_f16_to_f64((uint16_t)v.u.i);
 """ else ""
-  val hash = if numeric then """
-  if (v.t==$u64_type) return sh_mix(v.u.u64);
-  if (v.t==$f32_type) return sh_mix(pino_f32_hash_bits(v.u.f32));
-  if (v.t==$f16_type) return sh_mix(pino_f16_hash_bits((uint16_t)v.u.i));
-""" else ""
-  val equal = if numeric then """
-  if (a.t==$u64_type) return a.u.u64==b.u.u64;
-  if (a.t==$f32_type) return a.u.f32==b.u.f32;
-  if (a.t==$f16_type) return sh_num(a)==sh_num(b);
-""" else ""
+  val hash = if numeric then fixed_key_hash() else ""
+  val equal = if numeric then fixed_key_equal() else ""
+  val eq_decl = if numeric then fixed_key_declarations() else "bool sh_eq(SV a,SV b);"
+  val eq_body = if numeric then "static bool sh_eq_mode(SV a,SV b,bool key_mode)" else "bool sh_eq(SV a,SV b)"
+  val eq_key = if numeric then "sh_key_eq" else "sh_eq"
+  val eq_field = if numeric then "sh_eq_mode" else "sh_eq"
+  val mode = if numeric then ",key_mode" else ""
+  val param = if numeric then ",bool key_mode" else ""
+  val alias = if numeric then "x==y && !sh_may_nan(a.t)" else "x==y"
   val keep_tls = if uses_tls then "  else if (v.t==$tls_stream) $(tls_prefix())stream_retain(v.u.ptr);" else ""
   val drop_tls = if uses_tls then "  else if (v.t==$tls_stream) $(tls_prefix())stream_release(v.u.ptr);" else ""
   val retain = if threads then """
@@ -32,13 +31,13 @@ fn prelude(threads bool, uses_tls bool, has_unions bool, numeric bool) string {
   else if (sh_kind(v.t)==SH_CHANNEL) $(chan_prefix())release(v.u.ptr);
   else if (sh_kind(v.t)==SH_TASK) $(task_prefix())release(v.u.ptr);
 """ else ""
-  val u_proto = if has_unions then "void sh_u_inc(int t,void *p);void sh_u_dec(int t,void *p);int sh_u_tag(int t,const void *p);bool sh_u_eq(int t,const void *a,const void *b);uint64_t sh_u_hash(int t,const void *p);void sh_u_show(PinoString *s,int t,const void *p);\n" else ""
+  val u_proto = if has_unions then "void sh_u_inc(int t,void *p);void sh_u_dec(int t,void *p);int sh_u_tag(int t,const void *p);bool sh_u_eq(int t,const void *a,const void *b$param);uint64_t sh_u_hash(int t,const void *p);void sh_u_show(PinoString *s,int t,const void *p);\n" else ""
   val u_thread_proto = if has_unions and threads then "int64_t sh_u_count(int t,const void *p);SV sh_u_field(int t,const void *p,int64_t i);SV sh_u_make(int t,int tag,SV *a,int64_t n);\n" else ""
   val u_copy = if has_unions then "  else if (sh_kind(v.t)==SH_REC_UNION) sh_u_inc(v.t,v.u.ptr);\n" else ""
   val u_drop = if has_unions then "  else if (sh_kind(v.t)==SH_REC_UNION) sh_u_dec(v.t,v.u.ptr);\n" else ""
   val u_tag = if has_unions then "if (sh_kind(v.t)==SH_REC_UNION) return sh_u_tag(v.t,v.u.ptr); " else ""
   val u_hash = if has_unions then "  if (k==SH_REC_UNION) return sh_u_hash(v.t,v.u.ptr);\n" else ""
-  val u_eq = if has_unions then "  if (k==SH_REC_UNION) return sh_u_eq(a.t,a.u.ptr,b.u.ptr);\n" else ""
+  val u_eq = if has_unions then "  if (k==SH_REC_UNION) return sh_u_eq(a.t,a.u.ptr,b.u.ptr$mode);\n" else ""
   return """
 #include <math.h>
 #include <stdio.h>
@@ -346,7 +345,7 @@ static void sh_map_room(ShObj *o) {
   if (PINO_UNLIKELY(o->cap && extra>INT64_MAX-o->cap)) pino_panic_cstr_at("Invalid capacity.",PINO_HERE);
   sh_reserve(o,o->cap ? o->cap+extra : (o->elem==SH_STRING_INT ? 8 : 4));
 }
-bool sh_eq(SV a,SV b);
+$eq_decl
 /* The entries vector owns keys and fixes iteration order. Buckets contain
  * offsets plus one. Appends (including JSON) are indexed on the next lookup.
  * Copies start cold and compaction invalidates all offsets. */
@@ -529,7 +528,7 @@ int64_t sh_lookup(ShObj *o,SV key,int stride) {
   size_t slot=sh_hash(key)&mask;
   while (idx->slots[slot]) {
     int64_t i=idx->slots[slot]-1;
-    if (sh_eq(o->a[i],key)) return i;
+    if ($eq_key(o->a[i],key)) return i;
     slot=(slot+1)&mask;
   }
   return -1;
@@ -569,12 +568,16 @@ int64_t sh_find(SV v,SV key) {
     }
     return -1;
   }
-  if ((kind==SH_MAP && o->len>=16) || (kind==SH_SET && o->len>=8))
-    return sh_lookup(o,key,kind==SH_MAP ? 2 : 1);
-  for (int64_t i=0;i<o->len;i+=kind==SH_MAP ? 2 : 1) if (sh_eq(o->a[i],key)) return i;
+  if (kind==SH_MAP || kind==SH_SET) {
+    int stride=kind==SH_MAP ? 2 : 1;
+    if (o->len>=8*stride) return sh_lookup(o,key,stride);
+    for (int64_t i=0;i<o->len;i+=stride) if ($eq_key(o->a[i],key)) return i;
+    return -1;
+  }
+  for (int64_t i=0;i<o->len;i++) if (sh_eq(o->a[i],key)) return i;
   return -1;
 }
-bool sh_eq(SV a,SV b) {
+$eq_body {
   if (a.t!=b.t) return (a.t==3 || a.t==4) && (b.t==3 || b.t==4) && sh_num(a)==sh_num(b);
   if (a.t==8) return pino_str_eq(a.u.s,b.u.s);
   if (a.t==9) return pino_str_eq(a.u.re->pattern,b.u.re->pattern);
@@ -584,7 +587,7 @@ bool sh_eq(SV a,SV b) {
   if (k==SH_HANDLE) return a.u.h.index==b.u.h.index && a.u.h.gen==b.u.h.gen;
   if (k<SH_VECTOR) return a.u.i==b.u.i;
   ShObj *x=a.u.o,*y=b.u.o;
-  if (x==y) return true;
+  if ($alias) return true;
   if (k==SH_MAP) { if (sh_map_len(x)!=sh_map_len(y)) return false; }
   else if (x->len!=y->len || x->tag!=y->tag || k==SH_FUNCTION) return false;
   if (k==SH_VECTOR && x->elem==y->elem && (x->elem==3 || x->elem==6))
@@ -598,16 +601,18 @@ bool sh_eq(SV a,SV b) {
       if (j<0) return false;
       if (k==SH_MAP) {
         SV u=sh_get(x,++i),v=sh_get(y,j+1);
-        bool same=sh_eq(u,v);
+        /* Matching keys does not switch values into key mode. Only an
+         * entire map embedded in an outer key inherits that mode. */
+        bool same=$eq_field(u,v$mode);
         sh_drop(u); sh_drop(v);
         if (!same) return false;
       }
     } else if (x->elem) {
       SV u=sh_get(x,i),v=sh_get(y,i);
-      bool same=sh_eq(u,v);
+      bool same=$eq_field(u,v$mode);
       sh_drop(u); sh_drop(v);
       if (!same) return false;
-    } else if (!sh_eq(x->a[i],y->a[i])) return false;
+    } else if (!$eq_field(x->a[i],y->a[i]$mode)) return false;
   }
   return true;
 }

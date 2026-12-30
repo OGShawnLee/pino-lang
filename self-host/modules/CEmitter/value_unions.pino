@@ -87,7 +87,8 @@ fn emit_value_union_helpers(m IRModule, a ABI, u UnionInfo, mut lines []string) 
     lines:push(inc:join(""))
     lines:push(dec:join(""))
   }
-  # Equality checks tag and active arm fields explicitly (no padding memcmp).
+  # Direct comparisons are ordinary equality. Keys go through sh_pack_vu
+  # below and recurse over the same active fields in sh_eq_mode.
   if fk == 1 {
     lines:push("static inline bool sh_eq_vu$t(ShVU$t a,ShVU$t b){return a.tag==b.tag && a.val==b.val;}")
   } else if fk == 2 {
@@ -105,6 +106,7 @@ fn emit_value_union_helpers(m IRModule, a ABI, u UnionInfo, mut lines []string) 
           val fa = "a.u.v$pt.f$i"
           val fb = "b.u.v$pt.f$i"
           if ft == text_type { eq:push("if(!pino_str_eq($fa,$fb))return false;") }
+          else if m:types:is_fixed_float(ft) { eq:push("if($(fixed_binary(ft, "!=", fa, fb)))return false;") }
           else if a:value_union(ft) { eq:push("if(!sh_eq_vu$ft($fa,$fb))return false;") }
           else if a:records[ft] {
             eq:push("{SV ba=sh_pack$ft($fa),bb=sh_pack$ft($fb);bool same=sh_eq(ba,bb);sh_drop(ba);sh_drop(bb);if(!same)return false;}")
