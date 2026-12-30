@@ -1,0 +1,215 @@
+from Source import SourceFile, Severity
+from Modules import load
+from Checker import check_fixed_unit
+from Lowerer import lower
+from RCPasses import run_passes
+from IR import IRModule, verify_module
+from CEmitter import emit_with_features, program_features
+from NativeDeps import HostOS, compiler_kind, plan_build, compile_args
+from Driver import kit_roots
+
+val names = ["i32", "u32", "u64", "f32", "f16"]
+
+fn build(source string) IRModule {
+  val unit = load(SourceFile::new("snapshots.pino", source))
+  val checked = check_fixed_unit(unit)
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error { panic("$(d:code) $(d:message) at $(d:span:start)") }
+  }
+  var m = lower(unit, checked)
+  run_passes(mut m)
+  for problem in verify_module(m) { panic(problem) }
+  return m
+}
+
+fn routes(t string) string {
+  return """
+fn scalar_$t(x $t) $t {
+  val q = channel[$t](1)
+  val task = spawn fn { return q:recv():unwrap() }
+  assert q:send(x)
+  return task:join()
+}
+fn vector_$t(x $t, n int) []$t {
+  val values = []$t { len: n, cap: n + 31, init: x }
+  val q = channel[[]$t](1)
+  val task = spawn fn { return q:recv():unwrap() }
+  assert q:send(values)
+  return task:join()
+}
+"""
+}
+
+fn id(m IRModule, name string) int {
+  for i, f in m:funcs { if f:name == name { return i } }
+  panic("Missing $name")
+}
+
+fn check_routes(t string) {
+  val m = build(routes(t))
+  val scalar = m:funcs[id(m, "scalar_$t")]:result
+  val vector = m:funcs[id(m, "vector_$t")]:result
+  assert m:types:types[scalar]:name == t and m:types:arg(vector, 0) == scalar
+  assert program_features(m, false):threads and program_features(m, false):numeric
+}
+
+test "i32 task and channel types" { check_routes("i32") }
+test "u32 task and channel types" { check_routes("u32") }
+test "u64 task and channel types" { check_routes("u64") }
+test "f32 task and channel types" { check_routes("f32") }
+test "f16 task and channel types" { check_routes("f16") }
+
+val graph = """
+struct Pair { left []f32 right []f32 half f16 }
+union Message { Data(Pair) Stop }
+fn shared() Pair {
+  val xs = []f32 { len: 513, cap: 1024, init: f32(2) }
+  return Pair { left: xs, right: xs, half: f16(1) }
+}
+fn fanout() {
+  val pair = shared()
+  val q = channel[Message](2)
+  val a = spawn fn { return q:send(Message::Data(pair)) }
+  val b = spawn fn { return q:send(Message::Data(pair)) }
+  assert a:join()
+  assert b:join()
+  for 2 {
+    val msg = q:recv():unwrap()
+    match msg {
+      when Message::Data(p) {
+        var copy = p:left
+        copy[0] = f32(3)
+        assert p:right[0] == f32(2) and copy[0] == f32(3)
+        assert p:right:cap == 1024 and p:half == f16(1)
+      }
+      else { panic("lost payload") }
+    }
+  }
+}
+"""
+
+val cleanup = """
+fn discard() {
+  val xs = []f16 { len: 65537, cap: 70000, init: f16(1) }
+  val q = channel[[]f16](1)
+  assert q:send(xs)
+  val blocked = spawn fn { return q:send(xs) }
+  q:close()
+  assert not blocked:join()
+  assert not q:send(xs)
+}
+"""
+
+test "shared dense fields and union variants transfer to multiple workers" {
+  assert program_features(build(graph), false):threads
+}
+
+test "closed sends and queued packets accept half vectors" {
+  assert program_features(build(cleanup), false):threads
+}
+
+# Supply exact input bits from C. Inspect the packet itself so an SV fallback
+# cannot pass merely by reproducing the same Pino values.
+fn probe(m IRModule) string {
+  val record = m:funcs[id(m, "shared")]:result
+  var c = """
+#define CHECK(x) do { if (!(x)) { fprintf(stderr,"snapshot failure at %d\\n",__LINE__); return 1; } } while(0)
+/* Pino requires a join (PN3603). Exercise final release without a join
+ * through the same runtime callback and packet destructor as sh_spawn. */
+static void abandoned(void *ctx,void *out,PinoString *panic) {
+  (void)panic;
+  SV value=sh_restore(ctx);
+  *(ShPacket **)out=sh_snapshot(value);
+  sh_drop(value);
+}
+int main(int argc,char **argv) {
+  sh_f$(id(m, "fanout"))();
+  sh_f$(id(m, "discard"))();
+  ShRec$record pair=sh_f$(id(m, "shared"))();
+  SV root=sh_pack$record(pair);
+  ShPacket *graph=sh_snapshot(root);
+  pino_task_release(pino_task_spawn(abandoned,sh_snapshot(root),sizeof(ShPacket *),sh_packet_drop));
+  CHECK(graph->count==2 && graph->nodes[1].raw_bytes==513*sizeof(float));
+  CHECK(graph->nodes[0].edges[0].u.i==graph->nodes[0].edges[1].u.i);
+  SV restored=sh_restore(graph);
+  CHECK(restored.u.o->a[0].u.o==restored.u.o->a[1].u.o);
+  sh_drop(restored); sh_drop(root);
+  sh_dec$record(&pair);
+  uint32_t bits=1;
+  float tiny,negative=-0.0f;
+  memcpy(&tiny,&bits,sizeof tiny);
+"""
+  val types = ["int32_t", "uint32_t", "uint64_t", "float", "uint16_t"]
+  val inputs = ["INT32_MIN", "UINT32_MAX", "UINT64_MAX", "negative", "0xfe55U", "tiny", "1U"]
+  for i, value in inputs {
+    val k = if i < 5 then i else i - 2
+    val t = names[k]
+    val vector = id(m, "vector_$t")
+    val vt = m:funcs[vector]:result
+    val n = if k >= 3 then 131073 else 17
+    c += """
+  {
+    $(types[k]) x=$value, y=sh_f$(id(m, "scalar_$t"))(x);
+    CHECK(memcmp(&x,&y,sizeof x)==0);
+    for (int n=0;n<=$n;n+=$n) {
+      SV v={0}; v.t=$vt; v.u.o=sh_f$vector(x,n);
+      ShPacket *p=sh_snapshot(v);
+      ShNode *node=&p->nodes[0];
+      CHECK(p->count==1 && !node->edges && node->raw_bytes==(size_t)n*sizeof x);
+      CHECK(node->cap==n+31 && node->len==n && !node->local.u.o);
+      CHECK((node->raw!=NULL)==(n!=0));
+      if (n) {
+        CHECK(node->raw!=(uint8_t *)v.u.o->a);
+        CHECK(memcmp(node->raw,&x,sizeof x)==0);
+        CHECK(memcmp(node->raw+(n-1)*sizeof x,&x,sizeof x)==0);
+      }
+      SV r=sh_restore(p);
+      CHECK(r.u.o!=v.u.o && r.u.o->cap==n+31 && r.u.o->len==n);
+      if (n) CHECK(memcmp(r.u.o->a,v.u.o->a,(size_t)n*sizeof x)==0);
+      sh_drop(r); sh_drop(v);
+    }
+  }
+"""
+  }
+  return c + "  return program_main(argc,argv);\n}\n"
+}
+
+fn compiler(cc string, ext string) string {
+  val home = env("USERPROFILE") or { yield env("HOME") or { yield "" } }
+  for root in kit_roots(cwd():unwrap(), executable_path(), "$home/.pino") {
+    for path in ["$root/tooling/$cc/$cc$ext", "$root/tooling/$cc$ext", "$root/$cc$ext"] {
+      if file_exists(path) { return path }
+    }
+  }
+  return "$cc$ext"
+}
+
+fn run_native(cc string) {
+  var source_code = graph + cleanup
+  for t in names { source_code += routes(t) }
+  val m = build(source_code)
+  val features = program_features(m, false)
+  val windows = (env("OS") or { yield "" }) == "Windows_NT"
+  val host = if windows then HostOS::Windows else HostOS::Linux
+  val plan = plan_build(host, compiler_kind(cc, "high"), true, true, true, true, true, true, false, features:native_features()):unwrap()
+  val c = emit_with_features(m, plan, false, features)
+  val source = c:replace("int main(int argc", "int program_main(int argc") + probe(m)
+  val ext = if windows then ".exe" else ""
+  val dir = if windows then env("TEMP"):unwrap() else temp_dir()
+  val base = "$dir/fixed-snapshot-$(uuid_v4())"
+  val file = "$base.c"
+  val exe = "$base$ext"
+  val flags = compile_args(plan, "high", "runtime-re", file, exe)
+  write_file(file, source):unwrap()
+  val built = exec_process(compiler(cc, ext), flags):unwrap()
+  remove_file(file):unwrap()
+  if built:exit_code != 0 { panic("$cc $(built:stdout) $(built:stderr)") }
+  val result = exec_process(exe, []string):unwrap()
+  remove_file(exe):unwrap()
+  if result:exit_code != 0 { panic("$cc exit $(result:exit_code) $(result:stdout) $(result:stderr)") }
+  assert built:stderr == "" and result:stderr == ""
+}
+
+test "FTLC raw packets, exact bits and cleanup" { run_native("ftlc") }
+test "TCC raw packets, exact bits and cleanup" { run_native("tcc") }
+test "strict GCC raw packets, exact bits and cleanup" { run_native("gcc") }

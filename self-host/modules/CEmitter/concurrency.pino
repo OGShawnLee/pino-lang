@@ -1,5 +1,7 @@
 module CEmitter
 
+from Types import integer, decimal, octet, i32_type, u32_type, u64_type, f32_type, f16_type
+
 # Keep the compiler itself a non-threaded program. Construct runtime
 # names here so bootstrap artifacts contain no thread feature directives.
 pub fn thread_flag() string { return "PINO_" + "THREADS" }
@@ -61,9 +63,18 @@ typedef struct {
   size_t inline_slots[SH_INLINE_MEMO];
 } ShPacker;
 
+static bool sh_raw_vector(int t,int elem) {
+  return sh_kind(t)==SH_VECTOR &&
+    (elem==$octet || elem==$integer || elem==$decimal || elem==$i32_type ||
+     elem==$u32_type || elem==$u64_type || elem==$f32_type || elem==$f16_type);
+}
+static size_t sh_packet_bytes(uint64_t n,size_t width) {
+  if (n>SIZE_MAX/width) pino_panic_cstr_at("Could not copy a task or channel value.",PINO_HERE);
+  return (size_t)n*width;
+}
 static void *sh_packet_array(size_t n,size_t width) {
   if (!n) return NULL;
-  void *p=n<=SIZE_MAX/width ? pino_packet_alloc(n*width) : NULL;
+  void *p=pino_packet_alloc(sh_packet_bytes(n,width));
   if (!p) pino_panic_cstr_at("Could not copy a task or channel value.",PINO_HERE);
   return p;
 }
@@ -115,11 +126,11 @@ static SV sh_pack_edge(ShPacker *w,SV v) {
       ShObj *o=v.u.o;
       if (sh_kind(v.t)==SH_MAP) sh_compact(o);
       node->tag=o->tag; node->len=o->len; node->cap=o->cap;
-      /* Pointer-free native vectors have no outgoing graph edges. */
-      if (o->len && (o->elem==3 || o->elem==4 || o->elem==6)) {
-        size_t width=sh_width(o->elem);
-        node->raw=sh_packet_array((size_t)o->len,width);
-        node->raw_bytes=(size_t)o->len*width;
+      /* The payload pointer tags raw nodes for traversal, restore and drop.
+       * Empty nodes have neither bytes nor edges, but retain their capacity. */
+      if (o->len && sh_raw_vector(v.t,o->elem)) {
+        node->raw_bytes=sh_packet_bytes((uint64_t)o->len,sh_width(o->elem));
+        node->raw=sh_packet_array(node->raw_bytes,1);
         memcpy(node->raw,o->a,node->raw_bytes);
       }
     }
