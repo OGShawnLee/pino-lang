@@ -3,6 +3,7 @@ module CEmitter
 from Types import i32_type, f16_type
 
 fn operations(threads bool, has_unions bool, numeric bool) string {
+  val show = if numeric then fixed_show() else ""
   val helpers = if numeric then fixed_math() + fixed_casts() + fixed_boxed_ops() else ""
   val convert = if numeric then """
   if ((t>=$i32_type && t<=$f16_type) || (v.t>=$i32_type && v.t<=$f16_type && (t==3 || t==4 || t==6)))
@@ -21,7 +22,7 @@ void sh_render(PinoString *s,SV v,bool nested) {
 }
 SV sh_show(SV v,bool nested) {
   int k=sh_kind(v.t);
-""" + handles + u_show + """
+""" + handles + u_show + show + """
   if (v.t==8) {
     if (!nested) return sh_copy(v);
     PinoString s=SH_S("\\"");

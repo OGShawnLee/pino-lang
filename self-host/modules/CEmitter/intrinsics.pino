@@ -185,6 +185,16 @@ fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right 
     when "sleep_ms" { if n == 1 { w:add("pino_sleep_ms($a);") return true } }
     else {}
   }
+  if n == 1 and fixed_type(left) {
+    if x:text == "str" { w:add("$dst=$(fixed_string(left, a));") return true }
+    if x:text == "print" or x:text == "println" {
+      w:add("{PinoString part=$(fixed_string(left, a));")
+      if x:text == "println" { w:add("pino_println_n(&part,1);") }
+      else { w:add("fwrite(pino_str_data(&part),1,(size_t)pino_str_len(&part),stdout);") }
+      w:add("pino_str_release(part);}")
+      return true
+    }
+  }
   if n == 1 and left >= integer and left <= character {
     if x:text == "int" or x:text == "float" or x:text == "byte" or x:text == "rune" {
       w:add("$dst=($(w:types:names[t]))$a;")

@@ -1,7 +1,24 @@
 module CEmitter
 
 from IR import IRFunc, IRInst, Op, Role
-from Types import text_type, integer
+from Types import text_type, integer, i32_type, u32_type, u64_type, f32_type, f16_type
+
+# Keep the original precision for both native values and SV payloads.
+fn fixed_string(t int, value string) string {
+  if t == i32_type { return "pino_i64_to_str($value)" }
+  if t == u32_type or t == u64_type { return "pino_u64_to_str($value)" }
+  if t == f32_type { return "pino_f32_to_str($value)" }
+  return "pino_f16_to_str($value)"
+}
+
+fn fixed_show() string {
+  var lines = []string
+  for t in [i32_type, u32_type, u64_type, f32_type, f16_type] {
+    val rendered = fixed_string(t, fixed_unbox(t, "v"))
+    lines:push("  if (v.t==$t) return sh_str($rendered);")
+  }
+  return lines:join("\n") + "\n"
+}
 
 struct StringPlan {
   mut append_int map[int, int]
@@ -168,6 +185,7 @@ fn plan_strings(mut w Writer, f IRFunc, ptr_uses []int) {
       val is_inout = s:role == Role::Inout
       if not safe_str_overwrite_gap(f, code, li, bi, slot, is_inout) { continue }
       w:strings:append_bins:add(bin_id)
+      # Only int can use append_i64. Fixed widths retain their own formatter.
       # Adjacent str(int) has no other consumer and the integer temporary
       # is still live at this append. Do not defer across any instruction.
       val rhs = f:insts[rhs_id]

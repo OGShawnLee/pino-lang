@@ -464,6 +464,9 @@ fn emit_interpolation(mut w Writer, f IRFunc, x IRInst, dst string) {
     val src = w:plan:values[arg]
     val typ = f:insts[arg]:typ
     if typ == text_type { w:add("sh_append(&$dst,$src);") }
+    else if fixed_type(typ) {
+      w:add("{PinoString part=$(fixed_string(typ, src)); sh_append(&$dst,part); pino_str_release(part);}")
+    }
     else {
       val value = w:boxed(typ, src)
       w:add("sh_render(&$dst,$value,false);")

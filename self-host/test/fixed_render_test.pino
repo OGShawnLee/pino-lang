@@ -1,0 +1,131 @@
+from Source import SourceFile, Severity
+from Modules import load
+from Checker import check_fixed_unit
+from Lowerer import lower
+from RCPasses import run_passes
+from IR import IRModule, verify_module
+from CEmitter import emit_c
+from Driver import execute, defaults
+from CodegenSupport import expect
+
+fn build(source string) IRModule {
+  val unit = load(SourceFile::new("render.pino", source))
+  val checked = check_fixed_unit(unit)
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error { panic("$(d:code) $(d:message) at $(d:span:start)") }
+  }
+  var m = lower(unit, checked)
+  run_passes(mut m)
+  for problem in verify_module(m) { panic(problem) }
+  return m
+}
+
+fn native(m IRModule, cc string, expected string) {
+  var options = defaults()
+  options:cc = cc
+  options:opt = if cc == "gcc" then "high" else "low"
+  options:memory = true
+  options:unity = true
+  expect(execute(m, "run", options), expected)
+}
+
+struct Cases {
+  typ string
+  values []string
+  tokens []string
+}
+
+val cases = [
+  Cases { typ: "i32", values: ["-2147483648", "0", "2147483647"], tokens: ["-2147483648", "0", "2147483647"] },
+  Cases { typ: "u32", values: ["0", "-1"], tokens: ["0", "4294967295"] },
+  Cases { typ: "u64", values: ["0", "9223372036854775808", "18446744073709551615"], tokens: ["0", "9223372036854775808", "18446744073709551615"] },
+  Cases {
+    typ: "f32",
+    values: ["0.1", "-0.0", "0.0", "0.000000000000000000000000000000000000000000001", "340282350000000000000000000000000000000.0", "0.0001", "0.00001", "10000000000000000.0", "100000000000000000.0", "inf - inf", "inf", "-inf"],
+    tokens: ["0.1", "-0.0", "0.0", "1E-45", "3.4028235E+38", "0.0001", "1E-05", "10000000000000000.0", "1E+17", "NaN", "Infinity", "-Infinity"]
+  },
+  # The shortest token rounding to 0x7bff is 65500.0 (NUM-12).
+  Cases {
+    typ: "f16",
+    values: ["0.1", "-0.0", "0.0", "0.000000059604644775390625", "65504.0", "inf - inf", "inf", "-inf"],
+    tokens: ["0.1", "-0.0", "0.0", "6E-08", "65500.0", "NaN", "Infinity", "-Infinity"]
+  }
+]
+
+fn program(indices []int, cc string) {
+  var source = []string
+  var calls = []string
+  var expected = ""
+  for i in indices {
+    val group = cases[i]
+    val t = group:typ
+    source:push("""
+struct Box$i { n $t }
+union Choice$i { Value($t) Empty }
+fn show$i(x $t) {
+  val s = str(x)
+  assert s == "\$x"
+  assert str([x]) == "[\$s]"
+  assert str(Option::Some(x)) == "Option::Some(\$s)"
+  val ok Result[$t, string] = Result::Success(x)
+  assert str(ok) == "Result::Success(\$s)"
+  assert str(Choice$i::Value(x)) == "Choice$i::Value(\$s)"
+  assert str(Box$i { n: x }) == "Box$i { n: \$s }"
+  var buf = "a long prefix outside the inline string"
+  buf += str(x)
+  assert buf == "a long prefix outside the inline string\$s"
+  print(x)
+  print("|")
+  println(x)
+  println(s, x, "\$x", [x], Option::Some(x))
+}
+""")
+    for j, value in group:values {
+      calls:push("show$i($t($value))")
+      val s = group:tokens[j]
+      expected += "$s|$s\n$s $s $s [$s] Option::Some($s)\n"
+    }
+  }
+  val init = if 3 in indices or 4 in indices then "val inf = f32(340282350000000000000000000000000000000.0) * f32(2)" else ""
+  source:push("fn main {\n$init\n$(calls:join("\n"))\n}")
+  native(build(source:join("\n")), cc, expected)
+}
+
+test "signed i32 endpoints and zero" { program([0], "tcc") }
+test "u32 retains the sign bit" { program([1], "tcc") }
+test "u64 uses all twenty digits" { program([2], "tcc") }
+test "f32 prints shortest decimals, signed zero and special values" { program([3], "tcc") }
+test "f16 prints shortest decimals, signed zero and special values" { program([4], "tcc") }
+test "FTLC renders all fixed widths through every surface" { program([0, 1, 2, 3, 4], "ftlc") }
+test "strict GCC high renders all fixed widths through every surface" { program([0, 1, 2, 3, 4], "gcc") }
+
+test "map keys and values preserve width" {
+  native(build("""
+var m = map[u64, f16]
+m[u64(-1)] = f16(0.1)
+println(m)
+"""), "tcc", "map[u64, f16] { 18446744073709551615 -> 0.1 }\n")
+}
+
+test "set elements render unsigned" {
+  native(build("var s = set[u32] s:add(u32(-1)) println(s)"), "tcc", "set[u32] { 4294967295 }\n")
+}
+
+test "nested records and vectors render recursively" {
+  native(build("""
+struct Row { items []f32 }
+val row = Row { items: [f32(-0.0), f32(0.1)] }
+println([row])
+"""), "tcc", "[Row { items: [-0.0, 0.1] }]\n")
+}
+
+test "fixed append never uses signed integer fusion" {
+  val code = emit_c(build("var s = \"\" s += str(u64(-1)) println(s)"), true, false)
+  assert code:contains("pino_u64_to_str(") and not code:contains("=pino_str_append_i64(")
+}
+
+test "legacy int float and byte retain their spelling without numeric helpers" {
+  val m = build("println(-42, 0.1, byte(255), [byte(255)])")
+  assert not emit_c(m, true, false):contains("pino_f32_to_str")
+  native(m, "tcc", "-42 0.1 255 [255]\n")
+}
