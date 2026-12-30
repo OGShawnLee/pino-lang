@@ -139,7 +139,8 @@ fn emit_instruction(mut w Writer, f IRFunc, code []int, ci int, id int) {
       }
     }
     when Op::Unary {
-      if x:text == "not" { rhs = "!$a" }
+      if fixed_type(left) { rhs = fixed_unary(left, x:text, a) }
+      else if x:text == "not" { rhs = "!$a" }
       else if x:text == "~" {
         rhs = if t == octet then "(uint8_t)(~(uint64_t)$a)" else "sh_signed_bits(~(uint64_t)$a)"
       }
@@ -159,10 +160,11 @@ fn emit_instruction(mut w Writer, f IRFunc, code []int, ci int, id int) {
       } else { rhs = emit_binary(mut w, f, id, x, left, right, a, b) }
     }
     when Op::Convert {
-      if (t == decimal or t == octet) and left >= integer and left <= character { rhs = "($(w:types:names[t]))$a" }
+      if fixed_cast(left, t) { rhs = fixed_convert(left, t, a) }
+      else if (t == decimal or t == octet) and left >= integer and left <= character { rhs = "($(w:types:names[t]))$a" }
       else {
         val value = w:boxed(left, a)
-        dynamic = "sh_convert($value,$t)"
+        dynamic = "sh_convert($value,$t,loc)"
       }
     }
     when Op::Tag {
@@ -387,6 +389,7 @@ fn emit_write(mut w Writer, f IRFunc, id int, x IRInst, right int, b string) {
 
 fn emit_binary(mut w Writer, f IRFunc, id int, x IRInst, left int, right int, a string, b string) string {
   val t = x:typ
+  if fixed_type(left) and x:text != "in" and x:text != "not in" { return fixed_binary(left, x:text, a, b) }
   val div = positive_int_div(f, x)
   if div >= 1 {
     if div == 1 { return if x:text == "//" then a else "((int64_t)0ULL)" }

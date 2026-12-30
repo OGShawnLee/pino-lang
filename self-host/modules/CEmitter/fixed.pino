@@ -1,7 +1,7 @@
 module CEmitter
 
 from IR import IRModule
-from Types import i32_type, u32_type, u64_type, f32_type, f16_type
+from Types import integer, decimal, octet, i32_type, u32_type, u64_type, f32_type, f16_type
 
 fn fixed_type(t int) bool { return t >= i32_type and t <= f16_type }
 
@@ -23,7 +23,8 @@ fn fixed_zero(t int) string {
 
 fn fixed_box(t int, v string) string {
   if t == u64_type { return "sh_u64($v)" }
-  if t == f32_type { return "sh_f32($v)" }
+  if t == f32_type { return "sh_box_f32($v)" }
+  if t == u32_type { return "sh_box_u32($v)" }
   if t == i32_type { return "sh_int($t,(int64_t)($v))" }
   return "sh_int($t,(int64_t)(uint64_t)($v))"
 }
@@ -76,7 +77,241 @@ typedef char ShValueSizeCheck[sizeof(SV)==sizeof(ShLegacyValue) ? 1 : -1];
 typedef char ShFixedSizeCheck[sizeof(int32_t)==4 && sizeof(uint32_t)==4 &&
   sizeof(uint64_t)==8 && sizeof(float)==4 && sizeof(uint16_t)==2 ? 1 : -1];
 static inline SV sh_u64(uint64_t n) { SV v={0}; v.t=$u64_type; v.u.u64=n; return v; }
-static inline SV sh_f32(float n) { SV v={0}; v.t=$f32_type; v.u.f32=n; return v; }
+/* Keep the narrowing boundary before zero extension, even on TCC. */
+static inline SV sh_box_u32(uint32_t n) { return sh_int($u32_type,(int64_t)n); }
+static inline SV sh_box_f32(float n) { SV v={0}; v.t=$f32_type; v.u.f32=n; return v; }
+"""
+}
+
+# Share the same scalar expressions between the typed PIR and SV dispatch.
+# Never infer signedness from the C storage type (also used by enums).
+fn fixed_unary(t int, op string, a string) string {
+  if t == f16_type { return "(-pino_f16_to_f32($a))" }
+  if t == f32_type { return "(-($a))" }
+  if op == "-" { return "sh_u32_to_i32(0U-(uint32_t)($a))" }
+  if t == i32_type { return "sh_u32_to_i32(~(uint32_t)($a))" }
+  return "(($(fixed_name(t)))~($a))"
+}
+
+fn fixed_binary(t int, op string, a string, b string) string {
+  if t == f16_type { return fixed_binary(f32_type, op, "pino_f16_to_f32($a)", "pino_f16_to_f32($b)") }
+  if op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">=" {
+    if t == f32_type { return "(($a)$op($b))" }
+    # Typed parameters also avoid -Wtype-limits for x >= u64(0).
+    return "(sh_cmp$t($a,$b)$(op)0)"
+  }
+  if op == "<<" or op == ">>" { return "sh_shift$t($a,$b,$(op == ">>"),loc)" }
+  if op == "//" or op == "%" { return "sh_div$t($a,$b,$(op == "%"),loc)" }
+  if op == "/" { return "sh_div_f32($a,$b,loc)" }
+  if t == f32_type { return "sh_round_f32(($a)$op($b))" }
+  if t == i32_type { return "sh_u32_to_i32((uint32_t)($a)$op(uint32_t)($b))" }
+  if t == u32_type { return "((uint32_t)((uint64_t)($a)$op(uint64_t)($b)))" }
+  return "(($a)$op($b))"
+}
+
+fn fixed_math() string {
+  var helpers = []string
+  for t in [i32_type, u32_type, u64_type] {
+    val typ = fixed_name(t)
+    val width = if t == u64_type then 64 else 32
+    val shift = if t == i32_type then """
+  uint32_t u=(uint32_t)a;
+  uint32_t r=right ? u>>c : u<<c;
+  if (right && a<0 && c>0) r|=~(UINT32_MAX>>c);
+  return sh_u32_to_i32(r);
+""" else "  return right ? a>>c : a<<c;"
+    val divide = if t == i32_type then """
+  if (PINO_UNLIKELY(a==INT32_MIN && b==-1))
+    pino_panic_cstr_at("Integer division overflowed: the smallest 32-bit integer cannot be divided by -1.",loc);
+  return (int32_t)(rem ? sh_floormod_i64(a,b,loc) : sh_floordiv_i64(a,b,loc));
+""" else """
+  if (PINO_UNLIKELY(b==0)) pino_panic_div_zero(loc);
+  return rem ? a%b : a/b;
+"""
+    helpers:push("""
+static inline int sh_cmp$t($typ a,$typ b) { return (a>b)-(a<b); }
+static inline $typ sh_shift$t($typ a,int64_t c,bool right,PinoLoc loc) {
+  if (PINO_UNLIKELY(c<0 || c>=$width))
+    pino_panic_cstr_at("Shift count is outside the operand width.",loc);
+$shift
+}
+static inline $typ sh_div$t($typ a,$typ b,bool rem,PinoLoc loc) {
+$divide
+}
+""")
+  }
+  return """
+static inline int32_t sh_u32_to_i32(uint32_t b) {
+  return b<=(uint32_t)INT32_MAX ? (int32_t)b : -1-(int32_t)(UINT32_MAX-b);
+}
+$(helpers:join("\n"))
+/* Make each primitive result observable before the next operation. */
+static inline float sh_round_f32(float x) { volatile float r=x; return r; }
+static inline float sh_div_f32(float a,float b,PinoLoc loc) {
+  if (PINO_UNLIKELY(b==0.0f)) pino_panic_div_zero(loc);
+  return sh_round_f32(a/b);
+}
+static inline float sh_div$f32_type(float a,float b,bool rem,PinoLoc loc) {
+  if (PINO_UNLIKELY(b==0.0f)) pino_panic_div_zero(loc);
+  return rem ? pino_f32_rem(a,b) : pino_f32_floordiv(a,b);
+}
+"""
+}
+
+fn fixed_real(t int) bool { return t == decimal or t == f32_type or t == f16_type }
+
+fn fixed_cast(src int, t int) bool {
+  return fixed_type(t) or (fixed_type(src) and (t == integer or t == decimal or t == octet))
+}
+
+fn checked_fixed_cast(src int, t int) bool {
+  return fixed_real(src) and (t == i32_type or t == u32_type or t == u64_type or (t == integer and src != decimal))
+}
+
+fn fixed_convert(src int, t int, a string) string {
+  if src == t { return a }
+  if checked_fixed_cast(src, t) { return "sh_cast$(src)_$t($a,loc)" }
+  if t == i32_type { return "sh_u32_to_i32((uint32_t)($a))" }
+  if t == integer and src == u64_type { return "sh_signed_bits($a)" }
+  if t == f16_type {
+    if src == decimal { return "pino_f64_to_f16($a)" }
+    if src == f32_type { return "pino_f32_to_f16($a)" }
+    if src == integer or src == i32_type { return "pino_i64_to_f16($a)" }
+    return "pino_u64_to_f16($a)"
+  }
+  if t == f32_type {
+    if src == decimal { return "sh_f64_to_f32($a)" }
+    if src == f16_type { return "pino_f16_to_f32($a)" }
+    if src == integer or src == i32_type { return "sh_i64_to_f32($a)" }
+    return "pino_u64_to_f32($a)"
+  }
+  if t == decimal {
+    if src == f16_type { return "pino_f16_to_f64($a)" }
+    if src == f32_type { return "sh_f32_to_f64($a)" }
+    if src == u64_type { return "pino_u64_to_f64($a)" }
+  }
+  return "(($(scalar_type(t)))($a))"
+}
+
+# The numeric runtime exposes exact unsigned and half conversions. Complete
+# the binary32 pair here, including overflow without an out-of-range C cast.
+fn fixed_float_casts() string {
+  return """
+static inline float sh_i64_to_f32(int64_t x) {
+  return x<0 ? -pino_u64_to_f32(UINT64_C(0)-(uint64_t)x) : pino_u64_to_f32((uint64_t)x);
+}
+static inline double sh_f32_to_f64(float x) {
+  if (x==x) return (double)x;
+  uint64_t bits=UINT64_C(0x7ff8000000000000);
+  double nan;
+  memcpy(&nan,&bits,sizeof nan);
+  return nan;
+}
+static inline float sh_f64_to_f32(double x) {
+  uint64_t bits;
+  memcpy(&bits,&x,sizeof bits);
+  uint32_t out=(uint32_t)(bits>>32)&0x80000000U;
+  int e=(int)((bits>>52)&2047)-1023;
+  uint64_t frac=bits&UINT64_C(0xfffffffffffff);
+  if (e==1024 && frac) out=0x7fc00000U;
+  else if (e>127) out|=0x7f800000U;
+  else if (e>=-150) {
+    /* Round the hidden bit and fraction together. A carry promotes a
+     * subnormal to normal, or the last finite value to infinity. */
+    int shift=29+(e < -126 ? -126-e : 0);
+    uint64_t sig=frac|(UINT64_C(1)<<52);
+    uint64_t half=UINT64_C(1)<<(shift-1);
+    uint64_t tail=sig&((half<<1)-1);
+    uint32_t n=(uint32_t)(sig>>shift);
+    if (tail>half || (tail==half && (n&1))) n++;
+    out|=(e > -126 ? (uint32_t)(e+126)<<23 : 0U)+n;
+  }
+  float result;
+  memcpy(&result,&out,sizeof result);
+  return result;
+}
+"""
+}
+
+fn fixed_casts() string {
+  val numbers = [integer, octet, decimal, i32_type, u32_type, u64_type, f32_type, f16_type]
+  val names = ["i64", "byte", "f64", "i32", "u32", "u64", "f32", "f16"]
+  var helpers = [fixed_float_casts()]
+  var cases = []string
+  for i, src in numbers {
+    val a = if fixed_type(src) then fixed_unbox(src, "v") else if src == decimal then "v.u.d" else "v.u.i"
+    var targets = []string
+    for j, t in numbers {
+      if not fixed_cast(src, t) { continue }
+      if fixed_real(src) and t == octet { continue }
+      if checked_fixed_cast(src, t) {
+        val label = if t == integer then "int" else names[j]
+        helpers:push("""
+static inline $(scalar_type(t)) sh_cast$(src)_$t($(scalar_type(src)) x,PinoLoc loc) {
+  $(scalar_type(t)) result=0;
+  if (PINO_UNLIKELY(!pino_$(names[i])_to_$(names[j])_checked(x,&result)))
+    pino_panic_cstr_at("This value cannot be converted to $label.",loc);
+  return result;
+}
+""")
+      }
+      val expr = fixed_convert(src, t, a)
+      val value = if fixed_type(t) then fixed_box(t, expr) else if t == decimal then "sh_float($expr)" else "sh_int($t,$expr)"
+      targets:push("case $t: return $value;")
+    }
+    cases:push("case $src: switch (t) {\n      $(targets:join("\n      "))\n    } break;")
+  }
+  return """
+$(helpers:join("\n"))
+static inline SV sh_fixed_convert(SV v,int t,PinoLoc loc) {
+  switch (v.t) {
+    $(cases:join("\n    "))
+  }
+  pino_panic_cstr_at("Invalid numeric conversion.",loc);
+  return SH_ZERO;
+}
+"""
+}
+
+fn fixed_boxed_ops() string {
+  var unary = []string
+  var binary_ops = []string
+  for t in i32_type .. (f16_type + 1) {
+    val a = fixed_unbox(t, "a")
+    val b = fixed_unbox(t, "b")
+    val result = if t == f16_type then f32_type else t
+    var ops = ["+", "-", "*", "//", "%"]
+    if fixed_real(t) { ops:push("/") }
+    else { for op in ["&", "|", "^", "<<", ">>"] { ops:push(op) } }
+    var lines = []string
+    for op in ops {
+      val rhs = if op == "<<" or op == ">>" then "b.u.i" else b
+      val expr = fixed_binary(t, op, a, rhs)
+      lines:push("if (SH_IS($(quote(op)))) return $(fixed_box(result, expr));")
+    }
+    for op in ["==", "!=", "<", "<=", ">", ">="] {
+      lines:push("if (SH_IS($(quote(op)))) return sh_bool($(fixed_binary(t, op, a, b)));")
+    }
+    binary_ops:push("case $t:\n      $(lines:join("\n      "))\n      break;")
+    for op in ["-", "~"] {
+      if op == "-" and (t == u32_type or t == u64_type) { continue }
+      if op == "~" and fixed_real(t) { continue }
+      unary:push("if (a.t==$t && SH_IS($(quote(op)))) return $(fixed_box(result, fixed_unary(t, op, a)));")
+    }
+  }
+  return """
+static inline SV sh_unary(const char *name,SV a,PinoLoc loc) {
+  $(unary:join("\n  "))
+  pino_panic_cstr_at("Invalid numeric operator.",loc);
+  return SH_ZERO;
+}
+static inline SV sh_fixed_binary(const char *name,SV a,SV b,PinoLoc loc) {
+  switch (a.t) {
+    $(binary_ops:join("\n    "))
+  }
+  pino_panic_cstr_at("Invalid numeric operator.",loc);
+  return SH_ZERO;
+}
 """
 }
 

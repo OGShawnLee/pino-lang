@@ -40,6 +40,10 @@ fn direct_may_panic(m IRModule, a ABI, f IRFunc) bool {
         when Op::Convert {
           if x:args:len == 0 { return true }
           val lt = f:insts[x:args[0]]:typ
+          if fixed_cast(lt, x:typ) {
+            if checked_fixed_cast(lt, x:typ) { return true }
+            continue
+          }
           if not (x:typ >= integer and x:typ <= character and lt >= integer and lt <= character) { return true }
         }
         when Op::Method {
@@ -329,6 +333,13 @@ fn plan_switches(m IRModule, a ABI, f IRFunc, preds []int, plan Layout) map[int,
   return switches
 }
 
+# A discarded checked cast still has a source location and a panic edge.
+fn operation_location(f IRFunc, id int) bool {
+  val x = f:insts[id]
+  if x:op == Op::Convert { return checked_fixed_cast(f:insts[x:args[0]]:typ, x:typ) }
+  return needs_location(f, x)
+}
+
 # Walk the rewritten edges. Duplicate string arms can strand whole
 # subgraphs, including other switches. Keep shared targets and backedges.
 fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan], framed bool) {
@@ -363,7 +374,7 @@ fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan], framed boo
     for j in limit {
       val n = block:code[j]
       val next = f:insts[n]:line
-      if next != line and next > 0 and needs_location(f, f:insts[n]) {
+      if next != line and next > 0 and operation_location(f, n) {
         w:add("loc.line=$next;")
         line = next
       }
@@ -411,7 +422,7 @@ fn emit_blocks(mut w Writer, f IRFunc, switches map[int, SwitchPlan], framed boo
       var line = -1
       for j, n in blk:code {
         val next = f:insts[n]:line
-        if next != line and next > 0 and needs_location(f, f:insts[n]) {
+        if next != line and next > 0 and operation_location(f, n) {
           w:add("loc.line=$next;")
           line = next
         }

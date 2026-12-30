@@ -60,12 +60,12 @@ pub fn emit_with_features(source IRModule, plan BuildPlan, tests bool, options F
   if options:threads { w:add(snapshot_helpers(has_unions)) }
   val dense = options:numeric and has_fixed_vector(m, types)
   if dense { w:add("#define sh_init sh_init_default") }
-  w:add(operations(options:threads, has_unions))
+  w:add(operations(options:threads, has_unions, options:numeric))
   if dense { w:add(fixed_vectors()) }
   if options:bytes_to_string { w:add(bytes_helper()) }
   if options:str_split { w:add(string_split_helper()) }
   if options:str_join { w:add(string_join_helper()) }
-  w:add(natives(options:threads, options:bytes_to_string, options:uses_tls))
+  w:add(natives(options:threads, options:bytes_to_string, options:uses_tls, options:numeric))
   for i, g in m:globals { w:add("$(types:names[g:typ]) g$i;") }
   val indirect = options:plan:indirect
   val own_fns = find_fbip_own_fns(m, types)
@@ -104,6 +104,9 @@ pub fn emit_with_features(source IRModule, plan BuildPlan, tests bool, options F
     }
   }
   w:entry(tests)
+  # Older C consumers use sh_f32 for boxing. Only expose the alias when
+  # it cannot name a generated function (sh_f followed by its PIR ID).
+  if options:numeric and m:funcs:len <= 32 { w:add("#define sh_f32 sh_box_f32") }
   chunks:push(w:lines:join("\n"))
   return chunks:join("\n") + "\n"
 }

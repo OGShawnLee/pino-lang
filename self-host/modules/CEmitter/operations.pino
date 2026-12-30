@@ -1,6 +1,17 @@
 module CEmitter
 
-fn operations(threads bool, has_unions bool) string {
+from Types import i32_type, f16_type
+
+fn operations(threads bool, has_unions bool, numeric bool) string {
+  val helpers = if numeric then fixed_math() + fixed_casts() + fixed_boxed_ops() else ""
+  val convert = if numeric then """
+  if ((t>=$i32_type && t<=$f16_type) || (v.t>=$i32_type && v.t<=$f16_type && (t==3 || t==4 || t==6)))
+    return sh_fixed_convert(v,t,loc);
+""" else ""
+  val binary_op = if numeric then """
+  if (a.t>=$i32_type && a.t<=$f16_type && !SH_IS("in") && !SH_IS("not in"))
+    return sh_fixed_binary(name,a,b,loc);
+""" else ""
   val handles = if threads then "  if (k==SH_CHANNEL || k==SH_TASK) return sh_str(sh_text(sh_types[v.t].display));\n" else ""
   val u_show = if has_unions then "  if (k==SH_REC_UNION) { PinoString s=PINO_STR_EMPTY; sh_u_show(&s,v.t,v.u.ptr); return sh_str(s); }\n" else ""
   return """
@@ -56,7 +67,13 @@ SV sh_show(SV v,bool nested) {
   else sh_append(&s,SH_S(" }"));
   return sh_str(s);
 }
-SV sh_convert(SV v,int t) {
+/* Map the high half without an out-of-range unsigned-to-signed cast. */
+static inline int64_t sh_signed_bits(uint64_t bits) {
+  return bits<=INT64_MAX ? (int64_t)bits : -1-(int64_t)(~bits);
+}
+$helpers
+SV sh_convert(SV v,int t,PinoLoc loc) {
+$convert
   if (t==4) return sh_float(sh_num(v));
   if (t==6) return sh_int(6,(uint8_t)v.u.i);
   if (v.t==t || sh_kind(t)==SH_INTERFACE) return sh_copy(v);
@@ -73,17 +90,13 @@ SV sh_convert(SV v,int t) {
     SV tuple=sh_new(t,0,d->count);
     for (int i=0;i<d->count;i++) {
       SV field=v.u.o->a[sh_field_id(v.t,d->fields[i])];
-      sh_push(tuple.u.o,sh_convert(field,d->types[i]));
+      sh_push(tuple.u.o,sh_convert(field,d->types[i],loc));
     }
     return tuple;
   }
   SV r=sh_copy(v);
   if (sh_kind(v.t)==sh_kind(t)) r.t=t;
   return r;
-}
-/* Map the high half without an out-of-range unsigned-to-signed cast. */
-static inline int64_t sh_signed_bits(uint64_t bits) {
-  return bits<=INT64_MAX ? (int64_t)bits : -1-(int64_t)(~bits);
 }
 static inline int64_t sh_floordiv_pow2_i64(int64_t a,int k) {
   uint64_t q=(uint64_t)a>>k;
@@ -101,6 +114,7 @@ static inline int64_t sh_shift(uint64_t bits,int64_t count,int width,bool right,
   return sh_signed_bits(result);
 }
 SV sh_binary(const char *name,int t,SV a,SV b,PinoLoc loc) {
+$binary_op
   if (SH_IS("==")) return sh_bool(sh_eq(a,b));
   if (SH_IS("!=")) return sh_bool(!sh_eq(a,b));
   if (SH_IS("in") || SH_IS("not in")) {

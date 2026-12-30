@@ -1,6 +1,13 @@
 module CEmitter
 
-fn natives(threads bool, bytes_to_string bool, uses_tls bool) string {
+from Types import i32_type, f16_type
+
+fn natives(threads bool, bytes_to_string bool, uses_tls bool, numeric bool) string {
+  val casts = if numeric then """
+  if (n==1 && ((t>=$i32_type && t<=$f16_type && SH_IS(sh_types[t].name)) ||
+      (x.t>=$i32_type && x.t<=$f16_type && (SH_IS("int") || SH_IS("byte") || SH_IS("float")))))
+    return sh_convert(x,t,loc);
+""" else ""
   val tls_calls = if uses_tls then tls_builtins() else ""
   val tls_members = if uses_tls then tls_methods() else ""
   val decode = if bytes_to_string then "if (SH_IS(\"bytes_to_string\")) return sh_bytes_to_string(t,x.u.o);" else ""
@@ -165,6 +172,7 @@ SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
   if (SH_IS("regex")) return sh_regex(x.u.s,loc);
   if (SH_IS("rand_seed")) { pino_rand_seed((uint64_t)x.u.i); return SH_ZERO; }
   if (SH_IS("rand") || SH_IS("rand_int")) return n ? sh_int(3,pino_rand_int(x.u.i)) : sh_float(pino_rand_float());
+$casts
   if (SH_IS("int")) {
     if (x.t!=8) return sh_int(3,x.t==4 ? (int64_t)x.u.d : x.u.i);
     int64_t i=0;

@@ -1,0 +1,332 @@
+from Source import SourceFile, Severity
+from Modules import load
+from Checker import check_fixed_unit
+from Lowerer import lower
+from RCPasses import run_passes
+from IR import IRModule, verify_module
+from CEmitter import emit_with_features, program_features
+from NativeDeps import HostOS, compiler_kind, plan_build, compile_args
+from Driver import kit_roots
+from Types import integer, boolean, octet, i32_type, u32_type, u64_type, f32_type, f16_type
+
+val examples = [
+  """
+  val lo = i32(-2147483648)
+  assert -lo == lo and lo - i32(1) == i32(2147483647)
+  assert i32(2147483647) + i32(1) == lo
+  assert i32(65536) * i32(65536) == i32(0)
+  assert lo < i32(0) and lo <= lo and i32(1) > lo
+""",
+  """
+  val max32 = u32(-1)
+  val max64 = u64(18446744073709551615)
+  assert u32(0) - u32(1) == max32 and max32 + u32(1) == u32(0)
+  assert max64 + u64(1) == u64(0) and u64(0) - u64(1) == max64
+  assert max32 * max32 == u32(1) and max64 * max64 == u64(1)
+  assert max64 > max64 - u64(1) and max32 > u32(2147483647)
+  assert max64 >= u64(0) and max64 != u64(0)
+""",
+  """
+  assert i32(-7) // i32(3) == i32(-3) and i32(-7) % i32(3) == i32(2)
+  assert i32(7) // i32(-3) == i32(-3) and i32(7) % i32(-3) == i32(-2)
+  assert i32(-7) // i32(-3) == i32(2) and i32(-7) % i32(-3) == i32(-1)
+  assert i32(-2147483648) // i32(1) == i32(-2147483648)
+""",
+  """
+  val m = u64(-1)
+  assert m // u64(3) == u64(6148914691236517205)
+  assert m % u64(9223372036854775809) == u64(9223372036854775806)
+  assert u32(m) // u32(2) == u32(2147483647) and u32(m) % u32(2) == u32(1)
+""",
+  """
+  assert (~i32(0) & i32(5)) == i32(5) and (i32(-1) ^ i32(3)) == i32(-4)
+  assert (i32(-7) >> 1) == i32(-4) and (i32(-7) >> 0) == i32(-7)
+  assert (i32(-1) << 31) == i32(-2147483648) and (i32(-1) >> 31) == i32(-1)
+  assert (u32(-1) >> 31) == u32(1) and (u64(-1) >> 63) == u64(1)
+  assert ((u64(1) << 63) | u64(3)) == u64(9223372036854775811)
+  assert (~u32(0) ^ u32(1)) == u32(-2) and (~u64(1) & u64(1)) == u64(0)
+""",
+  """
+  assert i32(4294967295) == i32(-1) and u32(-2) == u32(4294967294)
+  assert int(u64(-1)) == -1 and u64(i32(-1)) == u64(18446744073709551615)
+  assert byte(u64(-1)) == byte(255) and i32(byte(255)) == i32(255)
+  assert int(u32(-1)) == 4294967295 and i32(u64(4294967296)) == i32(0)
+""",
+  """
+  assert u32(-0.5) == u32(0) and i32(-2147483648.75) == i32(-2147483648)
+  assert u64(18446744073709549568.0) == u64(18446744073709549568)
+  assert int(f16(-7.75)) == -7 and int(f32(1.75)) == 1
+  assert i32(f16(-8.25)) == i32(-8) and u32(f32(42.5)) == u32(42)
+""",
+  """
+  val d = 1.0004883110523224
+  assert float(f16(d)) == 1.0009765625 and float(f16(f32(d))) == 1.0
+  assert f32(u64(16777217)) == f32(16777216) and f32(u64(16777219)) == f32(16777220)
+  assert f32(u64(9223372586610589697)) > f32(u64(9223372036854775808))
+  assert float(u64(-1)) == 18446744073709551616.0
+  assert float(f32(-9223372036854775808)) == -9223372036854775808.0
+  assert f16(u64(2049)) == f16(2048) and f16(i32(-2049)) == f16(-2048)
+""",
+  """
+  val h = f16(0.000000059604644775390625)
+  assert h > f16(0) and h + h == f32(0.00000011920928955078125)
+  assert -h == -f32(h) and f16(3) / f16(2) == f32(1.5)
+  assert f16(-7) // f16(3) == f32(-3) and f16(7) % f16(-3) == f32(-2)
+  assert f32(-7.5) // f32(3) == f32(-3) and f32(-7.5) % f32(3) == f32(1.5)
+  assert f32(7.5) % f32(-3) == f32(-1.5)
+""",
+  """
+  var calls = 0
+  val index = fn() int { calls += 1 return 0 }
+  var v = [u32(-1)]
+  v[index()] += u32(2)
+  assert calls == 1 and v[0] == u32(1)
+  v[0] <<= 31
+  assert v[0] == u32(2147483648)
+  var x = i32(-7)
+  x //= i32(3)
+  assert x == i32(-3)
+  var y = f32(5)
+  y /= f32(2)
+  assert y == f32(2.5)
+""",
+  """
+  val wide = u64(-1)
+  val add = fn(x u64) -> (x + wide) >> 63
+  assert add(u64(0)) == u64(1) and add(u64(1)) == u64(0)
+  val calc = fn(x i32) -> (x * i32(3)) % i32(4)
+  assert calc(i32(-1)) == i32(1)
+  val cast = fn(x f16) -> u32(x + x)
+  assert cast(f16(1.75)) == u32(3)
+"""
+]
+
+fn build(source string) IRModule {
+  val unit = load(SourceFile::new("ops.pino", source))
+  val checked = check_fixed_unit(unit)
+  for d in checked:diagnostics {
+    if d:severity == Severity::Error { panic("$(d:code) $(d:message) at $(d:span:start)") }
+  }
+  var m = lower(unit, checked)
+  run_passes(mut m)
+  for problem in verify_module(m) { panic(problem) }
+  return m
+}
+
+fn compiler(cc string, ext string) string {
+  val home = env("USERPROFILE") or { yield env("HOME") or { yield "" } }
+  for root in kit_roots(cwd():unwrap(), executable_path(), "$home/.pino") {
+    for path in ["$root/tooling/$cc/$cc$ext", "$root/tooling/$cc$ext", "$root/$cc$ext"] {
+      if file_exists(path) { return path }
+    }
+  }
+  return "$cc$ext"
+}
+
+fn native(cc string, opt string, m IRModule, probe string, errors []string) {
+  val features = program_features(m, false)
+  val windows = (env("OS") or { yield "" }) == "Windows_NT"
+  val host = if windows then HostOS::Windows else HostOS::Linux
+  val unity = cc != "gcc" or opt != "medium"
+  val plan = plan_build(host, compiler_kind(cc, opt), true, true, true, true, unity, true, false, features:native_features()):unwrap()
+  assert not plan:redirected
+  var source = emit_with_features(m, plan, false, features)
+  if probe != "" { source = source:replace("int main(int argc", "int program_main(int argc") + probe }
+  val ext = if windows then ".exe" else ""
+  val dir = if windows then env("TEMP"):unwrap() else temp_dir()
+  val base = "$dir/fixed-ops-$(uuid_v4())"
+  val file = "$base.c"
+  val exe = "$base$ext"
+  var flags = compile_args(plan, opt, "runtime-re", file, exe)
+  if cc == "gcc" and opt == "medium" { flags:push("-ffp-contract=off") }
+  write_file(file, source):unwrap()
+  val built = exec_process(compiler(cc, ext), flags):unwrap()
+  remove_file(file):unwrap()
+  if built:exit_code != 0 or built:stderr != "" { panic("$cc $(built:stdout) $(built:stderr)") }
+  val result = exec_process(exe, []string):unwrap()
+  if result:exit_code != 0 or result:stderr != "" {
+    remove_file(exe):unwrap()
+    panic("$cc $opt exit $(result:exit_code) $(result:stdout) $(result:stderr)")
+  }
+  for i, expected in errors {
+    val failure = exec_process(exe, [str(i)]):unwrap()
+    val err = failure:stderr
+    if failure:exit_code != 101 or not err:contains(expected) or not err:contains("ops.pino:$(i * 3 + 2):") {
+      remove_file(exe):unwrap()
+      panic("$cc $opt case $i expected $expected, got $(failure:exit_code) $err")
+    }
+  }
+  remove_file(exe):unwrap()
+}
+
+fn example(i int) { native("tcc", "low", build("fn main {\n$(examples[i])\n}"), "", []string) }
+
+test "i32 wraps even at MIN" { example(0) }
+test "unsigned arithmetic and ordering retain every bit" { example(1) }
+test "signed division floors and the divisor signs the remainder" { example(2) }
+test "unsigned division retains high bits" { example(3) }
+test "complement, masks and shifts stay at operand width" { example(4) }
+test "integer casts sign extend before truncation" { example(5) }
+test "checked casts truncate before range checks" { example(6) }
+test "half and single rounding avoid double rounding" { example(7) }
+test "half subnormals promote and floor and remainder round to single" { example(8) }
+test "compound assignment evaluates a captured index once" { example(9) }
+test "closure arguments, captures and results keep their width" { example(10) }
+
+# Library roots receive exact test values from C, including NaN payloads.
+# The closure calls pass through the SV adapters. Also call the boxed
+# operators themselves, since generic specialization can bypass them.
+val floats = """
+@@Generic[T] fn same(x T) T { return x }
+fn ieee(x f32, h f16) {
+  assert x != x and not (x == x) and not (x <= x) and not (x >= x)
+  assert not (x < f32(1)) and not (x > f32(1))
+  assert h != h and not (h == h) and not (h <= h) and not (h >= h)
+  assert not (h < f16(1)) and not (h > f16(1))
+  val unequal = fn(a f16, b f16) -> a != b
+  val equal = fn(a f32, b f32) -> a == b
+  assert unequal(same(h), h) and not equal(same(x), x)
+  assert not unequal(f16(-0.0), f16(0.0)) and equal(f32(-0.0), f32(0.0))
+}
+fn separate(x f32, y f32) f32 { return x * y - f32(1) }
+fn rem(x f32, y f32) f32 { return x % y }
+fn narrow(x float) f32 { return f32(x) }
+fn wide(x f32) float { return float(x) }
+fn identity(x f32) f32 { return f32(x) }
+fn sub(x f32) f32 { return x + x }
+"""
+
+fn probe(ids map[string, int], actions []string) string {
+  var calls = []string
+  for i in examples:len { calls:push("sh_f$(ids["sample$i"])();") }
+  return """
+#define CHECK(x) do { if (!(x)) { fprintf(stderr,"failure at %d: %s\\n",__LINE__,#x); return 1; } } while(0)
+static uint32_t bits(float x) { uint32_t n; memcpy(&n,&x,4); return n; }
+static float single(uint32_t n) { float x; memcpy(&x,&n,4); return x; }
+static double real64(uint64_t n) { double x; memcpy(&x,&n,8); return x; }
+int main(int argc,char **argv) {
+  float nan32=single(0xffc01234U),inf=single(0x7f800000U);
+  PinoLoc loc=PINO_LOC("ops.pino",1,1);
+  SV i=sh_int($i32_type,-7),j=sh_int($i32_type,3),u=sh_int($u32_type,UINT32_MAX);
+  SV m=sh_u64(UINT64_MAX),one=sh_u64(1),n=sh_box_f32(nan32),h=sh_int($f16_type,0xfe55);
+  if (argc>1) {
+    int k=atoi(argv[1]);
+    loc.line=k*3+2;
+    switch (k) {
+      $(actions:join("\n      "))
+    }
+    return 2;
+  }
+  $(calls:join("\n  "))
+  sh_f$(ids["ieee"])(nan32,0xfe55);
+  CHECK(bits(sh_f$(ids["identity"])(nan32))==0xffc01234U);
+  CHECK(bits(sh_f$(ids["separate"])(single(0x3f800001U),single(0x3f7ffffeU)))==0);
+  CHECK(bits(sh_f$(ids["rem"])(6.0f,-3.0f))==0x80000000U);
+  CHECK(bits(sh_f$(ids["rem"])(-6.0f,3.0f))==0);
+  CHECK(bits(sh_f$(ids["sub"])(single(1)))==2);
+  CHECK(bits(sh_f$(ids["narrow"])(real64(UINT64_C(0xfff8000000000001))))==0x7fc00000U);
+  CHECK(bits(sh_f$(ids["narrow"])(-0.0))==0x80000000U);
+  CHECK(bits(sh_f$(ids["narrow"])(real64(UINT64_C(0x3690000000000000))))==0);
+  CHECK(bits(sh_f$(ids["narrow"])(real64(UINT64_C(0x3690000000000001))))==1);
+  CHECK(bits(sh_f$(ids["narrow"])(real64(UINT64_C(0x47effffff0000000))))==0x7f800000U);
+  double d=sh_f$(ids["wide"])(nan32);
+  uint64_t db;
+  memcpy(&db,&d,8);
+  CHECK(db==UINT64_C(0x7ff8000000000000));
+  CHECK(sh_binary("//",$i32_type,i,j,loc).u.i==-3 && sh_binary("%",$i32_type,i,j,loc).u.i==2);
+  CHECK(sh_binary("*",$u32_type,u,u,loc).u.i==1);
+  CHECK(sh_binary("+",$u32_type,u,u,loc).u.i==4294967294LL);
+  CHECK(sh_binary("-",$u32_type,sh_int($u32_type,0),u,loc).u.i==1);
+  CHECK(sh_binary("*",$i32_type,i,j,loc).u.i==-21);
+  CHECK(sh_binary("|",$i32_type,i,j,loc).u.i==-5);
+  CHECK(sh_binary("^",$u32_type,u,u,loc).u.i==0);
+  CHECK(sh_binary("&",$u64_type,m,one,loc).u.u64==1);
+  CHECK(sh_binary("+",$u64_type,m,one,loc).u.u64==0);
+  CHECK(sh_binary("//",$u64_type,m,sh_u64(3),loc).u.u64==UINT64_C(6148914691236517205));
+  CHECK(sh_binary("%",$u64_type,m,sh_u64(2),loc).u.u64==1);
+  CHECK(sh_binary(">",$boolean,m,one,loc).u.i);
+  CHECK(sh_binary(">>",$u64_type,m,sh_int($integer,63),loc).u.u64==1);
+  CHECK(sh_binary(">>",$i32_type,i,sh_int($integer,1),loc).u.i==-4);
+  CHECK(sh_binary("<<",$i32_type,i,sh_int($integer,31),loc).u.i==INT32_MIN);
+  CHECK(sh_binary("<<",$u32_type,u,sh_int($integer,31),loc).u.i==2147483648LL);
+  CHECK(sh_unary("~",u,loc).u.i==0 && sh_unary("-",i,loc).u.i==7);
+  CHECK(sh_unary("~",m,loc).u.u64==0 && sh_unary("~",i,loc).u.i==6);
+  CHECK(bits(sh_unary("-",sh_box_f32(0),loc).u.f32)==0x80000000U);
+  CHECK(sh_unary("-",sh_int($i32_type,INT32_MIN),loc).u.i==INT32_MIN);
+  CHECK(sh_binary("+",$f32_type,sh_int($f16_type,0x3c00),sh_int($f16_type,0x4000),loc).u.f32==3.0f);
+  CHECK(bits(sh_binary("%",$f32_type,sh_box_f32(6),sh_box_f32(-3),loc).u.f32)==0x80000000U);
+  CHECK(sh_binary("!=",$boolean,h,h,loc).u.i && !sh_binary("==",$boolean,n,n,loc).u.i);
+  CHECK(!sh_binary("<=",$boolean,h,h,loc).u.i && !sh_binary(">",$boolean,n,n,loc).u.i);
+  CHECK(sh_binary("==",$boolean,sh_box_f32(-0.0f),sh_box_f32(0),loc).u.i);
+  CHECK(sh_binary("==",$boolean,sh_int($f16_type,0x8000),sh_int($f16_type,0),loc).u.i);
+  CHECK(sh_convert(m,$integer,loc).u.i==-1 && sh_convert(i,$u64_type,loc).u.u64==UINT64_MAX-6);
+  CHECK(sh_convert(m,$octet,loc).u.i==255 && sh_convert(m,$u32_type,loc).u.i==UINT32_MAX);
+  CHECK(sh_convert(u,$i32_type,loc).u.i==-1 && sh_convert(u,$integer,loc).u.i==UINT32_MAX);
+  SV *arg=&m;
+  CHECK(sh_native("int",$integer,1,&arg,loc).u.i==-1);
+  CHECK(sh_native("u32",$u32_type,1,&arg,loc).u.i==UINT32_MAX);
+  CHECK(sh_convert(h,$f16_type,loc).u.i==0xfe55 && sh_convert(n,$f16_type,loc).u.i==0x7e00);
+  CHECK(bits(sh_convert(h,$f32_type,loc).u.f32)==0x7fc00000U);
+  CHECK(sh_convert(sh_float(-0.5),$u32_type,loc).u.i==0);
+  CHECK(sh_convert(sh_float(1.0004883110523224),$f16_type,loc).u.i==0x3c01);
+  CHECK(sh_convert(sh_u64(16777217),$f32_type,loc).u.f32==16777216.0f);
+  return program_main(argc,argv);
+}
+"""
+}
+
+fn matrix(cc string, opt string) {
+  val overflow = "Integer division overflowed: the smallest 32-bit integer cannot be divided by -1."
+  val count = "Shift count is outside the operand width."
+  val zero = "divide by zero"
+  val cast = "This value cannot be converted to"
+  val faults = [
+    ["i32", "x // i32(-1)", "INT32_MIN", overflow],
+    ["i32", "x % i32(-1)", "INT32_MIN", overflow],
+    ["i32", "i32(7) // x", "0", zero],
+    ["u32", "u32(7) % x", "0", zero],
+    ["u64", "u64(7) // x", "0", zero],
+    ["f32", "f32(1) / x", "0.0f", zero],
+    ["f32", "f32(1) // x", "-0.0f", zero],
+    ["f32", "f32(1) % x", "-0.0f", zero],
+    ["f16", "f16(1) / x", "0x8000", zero],
+    ["int", "i32(-1) >> x", "-1", count],
+    ["u32", "x << 32", "1", count],
+    ["int", "u32(1) << 32", "0", count],
+    ["u64", "x >> 64", "1", count],
+    ["i32", "var y = x y <<= 32", "1", count],
+    ["f32", "i32(x)", "nan32", "$cast i32."],
+    ["float", "u32(x)", "-1.0", "$cast u32."],
+    ["f32", "u64(x)", "inf", "$cast u64."],
+    ["float", "i32(x)", "2147483648.0", "$cast i32."],
+    ["f16", "int(x)", "0xfc00", "$cast int."],
+    ["f32", "int(x)", "single(0x5f000000U)", "$cast int."],
+    ["", "", "sh_binary(\"%\",$i32_type,sh_int($i32_type,INT32_MIN),sh_int($i32_type,-1),loc)", overflow],
+    ["", "", "sh_binary(\"<<\",$u64_type,m,sh_int($integer,64),loc)", count],
+    ["", "", "sh_binary(\"/\",$f32_type,n,sh_box_f32(-0.0f),loc)", zero],
+    ["", "", "sh_convert(n,$i32_type,loc)", "$cast i32."]
+  ]
+  var source = ""
+  for i, fault in faults {
+    if fault[0] != "" { source += "fn fail$i(x $(fault[0])) {\n  $(fault[1])\n}\n" }
+  }
+  for i, body in examples { source += "fn sample$i() {\n$body\n}\n" }
+  val m = build(source + floats)
+  var ids = map[string, int]
+  for id, f in m:funcs { ids[f:name] = id }
+  var actions = []string
+  var errors = []string
+  for i, fault in faults {
+    val call = if fault[0] == "" then fault[2] else "sh_f$(ids["fail$i"])($(fault[2]))"
+    actions:push("case $i: $call; break;")
+    errors:push(fault[3])
+  }
+  native(cc, opt, m, probe(ids, actions), errors)
+}
+
+test "FTLC low direct and boxed execution and panics" { matrix("ftlc", "low") }
+test "FTLC high direct and boxed execution and panics" { matrix("ftlc", "high") }
+test "TCC direct and boxed execution and panics" { matrix("tcc", "low") }
+test "strict GCC O0 direct and boxed execution and panics" { matrix("gcc", "low") }
+test "strict GCC O2 split runtime and contraction disabled" { matrix("gcc", "medium") }
+test "strict GCC O3 LTO direct and boxed execution and panics" { matrix("gcc", "high") }
