@@ -3,23 +3,30 @@ module Checker
 from Modules import CompiledUnit
 from Types import sqlite_db_type, sqlite_stmt_type, sqlite_tx_type, unknown, unit_type, text_type
 
-# Pin the complete directory module, including editor overlays. Adding
-# another wrapper requires pinning that sibling before granting it access.
-val sqlite_digest = "29a0b6a75d069f8ff40fd29fea64ca6f7d4aa0ae986936caf6e4a155b0967e6d"
-
-# Exercise the future wrapper signatures in checker tests before the bridge
-# ships. CLI, editor and MCP entry points always use the shipped digest.
-@@Testable fn check_sqlite_fixture(unit CompiledUnit) CheckResult {
-  return check_with_options(unit, false, false, "", "44b1018a87de0cd08405459d8df689a86debe25d140ea178872ad0113a737e3d")
+# Verify every sibling, including overlays, before granting the logical
+# module access to the private scope. A fifth source invalidates the pin.
+fn sqlite_digest(name string) string {
+  return match name {
+    when "conn.pino" -> "45c6a3cfb3b0fa4d9c1bc2fe2cda7554a80c93d900ae8b126cee6e68901868f9"
+    when "statement.pino" -> "7cdfd7d5d987281a31deca4131f5dcff6c655d2558e59cc01a1c13275f4e000d"
+    when "tx.pino" -> "069a0dbcaa3fded49bae6061ff8f5858d5d7f221e787bcd7f6c09f119219afbe"
+    when "types.pino" -> "56e8ba6da2008fe077b1b0ee546b4a70f74ffd688e8c3497b9044882c70858e8"
+    else -> ""
+  }
 }
 
-fn open_sqlite(mut c State, unit CompiledUnit, id int, digest string) {
+fn open_sqlite(mut c State, unit CompiledUnit, id int) {
   val m = unit:modules[id]
-  if not m:is_dir or m:files:len != 1 or c:sqlite_file >= 0 { return }
+  if not m:is_dir or m:files:len != 4 or c:sqlite_file >= 0 { return }
   if m:name != "STD::SQLite" and not (id == 0 and m:name == "SQLite" and path_base(path_dir(m:path)) == "stdlib") { return }
+  var seen = set[string]
+  for fid in m:files {
+    val source = unit:files[fid]:tree:arena:source
+    val name = path_base(source:path)
+    if name in seen or sha256_str(source:text:replace("\r\n", "\n")) != sqlite_digest(name) { return }
+    seen:add(name)
+  }
   val file = m:files[0]
-  val source = unit:files[file]:tree:arena:source
-  if path_base(source:path) != "types.pino" or sha256_str(source:text:replace("\r\n", "\n")) != digest { return }
   val outer = c:scope
   val previous = c:file
   c:file = file
@@ -36,16 +43,16 @@ fn open_sqlite(mut c State, unit CompiledUnit, id int, digest string) {
 }
 
 fn sqlite_builtin(c State, file int, id int) bool {
-  return file >= 0 and file == c:sqlite_file and c:symbols[id]:scope == c:sqlite_scope and c:symbols[id]:kind == Binding::Builtin
+  return file >= 0 and c:sqlite_file >= 0 and c:file_modules[file] == c:file_modules[c:sqlite_file] and c:symbols[id]:scope == c:sqlite_scope and c:symbols[id]:kind == Binding::Builtin
 }
 
 fn check_sqlite_value(mut c State, id int, token int) {
   if c:sqlite_file < 0 { return }
   val s = c:symbols[id]
-  if s:file != c:sqlite_file { return }
+  if s:file < 0 or c:file_modules[s:file] != c:file_modules[c:sqlite_file] { return }
   if sqlite_builtin(c, c:file, id) {
     c:error(token, "PN3110", "Call '$(s:name)' directly.")
-  } else if s:kind == Binding::Type and c:file != c:sqlite_file and s:name in ["DB", "Statement", "Tx"] {
+  } else if s:kind == Binding::Type and not c:same_module(c:sqlite_file) and s:name in ["DB", "Statement", "Tx"] {
     c:error(token, "PN3102", "Obtain '$(s:name)' through STD::SQLite.")
   }
 }
@@ -62,29 +69,32 @@ fn sqlite_signature(mut c State, id int) int {
   if c:symbols[id]:typ != unknown { return c:symbols[id]:typ }
   val name = c:symbols[id]:name
   val error_type = sqlite_type(c, "SQLiteError")
+  val db = sqlite_type(c, "DB")
+  val stmt = sqlite_type(c, "Statement")
+  val tx = sqlite_type(c, "Tx")
   var params = []int
   var result = unit_type
   match name {
     when "__sqlite_open" {
       params = [text_type, sqlite_type(c, "Options")]
-      result = sqlite_db_type
+      result = db
     }
-    when "__sqlite_close" { params = [sqlite_db_type] }
-    when "__sqlite_stmt_close" { params = [sqlite_stmt_type] }
+    when "__sqlite_close" { params = [db] }
+    when "__sqlite_stmt_close" { params = [stmt] }
     when "__sqlite_prepare", "__sqlite_tx_prepare" {
-      params = [if name == "__sqlite_prepare" then sqlite_db_type else sqlite_tx_type, text_type]
-      result = sqlite_stmt_type
+      params = [if name == "__sqlite_prepare" then db else tx, text_type]
+      result = stmt
     }
     when "__sqlite_transaction", "__sqlite_savepoint" {
       val done = result_type(mut c, unit_type, error_type)
-      val body = builtin_signature(mut c, [sqlite_type(c, "Tx")], done)
-      params = [if name == "__sqlite_transaction" then sqlite_db_type else sqlite_tx_type, body]
+      val body = builtin_signature(mut c, [tx], done)
+      params = [if name == "__sqlite_transaction" then db else tx, body]
     }
     else {
       val item = sqlite_type(c, "Value")
       val values = c:types:vector(item)
-      if name:starts_with("__sqlite_stmt_") { params = [sqlite_stmt_type, values] }
-      else { params = [if name:starts_with("__sqlite_tx_") then sqlite_tx_type else sqlite_db_type, text_type, values] }
+      if name:starts_with("__sqlite_stmt_") { params = [stmt, values] }
+      else { params = [if name:starts_with("__sqlite_tx_") then tx else db, text_type, values] }
       result = sqlite_type(c, if name:ends_with("query") then "Rows" else "Change")
     }
   }

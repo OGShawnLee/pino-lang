@@ -40,7 +40,3 @@ pub struct SQLiteError {
   pub message string
   pub cleanup string
 }
-
-pub struct DB { handle SQLiteDBHandle }
-pub struct Statement { handle SQLiteStatementHandle }
-pub struct Tx { handle SQLiteTxHandle }

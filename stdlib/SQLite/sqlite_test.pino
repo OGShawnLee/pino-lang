@@ -1,0 +1,282 @@
+import STD::SQLite
+from STD::SQLite import Mode, Journal, Options, Value, Rows, ErrorKind, SQLiteError, DB, Statement, Tx
+
+fn memory() DB {
+  return SQLite::open_with(":memory:", Options { mode: Mode::Memory, journal: Journal::Keep }):unwrap()
+}
+
+@@Generic[T]
+fn failure(result Result[T, SQLiteError]) SQLiteError {
+  if result is Result::Failure(e) { return e }
+  panic("Expected SQLite failure.")
+}
+
+fn first(rows Rows) Value { return rows:rows[0]:values[0] }
+
+test "memory connection uses the pinned engine" {
+  val db = memory()
+  assert first(db:query("SELECT sqlite_version()", []Value):unwrap()) == Value::Text("3.55.0")
+  db:close():unwrap()
+}
+
+test "duplicate column names and all storage classes preserve positions and bytes" {
+  val db = memory()
+  val text = "long string containing an embedded " + str(rune(0)) + " and café"
+  val blob = [byte(0), byte(255), byte(3), byte(0)]
+  val data = [
+    Value::Null, Value::Integer(-9223372036854775807 - 1), Value::Integer(9223372036854775807),
+    Value::Real(-2.125), Value::Text(text), Value::Text(""), Value::Blob(blob), Value::Blob([]byte)
+  ]
+  val r = db:query("SELECT ? a, ? a, ? b, ? c, ? d, ? e, ? f, ? g", data):unwrap()
+  db:close():unwrap()
+  assert r:columns == ["a", "a", "b", "c", "d", "e", "f", "g"]
+  assert r:rows:len == 1 and r:rows[0]:values == data
+}
+
+test "one-shot DML, DDL and RETURNING report different results" {
+  val db = memory()
+  assert db:exec("CREATE TABLE t(n)", []Value):unwrap():changes == 0
+  val change = db:exec("INSERT INTO t VALUES (?)", [Value::Integer(7)]):unwrap()
+  assert change:changes == 1 and change:last_insert_rowid == 1
+  val r = db:query("INSERT INTO t VALUES (8),(9) RETURNING n", []Value):unwrap()
+  assert r:rows:len == 2 and first(r) == Value::Integer(8)
+  assert db:exec("CREATE INDEX by_n ON t(n)", []Value):unwrap():changes == 0
+  assert failure(db:exec("SELECT 1", []Value)):kind == ErrorKind::Invalid
+  assert failure(db:query("DELETE FROM t", []Value)):kind == ErrorKind::Invalid
+}
+
+test "prepared statements reuse bindings and recover after errors" {
+  val db = memory()
+  db:exec("CREATE TABLE t(s TEXT UNIQUE)", []Value):unwrap()
+  val insert = db:prepare("INSERT INTO t VALUES (?)"):unwrap()
+  val query = db:prepare("SELECT s FROM t WHERE s = ?"):unwrap()
+  for word in ["first string with a long heap allocation", "second"] {
+    val param = [Value::Text(word)]
+    insert:exec(param):unwrap()
+    val e = failure(insert:exec(param))
+    assert e:kind == ErrorKind::Constraint and e:code == 19 and e:extended != 0
+    assert failure(query:query([]Value)):kind == ErrorKind::Invalid
+    assert first(query:query(param):unwrap()) == param[0]
+  }
+  insert:close():unwrap()
+  query:close():unwrap()
+  db:close():unwrap()
+}
+
+test "statement pins the database and aliases share close state" {
+  val db = memory()
+  val copy = db
+  val stmt = db:prepare("SELECT 1"):unwrap()
+  val alias = stmt
+  assert failure(copy:close()):kind == ErrorKind::Busy
+  assert first(stmt:query([]Value):unwrap()) == Value::Integer(1)
+  alias:close():unwrap()
+  stmt:close():unwrap()
+  assert failure(stmt:query([]Value)):kind == ErrorKind::Closed
+  copy:close():unwrap()
+  db:close():unwrap()
+  assert failure(db:prepare("SELECT 2")):kind == ErrorKind::Closed
+}
+
+test "invalid paths, options and statement boundaries are rejected" {
+  for path in ["", "file:temp", ":memory:", "a" + str(rune(0)) + "b"] {
+    assert failure(SQLite::open(path)):kind == ErrorKind::Invalid
+  }
+  for opts in [Options { mode: Mode::Memory }, Options { busy_timeout_ms: 60001 }, Options { mode: Mode::ReadOnly }] {
+    assert failure(SQLite::open_with("bad", opts)):kind == ErrorKind::Invalid
+  }
+  val db = memory()
+  for sql in ["", "-- nothing", "SELECT 1; SELECT 2", "SELECT :name", "SELECT ?1", "SELECT " + str(rune(0))] {
+    assert failure(db:prepare(sql)):kind == ErrorKind::Invalid
+  }
+  assert first(db:query("SELECT '?' /* ? */, ?; -- ?", [Value::Null]):unwrap()) == Value::Text("?")
+}
+
+test "foreign keys are active and transaction control is private" {
+  val db = memory()
+  db:exec("CREATE TABLE parent(n INTEGER PRIMARY KEY)", []Value):unwrap()
+  db:exec("CREATE TABLE child(k REFERENCES parent(n))", []Value):unwrap()
+  assert failure(db:exec("INSERT INTO child VALUES(42)", []Value)):kind == ErrorKind::Constraint
+  for sql in ["BEGIN", "COMMIT", "SAVEPOINT x", "ATTACH ':memory:' AS other", "DETACH other", "PRAGMA foreign_keys=OFF"] {
+    assert failure(db:prepare(sql)):kind == ErrorKind::Scope
+  }
+}
+
+test "row and byte limits discard partial results and reset statements" {
+  val db = SQLite::open_with(":memory:", Options { mode: Mode::Memory, journal: Journal::Keep, max_rows: 1, max_bytes: 1024 }):unwrap()
+  assert failure(db:query("SELECT 'one' UNION ALL SELECT 'two'", []Value)):kind == ErrorKind::Limit
+  val stmt = db:prepare("SELECT zeroblob(?)"):unwrap()
+  assert failure(stmt:query([Value::Integer(4096)])):kind == ErrorKind::Limit
+  assert first(stmt:query([Value::Integer(1)]):unwrap()) == Value::Blob([byte(0)])
+  assert failure(db:query("SELECT CAST(x'ff' AS TEXT)", []Value)):kind == ErrorKind::Encoding
+}
+
+fn table() DB {
+  val db = memory()
+  db:exec("CREATE TABLE t(n INTEGER UNIQUE)", []Value):unwrap()
+  return db
+}
+
+fn count(db DB) Value { return first(db:query("SELECT count(*) FROM t", []Value):unwrap()) }
+
+fn commit(tx Tx) Result[void, SQLiteError] {
+  val stmt = tx:prepare("INSERT INTO t VALUES (?)")?
+  stmt:exec([Value::Integer(42)])?
+  assert first(tx:query("SELECT n FROM t", []Value)?) == Value::Integer(42)
+  return Result::Success
+}
+
+fn rollback(tx Tx) Result[void, SQLiteError] {
+  tx:exec("INSERT INTO t VALUES (8)", []Value)?
+  return Result::Failure(SQLiteError {
+    kind: ErrorKind::Invalid, code: 14, extended: 4294967297,
+    message: "callback rejected this transaction " + str(8), cleanup: "cleanup information attached by the callback " + str(9)
+  })
+}
+
+test "transaction commits and scoped statements are finalized" {
+  val db = table()
+  db:transaction(commit):unwrap()
+  assert count(db) == Value::Integer(1)
+  db:close():unwrap()
+}
+
+test "callback errors survive rollback with their messages and codes" {
+  val db = table()
+  val e = failure(db:transaction(rollback))
+  assert e:kind == ErrorKind::Invalid and e:code == 14 and e:extended == 4294967297
+  assert e:message == "callback rejected this transaction 8"
+  assert e:cleanup == "cleanup information attached by the callback 9"
+  assert count(db) == Value::Integer(0)
+}
+
+test "a parent recovers after rolling back a nested savepoint" {
+  val db = table()
+  fn parent(tx Tx) Result[void, SQLiteError] {
+    assert tx:savepoint(rollback):is_failure()
+    tx:savepoint(commit)?
+    tx:exec("INSERT INTO t VALUES (9)", []Value)?
+    return Result::Success
+  }
+  db:transaction(parent):unwrap()
+  assert count(db) == Value::Integer(2)
+}
+
+test "captured DB and parent Tx cannot bypass the current scope" {
+  val db = table()
+  fn outer(tx Tx) Result[void, SQLiteError] {
+    assert failure(db:close()):kind == ErrorKind::Scope
+    assert failure(db:query("SELECT 1", []Value)):kind == ErrorKind::Scope
+    fn child(current Tx) Result[void, SQLiteError] {
+      assert failure(tx:prepare("SELECT 1")):kind == ErrorKind::Scope
+      current:exec("INSERT INTO t VALUES(1)", []Value)?
+      return Result::Success
+    }
+    return tx:savepoint(child)
+  }
+  db:transaction(outer):unwrap()
+  assert count(db) == Value::Integer(1)
+}
+
+test "escaped transaction and statement aliases expire on return" {
+  val db = table()
+  var saved = []Tx
+  var statements = []Statement
+  fn capture(tx Tx) Result[void, SQLiteError] {
+    saved:push(tx)
+    statements:push(tx:prepare("SELECT 1")?)
+    return Result::Success
+  }
+  db:transaction(capture):unwrap()
+  assert failure(saved[0]:query("SELECT 1", []Value)):kind == ErrorKind::Scope
+  assert failure(statements[0]:query([]Value)):kind == ErrorKind::Closed
+  db:close():unwrap()
+}
+
+test "automatic transaction rollback prevents accidental autocommit" {
+  val db = table()
+  fn conflict(tx Tx) Result[void, SQLiteError] {
+    tx:exec("INSERT INTO t VALUES(1)", []Value)?
+    assert tx:exec("INSERT OR ROLLBACK INTO t VALUES(1)", []Value):is_failure()
+    assert failure(tx:exec("INSERT INTO t VALUES(2)", []Value)):kind == ErrorKind::Scope
+    return Result::Success
+  }
+  assert failure(db:transaction(conflict)):kind == ErrorKind::Scope
+  assert count(db) == Value::Integer(0)
+}
+
+fn database_path() string {
+  return path_join(temp_dir(), "pino-$(uuid_v4()).db")
+}
+
+fn remove_database(path string) {
+  for file in [path, "$path-wal", "$path-shm"] {
+    if file_exists(file) { remove_file(file):unwrap() }
+  }
+}
+
+fn disk(path string, mode Mode) DB {
+  return SQLite::open_with(path, Options { mode, journal: Journal::Keep, busy_timeout_ms: 0 }):unwrap()
+}
+
+test "WAL create, reopen and read-only persistence" {
+  val path = database_path()
+  assert failure(SQLite::open_with(path, Options { mode: Mode::ReadWrite })):kind == ErrorKind::Open
+  val db = SQLite::open(path):unwrap()
+  db:exec("CREATE TABLE t(n)", []Value):unwrap()
+  db:close():unwrap()
+  val writer = disk(path, Mode::ReadWrite)
+  writer:exec("INSERT INTO t VALUES (1)", []Value):unwrap()
+  writer:close():unwrap()
+  val reader = disk(path, Mode::ReadOnly)
+  assert count(reader) == Value::Integer(1)
+  assert failure(reader:exec("DELETE FROM t", []Value)):kind == ErrorKind::ReadOnly
+  reader:close():unwrap()
+  remove_database(path)
+}
+
+test "two worker-local WAL connections contend and return ordinary snapshots" {
+  val path = database_path()
+  val db = SQLite::open(path):unwrap()
+  db:exec("CREATE TABLE t(n)", []Value):unwrap()
+  db:close():unwrap()
+  val ready = channel[int](1)
+  val release = channel[int](1)
+  val a = spawn fn {
+    val writer = disk(path, Mode::ReadWrite)
+    fn hold(tx Tx) Result[void, SQLiteError] {
+      tx:exec("INSERT INTO t VALUES(1)", []Value)?
+      assert ready:send(1)
+      assert release:recv_timeout(10000):unwrap() == 1
+      return Result::Success
+    }
+    writer:transaction(hold):unwrap()
+    return writer:query("SELECT n FROM t", []Value):unwrap()
+  }
+  val b = spawn fn {
+    assert ready:recv_timeout(10000):unwrap() == 1
+    val contender = disk(path, Mode::ReadWrite)
+    val problem = failure(contender:exec("INSERT INTO t VALUES(2)", []Value))
+    val before = count(contender)
+    assert release:send(1)
+    return problem:kind == ErrorKind::Busy and before == Value::Integer(0)
+  }
+  val committed = a:join()
+  val busy = b:join()
+  remove_database(path)
+  assert busy and first(committed) == Value::Integer(1)
+}
+
+test "bound methods and indirect open retain the database" {
+  val open = SQLite::open_with
+  val run = open(":memory:", Options { mode: Mode::Memory, journal: Journal::Keep }):unwrap():query
+  assert first(run("SELECT ?", [Value::Text("bound")]):unwrap()) == Value::Text("bound")
+}
+
+test "last statement reference keeps its database live after the wrapper drops" {
+  val stmt = memory():prepare("SELECT ?"):unwrap()
+  val aliases = [stmt, stmt]
+  assert first(aliases[1]:query([Value::Integer(3)]):unwrap()) == Value::Integer(3)
+  aliases[0]:close():unwrap()
+  assert failure(stmt:query([Value::Integer(1)])):kind == ErrorKind::Closed
+}

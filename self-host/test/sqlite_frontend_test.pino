@@ -1,9 +1,9 @@
 from Source import SourceFile
 from Modules import load, load_with
-from Checker import CheckResult, check_unit, check_sqlite_fixture
+from Checker import CheckResult, check_unit
 from Types import TypeTable, TypeTag, desktop_app_type, sqlite_db_type, sqlite_stmt_type, sqlite_tx_type, is_refcounted
 from NativeDeps import HostOS, CompilerKind, FeatureSet, BuildPlan, plan_build, compile_args, link_obj_args, resolve_sqlite, verified_engine
-from Driver import sqlite_run_dir, clean_sqlite_run, stage_sqlite, execute_with_features, defaults
+from Driver import sqlite_run_dir, clean_sqlite_run, stage_sqlite, execute, defaults
 from CEmitter import program_features, emit_c
 from CodegenSupport import lower_source
 
@@ -79,6 +79,8 @@ test "a project module or changed STD overlay cannot impersonate SQLite" {
     val overlay = SourceFile::new("proj/$root/SQLite/types.pino", fake)
     assert messages(check_unit(load_with(src, [overlay]))):contains("Unknown name '__sqlite_open'")
   }
+  val changed = SourceFile::new("stdlib/SQLite/conn.pino", read_file("stdlib/SQLite/conn.pino"):unwrap() + "\n# edited")
+  assert messages(check_unit(load_with(SourceFile::new("main.pino", api), [changed]))):contains("Unknown name '__sqlite_open'")
   val extra = SourceFile::new("stdlib/SQLite/extra.pino", fake)
   assert messages(check_unit(load_with(SourceFile::new("main.pino", api), [extra]))):contains("Unknown name '__sqlite_open'")
 }
@@ -125,47 +127,13 @@ test "ordinary SQLite data remains comparable and transferable" {
   clean(check("fn f(x SQLite::Rows) { val t = spawn fn { return x } assert t:join() == x }"))
 }
 
-# Model the bridge in memory. Only this checker test pins the fixture.
-fn bridge(code string) string {
-  val types = read_file("stdlib/SQLite/types.pino"):unwrap()
-  val wrapper = types:replace("handle SQLiteDBHandle }", """
-handle SQLiteDBHandle
-pub fn close() Result[void, SQLiteError] { return __sqlite_close(handle) }
-pub fn prepare(sql string) Result[Statement, SQLiteError] {
-  val h = __sqlite_prepare(handle, sql)?
-  return Result::Success(Statement { handle: h })
-}
-pub fn transaction(f fn (Tx) -> Result[void, SQLiteError]) Result[void, SQLiteError] { return __sqlite_transaction(handle, f) }
-}
-"""):replace("handle SQLiteStatementHandle }", """
-handle SQLiteStatementHandle
-pub fn close() Result[void, SQLiteError] { return __sqlite_stmt_close(handle) }
-pub fn query() Result[Rows, SQLiteError] { return __sqlite_stmt_query(handle, []Value) }
-}
-"""):replace("handle SQLiteTxHandle }", """
-handle SQLiteTxHandle
-pub fn exec() Result[Change, SQLiteError] { return __sqlite_tx_exec(handle, "", []Value) }
-pub fn savepoint(f fn (Tx) -> Result[void, SQLiteError]) Result[void, SQLiteError] { return __sqlite_savepoint(handle, f) }
-}
-""") + """
-pub fn open(path string) Result[DB, SQLiteError] {
-  val h = __sqlite_open(path, Options {})?
-  return Result::Success(DB { handle: h })
-}
-"""
-  val src = SourceFile::new("proj/main.pino", api + code)
-  val unit = load_with(src, [SourceFile::new("proj/stdlib/SQLite/types.pino", wrapper)])
-  assert messages(check_unit(unit)):contains("Unknown name '__sqlite_open'")
-  return messages(check_sqlite_fixture(unit))
-}
-
 val local_use = """
-fn nested(tx SQLite::Tx) Result[void, SQLite::SQLiteError] { tx:exec()? return Result::Success }
+fn nested(tx SQLite::Tx) Result[void, SQLite::SQLiteError] { tx:exec("CREATE TABLE t(n)", []SQLite::Value)? return Result::Success }
 fn change(tx SQLite::Tx) Result[void, SQLite::SQLiteError] { return tx:savepoint(nested) }
 fn local() Result[void, SQLite::SQLiteError] {
   val db = SQLite::open("local.db")?
   val stmt = db:prepare("SELECT 1")?
-  stmt:query()?
+  stmt:query([]SQLite::Value)?
   stmt:close()?
   db:transaction(change)?
   return db:close()
@@ -173,11 +141,11 @@ fn local() Result[void, SQLite::SQLiteError] {
 """
 
 test "spawn permits worker-local operations and fallible close" {
-  clean(bridge(local_use + "fn f { val t = spawn fn { local() return 1 } t:join() }"))
+  clean(check(local_use + "fn f { val t = spawn fn { local() return 1 } t:join() }"))
 }
 
 test "HTTP worker factories permit local connections" {
-  clean(bridge(local_use + """
+  clean(check(local_use + """
 fn make() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
   local()
   return Result::Failure(IOError::Gremlin("stop"))
@@ -187,8 +155,8 @@ fn main() Result[void, IOError] { return http_serve_pool(":0", HTTPServerOptions
 }
 
 test "workers still check the bodies of SQLite callbacks" {
-  val bad = local_use:replace("tx:exec()?", "println(1)")
-  assert bridge(bad + "fn f { val t = spawn fn { local() return 1 } t:join() }"):contains("PN3605")
+  val bad = local_use:replace("tx:exec(\"CREATE TABLE t(n)\", []SQLite::Value)?", "println(1)")
+  assert check(bad + "fn f { val t = spawn fn { local() return 1 } t:join() }"):contains("PN3605")
 }
 
 fn plan(cc CompilerKind, enabled bool) BuildPlan {
@@ -272,7 +240,7 @@ test "an unused import does not enable the SQLite runtime" {
   val m = lower_source(api + "fn main { println(1) }")
   assert not program_features(m, false):sqlite
   val code = emit_c(m, true, false)
-  for token in ["PINO_SQLITE", "pino_sqlite.", "SQLiteDBHandle", "SQLiteStatementHandle", "SQLiteTxHandle"] {
+  for token in ["PINO_SQLITE", "pino_sqlite", "sh_sql", "SQLiteDBHandle", "SQLiteStatementHandle", "SQLiteTxHandle"] {
     assert not code:contains(token)
   }
 }
@@ -284,17 +252,16 @@ test "the driver removes the private run directory on success and failure" {
     opts:unity = true
     opts:memory = true
     for status in [0, 7] {
-      val m = lower_source("""
-  fn main {
-    val dir = path_dir(executable_path())
-    assert file_exists(path_join(dir, "pino_sqlite3.dll"))
-    println(dir)
-    exit($status)
-  }
-  """)
-      var used = program_features(m, false)
-      used:sqlite = true
-      val result = execute_with_features(m, "run", opts, used)
+      val m = lower_source(api + """
+fn main {
+  val dir = path_dir(executable_path())
+  assert file_exists(path_join(dir, "pino_sqlite3.dll"))
+  assert SQLite::open(""):is_failure()
+  println(dir)
+  exit($status)
+}
+""")
+      val result = execute(m, "run", opts)
       if result:code != status or result:stderr != "" { panic(result:stderr) }
       val dir = result:stdout:trim()
       assert dir:contains("pino-") and not is_dir(dir)
@@ -308,13 +275,24 @@ test "explicit TCC builds leave the verified DLL beside the executable" {
     var opts = defaults()
     opts:cc = "tcc"
     opts:output = "$dir/app.exe"
-    val m = lower_source("fn main { println(1) }")
-    var used = program_features(m, false)
-    used:sqlite = true
-    val result = execute_with_features(m, "build", opts, used)
+    val m = lower_source(api + "fn main { val f = SQLite::open assert f(\"\"):is_failure() }")
+    val result = execute(m, "build", opts)
     val deployed = file_exists(opts:output) and verified_engine("$dir/pino_sqlite3.dll", sha256_str(read_file("$(kit())/pino_sqlite3.dll"):unwrap()))
     clean_sqlite_run(dir)
     if result:code != 0 or result:stderr != "" { panic(result:stderr) }
     assert deployed
+  }
+}
+
+test "a closure-only open enables SQLite while dead calls stay disabled" {
+  val dead = lower_source(api + "fn dead { SQLite::open(\"x\") } fn main { println(0) }")
+  val live = lower_source(api + "fn main { val f = SQLite::open assert f(\"\"):is_failure() }")
+  assert not program_features(dead, false):sqlite and program_features(live, false):sqlite
+  for unity in [false, true] {
+    val disabled = emit_c(dead, unity, false)
+    val enabled = emit_c(live, unity, false)
+    assert not disabled:contains("PINO_SQLITE") and not disabled:contains("sh_sql")
+    assert enabled:contains("#define PINO_SQLITE 1") and enabled:contains("sh_sql_open(")
+    assert not enabled:contains("PINO_THREADS")
   }
 }

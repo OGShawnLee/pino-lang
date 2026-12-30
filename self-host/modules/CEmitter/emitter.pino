@@ -12,7 +12,8 @@ pub fn emit_c(m IRModule, unity bool, tests bool) string {
 
 pub fn emit_with_features(source IRModule, plan BuildPlan, tests bool, options Features) string {
   assert source:rc
-  val m = pruned_module(source, options:plan:live)
+  var m = pruned_module(source, options:plan:live)
+  if options:sqlite { sqlite_ownership(mut m) }
   val types = abi(m, options:plan:used)
   val has_unions = types:union_order:len > 0
   var w = Writer {
@@ -49,7 +50,7 @@ pub fn emit_with_features(source IRModule, plan BuildPlan, tests bool, options F
       }
     }
   }
-  w:add(prelude(options:threads, options:uses_tls, has_unions, options:numeric))
+  w:add(prelude(options:threads, options:uses_tls, has_unions, options:numeric, options:sqlite))
   if options:asset_ids:len > 0 { emit_assets(mut w, options:asset_ids) }
   if options:numeric { w:add(fixed_helpers()) }
   w:add(metadata(m, types, options))
@@ -66,7 +67,8 @@ pub fn emit_with_features(source IRModule, plan BuildPlan, tests bool, options F
   if options:bytes_to_string { w:add(bytes_helper()) }
   if options:str_split { w:add(string_split_helper()) }
   if options:str_join { w:add(string_join_helper()) }
-  w:add(natives(options:threads, options:bytes_to_string, options:uses_tls, options:numeric))
+  if options:sqlite { w:add(sqlite_helpers(m)) }
+  w:add(natives(options:threads, options:bytes_to_string, options:uses_tls, options:numeric, options:sqlite))
   for i, g in m:globals { w:add("$(types:names[g:typ]) g$i;") }
   val indirect = options:plan:indirect
   val own_fns = find_fbip_own_fns(m, types)

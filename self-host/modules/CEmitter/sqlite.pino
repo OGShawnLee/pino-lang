@@ -1,0 +1,278 @@
+module CEmitter
+
+from IR import IRModule, IRTypeDef, IRFunc, IRInst, MemberKind, Op
+from Types import sqlite_db_type, sqlite_stmt_type, sqlite_tx_type
+
+# PIR only transports public records. Let native record layouts retain and
+# release the private fields, which never appear as standalone PIR values.
+fn sqlite_ownership(mut m IRModule) {
+  for id in [sqlite_db_type, sqlite_stmt_type, sqlite_tx_type] {
+    m:defs[id] = IRTypeDef { managed: true, members: m:defs[id]:members }
+  }
+}
+
+fn sqlite_refs(enabled bool, op string) string {
+  if not enabled { return "" }
+  val guard = "PINO_" + "SQLITE"
+  return """
+#ifdef $guard
+  else if (v.t==$sqlite_db_type) pino_sqlite_db_$op(v.u.ptr);
+  else if (v.t==$sqlite_stmt_type) pino_sqlite_stmt_$op(v.u.ptr);
+  else if (v.t==$sqlite_tx_type) pino_sqlite_tx_$op(v.u.ptr);
+#endif
+""" + "\n"
+}
+
+fn emit_sqlite(mut w Writer, f IRFunc, x IRInst, dst string) {
+  var args = ["SH_ZERO", "SH_ZERO", "SH_ZERO"]
+  for i, id in x:args { args[i] = w:boxed(f:insts[id]:typ, w:plan:values[id]) }
+  val call = "sh_sqlite($(quote(x:text)),$(x:typ),$(args:join(",")))"
+  w:add("$dst=$(w:types:unbox(x:typ, call, true));")
+  w:finish()
+}
+
+fn sqlite_member(m IRModule, t int, name string) int {
+  for member in m:defs[t]:members {
+    if member:name == name and member:kind != MemberKind::Method { return member:typ }
+  }
+  panic("Missing SQLite field '$name'.")
+}
+
+# Follow the actual result types of live operations, so same-named project
+# types cannot redirect the adapter. Unused paths require no descriptors.
+fn sqlite_helpers(m IRModule) string {
+  var kind = 0
+  var columns = 0
+  var rows = 0
+  var values = 0
+  var blob = 0
+  for f in m:funcs {
+    for x in f:insts {
+      if x:op != Op::Intrinsic or not x:text:starts_with("__sqlite_") { continue }
+      kind = sqlite_member(m, m:types:arg(x:typ, 1), "kind")
+      if not x:text:ends_with("query") { continue }
+      val result = m:types:arg(x:typ, 0)
+      columns = sqlite_member(m, result, "columns")
+      rows = sqlite_member(m, result, "rows")
+      values = sqlite_member(m, m:types:arg(rows, 0), "values")
+      blob = m:types:arg(sqlite_member(m, m:types:arg(values, 0), "Blob"), 0)
+    }
+  }
+  val guard = "PINO_" + "SQLITE"
+  return """
+#ifdef $guard
+static SV sh_sql_handle(int t,int resource,void *ptr) {
+  SV h=SH_ZERO;
+  h.t=resource;
+  h.u.ptr=ptr;
+  return sh_wrap(t,0,h);
+}
+
+static SV sh_sql_finish(int t,PinoSQLiteStatus *s,SV out,int64_t code,int64_t extended) {
+  int failed=s->kind!=0;
+  if (failed) {
+    out=sh_new(sh_types[t].second,0,5);
+    sh_push(out.u.o,sh_int($kind,s->kind-1));
+    sh_push(out.u.o,sh_int(3,code));
+    sh_push(out.u.o,sh_int(3,extended));
+    sh_push(out.u.o,sh_str(pino_str_retain(s->message)));
+    sh_push(out.u.o,sh_str(pino_str_retain(s->cleanup)));
+  }
+  pino_sqlite_status_drop(s);
+  return sh_wrap(t,failed,out);
+}
+
+static SV sh_sql_result(int t,PinoSQLiteStatus *s,SV out) {
+  return sh_sql_finish(t,s,out,s->code,s->extended);
+}
+
+#if defined(_WIN32) && !defined($(guard)_STATIC)
+#include <windows.h>
+#ifndef CP_UTF8
+#define CP_UTF8 65001
+WINBASEAPI int WINAPI WideCharToMultiByte(UINT,DWORD,LPCWSTR,int,LPSTR,int,LPCSTR,LPBOOL);
+#endif
+static bool sh_sql_init(PinoSQLiteStatus *s) {
+  static volatile long ready;
+  if (InterlockedCompareExchange(&ready,0,0)) return true;
+  const WCHAR suffix[]=L"pino_sqlite3.dll";
+  const size_t bytes=32768*sizeof(WCHAR);
+  WCHAR *path=SH_ALLOC(bytes);
+  DWORD n=GetModuleFileNameW(NULL,path,32768);
+  if (n>=32768) n=0;
+  while (n && path[n-1]!=92 && path[n-1]!='/') --n;
+  int len=0;
+  if (n && n+sizeof suffix/sizeof *suffix<=32768) {
+    memcpy(path+n,suffix,sizeof suffix);
+    len=WideCharToMultiByte(CP_UTF8,0,path,-1,NULL,0,NULL,NULL);
+  }
+  char *utf8=len ? SH_ALLOC((size_t)len) : NULL;
+  bool valid=len && WideCharToMultiByte(CP_UTF8,0,path,-1,utf8,len,NULL,NULL)==len;
+  SH_FREE(path,bytes);
+  bool ok=valid && pino_sqlite_provider_init(utf8,s);
+  if (utf8) SH_FREE(utf8,(size_t)len);
+  if (!valid) {
+    s->kind=$(guard)_ERR_ENGINE;
+    s->message=SH_S("This Pino installation has no SQLite engine for this target.");
+  }
+  if (ok) InterlockedExchange(&ready,1);
+  return ok;
+}
+#else
+static bool sh_sql_init(PinoSQLiteStatus *s) {
+  return pino_sqlite_provider_init(NULL,s);
+}
+#endif
+
+static SV sh_sql_open(int t,PinoString path,SV *opts) {
+  PinoSQLiteStatus s=pino_sqlite_status_ok();
+  PinoSQLiteDB *db=NULL;
+  PinoSQLiteOptions o={(PinoSQLiteMode)opts[0].u.i,(PinoSQLiteJournal)opts[1].u.i,
+                       opts[2].u.i,opts[3].u.i,opts[4].u.i};
+  if (sh_sql_init(&s)) {
+    pino_sqlite_status_drop(&s);
+    s=pino_sqlite_open(path,o,&db);
+  }
+  SV out=SH_ZERO;
+  if (!s.kind) out=sh_sql_handle(sh_types[t].first,$sqlite_db_type,db);
+  return sh_sql_result(t,&s,out);
+}
+
+/* Value is a boxed union because Blob owns a vector. Borrow its data
+ * through the synchronous call. The engine consumes transient binds. */
+static void sh_sql_bind(PinoSQLiteValue *v,ShObj *cell) {
+  v->kind=(PinoSQLiteValKind)cell->tag;
+  switch (v->kind) {
+    case $(guard)_VAL_INTEGER: v->i=cell->a[0].u.i; break;
+    case $(guard)_VAL_REAL: v->r=cell->a[0].u.d; break;
+    case $(guard)_VAL_TEXT: v->text=cell->a[0].u.s; break;
+    case $(guard)_VAL_BLOB: {
+      ShObj *b=cell->a[0].u.o;
+      v->blob=(const uint8_t *)b->a;
+      v->blob_len=(size_t)b->len;
+      break;
+    }
+    default: break;
+  }
+}
+
+static SV sh_sql_cell(const PinoSQLiteValue *v) {
+  SV item=SH_ZERO;
+  switch (v->kind) {
+    case $(guard)_VAL_INTEGER: item=sh_int(3,v->i); break;
+    case $(guard)_VAL_REAL: item=sh_float(v->r); break;
+    case $(guard)_VAL_TEXT: item=sh_str(pino_str_retain(v->text)); break;
+    case $(guard)_VAL_BLOB:
+      item=sh_new($blob,0,(int64_t)v->blob_len);
+      if (v->blob_len) memcpy(item.u.o->a,v->blob,v->blob_len);
+      item.u.o->len=(int64_t)v->blob_len;
+      break;
+    default: break;
+  }
+  return sh_wrap(sh_types[$values].first,v->kind,item);
+}
+
+static SV sh_sql_rows(int t,const PinoSQLiteRows *r) {
+  SV out=sh_new(t,0,2);
+  SV names=sh_new($columns,0,(int64_t)r->col_count);
+  SV records=sh_new($rows,0,(int64_t)r->row_count);
+  for (size_t j=0;j<r->col_count;j++)
+    sh_push(names.u.o,sh_str(pino_str_retain(r->columns[j])));
+  for (size_t i=0;i<r->row_count;i++) {
+    SV cells=sh_new($values,0,(int64_t)r->col_count);
+    for (size_t j=0;j<r->col_count;j++)
+      sh_push(cells.u.o,sh_sql_cell(&r->cells[i*r->col_count+j]));
+    sh_push(records.u.o,sh_wrap(sh_types[$rows].first,0,cells));
+  }
+  sh_push(out.u.o,names);
+  sh_push(out.u.o,records);
+  return out;
+}
+
+/* Engine codes are 32-bit. Callback errors can carry full Pino ints. */
+typedef struct { SV body; bool failed; int64_t code,extended; } ShSQLScope;
+
+/* The runtime lends one scope reference. Keep a separate owner for the
+ * argument box and preserve both error strings across callback cleanup. */
+static PinoSQLiteStatus sh_sql_body(PinoSQLiteTx *tx,void *ctx) {
+  ShSQLScope *scope=ctx;
+  SV body=scope->body;
+  pino_sqlite_tx_retain(tx);
+  SV arg=sh_sql_handle(sh_types[body.t].first,$sqlite_tx_type,tx);
+  SV *args[]={&arg};
+  SV r=sh_invoke(body,sh_types[body.t].second,1,args,PINO_HERE);
+  PinoSQLiteStatus s=pino_sqlite_status_ok();
+  if (r.u.o->tag) {
+    SV *e=r.u.o->a[0].u.o->a;
+    s.kind=(PinoSQLiteErrorKind)(e[0].u.i+1);
+    scope->failed=true;
+    scope->code=e[1].u.i;
+    scope->extended=e[2].u.i;
+    s.message=pino_str_retain(e[3].u.s);
+    s.cleanup=pino_str_retain(e[4].u.s);
+  }
+  sh_drop(r);
+  sh_drop(arg);
+  return s;
+}
+
+static SV sh_sql_execute(int t,SV h,PinoString sql,ShObj *args,bool query) {
+  PinoSQLiteRows r={0};
+  PinoSQLiteChange c={0};
+  PinoSQLiteStatus s=pino_sqlite_status_ok();
+  SV out=SH_ZERO;
+  size_t n=(size_t)args->len;
+  /* More than 999 cannot match any legal SQL. Leave the pointer null
+   * and let the runtime check scope and parameter count in order. */
+  size_t bytes=n<=999 ? n*sizeof(PinoSQLiteValue) : 0;
+  PinoSQLiteValue *p=bytes ? SH_ALLOC(bytes) : NULL;
+  if (p) for (size_t i=0;i<n;i++) sh_sql_bind(p+i,args->a[i].u.o);
+  if (h.t==$sqlite_stmt_type) {
+    if (query) s=pino_sqlite_stmt_query(h.u.ptr,p,n,&r);
+    else s=pino_sqlite_stmt_exec(h.u.ptr,p,n,&c);
+  } else if (h.t==$sqlite_tx_type) {
+    if (query) s=pino_sqlite_tx_query(h.u.ptr,sql,p,n,&r);
+    else s=pino_sqlite_tx_exec(h.u.ptr,sql,p,n,&c);
+  } else {
+    if (query) s=pino_sqlite_db_query(h.u.ptr,sql,p,n,&r);
+    else s=pino_sqlite_db_exec(h.u.ptr,sql,p,n,&c);
+  }
+  if (p) SH_FREE(p,bytes);
+  if (!s.kind) {
+    if (query) out=sh_sql_rows(sh_types[t].first,&r);
+    else {
+      out=sh_new(sh_types[t].first,0,2);
+      sh_push(out.u.o,sh_int(3,c.changes));
+      sh_push(out.u.o,sh_int(3,c.last_insert_rowid));
+    }
+  }
+  pino_sqlite_rows_drop(&r);
+  return sh_sql_result(t,&s,out);
+}
+
+static SV sh_sqlite(const char *name,int t,SV x,SV y,SV z) {
+  if (SH_IS("__sqlite_open")) return sh_sql_open(t,x.u.s,y.u.o->a);
+  SV h=x.u.o->a[0],out=SH_ZERO;
+  PinoSQLiteStatus s;
+  if (SH_IS("__sqlite_close")) s=pino_sqlite_close(h.u.ptr);
+  else if (SH_IS("__sqlite_stmt_close")) s=pino_sqlite_stmt_close(h.u.ptr);
+  else if (SH_IS("__sqlite_prepare") || SH_IS("__sqlite_tx_prepare")) {
+    PinoSQLiteStmt *stmt=NULL;
+    if (h.t==$sqlite_tx_type) s=pino_sqlite_tx_prepare(h.u.ptr,y.u.s,&stmt);
+    else s=pino_sqlite_prepare(h.u.ptr,y.u.s,&stmt);
+    if (!s.kind) out=sh_sql_handle(sh_types[t].first,$sqlite_stmt_type,stmt);
+  } else if (SH_IS("__sqlite_transaction") || SH_IS("__sqlite_savepoint")) {
+    ShSQLScope scope={y,false,0,0};
+    if (h.t==$sqlite_tx_type) s=pino_sqlite_savepoint(h.u.ptr,sh_sql_body,&scope);
+    else s=pino_sqlite_transaction(h.u.ptr,sh_sql_body,&scope);
+    if (scope.failed) return sh_sql_finish(t,&s,out,scope.code,scope.extended);
+  } else {
+    bool query=SH_IS("__sqlite_query") || SH_IS("__sqlite_stmt_query") || SH_IS("__sqlite_tx_query");
+    if (h.t==$sqlite_stmt_type) return sh_sql_execute(t,h,PINO_STR_EMPTY,y.u.o,query);
+    return sh_sql_execute(t,h,y.u.s,z.u.o,query);
+  }
+  return sh_sql_result(t,&s,out);
+}
+#endif
+"""
+}

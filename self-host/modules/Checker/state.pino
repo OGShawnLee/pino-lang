@@ -161,20 +161,20 @@ fn make_seed() State {
 val seed = make_seed()
 
 pub fn check_unit(unit CompiledUnit) CheckResult {
-  return check_with_options(unit, false, false, "", sqlite_digest)
+  return check_with_options(unit, false, false, "")
 }
 
 # Only the local driver can opt in. Editor and MCP loads, including those
 # with plausible absolute file names, never acquire a packing capability.
 pub fn check_local(unit CompiledUnit, helper string) CheckResult {
-  return check_with_options(unit, false, true, helper, sqlite_digest)
+  return check_with_options(unit, false, true, helper)
 }
 
 @@Testable fn check_fixed_unit(unit CompiledUnit) CheckResult {
-  return check_with_options(unit, true, false, "", sqlite_digest)
+  return check_with_options(unit, true, false, "")
 }
 
-fn check_with_options(unit CompiledUnit, allow_fixed bool, trusted bool, helper string, sqlite_hash string) CheckResult {
+fn check_with_options(unit CompiledUnit, allow_fixed bool, trusted bool, helper string) CheckResult {
   var c = seed
   c:project = unit:project
   if allow_fixed {
@@ -191,7 +191,7 @@ fn check_with_options(unit CompiledUnit, allow_fixed bool, trusted bool, helper 
   for mod_id in unit:module_order {
     val desktop = desktop_module(unit, mod_id)
     if desktop >= 0 { open_desktop(mut c, desktop) }
-    open_sqlite(mut c, unit, mod_id, sqlite_hash)
+    open_sqlite(mut c, unit, mod_id)
     visit_module(mut c, unit, mod_id)
     if desktop >= 0 { resolve_desktop(mut c, desktop) }
   }
@@ -339,7 +339,7 @@ struct State {
       block = scopes[block]:parent
     }
     if file >= 0 and file == desktop:file { return self:local(desktop:private_scope, name) }
-    if file >= 0 and file == sqlite_file { return self:local(sqlite_scope, name) }
+    if file >= 0 and self:same_module(sqlite_file) { return self:local(sqlite_scope, name) }
     return -1
   }
 

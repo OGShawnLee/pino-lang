@@ -127,6 +127,10 @@ fn emit_method(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int
 }
 
 fn emit_intrinsic(mut w Writer, f IRFunc, x IRInst, dst string, left int, right int, a string, b string) bool {
+  if x:text:starts_with("__sqlite_") {
+    emit_sqlite(mut w, f, x, dst)
+    return true
+  }
   val n = x:args:len
   val t = x:typ
   match x:text {

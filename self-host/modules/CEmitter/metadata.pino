@@ -4,7 +4,7 @@ import NativeDeps
 from AST import literal_body
 from Tokens import integer_value
 from IR import IRModule, IRInst, Op, MemberKind
-from Types import TypeTag, tcp_stream, tls_stream, decimal, character, boolean, text_type, regex_type, unit_type
+from Types import sqlite_handle, TypeTag, tcp_stream, tls_stream, decimal, character, boolean, text_type, regex_type, unit_type
 
 # C99 trigraphs are processed even inside literals. Escape question marks
 # and keep each token below the portable translation limit.
@@ -132,6 +132,7 @@ pub fn program_features(m IRModule, tests bool) Features {
         if receiver == tls_stream { result:uses_tls = true }
       }
       if x:op != Op::Intrinsic and x:op != Op::Closure { continue }
+      if x:op == Op::Intrinsic and x:text:starts_with("__sqlite_") { result:sqlite = true }
       if x:op == Op::Intrinsic and x:text == "embed_dir" { result:asset_ids:add(x:aux) }
       if x:text == "json_parse" or x:text == "json_stringify" or x:text == "json_encode" or x:text == "json_decode" { result:json = true }
       if x:text == "tcp_listen" or x:text == "tcp_connect" { result:net = true }
@@ -159,6 +160,7 @@ pub fn program_features(m IRModule, tests bool) Features {
   result:plan:used = runtime_types(m, plan:used, result:json, result:http)
   for t in result:plan:used {
     val info = m:types:types[t]
+    if sqlite_handle(t) { result:sqlite = true }
     if m:types:is_fixed_numeric(t) { result:numeric = true }
     if info:kind == TypeTag::Resource and info:count > 0 { result:threads = true }
   }

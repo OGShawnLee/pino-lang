@@ -1,0 +1,21 @@
+module SQLite
+
+pub struct Tx {
+  handle SQLiteTxHandle
+
+  pub fn prepare(sql string) Result[Statement, SQLiteError] {
+    return __sqlite_tx_prepare(self, sql)
+  }
+
+  pub fn exec(sql string, params []Value) Result[Change, SQLiteError] {
+    return __sqlite_tx_exec(self, sql, params)
+  }
+
+  pub fn query(sql string, params []Value) Result[Rows, SQLiteError] {
+    return __sqlite_tx_query(self, sql, params)
+  }
+
+  pub fn savepoint(body fn (Tx) -> Result[void, SQLiteError]) Result[void, SQLiteError] {
+    return __sqlite_savepoint(self, body)
+  }
+}

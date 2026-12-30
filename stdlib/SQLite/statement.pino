@@ -1,0 +1,17 @@
+module SQLite
+
+pub struct Statement {
+  handle SQLiteStatementHandle
+
+  pub fn close() Result[void, SQLiteError] {
+    return __sqlite_stmt_close(self)
+  }
+
+  pub fn exec(params []Value) Result[Change, SQLiteError] {
+    return __sqlite_stmt_exec(self, params)
+  }
+
+  pub fn query(params []Value) Result[Rows, SQLiteError] {
+    return __sqlite_stmt_query(self, params)
+  }
+}

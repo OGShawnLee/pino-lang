@@ -1,0 +1,33 @@
+module SQLite
+
+pub fn open(path string) Result[DB, SQLiteError] {
+  return open_with(path, Options {})
+}
+
+pub fn open_with(path string, options Options) Result[DB, SQLiteError] {
+  return __sqlite_open(path, options)
+}
+
+pub struct DB {
+  handle SQLiteDBHandle
+
+  pub fn close() Result[void, SQLiteError] {
+    return __sqlite_close(self)
+  }
+
+  pub fn prepare(sql string) Result[Statement, SQLiteError] {
+    return __sqlite_prepare(self, sql)
+  }
+
+  pub fn exec(sql string, params []Value) Result[Change, SQLiteError] {
+    return __sqlite_exec(self, sql, params)
+  }
+
+  pub fn query(sql string, params []Value) Result[Rows, SQLiteError] {
+    return __sqlite_query(self, sql, params)
+  }
+
+  pub fn transaction(body fn (Tx) -> Result[void, SQLiteError]) Result[void, SQLiteError] {
+    return __sqlite_transaction(self, body)
+  }
+}

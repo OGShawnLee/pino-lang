@@ -2,7 +2,10 @@ module CEmitter
 
 from Types import i32_type, f16_type
 
-fn natives(threads bool, bytes_to_string bool, uses_tls bool, numeric bool) string {
+fn natives(threads bool, bytes_to_string bool, uses_tls bool, numeric bool, sqlite bool) string {
+  val database = if sqlite then """
+  if (!strncmp(name,"__sqlite_",9)) return sh_sqlite(name,t,x,y,n>2 ? *a[2] : SH_ZERO);
+""" else ""
   val casts = if numeric then """
   if (n==1 && ((t>=$i32_type && t<=$f16_type && SH_IS(sh_types[t].name)) ||
       (x.t>=$i32_type && x.t<=$f16_type && (SH_IS("int") || SH_IS("byte") || SH_IS("float")))))
@@ -132,6 +135,7 @@ SV sh_native(const char *name,int t,int n,SV **a,PinoLoc loc) {
     SH_FREE(parts,size); return SH_ZERO;
   }
   if (SH_IS("eprint_line_sync")) { $eprint_sync return SH_ZERO; }
+  $database
   $decode
   if (SH_IS("str")) return sh_show(x,false);
   if (SH_IS("type")) {
