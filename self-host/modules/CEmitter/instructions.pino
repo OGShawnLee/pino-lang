@@ -72,6 +72,10 @@ fn emit_instruction(mut w Writer, f IRFunc, code []int, ci int, id int) {
     return
   }
   if op == Op::Method and emit_method(mut w, f, x, dst, left, right, a, b) { return }
+  if op == Op::Intrinsic and x:text == "embed_dir" {
+    w:add("$dst=SH_ZERO; $dst.t=$t; $dst.u.ptr=(void *)&$(asset_prefix())pack_$k;")
+    return
+  }
   if op == Op::Intrinsic and emit_intrinsic(mut w, f, x, dst, left, right, a, b) { return }
   var rhs = ""
   var dynamic = ""

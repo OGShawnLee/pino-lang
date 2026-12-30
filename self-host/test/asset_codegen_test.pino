@@ -1,0 +1,207 @@
+import Workspace
+from Assets import AssetFile, AssetPack
+from CodegenSupport import lower_source
+from Source import SourceFile
+from Modules import load
+from Checker import check_unit, check_local
+from Lowerer import lower
+from RCPasses import run_passes
+from IR import IRModule, Op, inst, verify_module
+from CEmitter import emit_c, program_features, emit_with_features
+from NativeDeps import HostOS, CompilerKind, plan_build, compile_args, compiler_name
+
+fn checked_ir(mut m IRModule) {
+  assert verify_module(m):len == 0
+  run_passes(mut m)
+  assert verify_module(m):len == 0
+}
+
+# Supply verified snapshots directly to overlay calls for small emitter tests.
+fn sample(source string, extra string) IRModule {
+  val unit = load(SourceFile::new("project/main.pino", source))
+  var m = lower(unit, check_unit(unit))
+  for i, f in m:funcs {
+    for j, x in f:insts {
+      if x:op != Op::Intrinsic or x:text != "embed_dir" { continue }
+      val id = m:assets:len
+      val bytes = [byte(0), byte(128), byte(255)]
+      var files = [AssetFile { path: "/index.html", mime: "text/html", blob: 0, digest: sha256(bytes) }]
+      var blobs = [bytes]
+      if extra != "" {
+        files:push(AssetFile { path: extra, mime: "text/css", blob: 1, digest: sha256([]byte) })
+        blobs:push([]byte)
+      }
+      m:assets:push(AssetPack { files, blobs, has_index: true, total_bytes: 3 })
+      m:funcs[i]:insts[j] = inst(x:op, x:typ, x:text, id, []int, x:line)
+    }
+  }
+  checked_ir(mut m)
+  return m
+}
+
+val single = "val site = embed_dir(\"web\")"
+val two = "val first = embed_dir(\"one\") val second = embed_dir(\"two\")"
+
+fn absent(code string) {
+  for word in ["sh_asset_", "ShAssetEntry", "ShAssetPack"] { assert not code:contains(word) }
+}
+
+test "plain programs contain no asset declarations" {
+  absent(emit_c(lower_source("println(1)"), true, false))
+}
+
+test "unreachable functions do not retain packs" {
+  val m = sample("fn unused() EmbeddedDir { return embed_dir(\"web\") } fn main { println(1) }", "")
+  assert m:assets:len == 1
+  absent(emit_c(m, true, false))
+}
+
+test "mixed reachability retains original pack indices" {
+  val m = sample("fn unused() EmbeddedDir { return embed_dir(\"one\") } fn main { val site = embed_dir(\"two\") println(type(site)) }", "")
+  val code = emit_c(m, true, false)
+  assert m:assets:len == 2 and not code:contains("sh_asset_pack_0")
+  assert code:contains("&sh_asset_pack_1")
+}
+
+test "asset handles need no webview library" {
+  val m = sample(single, "")
+  assert not program_features(m, false):webview
+  assert not emit_c(m, false, false):contains("PINO_WEBVIEW")
+}
+
+test "nonempty packs omit unused sentinels" {
+  val code = emit_c(sample(single, ""), true, false)
+  assert code:contains("sh_asset_blob_0_0[3]") and code:contains("0,128,255,")
+  assert not code:contains("sh_asset_empty")
+}
+
+test "empty files share one sentinel across packs" {
+  val code = emit_c(sample(two, "/zero.css"), true, false)
+  assert code:split("sh_asset_empty[1]"):len == 2
+  assert code:split("sh_asset_empty, 0"):len == 3
+  assert not code:contains("sh_asset_blob_0_1")
+}
+
+test "pack IDs distinguish independent blob tables" {
+  val code = emit_c(sample(two, ""), false, false)
+  for i in 2 {
+    assert code:contains("&sh_asset_pack_$i") and code:contains("sh_asset_blob_$(i)_0[3]")
+  }
+}
+
+test "long portable paths are split into adjacent C tokens" {
+  var path = "/z"
+  for i in 234 { path += "a" }
+  val code = emit_c(sample(single, "$path.css"), true, false)
+  assert not code:contains(path)
+  assert code:contains("\"$(path:byte_slice(0, 96))\"\n\"")
+}
+
+test "asset emission is reproducible" {
+  assert emit_c(sample(two, "/zero.css"), true, false) == emit_c(sample(two, "/zero.css"), true, false)
+}
+
+fn windows() bool {
+  val os = env("OS") or { yield "" }
+  return os == "Windows_NT" or temp_dir():contains("\\")
+}
+
+fn remove_empty(dir string) {
+  if windows() {
+    val quoted = "'" + dir:replace("'", "''") + "'"
+    assert exec_process("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Remove-Item", "-LiteralPath", quoted]):unwrap():exit_code == 0
+  } else { assert exec_process("rmdir", [dir]):unwrap():exit_code == 0 }
+  assert not is_dir(dir)
+}
+
+fn fixture(root string) IRModule {
+  make_dir(root):unwrap()
+  val web = "$root/offline-fixture"
+  make_dir(web):unwrap()
+  write_file("$web/index.html", "hello"):unwrap()
+  for name in ["app.js", "copy.js"] { write_file("$web/$name", "??=??/??("):unwrap() }
+  write_file("$web/empty.css", ""):unwrap()
+  var data = []byte { len: 1048576, init: byte(0) }
+  for i in data:len { data[i] = byte(i % 256) }
+  val file = file_open("$web/image.png", "w"):unwrap()
+  file:write(data):unwrap()
+  file:close()
+  val cc = if windows() then "gcc.exe" else "cc"
+  val built = exec_process(cc, ["-std=c99", "tools/asset-pack/main.c", "-o", "$root/pack.exe"]):unwrap()
+  if built:exit_code != 0 { panic(built:stderr) }
+  val unit = load(SourceFile::new("$root/main.pino", "val site = embed_dir(\"offline-fixture\")"))
+  val result = check_local(unit, "$root/pack.exe")
+  assert result:assets:len == 1
+  var m = lower(unit, result)
+  checked_ir(mut m)
+  remove_file("$root/pack.exe"):unwrap()
+  return m
+}
+
+# Inspect the actual global after generated initialization. Numeric JS bytes
+# keep the independent oracle free of trigraphs too.
+val probe = """
+if(g0.t!=20 || g0.u.ptr!=&sh_asset_pack_0) return 10;
+const ShAssetPack *pack=(const ShAssetPack *)g0.u.ptr;
+if(pack->count!=5) return 11;
+const ShAssetEntry *e=pack->entries;
+const char *paths[]={"/app.js","/copy.js","/empty.css","/image.png","/index.html"};
+const char *mime[]={"text/javascript","text/javascript","text/css","image/png","text/html"};
+const size_t sizes[]={9,9,0,1048576,5};
+const uint8_t js[]={63,63,61,63,63,47,63,63,40};
+for(size_t i=0;i<5;i++){
+  if(strcmp(e[i].path,paths[i]) || strcmp(e[i].mime,mime[i]) || e[i].size!=sizes[i]) return 12;
+}
+if(e[0].data!=e[1].data || memcmp(e[0].data,js,9) || e[2].data!=sh_asset_empty) return 13;
+for(size_t i=0;i<1048576;i++) if(e[3].data[i]!=(uint8_t)i) return 14;
+if(memcmp(e[4].data,"hello",5)) return 15;
+return status; }
+"""
+
+fn compiler(cc CompilerKind) string {
+  val name = compiler_name(cc)
+  val exe = if windows() then "$name.exe" else name
+  val user = env("USERPROFILE") or { yield env("HOME") or { yield "" } }
+  for dir in [".", "$user/.pino"] {
+    for path in ["$dir/tooling/$name/$exe", "$dir/tooling/$exe"] {
+      if file_exists(path) { return path }
+    }
+  }
+  return exe
+}
+
+test "offline C preserves every path, MIME and byte on FTLC, TCC and strict GCC" {
+  val temp = if windows() then env("TEMP"):unwrap() else temp_dir()
+  val root = Workspace::absolute("$temp/pino-codegen-$(hex_encode(random_bytes(12):unwrap()))")
+  val m = fixture(root)
+  val features = program_features(m, false)
+  val os = if windows() then HostOS::Windows else HostOS::Linux
+  val compilers = [CompilerKind::FTLC, CompilerKind::TCC, CompilerKind::GCC]
+  for cc in compilers {
+    val plan = plan_build(os, cc, true, true, false, true, true, true, false, features:native_features()):unwrap()
+    val code = emit_with_features(m, plan, false, features)
+    assert code == emit_with_features(m, plan, false, features)
+    assert not code:contains("offline-fixture") and not code:contains("??=")
+    assert code:split("static const uint8_t sh_asset_blob_"):len == 4
+    val section = code:split("typedef struct ShAssetEntry")[1]:split("static const ShAssetPack")[0]
+    for line in section:split("\n") { assert line:byte_len <= 120 }
+    assert code:contains("return status; }")
+    write_file("$root/$(compiler_name(cc)).c", code:replace("return status; }", probe)):unwrap()
+  }
+  val web = "$root/offline-fixture"
+  for name in list_dir(web):unwrap() { remove_file("$web/$name"):unwrap() }
+  remove_empty(web)
+  for cc in compilers {
+    val plan = plan_build(os, cc, true, true, false, true, true, true, false, features:native_features()):unwrap()
+    val source = "$root/$(compiler_name(cc)).c"
+    val exe = "$root/run.exe"
+    val args = compile_args(plan, "medium", "runtime-re", source, exe)
+    val built = exec_process(compiler(cc), args):unwrap()
+    if built:exit_code != 0 or built:stderr != "" { panic(built:stderr + built:stdout) }
+    val run = exec_process(exe, []string):unwrap()
+    if run:exit_code != 0 or run:stderr != "" { panic("$(compiler_name(cc)) exit $(run:exit_code) $(run:stderr)") }
+    remove_file(source):unwrap()
+    remove_file(exe):unwrap()
+  }
+  remove_empty(root)
+}

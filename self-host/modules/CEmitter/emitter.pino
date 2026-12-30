@@ -50,6 +50,7 @@ pub fn emit_with_features(source IRModule, plan BuildPlan, tests bool, options F
     }
   }
   w:add(prelude(options:threads, options:uses_tls, has_unions, options:numeric))
+  if options:asset_ids:len > 0 { emit_assets(mut w, options:asset_ids) }
   if options:numeric { w:add(fixed_helpers()) }
   w:add(metadata(m, types, options))
   w:add(layouts(m, types, options:threads))

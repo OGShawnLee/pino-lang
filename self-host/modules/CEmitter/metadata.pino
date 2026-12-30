@@ -85,6 +85,7 @@ fn kind(tag TypeTag) string {
 
 pub struct Features {
   mut plan Reachability
+  mut asset_ids set[int] = set[int]
   pub mut json bool
   pub mut net bool
   pub mut uses_tls bool = false
@@ -131,6 +132,7 @@ pub fn program_features(m IRModule, tests bool) Features {
         if receiver == tls_stream { result:uses_tls = true }
       }
       if x:op != Op::Intrinsic and x:op != Op::Closure { continue }
+      if x:op == Op::Intrinsic and x:text == "embed_dir" { result:asset_ids:add(x:aux) }
       if x:text == "json_parse" or x:text == "json_stringify" or x:text == "json_encode" or x:text == "json_decode" { result:json = true }
       if x:text == "tcp_listen" or x:text == "tcp_connect" { result:net = true }
       if x:text == "tls_connect" or x:text == "tls_upgrade" or x:text == "http_get" or x:text == "http_request" { result:uses_tls = true }

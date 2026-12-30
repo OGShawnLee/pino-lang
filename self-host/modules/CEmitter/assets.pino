@@ -1,0 +1,58 @@
+module CEmitter
+
+fn asset_prefix() string { return "sh_" + "asset_" }
+
+# Reuse decimal tokens and compact batches so a large blob doesn't keep
+# millions of individual strings live in the writer.
+fn emit_blob(mut w Writer, name string, data []byte, tokens []string) {
+  w:add("static const uint8_t $name[$(data:len)] = {")
+  var batch = []string
+  for i, b in data {
+    batch:push(tokens[int(b)])
+    if i % 16 == 15 { batch:push("\n") }
+    if i % 16384 == 16383 {
+      w:add(batch:join(""))
+      batch:clear()
+    }
+  }
+  if batch:len > 0 { w:add(batch:join("")) }
+  w:add("};")
+}
+
+fn emit_assets(mut w Writer, live set[int]) {
+  val prefix = asset_prefix()
+  w:add("typedef struct ShAssetEntry { const char *path; const char *mime; const uint8_t *data; size_t size; } ShAssetEntry;")
+  w:add("typedef struct ShAssetPack { const ShAssetEntry *entries; size_t count; } ShAssetPack;")
+  var tokens = []string
+  for i in 256 { tokens:push("$i,") }
+  var sentinel = false
+  # Verified packs already have byte-sorted, portable ASCII paths and
+  # local blob IDs. Preserve the PIR indices even across pruned packs.
+  for id, pack in w:m:assets {
+    if id not in live { continue }
+    val base = "$(prefix)blob_$(id)_"
+    for i, data in pack:blobs {
+      if data:len > 0 { emit_blob(mut w, "$base$i", data, tokens) }
+      else if not sentinel {
+        w:add("static const uint8_t $(prefix)empty[1] = {0};")
+        sentinel = true
+      }
+    }
+    val n = pack:files:len
+    w:add("static const ShAssetEntry $(prefix)entries_$id[$n] = {")
+    for file in pack:files {
+      val size = pack:blobs[file:blob]:len
+      val ptr = if size == 0 then "$(prefix)empty" else "$base$(file:blob)"
+      var path = file:path
+      w:add("{")
+      for path:byte_len > 96 {
+        w:add(quote(path:byte_slice(0, 96)))
+        path = path:byte_slice(96, path:byte_len)
+      }
+      w:add(quote(path) + ",")
+      w:add("$(quote(file:mime)), $ptr, $size },")
+    }
+    w:add("};")
+    w:add("static const ShAssetPack $(prefix)pack_$id = { $(prefix)entries_$id, $n };")
+  }
+}
