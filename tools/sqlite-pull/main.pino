@@ -1,0 +1,248 @@
+import STD::SQLite
+from STD::SQLite import Options, Mode, Journal, Value, Rows
+from Projection import SQLiteTableMeta, SQLiteColumnMeta, SQLiteIndexMeta, SQLiteIndexColMeta, SQLiteTableInput, project_schema, encode_reply
+
+# The connection authorizer also denies table-valued PRAGMAs. Read the
+# catalog in one statement and recognize only representable declarations.
+fn scan(sql string) Result[Cursor, string] {
+  var tokens = []string
+  var i = 0
+  for i < sql:byte_len {
+    val start = i
+    val b = int(sql:byte_at(i))
+    i += 1
+    if b in [9, 10, 12, 13, 32] { continue }
+    if b in [34, 39, 91, 96] {
+      val end = if b == 91 then 93 else b
+      for {
+        if i == sql:byte_len { return Result::Failure("Unclosed SQLite quote.") }
+        i += 1
+        if int(sql:byte_at(i - 1)) != end { continue }
+        if b == 91 or i == sql:byte_len or int(sql:byte_at(i)) != end { break }
+        i += 1
+      }
+    } else if b not in [40, 41, 44] {
+      for i < sql:byte_len and int(sql:byte_at(i)) not in [9, 10, 12, 13, 32, 34, 39, 40, 41, 44, 91, 96] { i += 1 }
+    }
+    val token = sql:byte_slice(start, i)
+    if b not in [34, 39, 91, 96] and (token:contains("--") or token:contains("/*")) {
+      return Result::Failure("Unsupported comment in SQLite declaration.")
+    }
+    if tokens:len >= 65536 { return Result::Failure("SQLite declaration is too complex.") }
+    tokens:push(token)
+  }
+  tokens:push("")
+  return Result::Success(Cursor { tokens: tokens })
+}
+
+struct Cursor {
+  tokens []string
+  mut pos int = 0
+
+  fn current() string { return tokens[pos] }
+
+  mut fn next() string {
+    val token = self:current()
+    if token != "" { pos += 1 }
+    return token
+  }
+
+  mut fn eat(word string) bool {
+    if self:current():upper() != word { return false }
+    self:next()
+    return true
+  }
+
+  mut fn need(word string) Result[void, string] {
+    if not self:eat(word) { return Result::Failure("Unsupported SQLite declaration near '$(self:current())'.") }
+    return Result::Success
+  }
+
+  mut fn name() string {
+    val s = self:next()
+    if s:byte_len >= 2 and int(s:byte_at(0)) in [34, 39, 91, 96] { return s:byte_slice(1, s:byte_len - 1) }
+    return s
+  }
+
+  mut fn key() Result[[]string, string] {
+    self:need("(")?
+    var fields = []string
+    for {
+      fields:push(self:name():lower())
+      self:eat("ASC")
+      if not self:eat(",") { break }
+    }
+    self:need(")")?
+    return Result::Success(fields)
+  }
+}
+
+struct Column {
+  name string
+  kind string
+  mut required bool = false
+  mut fallback Option[string] = Option::None
+}
+
+struct Key {
+  name string
+  fields []string
+  unique bool = true
+}
+
+fn index(sql string, name string) Result[Key, string] {
+  var c = scan(sql)?
+  c:need("CREATE")?
+  val unique = c:eat("UNIQUE")
+  c:need("INDEX")?
+  c:name()
+  c:need("ON")?
+  c:name()
+  val fields = c:key()?
+  if c:current() != "" { return Result::Failure("Unsupported partial index '$name'.") }
+  return Result::Success(Key { name: name, fields: fields, unique: unique })
+}
+
+fn table(name string, sql string, indexes []Key) Result[SQLiteTableInput, string] {
+  var c = scan(sql)?
+  c:need("CREATE")?
+  c:need("TABLE")?
+  if c:name() != name { return Result::Failure("Inconsistent SQLite table '$name'.") }
+  c:need("(")?
+  var fields = []Column
+  var primary = []string
+  var keys = indexes
+  for {
+    if c:eat("CONSTRAINT") { c:name() }
+    if c:eat("PRIMARY") {
+      c:need("KEY")?
+      primary = c:key()?
+    } else if c:eat("UNIQUE") {
+      keys:push(Key { name: "sqlite_autoindex_$(name)_$(keys:len)", fields: c:key()? })
+    } else {
+      val field = c:name()
+      var col = Column { name: field, kind: c:name() }
+      for c:current() not in ["", ",", ")"] {
+        if c:eat("PRIMARY") {
+          c:need("KEY")?
+          primary = [field:lower()]
+          c:eat("ASC")
+          c:eat("AUTOINCREMENT")
+        } else if c:eat("NOT") {
+          c:need("NULL")?
+          col:required = true
+        } else if c:eat("UNIQUE") {
+          keys:push(Key { name: "sqlite_autoindex_$(name)_$(keys:len)", fields: [field:lower()] })
+        } else if c:eat("DEFAULT") {
+          val paren = c:eat("(")
+          var value = c:next()
+          if value in ["+", "-"] { value += c:next() }
+          col:fallback = Option::Some(value)
+          if paren { c:need(")")? }
+        } else if c:eat("GENERATED") or c:eat("AS") {
+          return Result::Failure("Generated column '$name.$field'.")
+        } else if c:eat("CONSTRAINT") { c:name() }
+        else if not c:eat("NULL") { return Result::Failure("Unsupported SQLite column constraint on '$name.$field'.") }
+      }
+      fields:push(col)
+    }
+    if not c:eat(",") { break }
+  }
+  c:need(")")?
+  var required_pk = false
+  for c:current() != "" {
+    if c:eat("WITHOUT") { c:need("ROWID")? }
+    else { c:need("STRICT")? }
+    required_pk = true
+    if not c:eat(",") { break }
+  }
+  c:need("")?
+  var ordinals = map[string, int]
+  for i, field in primary { ordinals[field] = i + 1 }
+  var columns = []SQLiteColumnMeta
+  var ids = map[string, int]
+  for i, col in fields {
+    val id = col:name:lower()
+    ids[id] = i
+    val pk = if id in ordinals then ordinals[id] else 0
+    columns:push(SQLiteColumnMeta {
+      cid: i, name: col:name, declared_type: col:kind, pk: pk,
+      not_null: col:required or (required_pk and pk > 0), default_value: col:fallback
+    })
+  }
+  for field in primary {
+    if field not in ids { return Result::Failure("Unknown primary key column in '$name'.") }
+  }
+  var metadata = []SQLiteIndexMeta
+  var parts = map[string, []SQLiteIndexColMeta]
+  for key in keys {
+    var cols = []SQLiteIndexColMeta
+    for i, field in key:fields {
+      if field not in ids { return Result::Failure("Unsupported index '$(key:name)'.") }
+      val cid = ids[field]
+      cols:push(SQLiteIndexColMeta { seqno: i, cid: cid, name: Option::Some(fields[cid]:name) })
+    }
+    metadata:push(SQLiteIndexMeta { name: key:name, unique: key:unique })
+    parts[key:name] = cols
+  }
+  return Result::Success(SQLiteTableInput {
+    meta: SQLiteTableMeta { name: name }, columns: columns, indexes: metadata, index_cols: parts
+  })
+}
+
+fn text(v Value) Result[string, string] {
+  if v is Value::Text(s) { return Result::Success(s) }
+  return Result::Failure("Invalid SQLite catalog entry.")
+}
+
+fn project(rows Rows) Result[string, string] {
+  var tables = []SQLiteTableInput
+  var keys = []Key
+  # Binary ordering groups explicit indexes immediately before their table.
+  # SQLite's implicit indexes have no SQL and are described by constraints.
+  var owner = ""
+  for row in rows:rows {
+    val kind = text(row:values[0])?
+    val name = text(row:values[1])?
+    val sql = text(row:values[2])?
+    val target = text(row:values[3])?
+    if keys:len > 0 and target != owner { return Result::Failure("Missing SQLite table '$owner'.") }
+    if kind == "index" {
+      owner = target
+      keys:push(index(sql, name)?)
+    }
+    else if kind == "table" {
+      tables:push(table(name, sql, keys)?)
+      keys:clear()
+    } else { return Result::Failure("Unsupported SQLite $kind '$name'.") }
+  }
+  if keys:len > 0 { return Result::Failure("Missing SQLite table '$owner'.") }
+  return encode_reply(true, project_schema(tables)?)
+}
+
+fn pull(path string) Result[string, string] {
+  if not file_exists(path) or is_dir(path) { return Result::Failure("Expected an existing SQLite file.") }
+  val db = SQLite::open_with(path, Options { mode: Mode::ReadOnly, journal: Journal::Keep, busy_timeout_ms: 5000 }) or {
+    return Result::Failure("Cannot open SQLite database. $(err:message)")
+  }
+  val result = db:query("""
+SELECT type, name, sql, tbl_name FROM main.sqlite_schema
+WHERE lower(tbl_name) NOT GLOB 'sqlite_*' AND lower(tbl_name) <> '_pino_migrations'
+AND (type <> 'index' OR sql IS NOT NULL)
+ORDER BY tbl_name COLLATE BINARY, type COLLATE BINARY, name COLLATE BINARY
+""", []Value)
+  val closed = db:close()
+  val rows = result or { return Result::Failure("Cannot read SQLite catalog. $(err:message)") }
+  closed or { return Result::Failure("Cannot close SQLite database. $(err:message)") }
+  return project(rows)
+}
+
+fn main {
+  val argv = args()
+  if argv:len != 1 { eprintln("Expected one SQLite database path.") exit(1) }
+  val reply = pull(argv[0]) or {
+    eprintln(err:replace("\r", " "):replace("\n", " "))
+    exit(1)
+  }
+  write_stdout_raw(reply)
+}
