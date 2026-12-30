@@ -7,7 +7,7 @@ from Parser import parse, ParseResult
 from Modules import load, CompiledUnit
 import Workspace
 import Assets
-from Types import TypeTable, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, desktop_app_type
+from Types import TypeTable, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, desktop_app_type, sqlite_handle
 
 pub enum Binding { Module Type Parameter Function Variable Argument Self Field Variant Builtin }
 
@@ -132,6 +132,7 @@ fn make_seed() State {
   val base = prelude()
   var c = State {
     desktop: no_desktop(),
+    sqlite_file: -1, sqlite_scope: -1,
     project: Workspace::empty_project(), requests: []AssetRequest,
     a: base:arena, file: -1, scope: 0, global: 0, mod_scope: 0, program_mode: false, allow_fixed: false,
     types: TypeTable::new(), symbols: []Symbol, scopes: []Scope, files: []CheckedFile,
@@ -146,7 +147,7 @@ fn make_seed() State {
   for id in (c:types:types:len - 1) {
     val typ = id + 1
     # Reserve the IDs without publishing names until native support is ready.
-    if c:types:is_fixed_numeric(typ) or typ == desktop_app_type { continue }
+    if c:types:is_fixed_numeric(typ) or typ == desktop_app_type or sqlite_handle(typ) { continue }
     val name = c:types:types[typ]:name
     if typ != integer and typ != decimal and typ != octet and typ != character and typ != boolean { c:define(name, Binding::Type, -1, typ) }
   }
@@ -160,20 +161,20 @@ fn make_seed() State {
 val seed = make_seed()
 
 pub fn check_unit(unit CompiledUnit) CheckResult {
-  return check_with_options(unit, false, false, "")
+  return check_with_options(unit, false, false, "", sqlite_digest)
 }
 
 # Only the local driver can opt in. Editor and MCP loads, including those
 # with plausible absolute file names, never acquire a packing capability.
 pub fn check_local(unit CompiledUnit, helper string) CheckResult {
-  return check_with_options(unit, false, true, helper)
+  return check_with_options(unit, false, true, helper, sqlite_digest)
 }
 
 @@Testable fn check_fixed_unit(unit CompiledUnit) CheckResult {
-  return check_with_options(unit, true, false, "")
+  return check_with_options(unit, true, false, "", sqlite_digest)
 }
 
-fn check_with_options(unit CompiledUnit, allow_fixed bool, trusted bool, helper string) CheckResult {
+fn check_with_options(unit CompiledUnit, allow_fixed bool, trusted bool, helper string, sqlite_hash string) CheckResult {
   var c = seed
   c:project = unit:project
   if allow_fixed {
@@ -190,6 +191,7 @@ fn check_with_options(unit CompiledUnit, allow_fixed bool, trusted bool, helper 
   for mod_id in unit:module_order {
     val desktop = desktop_module(unit, mod_id)
     if desktop >= 0 { open_desktop(mut c, desktop) }
+    open_sqlite(mut c, unit, mod_id, sqlite_hash)
     visit_module(mut c, unit, mod_id)
     if desktop >= 0 { resolve_desktop(mut c, desktop) }
   }
@@ -274,6 +276,8 @@ struct Comparison {
 
 struct State {
   mut desktop DesktopSymbols
+  mut sqlite_file int
+  mut sqlite_scope int
   mut project Workspace::Project
   mut requests []AssetRequest
   mut a ASTArena
@@ -335,6 +339,7 @@ struct State {
       block = scopes[block]:parent
     }
     if file >= 0 and file == desktop:file { return self:local(desktop:private_scope, name) }
+    if file >= 0 and file == sqlite_file { return self:local(sqlite_scope, name) }
     return -1
   }
 

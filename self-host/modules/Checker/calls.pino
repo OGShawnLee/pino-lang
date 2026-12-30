@@ -18,6 +18,7 @@ fn check_identifier(mut c State, id int) int {
   }
   c:resolved[id] = sym
   val s = c:symbols[sym]
+  check_sqlite_value(mut c, sym, token)
   if s:kind == Binding::Type and s:typ == c:desktop:app and s:typ != unknown {
     c:error(token, "PN3102", "Use Desktop::new to create an app.")
   }
@@ -46,6 +47,7 @@ fn check_access(mut c State, id int, calling bool, arity int, hint int) int {
   val static_access = e:kind == ExprKind::StaticMember
   if static_access and root >= 0 and c:symbols[root]:kind == Binding::Module {
     val sym = c:exported(c:symbols[root]:members, e:token)
+    if sym >= 0 { check_sqlite_value(mut c, sym, e:token) }
     if sym >= 0 and c:symbols[sym]:kind == Binding::Type and c:symbols[sym]:typ == c:desktop:app and c:desktop:app != unknown {
       c:error(e:token, "PN3102", "Use Desktop::new to create an app.")
     }
@@ -259,6 +261,8 @@ fn check_call(mut c State, e Expr, hint int) int {
         sig = c:symbols[sym]:typ
       } else if c:file >= 0 and c:file == c:desktop:file and c:symbols[sym]:scope == c:desktop:private_scope {
         sig = c:symbols[sym]:typ
+      } else if sqlite_builtin(c, c:file, sym) {
+        sig = sqlite_signature(mut c, sym)
       } else if name == "json_decode" or name == "json_encode" {
         codec = name
         if explicit:len > 1 or (name == "json_decode" and explicit:len == 0) {

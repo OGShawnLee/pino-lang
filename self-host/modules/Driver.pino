@@ -7,8 +7,9 @@ from Checker import check_unit, check_local, CheckResult
 from Lowerer import lower
 from IR import verify_module, IRModule, print_module
 from RCPasses import run_passes
-from CEmitter import program_features, emit_with_features
+from CEmitter import Features, program_features, emit_with_features
 from NativeDeps import HostOS, CompilerKind, BuildPlan, FeatureSet, needs_fallback, compiler_kind, compiler_name, plan_build, compile_args, link_obj_args
+from NativeDeps import resolve_sqlite, missing_sqlite, verified_engine
 import ObjCache
 import Formatter
 import MCP
@@ -167,7 +168,83 @@ fn native_plan(action string, options Options, feat FeatureSet) Result[BuildPlan
   val tcc = (cc == CompilerKind::TCC or fallback) and (emitting or compiler("tcc") != "")
   val gcc = (cc == CompilerKind::GCC or (fallback and not tcc)) and (emitting or compiler("gcc") != "")
   val clang = cc == CompilerKind::Clang and (emitting or compiler("clang") != "")
-  return plan_build(os, cc, tcc, gcc, clang, ftlc, options:unity, options:memory or action == "test", false, feat)
+  val plan = plan_build(os, cc, tcc, gcc, clang, ftlc, options:unity, options:memory or action == "test", false, feat)?
+  if not emitting and feat:sqlite { return sqlite_plan(plan) }
+  return Result::Success(plan)
+}
+
+fn sqlite_plan(plan BuildPlan) Result[BuildPlan, string] {
+  var dirs = []string
+  val kit = path_dir(executable_path():replace("\\", "/"))
+  val user = home():replace("\\", "/")
+  for base in [kit, user] {
+    if base == "/.pino" { continue }
+    if plan:target == HostOS::Windows {
+      if base:index_of(":/") != 1 { continue }
+    } else if not base:starts_with("/") { continue }
+    if base == kit { dirs:push("$base/lib") }
+    if "$base/cache/sqlite" not in dirs { dirs:push("$base/cache/sqlite") }
+  }
+  var target = "x86_64-w64-mingw32"
+  if plan:effective == CompilerKind::GCC or plan:effective == CompilerKind::Clang {
+    val machine = invoke(compiler(compiler_name(plan:effective)), ["-dumpmachine"])
+    if machine:code != 0 { return Result::Failure(missing_sqlite) }
+    target = machine:stdout:trim()
+    if target == "x86_64-w64-windows-gnu" { target = "x86_64-w64-mingw32" }
+  }
+  return resolve_sqlite(plan, dirs, target)
+}
+
+# Pino has no exclusive file move or empty-directory removal builtin.
+# Use the OS helper by absolute path, passing paths as data only.
+fn windows_file_op(script string) bool {
+  val root = env("SystemRoot") or { return false }
+  val shell = "$root/System32/WindowsPowerShell/v1.0/powershell.exe"
+  return invoke(shell, ["-NoProfile", "-NonInteractive", "-Command", "\$ErrorActionPreference='Stop'\n$script"]):code == 0
+}
+
+fn encoded_path(path string) string {
+  return "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$(base64_encode(path:bytes()))'))"
+}
+
+@@Testable fn stage_sqlite(plan BuildPlan, exe string) Result[void, string] {
+  val dll = path_join(path_dir(exe), "pino_sqlite3.dll")
+  if file_exists(dll) {
+    if verified_engine(dll, plan:sqlite_hash) { return Result::Success }
+    return Result::Failure(missing_sqlite)
+  }
+  val nonce = random_bytes(16) or { return Result::Failure(missing_sqlite) }
+  val tmp = "$dll.$(hex_encode(nonce)).tmp"
+  val data = read_file(plan:sqlite_dll) or { return Result::Failure(missing_sqlite) }
+  write_file(tmp, data) or { remove(tmp) return Result::Failure(missing_sqlite) }
+  if not verified_engine(tmp, plan:sqlite_hash) { remove(tmp) return Result::Failure(missing_sqlite) }
+  # A competing build may have won the move. Never overwrite its file.
+  windows_file_op("[IO.File]::Move($(encoded_path(tmp)), $(encoded_path(dll)))")
+  remove(tmp)
+  if not verified_engine(dll, plan:sqlite_hash) { return Result::Failure(missing_sqlite) }
+  return Result::Success
+}
+
+@@Testable fn sqlite_run_dir() Result[string, string] {
+  val problem = "Cannot prepare a private SQLite application directory."
+  val base = home()
+  if base:replace("\\", "/"):index_of(":/") != 1 { return Result::Failure(problem) }
+  for dir in [base, "$base/tmp"] {
+    if not is_dir(dir) { make_dir(dir) or { if not is_dir(dir) { return Result::Failure(problem) } } }
+  }
+  val nonce = random_bytes(16) or { return Result::Failure(problem) }
+  val dir = "$base/tmp/pino-$(hex_encode(nonce))"
+  make_dir(dir) or { return Result::Failure(problem) }
+  return Result::Success(dir)
+}
+
+@@Testable fn clean_sqlite_run(dir string) {
+  remove("$dir/app.c")
+  remove("$dir/app.exe")
+  remove("$dir/pino_sqlite3.dll")
+  if not windows_file_op("[IO.Directory]::Delete($(encoded_path(dir)))") {
+    eprintln("Cannot remove '$dir'.")
+  }
 }
 
 fn compile_c(source string, exe string, opt string, plan BuildPlan) Output {
@@ -291,7 +368,10 @@ fn run_tests(m IRModule, exe string, options Options) Output {
 }
 
 pub fn execute(m IRModule, action string, options Options) Output {
-  val used = program_features(m, action == "test")
+  return execute_with_features(m, action, options, program_features(m, action == "test"))
+}
+
+@@Testable fn execute_with_features(m IRModule, action string, options Options, used Features) Output {
   val plan = native_plan(action, options, used:native_features()) or { return error(err) }
   val code = emit_with_features(m, plan, action == "test", used)
   if action == "emit-c" or action == "compile" {
@@ -299,9 +379,25 @@ pub fn execute(m IRModule, action string, options Options) Output {
     write_file(options:output, code) or { return error("Cannot write C output. $(str(err))") }
     return ok("")
   }
-  val path = temporary()
+  if used:sqlite and plan:redirected { eprintln(plan:redirect_reason) }
+  if plan:sqlite_dll != "" and action != "build" {
+    val dir = sqlite_run_dir() or { return error(err) }
+    val output = compile_program(m, action, options, plan, code, "$dir/app")
+    clean_sqlite_run(dir)
+    return output
+  }
+  return compile_program(m, action, options, plan, code, temporary())
+}
+
+fn compile_program(m IRModule, action string, options Options, plan BuildPlan, code string, path string) Output {
   val source = if options:emit_path == "" then "$path.c" else options:emit_path
   val exe = if action == "build" then options:output else path + suffix()
+  if plan:sqlite_dll != "" {
+    if path_base(exe):lower() == "pino_sqlite3.dll" or path_base(source):lower() == "pino_sqlite3.dll" {
+      return error("Use a different file for output.")
+    }
+    stage_sqlite(plan, exe) or { return error(err) }
+  }
   write_file(source, code) or { return error("Cannot write temporary C source. $(str(err))") }
   val build = compile_c(source, exe, options:opt, plan)
   if options:emit_path == "" { remove(source) }

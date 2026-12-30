@@ -610,7 +610,7 @@ fn check_http_worker_body(mut c State, unit CompiledUnit, idx HttpPoolIndex, use
         c:error(use:token, "PN3605", "An HTTP worker cannot use desktop apps.")
         return
       }
-      if s:kind == Binding::Builtin and not http_worker_builtin(s:name) {
+      if s:kind == Binding::Builtin and not http_worker_builtin(s:name) and not sqlite_builtin(c, body:file, id) {
         c:error(use:token, "PN3605", "An HTTP worker cannot use '$(s:name)'.")
         return
       }

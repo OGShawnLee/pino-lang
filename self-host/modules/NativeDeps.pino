@@ -29,7 +29,9 @@ pub struct BuildPlan {
   pub defines []string
   pub runtime_c []string
   pub runtime_h []string
-  pub link_libs []string
+  pub mut link_libs []string
+  pub mut sqlite_dll string = ""
+  pub mut sqlite_hash string = ""
 }
 
 pub fn compiler_kind(cc string, opt string) CompilerKind {
@@ -139,10 +141,12 @@ pub fn plan_build(os HostOS, requested CompilerKind, avail_tcc bool, avail_gcc b
     reason = "Compiler 'ftlc' cannot build $needs on Windows. Using '$(compiler_name(cc))'."
   }
   val files = runtime_files(feat)
+  var defs = definitions(feat, os == HostOS::Windows and cc == CompilerKind::FTLC, debug_rc, stats)
+  if feat:sqlite and (cc == CompilerKind::GCC or cc == CompilerKind::Clang) { defs:push("PINO_" + "SQLITE_STATIC") }
   return Result::Success(BuildPlan {
     target: os, requested: requested, effective: cc, redirected: cc != requested, redirect_reason: reason,
     unity: unity_req or cc == CompilerKind::FTLC,
-    defines: definitions(feat, os == HostOS::Windows and cc == CompilerKind::FTLC, debug_rc, stats),
+    defines: defs,
     runtime_c: files, runtime_h: headers(files), link_libs: libraries(os, cc, feat)
   })
 }
@@ -221,4 +225,68 @@ pub fn format_link_recipe(plan BuildPlan) string {
     "defines=$(plan:defines:join(" "))", "headers=$(plan:runtime_h:join(" "))",
     "runtime=$(plan:runtime_c:join(" "))", "libs=$(plan:link_libs:join(" "))"
   ]:join("\n")
+}
+
+pub val missing_sqlite = "This Pino installation has no SQLite engine for this target."
+
+struct SQLiteSource {
+  source_id string
+  sha256 string
+  compile_defines []string
+}
+
+struct SQLiteManifest {
+  source SQLiteSource
+  target string
+  probed bool
+  flags []string
+  artifacts map[string, string]
+}
+
+fn matching_engine(m SQLiteManifest, target string) bool {
+  if not m:probed or m:target != target or target == "" { return false }
+  if m:source:source_id != "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985" { return false }
+  if m:source:sha256 != "c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782" { return false }
+  for flag in ["SQLITE_THREADSAFE=1", "SQLITE_OMIT_LOAD_EXTENSION", "SQLITE_DQS=0", "SQLITE_DEFAULT_FOREIGN_KEYS=1", "SQLITE_DEFAULT_MEMSTATUS=0", "SQLITE_MAX_EXPR_DEPTH=1000"] {
+    if flag not in m:source:compile_defines or "-D$flag" not in m:flags { return false }
+  }
+  return true
+}
+
+pub fn verified_engine(path string, digest string) bool {
+  if digest:byte_len != 64 { return false }
+  val data = read_file(path) or { return false }
+  return data:byte_len > 0 and sha256_str(data) == digest
+}
+
+# Resolve only against the supplied kit directories. A present but damaged
+# artifact is an installation error, never a reason to search the system.
+pub fn resolve_sqlite(plan BuildPlan, dirs []string, target string) Result[BuildPlan, string] {
+  if ("PINO_" + "SQLITE") not in plan:defines { return Result::Success(plan) }
+  val dll = plan:target == HostOS::Windows and plan:effective == CompilerKind::TCC
+  if not dll and ("PINO_" + "SQLITE_STATIC") not in plan:defines { return Result::Failure(missing_sqlite) }
+  val name = if dll then "pino_sqlite3.dll" else "libpino_sqlite3.a"
+  for dir in dirs {
+    val path = path_join(dir, name)
+    if not file_exists(path) { continue }
+    val data = read_file("$dir/build-manifest.json") or { return Result::Failure(missing_sqlite) }
+    val m = json_decode[SQLiteManifest](data) or { return Result::Failure(missing_sqlite) }
+    if not matching_engine(m, target) or name not in m:artifacts { return Result::Failure(missing_sqlite) }
+    val digest = m:artifacts[name]:lower()
+    if not verified_engine(path, digest) { return Result::Failure(missing_sqlite) }
+    var resolved = plan
+    if dll {
+      resolved:sqlite_dll = path
+      resolved:sqlite_hash = digest
+    } else {
+      # link_obj_args writes objects first. Keep system libraries after
+      # the archive, using the kit probe's fixed flags, never manifest argv.
+      var libs = [path]
+      if plan:target != HostOS::Windows and "-lpthread" not in plan:link_libs { libs:push("-lpthread") }
+      for lib in plan:link_libs { libs:push(lib) }
+      resolved:link_libs = libs
+    }
+    return Result::Success(resolved)
+  }
+  return Result::Failure(missing_sqlite)
 }

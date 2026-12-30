@@ -24,6 +24,13 @@ pub val f32_type = 18
 pub val f16_type = 19
 pub val embedded_dir_type = 20
 pub val desktop_app_type = 21
+pub val sqlite_db_type = 22
+pub val sqlite_stmt_type = 23
+pub val sqlite_tx_type = 24
+
+pub fn sqlite_handle(id int) bool {
+  return id == sqlite_db_type or id == sqlite_stmt_type or id == sqlite_tx_type
+}
 
 pub enum TypeTag {
   Unknown Primitive Vector Map Set Pool Handle Function Tuple
@@ -83,6 +90,9 @@ pub struct TypeTable {
     }
     table:intern(TypeTag::Resource, "EmbeddedDir", -1, []int, []string)
     table:intern(TypeTag::Resource, "DesktopHandle", -1, []int, []string)
+    for name in ["SQLiteDBHandle", "SQLiteStatementHandle", "SQLiteTxHandle"] {
+      table:intern(TypeTag::Resource, name, -1, []int, []string)
+    }
     return table
   }
 
@@ -181,7 +191,7 @@ pub fn is_copy_scalar(table TypeTable, id int) bool {
 }
 
 pub fn is_refcounted(table TypeTable, id int) bool {
-  return id > never and id != embedded_dir_type and id != desktop_app_type and not is_copy_scalar(table, id)
+  return id > never and id != embedded_dir_type and id != desktop_app_type and not sqlite_handle(id) and not is_copy_scalar(table, id)
 }
 
 pub fn substitute_type_params(mut table TypeTable, id int, replacements map[int, int]) int {

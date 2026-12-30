@@ -1,0 +1,320 @@
+from Source import SourceFile
+from Modules import load, load_with
+from Checker import CheckResult, check_unit, check_sqlite_fixture
+from Types import TypeTable, TypeTag, desktop_app_type, sqlite_db_type, sqlite_stmt_type, sqlite_tx_type, is_refcounted
+from NativeDeps import HostOS, CompilerKind, FeatureSet, BuildPlan, plan_build, compile_args, link_obj_args, resolve_sqlite, verified_engine
+from Driver import sqlite_run_dir, clean_sqlite_run, stage_sqlite, execute_with_features, defaults
+from CEmitter import program_features, emit_c
+from CodegenSupport import lower_source
+
+val api = "import STD::SQLite\n"
+val no_engine = "This Pino installation has no SQLite engine for this target."
+
+fn messages(result CheckResult) string {
+  var lines = []string
+  for d in result:diagnostics { lines:push("$(d:code) $(d:message)") }
+  return lines:join("\n")
+}
+
+fn check(code string) string {
+  return messages(check_unit(load(SourceFile::new("main.pino", api + code))))
+}
+
+fn rejects(code string, expected string) {
+  val problems = check(code)
+  if not problems:contains(expected) { panic("Expected '$expected' in '$problems' for '$code'.") }
+}
+
+fn clean(problems string) {
+  if problems != "" { panic(problems) }
+}
+
+test "SQLite keeps existing IDs and uses three unmanaged opaque handles" {
+  val table = TypeTable::new()
+  assert desktop_app_type == 21
+  for i, id in [sqlite_db_type, sqlite_stmt_type, sqlite_tx_type] {
+    assert id == 22 + i
+    assert table:types[id]:kind == TypeTag::Resource and table:types[id]:count == 0
+    assert not is_refcounted(table, id)
+    rejects("fn f(x $(table:types[id]:name)) {}", "Unknown type")
+  }
+}
+
+test "public data, defaults, error fields and all storage classes type check" {
+  clean(check("""
+from STD::SQLite import Mode, Journal, Value, ErrorKind, SQLiteError, Options, Row, Rows, Change
+val defaults = Options {}
+val opts = Options { mode: Mode::Memory, journal: Journal::Keep }
+val cells = [Value::Null, Value::Integer(4), Value::Real(1.5), Value::Text("s"), Value::Blob([]byte)]
+val rows = Rows { columns: ["c"], rows: [Row { values: cells }] }
+val change = Change { changes: 1, last_insert_rowid: 2 }
+val problem = SQLiteError { kind: ErrorKind::Engine, code: 1, extended: 2, message: "", cleanup: "" }
+assert defaults:mode == Mode::Create and defaults:journal == Journal::WAL
+assert defaults:busy_timeout_ms == 5000 and defaults:max_rows == 10000 and defaults:max_bytes == 16777216
+assert rows:rows[0]:values == cells and change:changes == 1 and problem:cleanup == ""
+"""))
+}
+
+test "wrapper names cannot become values or expose their private fields" {
+  for typ in ["DB", "Statement", "Tx"] {
+    rejects("fn f(x SQLite::$typ) { val handle = x:handle }", "private")
+    rejects("val fake = SQLite::$typ", "Obtain")
+    rejects("from STD::SQLite import $typ\nval fake = $typ", "Obtain")
+  }
+}
+
+test "intrinsics are invisible in clients and module exports" {
+  for op in ["open", "prepare", "query", "exec", "close", "transaction", "savepoint"] {
+    rejects("__sqlite_$op()", "Unknown name")
+    rejects("val f = __sqlite_$op", "Unknown name")
+    rejects("SQLite::__sqlite_$op()", "No member")
+  }
+}
+
+test "a project module or changed STD overlay cannot impersonate SQLite" {
+  val fake = "module SQLite pub fn fake() { __sqlite_open() }"
+  for root in ["modules", "stdlib"] {
+    val prefix = if root == "modules" then "" else "STD::"
+    val src = SourceFile::new("proj/main.pino", "import $(prefix)SQLite SQLite::fake()")
+    val overlay = SourceFile::new("proj/$root/SQLite/types.pino", fake)
+    assert messages(check_unit(load_with(src, [overlay]))):contains("Unknown name '__sqlite_open'")
+  }
+  val extra = SourceFile::new("stdlib/SQLite/extra.pino", fake)
+  assert messages(check_unit(load_with(SourceFile::new("main.pino", api), [extra]))):contains("Unknown name '__sqlite_open'")
+}
+
+val handles = ["SQLite::DB", "SQLite::Statement", "SQLite::Tx"]
+
+test "direct and nested handles reject both equality operators and hashing" {
+  for typ in handles {
+    for op in ["==", "!="] {
+      rejects("fn f(x $typ) { assert x $op x }", "PN3203")
+      rejects("struct S { data map[string, []$typ] } fn f(x S) { assert x $op x }", "PN3203")
+    }
+    rejects("fn f(x map[$typ, int]) {}", "PN3102")
+  }
+}
+
+test "JSON operations and annotations reject even nested and skipped handles" {
+  for typ in handles {
+    rejects("fn f(x $typ) { json_encode(x) }", "PN3102")
+    rejects("val x = json_decode[[]$typ](\"[]\")", "PN3102")
+    rejects("struct S { data []$typ } @@JSON(rename_all = \"camelCase\") struct Msg { data map[string, S] }", "with @@JSON")
+    rejects("struct Msg { @@JSON(skip = true) data Option[$typ] }", "with @@JSON")
+  }
+}
+
+test "channels cannot carry handles, nested containers or generic wrappers" {
+  for typ in handles {
+    rejects("fn f(q Channel[$typ]) { q:recv() }", "PN3606")
+    rejects("struct S { data map[string, []$typ] } val q = channel[S](1)", "PN3606")
+    rejects("@@Generic[T] struct Box { data T } val q = channel[Box[$typ]](1)", "PN3606")
+  }
+}
+
+test "spawn cannot capture handles even when returning an ordinary scalar" {
+  for typ in handles {
+    for item in [typ, "[]$typ", "map[string, $typ]"] {
+      rejects("fn f(x $item) { val t = spawn fn { val y = x return 1 } t:join() }", "PN3606")
+    }
+    rejects("struct S { data $typ } fn f(x S) { val t = spawn fn { return x } t:join() }", "PN3606")
+  }
+}
+
+test "ordinary SQLite data remains comparable and transferable" {
+  clean(check("fn f(x SQLite::Rows) { val t = spawn fn { return x } assert t:join() == x }"))
+}
+
+# Model the bridge in memory. Only this checker test pins the fixture.
+fn bridge(code string) string {
+  val types = read_file("stdlib/SQLite/types.pino"):unwrap()
+  val wrapper = types:replace("handle SQLiteDBHandle }", """
+handle SQLiteDBHandle
+pub fn close() Result[void, SQLiteError] { return __sqlite_close(handle) }
+pub fn prepare(sql string) Result[Statement, SQLiteError] {
+  val h = __sqlite_prepare(handle, sql)?
+  return Result::Success(Statement { handle: h })
+}
+pub fn transaction(f fn (Tx) -> Result[void, SQLiteError]) Result[void, SQLiteError] { return __sqlite_transaction(handle, f) }
+}
+"""):replace("handle SQLiteStatementHandle }", """
+handle SQLiteStatementHandle
+pub fn close() Result[void, SQLiteError] { return __sqlite_stmt_close(handle) }
+pub fn query() Result[Rows, SQLiteError] { return __sqlite_stmt_query(handle, []Value) }
+}
+"""):replace("handle SQLiteTxHandle }", """
+handle SQLiteTxHandle
+pub fn exec() Result[Change, SQLiteError] { return __sqlite_tx_exec(handle, "", []Value) }
+pub fn savepoint(f fn (Tx) -> Result[void, SQLiteError]) Result[void, SQLiteError] { return __sqlite_savepoint(handle, f) }
+}
+""") + """
+pub fn open(path string) Result[DB, SQLiteError] {
+  val h = __sqlite_open(path, Options {})?
+  return Result::Success(DB { handle: h })
+}
+"""
+  val src = SourceFile::new("proj/main.pino", api + code)
+  val unit = load_with(src, [SourceFile::new("proj/stdlib/SQLite/types.pino", wrapper)])
+  assert messages(check_unit(unit)):contains("Unknown name '__sqlite_open'")
+  return messages(check_sqlite_fixture(unit))
+}
+
+val local_use = """
+fn nested(tx SQLite::Tx) Result[void, SQLite::SQLiteError] { tx:exec()? return Result::Success }
+fn change(tx SQLite::Tx) Result[void, SQLite::SQLiteError] { return tx:savepoint(nested) }
+fn local() Result[void, SQLite::SQLiteError] {
+  val db = SQLite::open("local.db")?
+  val stmt = db:prepare("SELECT 1")?
+  stmt:query()?
+  stmt:close()?
+  db:transaction(change)?
+  return db:close()
+}
+"""
+
+test "spawn permits worker-local operations and fallible close" {
+  clean(bridge(local_use + "fn f { val t = spawn fn { local() return 1 } t:join() }"))
+}
+
+test "HTTP worker factories permit local connections" {
+  clean(bridge(local_use + """
+fn make() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  local()
+  return Result::Failure(IOError::Gremlin("stop"))
+}
+fn main() Result[void, IOError] { return http_serve_pool(":0", HTTPServerOptions {}, make) }
+"""))
+}
+
+test "workers still check the bodies of SQLite callbacks" {
+  val bad = local_use:replace("tx:exec()?", "println(1)")
+  assert bridge(bad + "fn f { val t = spawn fn { local() return 1 } t:join() }"):contains("PN3605")
+}
+
+fn plan(cc CompilerKind, enabled bool) BuildPlan {
+  return plan_build(HostOS::Windows, cc, true, true, true, true, false, false, false, FeatureSet { sqlite: enabled }):unwrap()
+}
+
+test "disabled plans require no SQLite installation or flags" {
+  for cc in [CompilerKind::TCC, CompilerKind::GCC, CompilerKind::FTLC] {
+    val p = resolve_sqlite(plan(cc, false), []string, ""):unwrap()
+    assert p:sqlite_dll == "" and p:sqlite_hash == ""
+    assert not compile_args(p, "low", "rt", "app.c", "app"):join(" "):lower():contains("sqlite")
+  }
+}
+
+test "a missing engine fails with the installation diagnostic" {
+  for cc in [CompilerKind::TCC, CompilerKind::GCC, CompilerKind::Clang] {
+    val result = resolve_sqlite(plan(cc, true), ["missing-sqlite-kit"], "x86_64-w64-mingw32")
+    if result is Result::Failure(msg) { assert msg == no_engine } else { panic("Expected an error.") }
+  }
+}
+
+test "Windows FTLC redirects before choosing engine linkage" {
+  val tcc = plan(CompilerKind::FTLC, true)
+  assert tcc:redirected and tcc:effective == CompilerKind::TCC and "PINO_SQLITE_STATIC" not in tcc:defines
+  val gcc = plan_build(HostOS::Windows, CompilerKind::FTLC, false, true, false, true, false, false, false, FeatureSet { sqlite: true }):unwrap()
+  assert gcc:redirected and gcc:effective == CompilerKind::GCC and "PINO_SQLITE_STATIC" in gcc:defines
+}
+
+val windows = (env("OS") or { yield "" }) == "Windows_NT"
+fn kit() string {
+  val user = env("USERPROFILE") or { yield "" }
+  return "$user/.pino/cache/sqlite"
+}
+
+test "GCC and Clang link the verified archive after objects and before system libs" {
+  if windows {
+    for cc in [CompilerKind::GCC, CompilerKind::Clang] {
+      val p = resolve_sqlite(plan(cc, true), [kit()], "x86_64-w64-mingw32"):unwrap()
+      val flags = link_obj_args(p, "high", "rt", "app.c", "app", ["app.o"])
+      assert "-DPINO_SQLITE_STATIC" in flags and "-DPINO_SQLITE" in flags
+      assert flags:join(" "):ends_with("app.o $(kit())/libpino_sqlite3.a -lm -o app")
+      assert p:sqlite_dll == ""
+    }
+  }
+}
+
+test "Windows TCC deploys only a verified DLL and cleans the private directory" {
+  if windows {
+    val p = resolve_sqlite(plan(CompilerKind::TCC, true), [kit()], "x86_64-w64-mingw32"):unwrap()
+    assert p:sqlite_dll == "$(kit())/pino_sqlite3.dll" and p:link_libs:len == 0
+    val dir = sqlite_run_dir():unwrap()
+    val exe = "$dir/app.exe"
+    val dll = "$dir/pino_sqlite3.dll"
+    write_file(exe, "app"):unwrap()
+    stage_sqlite(p, exe):unwrap()
+    assert verified_engine(dll, p:sqlite_hash)
+    stage_sqlite(p, exe):unwrap()
+    write_file(dll, "unrelated"):unwrap()
+    assert stage_sqlite(p, exe):is_failure()
+    assert read_file(dll):unwrap() == "unrelated"
+    clean_sqlite_run(dir)
+    assert not is_dir(dir)
+  }
+}
+
+test "engine lookup rejects a different ABI or mismatched artifact bytes" {
+  if windows {
+    val p = plan(CompilerKind::TCC, true)
+    assert resolve_sqlite(p, [kit()], "wrong-target"):is_failure()
+    val dir = sqlite_run_dir():unwrap()
+    val manifest = "$dir/build-manifest.json"
+    write_file(manifest, read_file("$(kit())/build-manifest.json"):unwrap()):unwrap()
+    write_file("$dir/pino_sqlite3.dll", "wrong bytes"):unwrap()
+    assert resolve_sqlite(p, [dir], "x86_64-w64-mingw32"):is_failure()
+    remove_file(manifest):unwrap()
+    clean_sqlite_run(dir)
+  }
+}
+
+test "an unused import does not enable the SQLite runtime" {
+  val m = lower_source(api + "fn main { println(1) }")
+  assert not program_features(m, false):sqlite
+  val code = emit_c(m, true, false)
+  for token in ["PINO_SQLITE", "pino_sqlite.", "SQLiteDBHandle", "SQLiteStatementHandle", "SQLiteTxHandle"] {
+    assert not code:contains(token)
+  }
+}
+
+test "the driver removes the private run directory on success and failure" {
+  if windows {
+    var opts = defaults()
+    opts:cc = "tcc"
+    opts:unity = true
+    opts:memory = true
+    for status in [0, 7] {
+      val m = lower_source("""
+  fn main {
+    val dir = path_dir(executable_path())
+    assert file_exists(path_join(dir, "pino_sqlite3.dll"))
+    println(dir)
+    exit($status)
+  }
+  """)
+      var used = program_features(m, false)
+      used:sqlite = true
+      val result = execute_with_features(m, "run", opts, used)
+      if result:code != status or result:stderr != "" { panic(result:stderr) }
+      val dir = result:stdout:trim()
+      assert dir:contains("pino-") and not is_dir(dir)
+    }
+  }
+}
+
+test "explicit TCC builds leave the verified DLL beside the executable" {
+  if windows {
+    val dir = sqlite_run_dir():unwrap()
+    var opts = defaults()
+    opts:cc = "tcc"
+    opts:output = "$dir/app.exe"
+    val m = lower_source("fn main { println(1) }")
+    var used = program_features(m, false)
+    used:sqlite = true
+    val result = execute_with_features(m, "build", opts, used)
+    val deployed = file_exists(opts:output) and verified_engine("$dir/pino_sqlite3.dll", sha256_str(read_file("$(kit())/pino_sqlite3.dll"):unwrap()))
+    clean_sqlite_run(dir)
+    if result:code != 0 or result:stderr != "" { panic(result:stderr) }
+    assert deployed
+  }
+}

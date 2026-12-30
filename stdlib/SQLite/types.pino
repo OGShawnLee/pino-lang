@@ -1,0 +1,46 @@
+module SQLite
+
+pub enum Mode { ReadOnly ReadWrite Create Memory }
+pub enum Journal { Keep WAL }
+
+pub struct Options {
+  pub mode Mode = Mode::Create
+  pub journal Journal = Journal::WAL
+  pub busy_timeout_ms int = 5000
+  pub max_rows int = 10000
+  pub max_bytes int = 16777216
+}
+
+pub union Value {
+  Null
+  Integer(int)
+  Real(float)
+  Text(string)
+  Blob([]byte)
+}
+
+pub struct Row { pub values []Value }
+
+pub struct Rows {
+  pub columns []string
+  pub rows []Row
+}
+
+pub struct Change {
+  pub changes int
+  pub last_insert_rowid int
+}
+
+pub enum ErrorKind { Invalid Open Busy Locked Constraint ReadOnly Closed Scope Limit Encoding Engine }
+
+pub struct SQLiteError {
+  pub kind ErrorKind
+  pub code int
+  pub extended int
+  pub message string
+  pub cleanup string
+}
+
+pub struct DB { handle SQLiteDBHandle }
+pub struct Statement { handle SQLiteStatementHandle }
+pub struct Tx { handle SQLiteTxHandle }
