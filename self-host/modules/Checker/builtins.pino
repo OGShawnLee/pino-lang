@@ -1,6 +1,6 @@
 module Checker
 
-from Types import TypeTable, TypeTag, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, tcp_listener, tcp_stream, tls_stream, file_type, string_builder_type, embedded_dir_type
+from Types import TypeTable, TypeTag, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, tcp_listener, tcp_stream, tls_stream, file_type, string_builder_type, embedded_dir_type, desktop_app_type
 
 fn define_builtins(mut c State) {
   for name in [
@@ -226,7 +226,7 @@ fn check_string_member(mut c State, name string) int {
 }
 
 fn check_method(mut c State, typ int, name string, arity int) int {
-  if typ == embedded_dir_type { return unknown }
+  if typ == embedded_dir_type or typ == desktop_app_type { return unknown }
   if c:types:types[typ]:kind == TypeTag::Resource {
     val item = c:types:arg(typ, 0)
     if c:types:types[typ]:name == "Task" {

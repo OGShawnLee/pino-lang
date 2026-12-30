@@ -1,0 +1,161 @@
+module Checker
+
+from AST import Expr, ExprKind
+from Modules import CompiledUnit
+from Tokens import TokenKind
+from Types import desktop_app_type, embedded_dir_type, unknown, unit_type, integer, text_type
+
+struct DesktopSymbols {
+  mut file int
+  mut private_scope int
+  mut app int
+  mut create int
+  mut bind int
+  mut run int
+}
+
+fn no_desktop() DesktopSymbols {
+  return DesktopSymbols { file: -1, private_scope: -1, app: unknown, create: -1, bind: -1, run: -1 }
+}
+
+# Project stdlib overrides and editor overlays can also resolve STD::Desktop.
+# Grant private names only to the shipped wrapper. Update the digest with
+# stdlib/Desktop/app.pino, allowing CRLF checkouts of the same source.
+fn desktop_module(unit CompiledUnit, id int) int {
+  val m = unit:modules[id]
+  if not m:is_dir or m:files:len != 1 { return -1 }
+  if m:name != "STD::Desktop" and not (id == 0 and m:name == "Desktop") { return -1 }
+  val file = m:files[0]
+  val source = unit:files[file]:tree:arena:source
+  if path_base(source:path) != "app.pino" { return -1 }
+  val digest = sha256_str(source:text:replace("\r\n", "\n"))
+  if digest != "306e147e8f7a22869f7e88232bfcc6ce7d1cd110ccf1d1bcfee45f3f931f5a7b" { return -1 }
+  return file
+}
+
+fn open_desktop(mut c State, file int) {
+  val outer = c:scope
+  val previous = c:file
+  c:file = file
+  c:desktop:file = file
+  c:desktop:private_scope = c:open(-1)
+  c:define("DesktopHandle", Binding::Type, -1, desktop_app_type)
+  val created = result_type(mut c, desktop_app_type, text_type)
+  val done = result_type(mut c, unit_type, text_type)
+  val create = builtin_signature(mut c, [text_type, integer, integer, embedded_dir_type], created)
+  val bind = builtin_signature(mut c, [desktop_app_type, text_type, unknown], done)
+  val run = builtin_signature(mut c, [desktop_app_type], done)
+  c:define("__desktop_new", Binding::Builtin, -1, create)
+  c:define("__desktop_bind", Binding::Builtin, -1, bind)
+  c:define("__desktop_run", Binding::Builtin, -1, run)
+  c:scope = outer
+  c:file = previous
+}
+
+fn resolve_desktop(mut c State, file int) {
+  val scope = c:files[file]:module_scope
+  val app = c:local(scope, "App")
+  if app < 0 { return }
+  c:desktop:app = c:symbols[app]:typ
+  c:desktop:create = c:local(scope, "new")
+  c:desktop:bind = c:local(c:symbols[app]:members, "bind")
+  c:desktop:run = c:local(c:symbols[app]:members, "run")
+}
+
+fn desktop_operation(c State, id int) bool {
+  return id >= 0 and (id == c:desktop:create or id == c:desktop:bind or id == c:desktop:run)
+}
+
+fn binding_name(c State, arg Expr) string {
+  if arg:kind != ExprKind::Literal or c:a:tokens[arg:token]:kind != TokenKind::StringLit { return "" }
+  val raw = c:a:spelling(arg:token)
+  if raw:byte_len < 3 or raw:byte_len > 66 { return "" }
+  val name = raw:byte_slice(1, raw:byte_len - 1)
+  for i in name:byte_len {
+    val b = int(name:byte_at(i))
+    if b >= 97 and b <= 122 { continue }
+    if i == 0 or (b != 95 and (b < 48 or b > 57)) { return "" }
+  }
+  return name
+}
+
+# Track known receivers in the current function, including simple val
+# copies. The host must still guard dynamic aliases and repeated calls.
+fn desktop_registration(mut c State, target Expr, name string) {
+  var node = target:left
+  var owner = -1
+  var fields = ""
+  for node >= 0 {
+    val e = c:a:exprs[node]
+    if e:kind == ExprKind::Group { node = e:left continue }
+    if e:kind == ExprKind::Member and c:resolved[node] >= 0 {
+      fields += "/$(c:resolved[node])"
+      node = e:left
+      continue
+    }
+    if e:kind != ExprKind::Name { break }
+    val id = c:resolved[node]
+    if id < 0 { break }
+    owner = id
+    val s = c:symbols[id]
+    if s:kind != Binding::Variable or s:file != c:file or s:assignable or s:decl < 0 { break }
+    val value = c:a:decls[s:decl]:value
+    if value < 0 or c:a:exprs[value]:first >= e:first { break }
+    node = value
+  }
+  if owner < 0 { return }
+  val key = "$owner$fields/"
+  if key in c:ctx:registrations {
+    c:error(target:token, "PN3110", "Bind before startup and run a desktop app only once.")
+  } else if key + name in c:ctx:registrations {
+    c:error(target:token, "PN3110", "This app already has a binding named '$name'.")
+  }
+  c:ctx:registrations:add(key + name)
+}
+
+fn module_handler(c State, value int) int {
+  val e = c:a:exprs[value]
+  if e:kind != ExprKind::Name and e:kind != ExprKind::StaticMember { return -1 }
+  val id = c:resolved[value]
+  if id < 0 { return -1 }
+  val s = c:symbols[id]
+  if s:kind != Binding::Function or s:file < 0 or s:decl < 0 or s:mods:generics:count > 0 { return -1 }
+  val scope = if c:same_module(s:file) then c:mod_scope else c:files[s:file]:module_scope
+  return if s:scope == scope then id else -1
+}
+
+fn check_desktop_bind(mut c State, e Expr, target Expr, sig int) int {
+  val result = c:types:result(sig)
+  if e:items:count != 2 or c:a:exprs[e:left]:kind != ExprKind::Member {
+    c:error(target:token, "PN3110", "Call app:bind with a literal name and a named handler.")
+    return result
+  }
+  val key = c:a:args[e:items:start]
+  val handler = c:a:args[e:items:start + 1]
+  val first = c:a:exprs[key:value]
+  val second = c:a:exprs[handler:value]
+  if key:mutable or handler:mutable { c:error(target:token, "PN3224", "Pass both binding arguments without 'mut'.") }
+  val name = binding_name(c, first)
+  if name == "" {
+    c:error(first:first, "PN3110", "Use a literal binding name of 1 to 64 lowercase ASCII letters, digits or underscores, starting with a letter.")
+  } else { desktop_registration(mut c, target, name) }
+  eval(mut c, key:value, text_type)
+  val fn_type = eval(mut c, handler:value, unknown)
+  val id = module_handler(c, handler:value)
+  if id < 0 {
+    c:error(second:first, "PN3110", "Pass a named, non-generic module function directly as the desktop handler.")
+    return result
+  }
+  val ret = c:types:result(fn_type)
+  val info = c:types:types[ret]
+  if c:types:types[fn_type]:count != 2 or c:types:label(fn_type, 0) == "mut" or info:owner != type_owner(c, builtin_type(c, "Result")) or info:count != 2 or c:types:arg(ret, 1) != text_type {
+    c:error(second:first, "PN3102", "A desktop handler takes one immutable argument and returns Result[Reply, string].")
+    return result
+  }
+  for typ in [c:types:arg(fn_type, 0), c:types:arg(ret, 0)] {
+    if not codec_bound(c, typ) { c:error(second:first, "PN3110", "Specify concrete desktop message types.") }
+    c:codecs:push(CodecUse { typ, operation: "desktop binding '$name'", file: c:file, span: c:a:span(second:first, second:end) })
+  }
+  c:expr_types[e:left] = builtin_signature(mut c, [text_type, fn_type], result)
+  return result
+}

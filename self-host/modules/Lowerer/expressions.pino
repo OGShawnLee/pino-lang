@@ -3,7 +3,7 @@ module Lowerer
 from Checker import Binding
 from AST import Expr, ExprKind
 from Tokens import TokenKind
-from Types import unify, TypeTag, unit_type, integer, u64_type, f32_type, f16_type
+from Types import unify, TypeTag, unit_type, integer, u64_type, f32_type, f16_type, desktop_app_type
 from IR import Op
 
 fn lower_environment(mut b Builder, ids []int) []int {
@@ -103,6 +103,15 @@ fn lower_call(mut b Builder, e Expr, typ int) int {
       if magnitude != "" { return b:emit(Op::Literal, u64_type, magnitude, 0, []int) }
     }
   } else if sym >= 0 and b:checked:symbols[sym]:kind == Binding::Function {
+    if sym == b:checked:desktop_bind {
+      val app = lower_value(mut b, target:left)
+      val handle = b:emit(Op::Field, desktop_app_type, "handle", -1, [app])
+      val literal = b:a:exprs[b:a:args[e:items:start]:value]
+      val raw = b:a:spelling(literal:token)
+      val handler = b:syms[b:a:args[e:items:start + 1]:value]
+      val index = desktop_binding(mut b, raw:byte_slice(1, raw:byte_len - 1), handler)
+      return b:emit(Op::Intrinsic, typ, "__desktop_bind", index, [handle])
+    }
     val s = b:checked:symbols[sym]
     name = s:name
     # Earlier recursive calls can precede inference of the return type.

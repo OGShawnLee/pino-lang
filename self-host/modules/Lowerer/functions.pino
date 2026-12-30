@@ -4,7 +4,17 @@ from Modules import CompiledUnit
 from Checker import CheckResult, Binding
 from AST import DeclKind, TypeKind
 from Types import unify, TypeTag, is_refcounted, unit_type
-from IR import IRModule, IRFunc, IRSlot, IRTypeDef, IRMember, MemberKind, Role, function, slot
+from IR import IRModule, IRFunc, IRSlot, IRTypeDef, IRMember, MemberKind, Role, function, slot, DesktopBinding
+
+fn desktop_binding(mut b Builder, name string, sym int) int {
+  val sig = b:checked:symbols[sym]:typ
+  val input = b:m:types:arg(sig, 0)
+  val output = b:m:types:arg(b:m:types:result(sig), 0)
+  val handler = lower_named(mut b, sym, sig, 0)
+  decoder_defaults(mut b, input)
+  b:m:desktop_bindings:push(DesktopBinding { name, handler, input_type: input, output_type: output })
+  return b:m:desktop_bindings:len - 1
+}
 
 # A default runs in its declaring module, only on a missing (or skipped)
 # field. Lower as a normal zero-argument function so RC handles its result.
@@ -303,6 +313,7 @@ fn lower_function(mut b Builder, j Job) {
 # Binary spines and function discovery, which can be unbounded, are iterative.
 pub fn lower(unit CompiledUnit, checked CheckResult) IRModule {
   val module_ir = IRModule {
+    desktop_bindings: []DesktopBinding,
     assets: checked:assets,
     types: checked:types, defs: []IRTypeDef, paths: []string, globals: []IRSlot,
     funcs: []IRFunc, initializers: []int, shutdown: []int, http_factories: []int, entry: -1, tests: []int, rc: false

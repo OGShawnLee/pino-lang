@@ -190,6 +190,10 @@ fn check_worker(mut c State, unit CompiledUnit, start int, end int, fn_decls map
       val id = checked:resolved_syms[i]
       if id < 0 { continue }
       val s = c:symbols[id]
+      if desktop_operation(c, id) {
+        c:error(token, "PN3605", "A task cannot use desktop apps.")
+        return
+      }
       if s:kind == Binding::Builtin and not spawn_builtin(s:name) {
         c:error(token, "PN3605", "A task cannot use '$(s:name)'.")
         return

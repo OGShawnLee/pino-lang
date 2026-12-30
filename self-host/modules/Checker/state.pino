@@ -7,7 +7,7 @@ from Parser import parse, ParseResult
 from Modules import load, CompiledUnit
 import Workspace
 import Assets
-from Types import TypeTable, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type
+from Types import TypeTable, unknown, unit_type, never, integer, decimal, boolean, octet, character, text_type, regex_type, desktop_app_type
 
 pub enum Binding { Module Type Parameter Function Variable Argument Self Field Variant Builtin }
 
@@ -45,6 +45,7 @@ pub struct CheckedFile {
 }
 
 pub struct CheckResult {
+  pub desktop_bind int
   pub assets []Assets::AssetPack
   pub asset_ids map[string, int]
   pub types TypeTable
@@ -108,6 +109,7 @@ struct FileCheckState {
 }
 
 struct Frame {
+  mut registrations set[string]
   mut target int
   mut inferred int
   mut loops int
@@ -123,12 +125,13 @@ struct Frame {
 }
 
 fn frame() Frame {
-  return Frame { target: unknown, inferred: unknown, loops: 0, breaks: false, yield_type: -1, returned: false, function: false, receiver: -1, static_context: false, writable: false, tuple: -1, boundary: -1 }
+  return Frame { registrations: set[string], target: unknown, inferred: unknown, loops: 0, breaks: false, yield_type: -1, returned: false, function: false, receiver: -1, static_context: false, writable: false, tuple: -1, boundary: -1 }
 }
 
 fn make_seed() State {
   val base = prelude()
   var c = State {
+    desktop: no_desktop(),
     project: Workspace::empty_project(), requests: []AssetRequest,
     a: base:arena, file: -1, scope: 0, global: 0, mod_scope: 0, program_mode: false, allow_fixed: false,
     types: TypeTable::new(), symbols: []Symbol, scopes: []Scope, files: []CheckedFile,
@@ -143,7 +146,7 @@ fn make_seed() State {
   for id in (c:types:types:len - 1) {
     val typ = id + 1
     # Reserve the IDs without publishing names until native support is ready.
-    if c:types:is_fixed_numeric(typ) { continue }
+    if c:types:is_fixed_numeric(typ) or typ == desktop_app_type { continue }
     val name = c:types:types[typ]:name
     if typ != integer and typ != decimal and typ != octet and typ != character and typ != boolean { c:define(name, Binding::Type, -1, typ) }
   }
@@ -185,7 +188,10 @@ fn check_with_options(unit CompiledUnit, allow_fixed bool, trusted bool, helper 
     if allow_fixed { c:fixed_exprs:push([]FixedConstant { len: m:tree:arena:exprs:len, init: no_constant }) }
   }
   for mod_id in unit:module_order {
+    val desktop = desktop_module(unit, mod_id)
+    if desktop >= 0 { open_desktop(mut c, desktop) }
     visit_module(mut c, unit, mod_id)
+    if desktop >= 0 { resolve_desktop(mut c, desktop) }
   }
   validate_comparisons(mut c)
   validate_codecs(mut c)
@@ -199,6 +205,7 @@ fn check_with_options(unit CompiledUnit, allow_fixed bool, trusted bool, helper 
     if clean { collect_assets(mut c, unit, helper, mut assets, mut ids) }
   }
   return CheckResult {
+    desktop_bind: c:desktop:bind,
     assets, asset_ids: ids,
     types: c:types, scopes: c:scopes, symbols: c:symbols, files: c:files,
     expr_types: c:files[0]:expr_types, resolved_syms: c:files[0]:resolved_syms,
@@ -266,6 +273,7 @@ struct Comparison {
 }
 
 struct State {
+  mut desktop DesktopSymbols
   mut project Workspace::Project
   mut requests []AssetRequest
   mut a ASTArena
@@ -326,6 +334,7 @@ struct State {
       if found >= 0 { return found }
       block = scopes[block]:parent
     }
+    if file >= 0 and file == desktop:file { return self:local(desktop:private_scope, name) }
     return -1
   }
 

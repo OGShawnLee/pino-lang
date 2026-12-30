@@ -1,0 +1,26 @@
+module Desktop
+
+# Copies share a window. Binding is specialized at the call site, before
+# the main thread enters the event loop.
+pub struct App {
+  handle DesktopHandle
+
+  @@Generic[Req Res] pub fn bind(name string, handler fn (Req) -> Result[Res, string]) Result[void, string] {
+    return __desktop_bind(handle, name, handler)
+  }
+
+  pub fn run() Result[void, string] {
+    return __desktop_run(handle)
+  }
+}
+
+pub fn new(title string, width int, height int, assets EmbeddedDir) Result[App, string] {
+  if title == "" or title:contains(str(rune(0))) {
+    return Result::Failure("Use a nonempty window title without NUL.")
+  }
+  if width < 1 or width > 16384 or height < 1 or height > 16384 {
+    return Result::Failure("Window dimensions must be between 1 and 16384.")
+  }
+  val handle = __desktop_new(title, width, height, assets)?
+  return Result::Success(App { handle })
+}

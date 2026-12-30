@@ -1,0 +1,297 @@
+import Workspace
+from Source import SourceFile, Severity
+from Modules import load, load_with
+from Checker import check_unit, check_local, CheckResult
+from Types import TypeTable, TypeTag, embedded_dir_type, desktop_app_type, is_refcounted, integer, text_type
+from Lowerer import lower
+from IR import IRModule, DesktopBinding, Op, Role, inst, verify_module
+from RCPasses import run_passes
+
+val api = """
+import STD::Desktop
+fn save(n int) Result[string, string] { return Result::Success(str(n)) }
+"""
+
+fn errors(result CheckResult) string {
+  var lines = []string
+  for d in result:diagnostics {
+    if d:severity == Severity::Error { lines:push("$(d:code) $(d:message)") }
+  }
+  return lines:join("\n")
+}
+
+fn rejects(code string, needle string) {
+  val unit = load(SourceFile::new("main.pino", api + "\n" + code))
+  val message = errors(check_unit(unit))
+  if not message:contains(needle) { panic("Expected '$needle' for '$code'. Found '$message'.") }
+}
+
+fn checked_ir(code string) IRModule {
+  val unit = load(SourceFile::new("main.pino", api + "\n" + code))
+  val checked = check_unit(unit)
+  if errors(checked) != "" { panic(errors(checked)) }
+  val m = lower(unit, checked)
+  if verify_module(m):len != 0 { panic(verify_module(m):join("\n")) }
+  return m
+}
+
+fn binding(args string) string {
+  return "fn install(app Desktop::App) { app:bind($args) }"
+}
+
+test "the desktop resource is opaque and does not change prior IDs" {
+  val table = TypeTable::new()
+  assert embedded_dir_type == 20 and desktop_app_type == 21
+  assert table:types[20]:name == "EmbeddedDir"
+  val info = table:types[desktop_app_type]
+  assert info:kind == TypeTag::Resource and info:count == 0
+  assert not is_refcounted(table, desktop_app_type)
+  rejects("fn f(x DesktopHandle) {}", "Unknown type")
+  rejects("fn f(app Desktop::App) { val x = app:handle }", "private")
+  rejects("val x = Desktop::App", "Desktop::new")
+}
+
+test "private calls cannot be named directly or obtained from Desktop" {
+  for name in ["__desktop_new", "__desktop_run", "__desktop_bind"] {
+    rejects("val f = $name", "Unknown name")
+    rejects("$name()", "Unknown name")
+    rejects("Desktop::$name()", "No member")
+  }
+}
+
+test "a project Desktop cannot acquire private calls or binding specialization" {
+  val source = SourceFile::new("proj/main.pino", "import Desktop val x = Desktop::fake()")
+  val fake = SourceFile::new("proj/modules/Desktop/app.pino", "module Desktop pub fn fake() int { return __desktop_new() }")
+  assert errors(check_unit(load_with(source, [fake]))):contains("Unknown name '__desktop_new'")
+  val override = SourceFile::new("proj/stdlib/Desktop/app.pino", fake:text)
+  val client = SourceFile::new(source:path, "import STD::Desktop val x = Desktop::fake()")
+  assert errors(check_unit(load_with(client, [override]))):contains("Unknown name '__desktop_new'")
+  val ordinary = SourceFile::new(fake:path, """
+module Desktop
+pub struct App { pub fn bind(i int) int { return i } }
+pub fn fake() int { val a = App {} return a:bind(7) }
+""")
+  val unit = load_with(source, [ordinary])
+  val checked = check_unit(unit)
+  assert errors(checked) == ""
+  assert lower(unit, checked):desktop_bindings:len == 0
+}
+
+test "binding names are ordinary literals with portable spelling" {
+  for key in ["", "Save", "1save", "_save", "save-item", "save now", "save.x", "caf" + str(rune(233))] {
+    rejects(binding("\"$key\", save"), "literal binding name")
+  }
+  rejects(binding("r\"save\", save"), "literal binding name")
+  rejects(binding("\"sa\" + \"ve\", save"), "literal binding name")
+  rejects(binding("\"s" + str(rune(0)) + "\", save"), "PN1016")
+}
+
+test "binding names cannot come from variables or interpolation" {
+  rejects("val key = \"save\" " + binding("key, save"), "literal binding name")
+  rejects("val key = \"save\" " + binding("\"\$key\", save"), "literal binding name")
+}
+
+test "64 bytes are accepted and 65 rejected" {
+  var key = "a_01"
+  for i in 60 { key += "z" }
+  val m = checked_ir(binding("\"$key\", save"))
+  assert m:desktop_bindings[0]:name == key
+  rejects(binding("\"$(key)x\", save"), "literal binding name")
+}
+
+test "method aliases, explicit specializations and missing arguments are rejected" {
+  rejects("fn f(a Desktop::App) { val register = a:bind }", "Call bind directly")
+  rejects("fn f(a Desktop::App) { (a:bind)(\"save\", save) }", "Call bind directly")
+  rejects("fn f(a Desktop::App) { a:bind[int, string](\"save\", save) }", "Call app:bind")
+  rejects(binding("\"save\""), "Call app:bind")
+  rejects(binding("\"save\", save, save"), "Call app:bind")
+}
+
+test "only named module functions may be registered" {
+  rejects(binding("\"save\", fn (n int) -> save(n)"), "module function")
+  rejects("fn f(a Desktop::App) { val h = save a:bind(\"save\", h) }", "module function")
+  rejects("fn f(a Desktop::App, h fn (int) -> Result[string, string]) { a:bind(\"save\", h) }", "module function")
+  rejects("@@Generic[T] fn id(x T) Result[T, string] { return Result::Success(x) } " + binding("\"save\", id"), "module function")
+}
+
+test "capturing nested functions and bound methods are rejected" {
+  rejects("""
+fn install(a Desktop::App, x int) {
+  fn nested(n int) Result[string, string] { return save(x + n) }
+  a:bind("save", nested)
+}
+""", "module function")
+  rejects("""
+struct Store { fn write(n int) Result[string, string] { return save(n) } }
+fn install(a Desktop::App, s Store) { a:bind("save", s:write) }
+""", "module function")
+}
+
+test "handler arity and mutability must match exactly" {
+  for params in ["", "mut n int", "a int, b int"] {
+    rejects("fn h($params) Result[string, string] { return save(0) } " + binding("\"save\", h"), "one immutable argument")
+  }
+}
+
+test "handler replies require Result with a string error" {
+  rejects("fn h(n int) int { return n } " + binding("\"save\", h"), "Result[Reply, string]")
+  rejects("fn h(n int) Result[int, int] { return Result::Success(n) } " + binding("\"save\", h"), "Result[Reply, string]")
+  rejects("fn h(n int) Result[void, string] { return Result::Success } " + binding("\"save\", h"), "desktop binding")
+}
+
+test "request and reply codecs reject nested non-JSON fields" {
+  for typ in ["EmbeddedDir", "Desktop::App", "Channel[int]", "fn (int) -> int", "map[int, int]"] {
+    val record = "struct Message { value $typ } "
+    rejects(record + "fn h(m Message) Result[string, string] { return save(0) } " + binding("\"save\", h"), "desktop binding")
+    rejects(record + "fn h(n int) Result[Message, string] { return Result::Failure(\"bad\") } " + binding("\"save\", h"), "desktop binding")
+  }
+}
+
+test "app and asset capabilities cannot be compared, hashed or serialized" {
+  for typ in ["Desktop::App", "EmbeddedDir"] {
+    rejects("fn f(a $typ) { assert a == a }", "PN3203")
+    rejects("fn f(a []$typ) { assert a != a }", "PN3203")
+    rejects("fn f(a map[$typ, int]) {}", "PN3102")
+    rejects("fn f(a $typ) { json_encode(a) }", "PN3102")
+    rejects("@@JSON(rename_all = \"camelCase\") struct Msg { data Option[$typ] }", "PN3102")
+  }
+}
+
+test "app capabilities cannot cross worker boundaries" {
+  for typ in ["Desktop::App", "[]Desktop::App", "map[string, Desktop::App]"] {
+    rejects("struct Msg { data $typ } val q = channel[Msg](1)", "PN3606")
+    rejects("fn f(x $typ) { val t = spawn fn { return x } t:join() }", "PN3606")
+  }
+}
+
+test "spawn rejects desktop operations through ordinary calls" {
+  for op in ["a:bind(\"save\", save)", "a:run()", "Desktop::new(\"App\", 4, 5, d)"] {
+    rejects("fn f(a Desktop::App, d EmbeddedDir) { val t = spawn fn { $op return 1 } t:join() }", "task cannot use desktop")
+  }
+}
+
+test "HTTP worker factories cannot reach desktop operations" {
+  for op in ["a:bind(\"save\", save)", "a:run()", "Desktop::new(\"App\", 4, 5, d)"] {
+    rejects("""
+fn access(a Desktop::App, d EmbeddedDir) { $op }
+fn make() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  val f = access
+  return Result::Failure(IOError::Gremlin("stop"))
+}
+fn main() Result[void, IOError] { return http_serve_pool(":0", HTTPServerOptions {}, make) }
+""", "HTTP worker cannot use desktop")
+  }
+}
+
+test "duplicate names are per receiver and function, including simple val copies" {
+  val call = "a:bind(\"save\", save)"
+  rejects("fn f(a Desktop::App) { $call $call }", "already has a binding")
+  rejects("fn f(a Desktop::App) { val b = a $call b:bind(\"save\", save) }", "already has a binding")
+  val m = checked_ir("fn f(a Desktop::App, b Desktop::App) { $call b:bind(\"save\", save) } fn g(a Desktop::App) { $call }")
+  assert m:desktop_bindings:len == 3
+}
+
+test "duplicate checks distinguish fields of different instances" {
+  val header = "struct State { app Desktop::App } fn f(a State, b State) { a:app:bind(\"save\", save) "
+  rejects(header + "a:app:bind(\"save\", save) }", "already has a binding")
+  val m = checked_ir(header + "b:app:bind(\"save\", save) }")
+  assert m:desktop_bindings:len == 2
+}
+
+test "known repeated runs and late bindings are rejected" {
+  rejects("fn f(a Desktop::App) { a:run() a:bind(\"save\", save) }", "only once")
+  rejects("fn f(a Desktop::App) { a:run() a:run() }", "only once")
+}
+
+test "module-qualified named handlers have a concrete job and codec types" {
+  val source = SourceFile::new("proj/main.pino", "import STD::Desktop import Store " + binding("\"save\", Store::save"))
+  val lib = SourceFile::new("proj/modules/Store.pino", "module Store pub fn save(n int) Result[string, string] { return Result::Success(str(n)) }")
+  val unit = load_with(source, [lib])
+  val result = check_unit(unit)
+  if errors(result) != "" { panic(errors(result)) }
+  val m = lower(unit, result)
+  assert verify_module(m):len == 0
+  val entry = m:desktop_bindings[0]
+  assert entry:input_type == integer and entry:output_type == text_type
+  assert m:funcs[entry:handler]:file != 0 and m:funcs[entry:handler]:name == "save"
+}
+
+test "IR verifies binding indices, handler IDs and signatures" {
+  val m = checked_ir(binding("\"save\", save"))
+  val entry = m:desktop_bindings[0]
+  for replacement in [
+    DesktopBinding { name: "save", handler: -1, input_type: integer, output_type: text_type },
+    DesktopBinding { name: "save", handler: m:funcs:len, input_type: integer, output_type: text_type },
+    DesktopBinding { name: "save", handler: entry:handler, input_type: text_type, output_type: text_type },
+    DesktopBinding { name: "save", handler: entry:handler, input_type: integer, output_type: integer }
+  ] {
+    var bad = m
+    bad:desktop_bindings[0] = replacement
+    assert "Invalid desktop handler" in verify_module(bad)
+  }
+  var hits = 0
+  for i, f in m:funcs {
+    for j, x in f:insts {
+      if x:op != Op::Intrinsic or x:text != "__desktop_bind" { continue }
+      hits += 1
+      assert x:args:len == 1 and f:insts[x:args[0]]:typ == desktop_app_type
+      for index in [-1, 1] {
+        var bad = m
+        bad:funcs[i]:insts[j] = inst(x:op, x:typ, x:text, index, x:args, x:line)
+        assert verify_module(bad):join(""):contains("Invalid desktop binding")
+      }
+    }
+  }
+  assert hits == 1
+}
+
+test "local app packs assets and roots both handlers and request field defaults before and after RC" {
+  val os = env("OS") or { yield "" }
+  val windows = os == "Windows_NT" or temp_dir():contains("\\")
+  val base = Workspace::absolute(if windows then env("TEMP"):unwrap() else temp_dir())
+  val root = "$base/desktop-$(hex_encode(random_bytes(12):unwrap()))"
+  make_dir(root):unwrap()
+  make_dir("$root/web"):unwrap()
+  write_file("$root/web/index.html", "test"):unwrap()
+  val tool = "$root/pack.exe"
+  val cc = if windows then "gcc.exe" else "cc"
+  val built = exec_process(cc, ["-std=c99", "tools/asset-pack/main.c", "-o", tool]):unwrap()
+  assert built:exit_code == 0
+  val source = SourceFile::new("$root/main.pino", api + """
+struct Request { title string = "untitled" }
+struct Reply { ok bool }
+fn update(req Request) Result[Reply, string] { return Result::Success(Reply { ok: true }) }
+fn main() Result[void, string] {
+  val web = embed_dir("web/")
+  val app = Desktop::new("Notes", 960, 640, web)?
+  app:bind("save", save)?
+  app:bind("update", update)?
+  return app:run()
+}
+""")
+  val wrapper = SourceFile::new("$root/stdlib/Desktop/app.pino", read_file("stdlib/Desktop/app.pino"):unwrap())
+  val unit = load_with(source, [wrapper])
+  val result = check_local(unit, tool)
+  remove_file(tool):unwrap()
+  remove_file("$root/web/index.html"):unwrap()
+  if windows {
+    val path = root:replace("'", "''")
+    assert exec_process("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "[IO.Directory]::Delete('$path/web')\n[IO.Directory]::Delete('$path')"]):unwrap():exit_code == 0
+  } else { assert exec_process("rmdir", ["$root/web", root]):unwrap():exit_code == 0 }
+  if errors(result) != "" { panic(errors(result)) }
+  var m = lower(unit, result)
+  assert m:assets:len == 1 and m:desktop_bindings:len == 2
+  assert verify_module(m):len == 0
+  run_passes(mut m)
+  assert verify_module(m):len == 0
+  for i, name in ["save", "update"] {
+    val d = m:desktop_bindings[i]
+    assert d:name == name and m:funcs[d:handler]:name == name
+    assert m:funcs[d:handler]:slots[0]:role == Role::Param
+  }
+  val update = m:desktop_bindings[1]
+  assert m:types:types[update:input_type]:name == "Request"
+  assert m:types:types[update:output_type]:name == "Reply"
+  val initial = m:defs[update:input_type]:members[0]:initial
+  assert initial >= 0 and m:funcs[initial]:name == "default_title"
+}

@@ -1,6 +1,6 @@
 module IR
 
-from Types import TypeTag, TypeTable, is_refcounted, boolean, unit_type, never, integer, octet, decimal, i32_type, u32_type, u64_type, f32_type, embedded_dir_type
+from Types import TypeTag, TypeTable, is_refcounted, boolean, unit_type, never, integer, octet, decimal, i32_type, u32_type, u64_type, f32_type, embedded_dir_type, desktop_app_type, text_type
 from Tokens import u64_magnitude
 from Assets import AssetPack, valid as valid_pack
 
@@ -111,7 +111,15 @@ pub fn function(name string, file int, symbol int, result int) IRFunc {
   return IRFunc { name: name, file: file, symbol: symbol, result: result, slots: []IRSlot, blocks: []IRBlock, insts: []IRInst }
 }
 
+pub struct DesktopBinding {
+  pub name string
+  pub handler int
+  pub input_type int
+  pub output_type int
+}
+
 pub struct IRModule {
+  pub mut desktop_bindings []DesktopBinding
   pub mut assets []AssetPack
   pub mut types TypeTable
   pub mut defs []IRTypeDef
@@ -257,12 +265,35 @@ fn binary_shape(types TypeTable, op string, left int, right int, result int) str
   return ""
 }
 
+fn desktop_result(table TypeTable, typ int, value int) bool {
+  if not valid(typ, table:types:len) { return false }
+  val info = table:types[typ]
+  return info:kind == TypeTag::Union and info:name == "Result" and info:count == 2 and table:arg(typ, 0) == value and table:arg(typ, 1) == text_type
+}
+
+fn valid_binding(m IRModule, binding DesktopBinding) bool {
+  if not valid(binding:handler, m:funcs:len) { return false }
+  for typ in [binding:input_type, binding:output_type] {
+    if typ <= never or not valid(typ, m:defs:len) { return false }
+  }
+  val handler = m:funcs[binding:handler]
+  if handler:symbol < 0 { return false }
+  if handler:slots:len == 0 or handler:slots[0]:role != Role::Param or handler:slots[0]:typ != binding:input_type { return false }
+  for i, s in handler:slots { if i > 0 and s:role != Role::Local { return false } }
+  return desktop_result(m:types, handler:result, binding:output_type)
+}
+
 fn shape(m IRModule, f IRFunc, x IRInst) string {
   val op = x:op
   val n = x:args:len
   if x:typ <= 0 or not valid(x:typ, m:defs:len) { return "Invalid result type" }
   if op == Op::Intrinsic and x:text == "embed_dir" {
     if n != 0 or x:typ != embedded_dir_type or not valid(x:aux, m:assets:len) { return "Invalid embedded directory" }
+  }
+  if op == Op::Intrinsic and x:text == "__desktop_bind" {
+    if n != 1 or not valid(x:aux, m:desktop_bindings:len) or not desktop_result(m:types, x:typ, unit_type) { return "Invalid desktop binding" }
+    val handle = f:insts[x:args[0]]
+    if handle:typ != desktop_app_type or address(handle:op) { return "Invalid desktop handle" }
   }
   for arg in x:args {
     if not valid(f:insts[arg]:typ, m:defs:len) { return "Invalid operand type" }
@@ -549,6 +580,9 @@ pub fn verify_module(m IRModule) []string {
       if not valid(field:typ, m:defs:len) { errors:push("Invalid member type $i") }
       if field:target != -1 and not valid(field:target, m:funcs:len) { errors:push("Invalid method $i") }
     }
+  }
+  for binding in m:desktop_bindings {
+    if not valid_binding(m, binding) { errors:push("Invalid desktop handler") }
   }
   var shutdown = []int
   for i in m:globals:len {
