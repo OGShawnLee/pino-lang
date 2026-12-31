@@ -1,0 +1,161 @@
+---
+import type { ActiveLocale } from "../i18n/locales";
+
+interface Props {
+  locale: ActiveLocale;
+}
+const { locale } = Astro.props;
+const es = locale === "es";
+
+// Published medians, rounded for display. Each pair shares its own Python baseline.
+const workloads = [
+  {
+    title: es ? "Multiplicación de matrices (128x128)" : "Matrix multiply (128x128)",
+    gcc: 5.17, python: 208.97, speedup: "40.4x",
+  },
+  {
+    title: es ? "Regresión y k-means (4,000 filas)" : "Regression and k-means (4,000 rows)",
+    gcc: 15.60, ftlc: 7.20, python: 109.60, speedup: "15.2x",
+  },
+  {
+    title: es ? "Red neuronal pequeña (100 épocas)" : "Small neural network (100 epochs)",
+    gcc: 141.00, ftlc: 64.00, python: 560.74, speedup: "8.8x",
+  },
+  {
+    title: es ? "ETL con CSV y DataFrame (10,000 filas)" : "CSV and DataFrame ETL (10,000 rows)",
+    gcc: 8.00, ftlc: 6.00, python: 16.84, speedup: "2.8x",
+  },
+];
+---
+
+<figure aria-labelledby="data-science-title">
+  {workloads.map(({ title, gcc, ftlc, python, speedup }) => {
+    const pino = ftlc ?? gcc;
+    return (
+      <div class="workload" data-reveal role="group" aria-label={title}>
+        <div class="heading">
+          <h3>{title}</h3>
+          <span class="speedup">{speedup} {es ? "más rápido" : "faster"}</span>
+        </div>
+        <dl>
+          <div class="pino">
+            <dt>Pino</dt>
+            <dd>
+              <span class="track" aria-hidden="true">
+                <span class="measure-fill" style={{ width: `${100 * pino / python}%` }}></span>
+              </span>
+              {pino.toFixed(2)} ms
+            </dd>
+          </div>
+          <div class="python">
+            <dt>Python 3.14</dt>
+            <dd>
+              <span class="track" aria-hidden="true"><span class="measure-fill"></span></span>
+              {python.toFixed(2)} ms
+            </dd>
+          </div>
+        </dl>
+        <p>Pino · {ftlc === undefined ? "GCC high" : `FTLC medium (GCC high: ${gcc.toFixed(2)} ms)`}</p>
+      </div>
+    );
+  })}
+  <figcaption><slot /></figcaption>
+</figure>
+
+<style>
+  figure {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 3rem;
+    --rule: color-mix(in srgb, var(--ink) 16%, transparent);
+    padding-inline: clamp(1rem, 2.5vw, 2rem);
+    background: color-mix(in srgb, var(--wash) 72%, var(--bg));
+    border-block: 1px solid var(--line);
+    color: var(--ink);
+  }
+  .workload, figcaption {
+    padding-block: 1.35rem;
+  }
+  .workload:nth-child(n+3), figcaption {
+    border-top: 1px solid var(--rule);
+  }
+  .heading {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.45rem 0.8rem;
+    margin-bottom: 0.75rem;
+  }
+  h3 {
+    font: 500 1.06rem/1.35 var(--font-text);
+    letter-spacing: normal;
+  }
+  .speedup {
+    font: 500 0.78rem/1.6 var(--font-code);
+    color: var(--pine);
+    background: color-mix(in srgb, var(--pine) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--pine) 20%, transparent);
+    padding: 0.12rem 0.65rem;
+    border-radius: 2rem;
+    white-space: nowrap;
+  }
+  dl > div, dd {
+    display: grid;
+    align-items: center;
+    gap: clamp(0.55rem, 1.2vw, 1rem);
+  }
+  dl > div {
+    grid-template-columns: 5.25rem minmax(0, 1fr);
+    font-size: 0.91rem;
+    line-height: 2;
+  }
+  .pino {
+    --tone: var(--pine);
+    color: var(--pine);
+    font-weight: 500;
+  }
+  .python {
+    --tone: light-dark(#827971, #b8aba0);
+  }
+  dd {
+    grid-template-columns: minmax(0, 1fr) 9ch;
+    font: 400 0.84rem var(--font-code);
+    text-align: right;
+    white-space: nowrap;
+  }
+  .track {
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+  }
+  .track span {
+    display: block;
+    height: 0.58rem;
+    background: var(--tone);
+  }
+  p {
+    margin-top: 0.55rem;
+    font: 400 0.76rem/1.5 var(--font-code);
+    color: var(--soft);
+  }
+  figcaption {
+    grid-column: 1 / -1;
+    color: var(--soft);
+    font-size: 0.93rem;
+  }
+  @media (max-width: 55rem) {
+    figure { grid-template-columns: minmax(0, 1fr); }
+    .workload + .workload { border-top: 1px solid var(--rule); }
+  }
+  @media (max-width: 40rem) {
+    dl > div {
+      grid-template-columns: 4.8rem minmax(0, 1fr);
+      font-size: 0.85rem;
+    }
+    dd {
+      font-size: 0.78rem;
+    }
+    h3 {
+      font-size: 1rem;
+    }
+  }
+</style>

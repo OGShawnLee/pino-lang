@@ -1,16 +1,24 @@
 ---
-import { repo, blob, release, version } from "../lib/release";
+import { repo, blob } from "../lib/release";
+import { dictionaries, pagePath, type ActiveLocale } from "../i18n/locales";
+
+interface Props {
+  locale: ActiveLocale;
+}
+const { locale } = Astro.props;
+const { footer, nav } = dictionaries[locale];
 ---
 
 <footer class="wrap">
   <div>
-    <a class="wordmark" href="/">Pino</a>
-    <nav aria-label="Footer">
-      <a href="/learn/">Guide</a>
-      <a href={`${blob}/spec/SPEC.md`}>Specification</a>
-      <a href={release}>v{version}</a>
+    <a class="wordmark" href={pagePath(locale, "/")}>Pino</a>
+    <nav aria-label={footer.label}>
+      <a href={pagePath(locale, "/learn/")}>{footer.guide}</a>
+      <a href={pagePath(locale, "/stdlib/")}>{nav.stdlib}</a>
+      <a href={`${blob}/spec/SPEC.md`}>{footer.specification}</a>
+      <a href={pagePath(locale, "/status/")}>{nav.status}</a>
       <a href={repo}>GitHub</a>
-      <a href={`${blob}/LICENSE`}>MIT License</a>
+      <a href={`${blob}/LICENSE`}>{footer.license}</a>
     </nav>
   </div>
   <p class="note">Edgar Vázquez García (OGShawnLee) · Universidad Veracruzana</p>

@@ -1,12 +1,16 @@
 ---
 // The checker's real message for a src/snippets/<name>.fail.pino file.
 import { failingSnippet } from "../lib/snippets";
+import { DEFAULT_LOCALE, dictionaries, type ActiveLocale } from "../i18n/locales";
+import Copy from "./Copy.astro";
 
 interface Props {
   name: string;
+  locale?: ActiveLocale;
 }
 
-const { name } = Astro.props;
+const { name, locale = DEFAULT_LOCALE } = Astro.props;
+const { copyLabel, copiedLabel, selectLabel } = dictionaries[locale].common;
 const { message } = failingSnippet(name);
 
 const escape = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -17,8 +21,11 @@ const html = escape(message)
 ---
 
 <figure class="error">
-  <span class="visually-hidden">Compiler message</span>
-  <pre set:html={html} />
+  <figcaption>
+    <span class="label">{locale === "es" ? "Compilador" : "Compiler"}</span>
+    <Copy copyLabel={copyLabel} copiedLabel={copiedLabel} selectLabel={selectLabel} />
+  </figcaption>
+  <pre lang="en" set:html={html} />
 </figure>
 
 <style>
@@ -26,6 +33,14 @@ const html = escape(message)
     border-radius: 0.45rem;
     background: var(--code-bg);
     border-left: 2px solid var(--accent);
+  }
+  figcaption {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 2.9rem;
+    padding-inline: 1.2rem;
+    border-bottom: 1px solid var(--line);
   }
   pre {
     margin: 0;

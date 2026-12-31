@@ -25,6 +25,9 @@ function resolvePinoBin() {
   const override = process.env.PINO_BIN;
   if (override) return /[\\/]/.test(override) ? path.resolve(override) : override;
 
+  const native = spawnSync('pino', ['version'], { cwd: siteDir, encoding: 'utf8' });
+  if (native.status === 0 && native.stdout.includes('self-host')) return 'pino';
+
   const build = spawnSync(
     'dotnet',
     ['build', '../pino-csharp-re/Pino.Cli', '-c', 'Debug', '-v', 'q', '--nologo'],
@@ -123,9 +126,17 @@ function checkPassSnippet(pinoBin, absPath) {
   return true;
 }
 
-function checkFailSnippet(pinoBin, absPath) {
+function checkFailSnippet(pinoBin, absPath, selfHosted) {
   const rel = toPosixRel(absPath);
   const content = fs.readFileSync(absPath, 'utf8');
+  const failTxtPath = absPath.replace(/\.fail\.pino$/, '.fail.txt');
+  // The native diagnostic is shorter. Keep the legacy transcript and check its error code.
+  if (selfHosted && fs.existsSync(failTxtPath)) {
+    const expected = fs.readFileSync(failTxtPath, 'utf8').match(/^error\[(PN\d+)\]/m)?.[1];
+    if (!expected) throw new Error(`Missing error code in ${toPosixRel(failTxtPath)}`);
+    const block = { file: 'main.pino', code: content, label: rel, expected };
+    return withTempProject([block], (cwd) => checkDiagnostic(pinoBin, cwd, block));
+  }
   const res = withTempProject([{ file: 'main.pino', code: content }], (tmpDir) =>
     spawnSync(pinoBin, ['check', 'main.pino'], {
       cwd: tmpDir,
@@ -139,7 +150,6 @@ function checkFailSnippet(pinoBin, absPath) {
   }
 
   const actual = normalizeNewlines((res.stdout ?? '') + (res.stderr ?? ''));
-  const failTxtPath = absPath.replace(/\.fail\.pino$/, '.fail.txt');
 
   if (!fs.existsSync(failTxtPath)) {
     if (updateMode) {
@@ -187,7 +197,7 @@ function markdownProjects(docFile) {
   return projects.values();
 }
 
-function checkMarkdownBlock(pinoBin, cwd, { label, expected, file }) {
+function checkDiagnostic(pinoBin, cwd, { label, expected, file }) {
   const res = spawnSync(pinoBin, ['check', '--json', file], { cwd, encoding: 'utf8' });
   // Match actual error codes only. Many negative examples repeat the code in a comment.
   let passed = expected === 'ok' && res.status === 0;
@@ -203,12 +213,13 @@ function checkMarkdownBlock(pinoBin, cwd, { label, expected, file }) {
 function main() {
   const pinoBin = resolvePinoBin();
   const version = spawnSync(pinoBin, ['version'], { encoding: 'utf8' });
-  const expectedVersion = 'pino 0.5.0';
-  if (version.status !== 0 || version.stdout.trim() !== expectedVersion) {
-    fail(pinoBin, expectedVersion, version.error?.message || version.stderr || version.stdout);
+  const banner = version.stdout?.trim() ?? '';
+  const selfHosted = banner.includes('self-host');
+  if (version.status !== 0 || (!selfHosted && banner !== 'pino 0.5.0')) {
+    fail(pinoBin, 'self-host or pino 0.5.0', version.error?.message || version.stderr || banner);
     process.exit(1);
   }
-  console.log(`Checking examples with ${expectedVersion}`);
+  console.log(`Checking examples with ${banner}`);
   let total = 0;
   let failures = 0;
 
@@ -219,7 +230,7 @@ function main() {
   for (const file of snippetFiles) {
     total++;
     const passed = file.endsWith('.fail.pino')
-      ? checkFailSnippet(pinoBin, file)
+      ? checkFailSnippet(pinoBin, file, selfHosted)
       : checkPassSnippet(pinoBin, file);
     if (!passed) failures++;
   }
@@ -235,7 +246,7 @@ function main() {
       withTempProject(project, (cwd) => {
         for (const block of project) {
           total++;
-          if (!checkMarkdownBlock(pinoBin, cwd, block)) failures++;
+          if (!checkDiagnostic(pinoBin, cwd, block)) failures++;
         }
       });
     }

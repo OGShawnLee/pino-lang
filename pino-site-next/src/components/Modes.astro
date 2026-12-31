@@ -1,41 +1,80 @@
 ---
-import FactTable from "./FactTable.astro";
-interface Props {
-  compact?: boolean;
-}
-const { compact } = Astro.props;
+import type { ActiveLocale } from "../i18n/locales";
+interface Props { locale: ActiveLocale }
+const es = Astro.props.locale === "es";
+const tiers = [
+  {
+    mode: "low", flags: "-O0",
+    label: es ? "Compila más rápido" : "Fastest build",
+    description: es
+      ? "Predeterminado para iterar rápido. TinyCC viene incluido en Windows; Linux y macOS usan el compilador C del sistema."
+      : "Default for quick iteration. TinyCC is bundled on Windows; Linux and macOS use the system C compiler.",
+  },
+  {
+    mode: "medium", flags: "-O2",
+    label: es ? "Equilibrado" : "Balanced",
+    description: es
+      ? "GCC o Clang. Guarda en caché los archivos del runtime para acelerar las siguientes compilaciones."
+      : "GCC or Clang. Caches compiled runtime objects so later rebuilds stay fast.",
+  },
+  {
+    mode: "high", flags: "-O3 -flto",
+    label: es ? "Ejecutable más rápido" : "Fastest binary",
+    description: es
+      ? "GCC o Clang con optimización al enlazar. Equivale a "
+      : "GCC or Clang with link-time optimization. Same as ",
+    command: "pino build --release",
+  },
+];
 ---
-
-<p>
-  <code>pino run</code> defaults to <code>--vm</code> and needs no C compiler.
-  <code>pino build</code> produces a native executable through C99.
-  <code>pino run --c</code> compiles and runs it in one step.
-</p>
-{
-  compact ? (
-    <p>
-      The default native level, <code>--opt low</code>, uses bundled TinyCC on Windows and the system C
-      compiler on Linux and macOS. <code>--opt medium</code> and
-      <code>--opt high</code> use GCC or Clang. <a href="/install/#modes">Compare build options</a>.
-    </p>
-  ) : (
-    <FactTable
-      caption="Native compiler settings"
-      head={["Native level", "Compiler and flags"]}
-      rows={[
-        [
-          "<code>--opt low</code> (default)",
-          "Only Windows bundles TinyCC. Linux and macOS use the system C compiler with <code>-O0</code>.",
-        ],
-        [
-          "<code>--opt medium</code>",
-          "GCC or Clang with <code>-O2</code>. Pino caches runtime object files for later builds.",
-        ],
-        [
-          "<code>--opt high</code>",
-          "GCC or Clang with <code>-O3 -flto</code> for link-time optimization. <code>pino build --release</code> selects this level.",
-        ],
-      ]}
-    />
-  )
-}
+<dl>
+  {tiers.map(({ mode, flags, label, description, command }, index) => (
+    <div>
+      <dt>
+        <code>--opt {mode}</code>
+        <span class="tradeoff">
+          <span class="pips" aria-hidden="true">
+            {tiers.map((_, i) => <span class:list={{ filled: i <= index }} />)}
+          </span>
+          {label}
+        </span>
+        <code class="flags">{flags}</code>
+      </dt>
+      <dd>{description}{command && <><code>{command}</code>.</>}</dd>
+    </div>
+  ))}
+</dl>
+<style>
+  dl { container-type: inline-size; border-top: 1px solid var(--line); }
+  dl div { padding-block: 1rem; border-bottom: 1px solid var(--line); }
+  dt {
+    display: grid;
+    grid-template-columns: 12ch 1fr auto;
+    align-items: center;
+    gap: .5rem .75rem;
+    margin-bottom: .5rem;
+    font: 500 1rem/1.4 var(--font-code);
+  }
+  dt code { font-size: inherit; }
+  .flags { font-size: .85rem; color: var(--accent); justify-self: end; }
+  .tradeoff {
+    display: inline-flex;
+    align-items: center;
+    justify-self: start;
+    gap: .45rem;
+    padding: .24rem .6rem;
+    border-radius: 1rem;
+    background: var(--wash);
+    color: var(--pine);
+    font: 500 .84rem/1.35 var(--font-text);
+  }
+  .pips { display: flex; gap: .18rem; }
+  .pips span { width: .42rem; height: .42rem; border-radius: 50%; border: 1px solid; }
+  .pips .filled { background: currentColor; }
+  dd { font-size: .98rem; text-wrap: pretty; }
+  dd code { white-space: nowrap; }
+  @container (width < 27rem) {
+    dt { grid-template-columns: 1fr auto; }
+    .tradeoff { grid-row: 2; grid-column: 1 / -1; }
+  }
+</style>

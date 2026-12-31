@@ -1,25 +1,26 @@
 ---
 import "../styles/global.css";
+import { ClientRouter } from "astro:transitions";
 import Header from "../components/Header.astro";
 import Footer from "../components/Footer.astro";
+import { DEFAULT_LOCALE, dictionaries, locales, type ActiveLocale } from "../i18n/locales";
 
 interface Props {
+  locale?: ActiveLocale;
   title?: string;
   description?: string;
 }
 
-const {
-  title = "Pino",
-  description = "Pino is a small, statically typed language for tools and terminal games. Explore the native compiler, VM, editor support and built-in MCP server in v0.5.0.",
-} = Astro.props;
-
-const fullTitle = title === "Pino" ? "Pino: a small, fast language for people and AI" : `${title} · Pino`;
+const { locale = DEFAULT_LOCALE, title } = Astro.props;
+const { meta, common } = dictionaries[locale];
+const description = Astro.props.description ?? meta.description;
+const fullTitle = title ? `${title} · Pino` : meta.siteTitle;
 const canonicalUrl = new URL(Astro.url.pathname, Astro.site);
 const ogImageUrl = new URL("/og.png", Astro.site);
 ---
 
 <!doctype html>
-<html lang="en">
+<html lang={locale} dir={locales[locale].dir}>
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -29,6 +30,7 @@ const ogImageUrl = new URL("/og.png", Astro.site);
         if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
       } catch {}
     </script>
+    <ClientRouter />
     <title>{fullTitle}</title>
     <meta name="description" content={description} />
     <link rel="canonical" href={canonicalUrl} />
@@ -40,7 +42,7 @@ const ogImageUrl = new URL("/og.png", Astro.site);
     <meta property="og:image" content={ogImageUrl} />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="Pino: a small, fast programming language for people and AI" />
+    <meta property="og:image:alt" content={meta.ogAlt} />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content={fullTitle} />
     <meta name="twitter:description" content={description} />
@@ -60,12 +62,33 @@ const ogImageUrl = new URL("/og.png", Astro.site);
     <slot name="head" />
   </head>
   <body>
-    <a class="skip" href="#main">Skip to content</a>
-    <Header />
-    <main id="main">
+    <a class="skip" href="#main">{common.skip}</a>
+    <Header locale={locale} />
+    <main id="main" transition:animate="fade">
       <slot />
     </main>
-    <Footer />
+    <Footer locale={locale} />
+    <script>
+      import { onPage } from "../lib/onPage";
+
+      document.addEventListener("astro:before-swap", (event) => {
+        const { theme } = document.documentElement.dataset;
+        if (theme) event.newDocument.documentElement.dataset.theme = theme;
+      });
+
+      onPage("#main", (main, signal) => {
+        if (!("IntersectionObserver" in window) || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+        const observer = new IntersectionObserver((entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            entry.target.classList.add("entered");
+            observer.unobserve(entry.target);
+          }
+        });
+        main.querySelectorAll("[data-reveal]").forEach((item) => observer.observe(item));
+        signal.addEventListener("abort", () => observer.disconnect());
+      });
+    </script>
   </body>
 </html>
 

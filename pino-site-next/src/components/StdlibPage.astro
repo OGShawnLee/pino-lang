@@ -1,0 +1,330 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import Hero from "./Hero.astro";
+import Icon from "./Icon.astro";
+import PillarIcon from "./PillarIcon.astro";
+import { categories } from "../data/stdlib";
+import { dictionaries, type ActiveLocale } from "../i18n/locales";
+import { highlight } from "../lib/highlight";
+import { tree } from "../lib/release";
+
+interface Props {
+  locale: ActiveLocale;
+}
+
+const { locale } = Astro.props;
+const { stdlib } = dictionaries[locale];
+const total = categories.reduce((sum, category) => sum + category.modules.length, 0);
+const status = stdlib.status(total);
+const imports = await highlight(`from STD::REST import Context, Router, Server
+from STD::SQLite import Connection
+from STD::DataFrame import DataFrame`);
+---
+
+<BaseLayout locale={locale} title={stdlib.title} description={stdlib.lead}>
+  <Hero title={stdlib.title} label={stdlib.label}>{stdlib.lead}</Hero>
+  <div class="wrap catalog">
+    <section class="imports" data-reveal>
+      <div>
+        <h2>{stdlib.imports}</h2>
+        <p>{stdlib.detail}</p>
+      </div>
+      <div class="sample" set:html={imports} />
+    </section>
+
+    <search hidden data-reserve>
+      <label>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <circle cx="10" cy="10" r="7" />
+          <path d="m15 15 6 6" />
+        </svg>
+        <input type="search" aria-label={stdlib.search} placeholder={stdlib.search} />
+      </label>
+      <div class="pills">
+        <button type="button" value="" aria-pressed="true">{stdlib.all} ({total})</button>
+        {categories.map(({ id, filter, title, modules }) => (
+          <button type="button" value={id} aria-pressed="false">
+            {filter?.[locale] ?? title[locale]} ({modules.length})
+          </button>
+        ))}
+      </div>
+      <p role="status" class="note" data-status={status}>{status.replace("{count}", String(total))}</p>
+      <button type="button" class="more" hidden>{stdlib.clear}</button>
+    </search>
+
+    {categories.map(({ id, title, intro, modules }) => (
+      <section class="category" id={id}>
+        <header>
+          <PillarIcon name={id} />
+          <h2>{title[locale]}</h2>
+          <p>{intro[locale]}</p>
+        </header>
+        <div class="modules">
+          {modules.map((module) => (
+            <article data-reveal>
+              <h3>STD::{module.name}</h3>
+              {module.native && <span class="badge">{stdlib.native}</span>}
+              <p>{module[locale]}</p>
+              <a href={`${tree}/stdlib/${module.name}`} aria-label={`${stdlib.source} STD::${module.name}`}>
+                {stdlib.source} <Icon name="external" size={14} />
+              </a>
+            </article>
+          ))}
+        </div>
+      </section>
+    ))}
+  </div>
+</BaseLayout>
+
+<script>
+  import { onPage } from "../lib/onPage";
+
+  onPage(".catalog search", (controls, signal) => {
+    const search = controls.querySelector("input")!;
+    const pills = controls.querySelectorAll<HTMLButtonElement>(".pills button");
+    const status = controls.querySelector<HTMLElement>("[role=status]")!;
+    const clear = controls.querySelector<HTMLButtonElement>(".more")!;
+    const sections = Array.from(document.querySelectorAll<HTMLElement>(".catalog .category"), (section) => ({
+      section,
+      cards: Array.from(section.querySelectorAll("article"), (card) => ({
+        card,
+        text: normalize(card.querySelector("h3")!.textContent + " " + card.querySelector("p")!.textContent),
+      })),
+    }));
+    let category = "";
+
+    function normalize(value: string) {
+      return value.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "");
+    }
+
+    function filter() {
+      const query = normalize(search.value.trim());
+      let count = 0;
+      for (const { section, cards } of sections) {
+        const included = !category || section.id === category;
+        const before = count;
+        for (const { card, text } of cards) {
+          card.hidden = !included || !text.includes(query);
+          if (!card.hidden) count++;
+        }
+        section.hidden = before === count;
+      }
+      status.textContent = status.dataset.status!.replace("{count}", String(count));
+      clear.hidden = count > 0;
+      for (const pill of pills) pill.setAttribute("aria-pressed", String(pill.value === category));
+    }
+
+    for (const pill of pills) {
+      pill.addEventListener("click", () => {
+        category = pill.value;
+        filter();
+      }, { signal });
+    }
+    search.addEventListener("input", filter, { signal });
+    clear.addEventListener("click", () => {
+      search.value = category = "";
+      filter();
+      search.focus();
+    }, { signal });
+    filter();
+    controls.hidden = false;
+  });
+</script>
+
+<style>
+  .catalog {
+    padding-bottom: var(--space);
+  }
+  .imports {
+    display: grid;
+    grid-template-columns: 1fr minmax(25rem, 0.95fr);
+    align-items: center;
+    gap: 2.5rem;
+    padding-block: 2rem;
+    border-block: 1px solid var(--line);
+  }
+  .imports h2 {
+    font-size: clamp(1.65rem, 2.4vw, 2rem);
+    margin-bottom: 0.85rem;
+  }
+  section p {
+    font-size: 1rem;
+    color: var(--soft);
+  }
+  .sample :global(pre) {
+    padding: 1.35rem;
+    border: 1px solid var(--line);
+    border-radius: 0.45rem;
+    --shiki-background: var(--code-bg);
+    font-size: clamp(0.76rem, 1.1vw, 0.875rem);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  search {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 1.25rem;
+    padding-top: 2.5rem;
+  }
+  label {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    max-width: 33rem;
+    border: 1px solid var(--line);
+    border-radius: 0.45rem;
+    color: var(--pine);
+    padding-inline: 1rem;
+  }
+  label:focus-within {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  input {
+    background: none;
+    border: 0;
+    outline: none;
+    text-overflow: ellipsis;
+    width: 100%;
+    min-width: 0;
+    font: inherit;
+    font-size: 1rem;
+    padding-block: 0.7rem;
+    color: var(--ink);
+  }
+  input::placeholder {
+    color: var(--soft);
+  }
+  .pills {
+    grid-column: 1/-1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+  }
+  .pills button {
+    padding: 0.55rem 0.85rem;
+    border: 1px solid var(--line);
+    border-radius: 2rem;
+    font-size: 0.9rem;
+    line-height: 1.45;
+  }
+  .pills button:hover {
+    border-color: var(--pine);
+  }
+  .pills button[aria-pressed="true"] {
+    color: var(--bg);
+    background: var(--pine);
+    border-color: var(--pine);
+  }
+  .note {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .category {
+    padding-top: var(--space);
+  }
+  header {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    column-gap: 1.1rem;
+    align-items: center;
+    margin-bottom: 1.8rem;
+  }
+  header :global(svg) {
+    margin: 0;
+  }
+  header p {
+    grid-column: 2;
+    margin-top: 0.75rem;
+    max-width: 42rem;
+  }
+  .modules {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line);
+    border-block: 1px solid var(--line);
+  }
+  article {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    align-content: start;
+    gap: 0.65rem 1rem;
+    padding: 1.6rem;
+    background: var(--bg);
+  }
+  article:nth-child(odd of :not([hidden])):nth-last-child(1 of :not([hidden])) {
+    grid-column: 1/-1;
+  }
+  article:hover, article:focus-within {
+    background: var(--wash);
+  }
+  h3 {
+    font: 500 1.2rem/1.45 var(--font-code);
+    color: var(--pine);
+  }
+  .badge {
+    font-size: 0.8rem;
+    padding: 0.08rem 0.5rem;
+    border: 1px solid var(--line);
+    border-radius: 1rem;
+    color: var(--accent);
+  }
+  article p {
+    width: 100%;
+  }
+  article a {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    color: var(--pine);
+    font-size: 0.92rem;
+    text-decoration: none;
+  }
+  article a:hover, .more {
+    text-decoration: underline;
+  }
+  @media (max-width: 56rem) {
+    .imports, .modules, search {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .imports {
+      gap: 1.25rem;
+    }
+    .sample :global(pre) {
+      padding: 1rem;
+    }
+    .note, header p {
+      grid-column: 1/-1;
+      grid-row: auto;
+    }
+    label {
+      max-width: none;
+    }
+    article {
+      padding: 1.35rem 0.5rem;
+    }
+    .pills button {
+      font-size: 0.85rem;
+      padding-inline: 0.75rem;
+    }
+  }
+  @media (max-width: 40rem) {
+    .pills {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .pills button:first-child {
+      grid-column: 1/-1;
+    }
+    .pills button {
+      min-height: 2.75rem;
+      line-height: 1.25;
+      text-wrap: balance;
+      padding-inline: 0.65rem;
+    }
+  }
+</style>

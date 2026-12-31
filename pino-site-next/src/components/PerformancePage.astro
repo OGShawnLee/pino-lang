@@ -1,0 +1,223 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import RestBench from "./RestBench.astro";
+import DataScienceBench from "./DataScienceBench.astro";
+import BenchTable from "./BenchTable.astro";
+import TimeRatios from "./TimeRatios.astro";
+import Metrics from "./Metrics.astro";
+import Icon from "./Icon.astro";
+import { pagePath, type ActiveLocale } from "../i18n/locales";
+import { blob, repo } from "../lib/release";
+import { run, compute, raw, report, winsHigh, highSpeedup } from "../lib/benchmarks";
+
+interface Props {
+  locale: ActiveLocale;
+}
+const { locale } = Astro.props;
+const es = locale === "es";
+const title = es ? "Rendimiento" : "Performance";
+const science = `${blob}/benchmarks/data-science-vs-python/README.md`;
+const commit = `${repo}/commit/${run.pino_commit}`;
+const sources = [
+  [raw, es ? "JSON crudo" : "Raw JSON"],
+  [report, es ? "Reporte completo" : "Full report"],
+  [`${blob}/benchmarks/README.md`, es ? "Reproducir la suite" : "Reproduce the suite"],
+  [`${blob}/benchmarks/rest-vs-go/README.md`, es ? "Prueba REST" : "REST benchmark"],
+  [science, es ? "Prueba de datos" : "Data science benchmark"],
+  [`${pagePath(locale, "/install/")}#modes`, es ? "Niveles de compilación" : "Build levels"],
+];
+const highlights = [
+  ["results", highSpeedup, es ? "Más rápido que Rust (media geométrica)" : "Faster than Rust (geomean)",
+    es ? `Pino high gana ${winsHigh} de ${compute.length} pruebas de cómputo` : `Pino high wins ${winsHigh} of ${compute.length} compute workloads`],
+  ["rest", "1.95", es ? "REST más rápido que Go 1.27" : "Faster REST than Go 1.27",
+    es ? "57,541 GET RPS con 8x menos RAM" : "57,541 GET RPS with 8x less RAM"],
+  ["data-science", "40.4", es ? "Más rápido que Python 3.14" : "Faster than Python 3.14",
+    es ? "En matrices. Pino gana las 4 pruebas de ciencia de datos" : "On matrix multiply. Pino wins all 4 data science workloads"],
+];
+---
+
+<BaseLayout
+  locale={locale}
+  title={title}
+  description={es
+    ? "Pruebas reales comparando Pino frente a Rust, Go y Python en cómputo general, ciencia de datos, uso de memoria y tamaño de ejecutables."
+    : "Real benchmarks comparing Pino against Rust, Go, and Python across general workloads, data science, memory use, and binary size."}
+>
+  <div class="wrap observatory">
+    <header>
+      <p class="label kicker">{title}</p>
+      <h1>{es ? "Pino en cifras" : "Pino in numbers"}</h1>
+      <p class="stamp">{es ? "Adelanto v0.6.0 · Medido el 30 dic 2026 en Intel Core i3-N305" : "Unreleased v0.6.0 · Measured Dec 30, 2026 on Intel Core i3-N305"}</p>
+    </header>
+    <div class="tiles">
+      {highlights.map(([id, speed, comparison, detail], index) => (
+        <a href={`#${id}`} data-reveal>
+          <svg aria-hidden="true" viewBox="0 0 80 60" fill="none" stroke="currentColor" stroke-width="1.4">
+            {index === 0 && <>
+              <path d="M9 47a31 31 0 0 1 62 0M16 47a24 24 0 0 1 48 0" />
+              {Array.from({ length: 13 }, (_, i) => <path d="M40 8v5" transform={`rotate(${i * 15 - 90} 40 47)`} />)}
+              <path class="needle" d="M37 45 61 23 43 49Z" fill="currentColor"/>
+              <circle cx="40" cy="47" r="4" fill="var(--bg)" />
+            </>}
+            {index === 1 && <>
+              {[12,30,48].map(y => <g transform={`translate(0 ${y})`}>
+                <circle cx="9" r="4"/><circle cx="71" r="4"/><path d="M13 0h54" stroke-dasharray="2 3"/>
+              </g>)}
+              <path d="M9 12C40 12 36 48 71 48M9 48C40 48 36 12 71 12"/>
+              <circle cx="39" cy="30" r="4" fill="currentColor"/>
+            </>}
+            {index === 2 && <>
+              <path d="M15 6H8v48h7M65 6h7v48h-7"/>
+              {Array.from({ length: 20 }, (_, i) => <circle cx={20 + i % 5 * 10} cy={15 + Math.floor(i / 5) * 10}
+                r={1.6 + (i * 7 % 5) * .35} fill={i % 3 === 0 ? "currentColor" : "none"}/>)}
+            </>}
+          </svg>
+          <span>{speed}<i>x</i></span>
+          <h2>{comparison}</h2>
+          <p>{detail}</p>
+        </a>
+      ))}
+    </div>
+    <section id="results">
+      <p class="label kicker">{es ? "01 / Cómputo general" : "01 / General compute"}</p>
+      <h2>{es ? "Diez pruebas, nueve motores" : "Ten workloads, nine engines"}</h2>
+      <p class="guide">{es
+        ? "El tiempo de cómputo mide solo el trabajo dentro del programa. El tiempo total incluye el arranque y la lectura y escritura de archivos. Elige un modo de compilación de Pino y el lenguaje con el que quieres compararlo."
+        : "Compute time measures the work inside the program. Total time includes startup and file I/O. Choose a Pino build and a language to compare it with."}</p>
+      <TimeRatios locale={locale} />
+      <BenchTable locale={locale} />
+    </section>
+    <section id="rest">
+      <p class="label kicker">{es ? "02 / Servicios concurrentes" : "02 / Concurrent services"}</p>
+      <h2>{es ? "Un microservicio REST frente a Go 1.27.1" : "A REST microservice vs Go 1.27.1"}</h2>
+      <RestBench locale={locale} />
+    </section>
+    <section id="data-science">
+      <p class="label kicker">{es ? "03 / Ciencia de datos" : "03 / Data science"}</p>
+      <h2 id="data-science-title">{es ? "Cuatro tareas frente a Python 3.14" : "Four tasks against Python 3.14"}</h2>
+      <p class="guide">{es
+        ? "Math, Stats, DataFrame, CSV y Tensor vienen con Pino. En cada prueba comparamos la compilación más rápida de Pino con Python puro."
+        : "Math, Stats, DataFrame, CSV and Tensor come with Pino. Each chart compares the faster Pino build for that workload with pure Python."}</p>
+      <DataScienceBench locale={locale}>
+        {es
+          ? "Ambas librerías estándar dieron las mismas sumas de verificación. Las pruebas no usan paquetes de pip, NumPy, BLAS ni GPU."
+            : "Both standard libraries produced identical checksums. These tests use no pip packages, NumPy, BLAS or GPU acceleration."}{" "}
+          <a href={science}>{es ? "Ver la prueba de ciencia de datos" : "Read the data science benchmark"}</a>
+      </DataScienceBench>
+    </section>
+    <section id="memory">
+      <p class="label kicker">{es ? "04 / Huella" : "04 / Footprint"}</p>
+      <h2>{es ? "En memoria y en disco" : "In memory and on disk"}</h2>
+      <Metrics locale={locale} />
+    </section>
+    <details id="methodology">
+      <summary>{es ? "Metodología y archivos de las pruebas" : "Methodology and benchmark files"}</summary>
+      <div class="flow">
+        <p>{es
+          ? "Cada prueba corre cinco veces cronometradas después de un calentamiento en el mismo equipo (Intel Core i3-N305, Windows 11 x64), verificando la salida byte por byte frente a Rust, Go, C#, Bun y Python."
+          : "Every benchmark runs five timed iterations after one warm-up on the same machine (Intel Core i3-N305, Windows 11 x64), checking output byte for byte against Rust, Go, C#, Bun, and Python."}</p>
+        <p>
+          {es
+            ? "Estas mediciones se tomaron el 30 de diciembre de 2026 con el compilador propio de v0.6.0 en main (commit "
+            : "These measurements were captured on December 30, 2026 from the unreleased v0.6.0 self-hosted compiler on main (commit "}<a href={commit}><code>{run.pino_commit}</code></a>{es
+            ? ", antes de actualizar su texto de versión desde 0.5.0)."
+            : ", before its CLI version banner changed from 0.5.0)."}
+        </p>
+        <p class="versions">{es
+          ? "Medido con GCC 16.1.0, FTLC 0.4.26, Rust 1.92.0, Go 1.27.1, .NET 11.0.101, Bun 1.4.4 y Python 3.14.5."
+          : "Measured with GCC 16.1.0, FTLC 0.4.26, Rust 1.92.0, Go 1.27.1, .NET 11.0.101, Bun 1.4.4, and Python 3.14.5."}</p>
+        <div class="actions">
+          {sources.map(([href, label]) => <a href={href}>{label} <Icon name={href.startsWith("/") ? "arrow" : "external"} size={15} /></a>)}
+        </div>
+      </div>
+    </details>
+  </div>
+</BaseLayout>
+
+<style>
+  .observatory { padding-block: calc(var(--space) * .75) var(--space); }
+  header { margin-bottom: 1.7rem; }
+  .stamp { margin-top: 1.35rem; color: var(--soft); font: .84rem/1.6 var(--font-code); }
+  .tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
+  .tiles a {
+    position: relative;
+    padding: clamp(1.25rem, 2.25vw, 2rem);
+    text-decoration: none;
+    border: 1px solid var(--line);
+    border-radius: .8rem;
+    background: linear-gradient(120deg, var(--wash), transparent);
+    color: var(--pine);
+  }
+  .tiles a:nth-child(2) { color: var(--accent); background: linear-gradient(130deg, color-mix(in srgb, var(--accent) 8%, var(--bg)), transparent); }
+  .tiles a:hover { border-color: currentColor; }
+  .tiles svg { position: absolute; width: 21%; right: 8%; top: 14%; }
+  .tiles span { font: clamp(3.1rem, 5.5vw, 4.7rem)/1 var(--font-display); letter-spacing: -.06em; }
+  .tiles i { font: italic .75em var(--font-poem); }
+  .tiles h2 { margin: 1.4rem 0 .4rem; font: 500 1.1rem/1.35 var(--font-text); letter-spacing: -.01em; color: var(--ink); }
+  .tiles p { font-size: .95rem; color: var(--soft); }
+  section, details { margin-top: var(--space); }
+  section h2 { margin-bottom: 1.25rem; }
+  .guide { max-width: 47rem; color: var(--soft); margin-bottom: 1.8rem; }
+  @media (prefers-reduced-motion: no-preference) {
+    .tiles a { transition: transform 250ms, border-color 250ms; }
+    .tiles a:hover { transform: translateY(-3px); }
+    .entered .needle { transform-origin: 40px 47px; animation: sweep 900ms ease-out; }
+    @keyframes sweep { from { transform: rotate(-116deg); } }
+  }
+  @media (max-width: 47rem) {
+    .tiles { grid-template-columns: 1fr; gap: .65rem; }
+    .tiles svg { width: 3.6rem; }
+    .tiles h2 { margin-top: .65rem; }
+  }
+  a {
+    color: var(--pine);
+  }
+  details {
+    border-block: 1px solid var(--line);
+  }
+  summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1.25rem;
+    padding-block: 1.1rem;
+    list-style: none;
+    cursor: pointer;
+    font-weight: 500;
+    line-height: 1.4;
+    color: var(--pine);
+  }
+  summary::-webkit-details-marker {
+    display: none;
+  }
+  summary::after {
+    content: "";
+    flex: none;
+    width: 0.6rem;
+    height: 0.6rem;
+    border: solid currentColor;
+    border-width: 0 1.5px 1.5px 0;
+    margin: 0 0.45rem 0.3rem;
+    transform: rotate(45deg);
+  }
+  details[open] summary::after {
+    transform: rotate(225deg);
+    margin-block: 0.3rem 0;
+  }
+  summary:hover, .actions a:hover {
+    text-decoration: underline;
+    text-underline-offset: 0.22em;
+  }
+  details .flow {
+    padding-bottom: 1.25rem;
+    font-size: 0.98rem;
+  }
+  details p { max-width: 76ch; }
+  .versions { font: .84rem/1.65 var(--font-code); }
+  .actions a {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    text-decoration: none;
+  }
+</style>

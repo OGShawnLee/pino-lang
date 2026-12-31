@@ -1,0 +1,133 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import GameCover from "./GameCover.astro";
+import Commands from "./Commands.astro";
+import Icon from "./Icon.astro";
+import { pagePath, type ActiveLocale } from "../i18n/locales";
+import { blob } from "../lib/release";
+
+interface Props {
+  locale: ActiveLocale;
+}
+const { locale } = Astro.props;
+const es = locale === "es";
+const games = [
+  {
+    title: "StarPino Odyssey",
+    label: es ? "Comercio espacial" : "Space trading",
+    slug: "star_pino",
+    story: es
+      ? "Comercia carga entre estaciones fronterizas, mina cinturones de asteroides y defiéndete de piratas mientras reúnes 2,000 créditos para comprar un núcleo Hyper-Warp."
+      : "Trade cargo between frontier stations, mine asteroid belts, and fend off pirates while saving 2,000 credits for a Hyper-Warp Core.",
+  },
+  {
+    title: "Jade Temple",
+    label: es ? "RPG por turnos" : "Turn-based RPG",
+    slug: "jade_temple",
+    story: es
+      ? "Investiga un crimen en un monasterio de montaña, elige entre Palma Abierta y Puño Cerrado, y ábrete paso en una aventura clásica de artes marciales."
+      : "Investigate a murder inside a mountain monastery, choose between Open Palm and Closed Fist, and fight your way through a classic martial arts adventure.",
+  },
+  {
+    title: "Sable: Protocolo Semilla",
+    label: es ? "Estrategia · Español" : "Strategy · Spanish",
+    slug: "sable",
+    story: es
+      ? "Tienes siete ciclos para evacuar civiles y preservar archivos vitales. Reparte el tiempo de CPU y la memoria restante entre sectores mientras tus sistemas se degradan."
+      : "You have seven cycles to evacuate civilians and preserve critical archives. Divide shrinking CPU time and memory between sectors as your systems fail around you.",
+  },
+] as const;
+---
+
+<BaseLayout
+  locale={locale}
+  title={es ? "Juegos" : "Games"}
+  description={es
+    ? "Juega tres aventuras completas de terminal escritas en Pino, cada una en un solo archivo legible."
+    : "Play three complete terminal games written in Pino, each in a single readable source file."}
+>
+  <div class="wrap arcade">
+    <header>
+      <p class="label kicker">{es ? "Juegos de terminal" : "Terminal games"}</p>
+      <h1>{es ? "Juega algo escrito en Pino" : "Play something written in Pino"}</h1>
+      <p>{es
+        ? "Tres aventuras completas de terminal. Cada juego cabe en un solo archivo que puedes abrir para ver cómo está hecho."
+        : "Three complete terminal adventures. Each game fits in a single source file you can open to see how it works."}</p>
+    </header>
+    <div id="setup">
+      <svg width="52" viewBox="0 0 54 42" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M18 10h18c9 0 10 5 14 20 2 9-4 12-10 6l-6-6H20l-6 6C8 42 2 39 4 30 8 15 9 10 18 10ZM16 16v9m-4.5-4.5h9"/>
+        <circle cx="34" cy="22" r="1.5"/><circle cx="40" cy="18" r="1.5"/>
+        <path d="M27 10Q27 2 36 2Q35 9 27 10Q19 9 19 4Q25 3 27 10Z" stroke="var(--accent)"/>
+      </svg>
+      <p><a href={pagePath(locale, "/install/")}>{es ? "Instala Pino" : "Install Pino"}</a>{es
+        ? " y ejecuta este comando para descargar los tres juegos."
+        : ", then run this command to download all three games."}</p>
+      <Commands variant="launch" locale={locale} items={[{ label: "Terminal", lang: "bash", code: "pino play update" }]} />
+    </div>
+    {games.map(({ title, label, slug, story }, index) => (
+      <article id={slug} aria-labelledby={`${slug}-title`} data-reveal>
+        <div class="cover"><GameCover game={slug} /></div>
+        <div class="entry">
+          <p class="label"><span>0{index + 1}</span> {label}</p>
+          <h2 id={`${slug}-title`}>{title}</h2>
+          <p class="story">{story}</p>
+          <Commands variant="launch" locale={locale} items={[{ label: "Terminal", lang: "bash", code: `pino play ${slug}` }]} />
+          <a class="more" href={`${blob}/games/${slug}.pino`}>
+            {es ? "Leer" : "Read"} {slug}.pino <Icon name="external" size={16} />
+          </a>
+        </div>
+      </article>
+    ))}
+  </div>
+</BaseLayout>
+<style>
+  .arcade { padding-block: calc(var(--space) * .8) var(--space); }
+  header { text-align: center; }
+  .kicker { justify-content: center; }
+  .kicker::after { content: ""; width: 1.9rem; height: 1px; background: var(--accent); }
+  h1 { font-size: clamp(2.7rem, 5.25vw, 4.6rem); }
+  header p:last-child { margin: 1.35rem auto 2.1rem; max-width: 38rem; color: var(--soft); font-size: 1.13rem; }
+  #setup {
+    display: grid;
+    align-items: center;
+    grid-template-columns: auto 1fr minmax(18rem, 23rem);
+    gap: 1.25rem;
+    padding: 1.12rem clamp(.8rem, 2.1vw, 1.8rem);
+    background: var(--wash);
+    border-radius: .8rem;
+    color: var(--pine);
+  }
+  #setup p { color: var(--ink); }
+  #setup a { font-weight: 500; color: var(--pine); }
+  article {
+    margin-top: clamp(1.8rem, 4vw, 3.3rem);
+    display: grid;
+    grid-template-columns: 1.1fr 1fr;
+    border: 1px solid var(--line);
+    border-radius: 1rem;
+    overflow: hidden;
+  }
+  .cover { min-height: 100%; position: relative; }
+  #jade_temple { grid-template-columns: 1fr 1.1fr; }
+  #jade_temple .cover { order: 1; }
+  .entry { padding: clamp(1.6rem, 3.5vw, 3rem); align-self: center; min-width: 0; }
+  .entry .label { display: flex; align-items: center; gap: .9rem; }
+  .label span { color: var(--accent); border-right: 1px solid var(--line); padding-right: .9rem; }
+  h2 { margin: 1.4rem 0 1rem; }
+  .story { color: var(--soft); margin-bottom: 1.6rem; }
+  .more { font-size: .92rem; margin-top: .65rem; }
+  @media (prefers-reduced-motion: no-preference) {
+    article { transition: border-color .35s, box-shadow .35s; }
+    article:hover { border-color: var(--pine); box-shadow: 0 14px 48px -30px #0e392c70; }
+  }
+  @media (max-width: 54rem) {
+    #setup { grid-template-columns: auto 1fr; gap: .85rem; }
+    #setup :global(.commands) { grid-column: 1/-1; }
+    article, #jade_temple { grid-template-columns: minmax(0, 1fr); }
+    #jade_temple .cover { order: 0; }
+    .cover { aspect-ratio: 1.65; }
+    .entry { padding: 1.45rem; }
+    h2 { margin-top: .9rem; }
+  }
+</style>

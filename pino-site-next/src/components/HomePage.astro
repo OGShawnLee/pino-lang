@@ -1,0 +1,279 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import Section from "./Section.astro";
+import Examples from "./Examples.astro";
+import BenchPreview from "./BenchPreview.astro";
+import PillarIcon from "./PillarIcon.astro";
+import { pillars } from "../i18n/types";
+import PineNeedles from "./PineNeedles.astro";
+import Icon from "./Icon.astro";
+import { dictionaries, pagePath, type ActiveLocale } from "../i18n/locales";
+import valley from "../assets/images/valley.webp";
+import night from "../assets/images/valley-night.webp";
+
+interface Props {
+  locale: ActiveLocale;
+}
+
+const { locale } = Astro.props;
+const { common, home } = dictionaries[locale];
+const { hero, practice, library, efficiency, closing } = home;
+const href = (path: string) => pagePath(locale, path);
+---
+
+<BaseLayout locale={locale}>
+  <div class="cover" style={`--day:url('${valley.src}'); --night:url('${night.src}')`}>
+    <div class="landscape" aria-hidden="true"><PineNeedles /></div>
+    <div class="wrap">
+      <a class="release" href={href("/status/")}>{common.version} <Icon name="arrow" size={16} /></a>
+      <h1>{hero.title} <span class="poem">{hero.poem}</span></h1>
+      <p>{hero.subtitle}</p>
+      <div class="actions">
+        <a class="button" href={href("/install/")}><Icon name="download" />{hero.install}</a>
+        <a class="more" href={href("/learn/")}>{hero.guide} <Icon name="arrow" /></a>
+      </div>
+    </div>
+  </div>
+
+  <Examples locale={locale} />
+
+  <Section id="practice" label={practice.kicker} title={practice.title}>
+    {practice.paragraphs.map((text) => <p>{text}</p>)}
+    <a class="more" href={href("/about/")}>{practice.link} <Icon name="arrow" /></a>
+    <dl slot="below" class="strip">
+      {practice.highlights.map(({ title, detail }) => (
+        <div><dt>{title}</dt><dd>{detail}</dd></div>
+      ))}
+    </dl>
+  </Section>
+
+  <Section id="library" label={library.kicker} title={library.title}>
+    <p>{library.intro}</p>
+    <a class="more" href={href("/stdlib/")}>{library.link} <Icon name="arrow" /></a>
+    <div slot="below" class="pillars">
+      {pillars.map((name) => (
+        <div data-reveal>
+          <PillarIcon name={name} />
+          <h3>{library.pillars[name].title}</h3>
+          <p>{library.pillars[name].detail}</p>
+        </div>
+      ))}
+    </div>
+  </Section>
+
+  <Section id="performance" label={efficiency.kicker} title={efficiency.title}>
+    <div slot="aside" class="flow overview">
+      {efficiency.paragraphs.map((text) => <p>{text}</p>)}
+      <dl class="metrics">
+        {efficiency.highlights.map(({ title, detail }) => (
+          <div><dt>{title}</dt><dd>{detail}</dd></div>
+        ))}
+      </dl>
+      <a class="more" href={href("/performance/")}>{efficiency.link} <Icon name="arrow" /></a>
+    </div>
+    <BenchPreview locale={locale} />
+  </Section>
+
+  <div class="closing">
+    <section class="wrap" aria-labelledby="closing-title">
+      <p class="label kicker">{closing.kicker}</p>
+      <h2 id="closing-title">{closing.title}</h2>
+      <p>{closing.intro}</p>
+      <div class="actions">
+        <a class="button" href={href("/learn/")}>{closing.guide} <Icon name="arrow" /></a>
+        <a class="more" href={href("/install/")}>{closing.install} <Icon name="arrow" /></a>
+        <a class="more" href={href("/play/")}>{closing.play} <Icon name="arrow" /></a>
+      </div>
+    </section>
+  </div>
+</BaseLayout>
+
+<style>
+  .cover {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    border-bottom: 1px solid var(--line);
+    --scene: var(--day);
+  }
+  .landscape {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: min(61%, calc(50% + 9rem));
+    height: 100%;
+    z-index: -1;
+    background: var(--scene) 18% 42% / cover no-repeat;
+    mask-image: linear-gradient(90deg, transparent 3%, black 44%),
+      linear-gradient(0deg, black 82%, transparent);
+    mask-composite: intersect;
+    filter: saturate(0.82) brightness(1.045);
+  }
+  :global([data-theme="dark"]) .cover {
+    --scene: var(--night);
+    --needle: 200 220 192;
+  }
+  @media (prefers-color-scheme: dark) {
+    :global(:root:not([data-theme])) .cover {
+      --scene: var(--night);
+      --needle: 200 220 192;
+    }
+  }
+  .cover .wrap {
+    padding-block: clamp(4rem, 6.35vw, 6rem) clamp(4.5rem, 7.5vw, 7rem);
+  }
+  .release {
+    display: inline-flex;
+    gap: 0.62rem;
+    align-items: center;
+    color: var(--pine);
+    font: 500 0.85rem var(--font-code);
+    text-decoration: none;
+  }
+  .release::before {
+    content: "";
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .release:hover {
+    text-decoration: underline;
+  }
+  h1 {
+    margin: 1.4rem 0 1.55rem;
+    font-size: clamp(2.4rem, 4.95vw, 4.1rem);
+    line-height: 1.05;
+    letter-spacing: -0.046em;
+  }
+  .poem {
+    display: block;
+    font-size: 0.8em;
+    line-height: 1.1;
+    margin-top: 0.1em;
+  }
+  .cover p {
+    color: var(--soft);
+    max-width: min(46%, 32rem);
+    font-size: clamp(1.08rem, 1.58vw, 1.24rem);
+    line-height: 1.55;
+  }
+  .actions {
+    margin-top: 1.95rem;
+  }
+  .strip,
+  .pillars {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2rem clamp(1.8rem, 4vw, 4rem);
+  }
+  .strip div,
+  .pillars div,
+  .metrics div {
+    border-top: 1px solid var(--line);
+    padding-top: 1.5rem;
+  }
+  dt {
+    color: var(--pine);
+    font: 400 clamp(1.55rem, 2.55vw, 2.15rem)/1.12 var(--font-display);
+    letter-spacing: -0.035em;
+    text-wrap: balance;
+  }
+  dd,
+  .pillars p {
+    color: var(--soft);
+    margin-top: 0.55rem;
+    font-size: 1rem;
+  }
+  .overview {
+    margin-top: 1.5rem;
+  }
+  .metrics div {
+    padding-block: 1rem;
+  }
+  .metrics dt {
+    font-size: 1.6rem;
+  }
+  .metrics dd {
+    margin-top: 0.2rem;
+  }
+  .closing {
+    background: linear-gradient(var(--wash), transparent);
+    border-top: 1px solid var(--line);
+    text-align: center;
+    padding-block: var(--space);
+  }
+  .closing .actions,
+  .closing .kicker {
+    justify-content: center;
+  }
+  .closing .kicker::after {
+    content: "";
+    width: 1.9rem;
+    height: 1px;
+    background: var(--accent);
+  }
+  .closing h2 + p {
+    max-width: 41rem;
+    margin: 1.5rem auto 0;
+    color: var(--soft);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .pillars :global(svg),
+    .more :global(svg),
+    .release :global(svg) {
+      transition: transform 220ms ease-out;
+    }
+    .pillars div:hover :global(svg) {
+      transform: translateY(-0.2rem);
+    }
+    .more:hover :global(svg),
+    .release:hover :global(svg) {
+      transform: translateX(0.2rem);
+    }
+  }
+  @media (max-width: 60rem) {
+    .pillars {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (max-width: 48rem) {
+    .cover .wrap {
+      padding-block: 2.7rem clamp(15.3rem, 62vw, 23rem);
+    }
+    .cover p {
+      max-width: 32rem;
+      font-size: 1.065rem;
+    }
+    .landscape {
+      width: 100%;
+      height: clamp(15rem, 62vw, 23rem);
+      background-position: center 44%;
+      mask-image: linear-gradient(0deg, black 84%, transparent);
+    }
+    h1 {
+      font-size: clamp(2.25rem, 10.5vw, 3.5rem);
+      margin: 1.15rem 0;
+    }
+    .poem {
+      margin-top: 0.25em;
+    }
+    .actions {
+      margin-top: 1.45rem;
+    }
+    .strip {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 1.5rem;
+    }
+  }
+  @media (max-width: 38rem) {
+    .pillars {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 1.5rem;
+    }
+    .closing .actions {
+      flex-direction: column;
+    }
+  }
+</style>

@@ -1,148 +1,282 @@
 ---
-import { compute, work } from "../lib/benchmarks";
+import type { ActiveLocale } from "../i18n/locales";
+import { compute, times } from "../lib/benchmarks";
+import { compareTimes, winningMargin } from "../lib/speedups";
+
+interface Props { locale: ActiveLocale }
+const es = Astro.props.locale === "es";
 const builds = [
-  ["pino-medium", "Medium"],
-  ["pino-gcc", "High"],
+  { key: "pino-gcc", name: "Pino high", detail: "GCC · -O3 -flto" },
+  { key: "pino-medium", name: "Pino medium", detail: "GCC · -O2" },
+  { key: "pino-ftlc", name: "Pino FTLC", detail: es ? "FTLC medium · Compila en 262 a 533 ms" : "FTLC medium · Builds in 262 to 533 ms" },
 ];
-// Keep workload order and the axis fixed while switching builds.
-const rows = compute
-  .map((name) => ({
-    name,
-    ratios: builds.map(([engine]) => work(name, engine) / work(name, "rust")),
-  }))
-  .sort((a, b) => a.ratios[0] - b.ratios[0]);
-const scale = Math.ceil(Math.max(...rows.flatMap((row) => row.ratios)) * 2) / 2;
+const baselines = [
+  { key: "rust", name: "Rust" },
+  { key: "go", name: "Go" },
+  { key: "bun", name: "Bun" },
+  { key: "csharp", name: "C#" },
+  { key: "python", name: "Python" },
+];
+const groups = [
+  { id: "level", label: es ? "Compilación de Pino" : "Pino build", options: builds },
+  { id: "baseline", label: es ? "Comparar con" : "Compare against", options: baselines },
+];
+const series = Object.fromEntries([...builds, ...baselines].map(({ key }) => [key, times(key)]));
+const initial = compareTimes(series[builds[0].key], series[baselines[0].key]);
+const tie = es ? "Empate" : "Tie";
+
+// One axis and one row order for all fifteen comparisons.
+const largest = Math.max(...builds.flatMap(build => baselines.flatMap(base =>
+  compareTimes(series[build.key], series[base.key]).ratios.map(ratio => Math.max(ratio, 1 / ratio))
+)));
+const scale = Math.max(1, Math.ceil(Math.log2(largest)));
+const ticks = Array.from({ length: scale + 1 }, (_, i) => 2 ** i);
+const rows = compute.map((name, i) => ({
+  name, i, result: winningMargin(initial.ratios[i], baselines[0].name, tie, scale),
+})).sort((a, b) => initial.ratios[b.i] - initial.ratios[a.i]);
 ---
 
-<figure style={`--reference:${100 / scale}%`}>
-  <figcaption>In-process time relative to Rust</figcaption>
-  <fieldset>
-    <legend class="visually-hidden">Pino optimization level</legend>
-    {
-      builds.map(([engine, label], i) => (
-        <label>
-          <input type="radio" name="level" value={engine} checked={i === 0} />
-          {label}
-        </label>
-      ))
-    }
-  </fieldset>
-  <div class="row axis" aria-hidden="true">
-    <span></span><div><span>Rust 1×</span></div>
+<figure data-comparison data-scale={scale} data-tie={tie} data-reveal="bars">
+  <figcaption class="visually-hidden">{es ? "Comparación de velocidad de cómputo" : "Compute speed comparison"}</figcaption>
+  <div class="controls" hidden data-reserve>
+    {groups.map(({ id, label, options }) => (
+      <fieldset>
+        <legend class="label">{label}</legend>
+        <div class="choices">
+          {options.map((option, i) => (
+            <label>
+              <input type="radio" class="visually-hidden" name={id} value={option.key} checked={i === 0}
+                data-name={option.name} data-times={JSON.stringify(series[option.key])}
+                data-detail={"detail" in option ? option.detail : undefined}/>
+              {option.name}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+    ))}
   </div>
-  {
-    rows.map(({ name, ratios }) => (
-      <div class="row">
-        <span>{name}</span>
-        {ratios.map((ratio, i) => (
-          <div class={builds[i][0]}>
-            <span class="bar" aria-hidden="true">
-              <span class:list={{ longer: ratio > 1 }} style={`width:${(100 * ratio) / scale}%`} />
-            </span>
-            <span>{ratio.toFixed(2)}×</span>
-          </div>
-        ))}
+  <div class="summary" aria-live="polite" aria-atomic="true">
+    <div class="mean">
+      <strong data-speedup>{initial.speedup.toFixed(2)}x</strong>
+      <div>
+        <h3><span data-build>{builds[0].name}</span> vs <span data-opponent>{baselines[0].name}</span></h3>
+        <p>{es ? "Aceleración (media geométrica)" : "Geometric mean speedup"}</p>
       </div>
-    ))
-  }
-  <p class="note">
-    Pino time divided by Rust time. A shorter bar means less time. The line marks equal times.
-  </p>
+    </div>
+    <div class="score">
+      <b><span data-wins>{initial.wins}</span>/{compute.length}</b>
+      <span>{es ? "pruebas ganadas por Pino" : "workloads won by Pino"}</span>
+    </div>
+  </div>
+  <p class="detail" data-detail-line>{builds[0].detail}</p>
+
+  <div class="chart" style={{ "--steps": scale }}>
+    <div class="row axis" aria-hidden="true">
+      <span>{es ? "Prueba" : "Workload"}</span>
+      <div class="ticks">
+        {ticks.map((tick, i) => <><span style={{ left: `${100 * i / scale}%` }}>{tick}x</span>{" "}</>)}
+      </div>
+      <span>{es ? "Ventaja" : "Faster by"}</span>
+    </div>
+    {rows.map(({ name, i, result }) => (
+      <div class="row sample" data-index={i} data-lost={String(result.lost)} data-standout={String(result.standout)}>
+        <span class="name">{name}</span>
+        <div class="track" aria-hidden="true">
+          <div class="measure-fill">
+            <div class="bar" style={{width: result.width}}></div>
+          </div>
+        </div>
+        <div class="result">
+          <svg viewBox="0 0 22 20" width="20" fill="currentColor" aria-hidden="true">
+            <path d="M9 1Q10 9 17 10Q10 11 9 19Q8 11 1 10Q8 9 9 1ZM18 0Q18 3 22 4Q18 5 18 8Q17 5 14 4Q17 3 18 0Z"/>
+          </svg>
+          <span class="winner">{result.winner}</span>
+          <span class="factor">{result.factor}</span>
+        </div>
+      </div>
+    ))}
+  </div>
+  <p class="note">{es
+    ? "Cada barra muestra la ventaja de quien ganó. La escala empieza en 1x (empate) y cada marca duplica la ventaja. El color terracota indica que ganó el otro lenguaje."
+    : "Each bar shows the winner’s speed advantage. The scale starts at 1x (a tie) and doubles at each tick. Terracotta marks wins by the other language."}</p>
 </figure>
+
+<script>
+  import { compareTimes, winningMargin } from "../lib/speedups";
+  import { onPage } from "../lib/onPage";
+
+  onPage("[data-comparison]", (chart, signal) => {
+    const controls = chart.querySelector<HTMLElement>(".controls")!;
+    const scale = Number(chart.dataset.scale);
+    const speedup = chart.querySelector<HTMLElement>("[data-speedup]")!;
+    const rows = chart.querySelectorAll<HTMLElement>("[data-index]");
+    const motion = matchMedia("(prefers-reduced-motion: no-preference)");
+
+    function update(animate: boolean) {
+      const build = chart.querySelector<HTMLInputElement>("[name=level]:checked")!;
+      const base = chart.querySelector<HTMLInputElement>("[name=baseline]:checked")!;
+      const pino: number[] = JSON.parse(build.dataset.times!);
+      const other: number[] = JSON.parse(base.dataset.times!);
+      const { wins, speedup: mean, ratios } = compareTimes(pino, other);
+
+      chart.querySelector("[data-build]")!.textContent = build.dataset.name!;
+      chart.querySelector("[data-opponent]")!.textContent = base.dataset.name!;
+      chart.querySelector("[data-detail-line]")!.textContent = build.dataset.detail!;
+      chart.querySelector("[data-wins]")!.textContent = String(wins);
+      speedup.textContent = `${mean.toFixed(2)}x`;
+      if (animate && motion.matches) {
+        speedup.animate(
+          [{ transform: "scale(.92)", opacity: .7 }, { transform: "scale(1.045)", offset: .5 }, { transform: "scale(1)" }],
+          { duration: 360, easing: "ease-out" },
+        );
+      }
+
+      rows.forEach(row => {
+        const i = Number(row.dataset.index);
+        const result = winningMargin(ratios[i], base.dataset.name!, chart.dataset.tie!, scale);
+        row.dataset.lost = String(result.lost);
+        row.dataset.standout = String(result.standout);
+        row.querySelector<HTMLElement>(".bar")!.style.width = result.width;
+        row.querySelector(".winner")!.textContent = result.winner;
+        row.querySelector(".factor")!.textContent = result.factor;
+        row.title = `${build.dataset.name} ${pino[i].toFixed(3)} ms · ${base.dataset.name} ${other[i].toFixed(3)} ms`;
+      });
+    }
+
+    controls.addEventListener("change", () => update(true), { signal });
+    update(false);
+    controls.hidden = false;
+  });
+</script>
+
 <style>
   figure {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    --paper: color-mix(in srgb, var(--wash) 48%, var(--bg));
+    padding: clamp(1rem, 3vw, 2.25rem);
+    border: 1px solid var(--line);
+    border-radius: .85rem;
+    background: var(--paper);
+  }
+  .controls, .summary, .mean, .score, .choices, .result {
+    display: flex;
     align-items: center;
   }
-  figcaption {
-    font-size: 1.08rem;
-    font-weight: 500;
-    color: var(--ink);
-  }
-  fieldset {
-    display: flex;
-    border: 0;
-    margin: 0;
-    padding: 0;
-    gap: 1rem;
-    font-size: 0.95rem;
-  }
+  .controls, .summary { justify-content: space-between; flex-wrap: wrap; gap: 1.1rem; }
+  .controls { padding-bottom: 1.35rem; border-bottom: 1px solid var(--line); margin-bottom: 1.45rem; }
+  fieldset { margin: 0; padding: 0; border: none; min-width: 0; }
+  legend { padding: 0; margin-bottom: .55rem; }
+  .choices { gap: .2rem; }
   label {
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-    cursor: pointer;
-    min-height: 2.75rem;
-  }
-  input {
-    margin: 0;
-    accent-color: var(--pine);
-  }
-  .row {
-    grid-column: 1/-1;
-    display: grid;
-    grid-template-columns: 8.2rem 1fr;
-    font: 400 0.82rem/2.25 var(--font-code);
-    color: var(--ink);
-  }
-  .row > div {
-    display: grid;
-    grid-template-columns: 1fr 4.1rem;
-    text-align: right;
-  }
-  .bar {
-    display: flex;
-    align-items: center;
     position: relative;
+    display: grid;
+    place-items: center;
+    border-radius: 2rem;
+    padding: .45rem clamp(.65rem, 1.45vw, 1.2rem);
+    border: 1px solid var(--line);
+    white-space: nowrap;
+    font: 500 .95rem/1.35 var(--font-text);
+    cursor: pointer;
   }
-  .bar > span {
-    background: var(--pine);
-    height: 0.58rem;
-    border-radius: 0 2px 2px 0;
+  label:hover { border-color: var(--pine); }
+  label:has(:checked) { background: var(--pine); border-color: var(--pine); color: var(--bg); }
+  label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .mean { gap: 1.2rem; }
+  strong {
+    font: 400 clamp(2.9rem, 4.8vw, 4.2rem)/1 var(--font-display);
+    color: var(--pine);
+    letter-spacing: -.055em;
+    font-variant-numeric: lining-nums;
+    transform-origin: left center;
   }
-  .bar .longer {
-    background: var(--accent);
+  h3 { font-size: clamp(1.4rem, 2vw, 1.8rem); }
+  .mean p, .score { color: var(--soft); font-size: .96rem; }
+  .score { gap: .7rem; }
+  .score b { font: 400 1.95rem/1.2 var(--font-display); letter-spacing: -.04em; color: var(--pine); }
+  .detail { margin-top: .65rem; color: var(--soft); font: .8rem/1.5 var(--font-code); }
+  .chart { margin-block: 1.6rem 1.25rem; }
+  .row {
+    display: grid;
+    grid-template-columns: 9rem minmax(0, 1fr) 10.4rem;
+    align-items: center;
+    column-gap: 1rem;
+    font: .87rem/1.5 var(--font-code);
   }
+  .axis { font-size: .77rem; color: var(--soft); margin-bottom: .6rem; }
+  .axis > :last-child { text-align: right; padding-right: .58rem; }
+  .ticks { position: relative; height: 1.5em; }
+  .ticks span { position: absolute; transform: translateX(-50%); }
+  .sample { --tone: var(--pine); min-height: 2.45rem; }
+  .sample[data-lost="true"] { --tone: var(--accent); }
+  .track {
+    height: 100%;
+    display: grid;
+    align-items: center;
+    background: linear-gradient(90deg, var(--line) 1px, transparent 1px) 0 0 / calc(100% / var(--steps)) 100%;
+    border-right: 1px solid var(--line);
+  }
+  .measure-fill { background: color-mix(in srgb, var(--line) 50%, transparent); border-radius: 2px; }
+  .bar { position: relative; height: .55rem; border-radius: 2px; background: var(--tone); }
   .bar::after {
     content: "";
     position: absolute;
-    left: var(--reference);
-    height: 100%;
-    border-left: 1px dashed var(--soft);
+    top: 50%;
+    right: 0;
+    transform: translate(50%, -50%);
+    height: .74rem;
+    width: 3px;
+    border-radius: 1rem;
+    background: var(--tone);
   }
-  .axis {
-    color: var(--soft);
-    margin-top: 0.7rem;
-    font-size: 0.76rem;
-  }
-  .axis div span {
-    position: relative;
-    left: var(--reference);
-    transform: translateX(-50%);
-    text-align: center;
-  }
-  .note {
-    grid-column: 1/-1;
-    margin-top: 1rem;
-  }
-  figure:has(input[value="pino-medium"]:checked) .pino-gcc,
-  figure:has(input[value="pino-gcc"]:checked) .pino-medium {
-    display: none;
+  .result { color: var(--tone); justify-self: end; padding: .22rem .58rem; border-radius: 1rem; }
+  .result svg { display: none; margin-right: .38rem; }
+  .winner { font: 500 .96rem var(--font-text); }
+  .factor { min-width: 7.5ch; text-align: right; }
+  [data-standout="true"] .result { background: color-mix(in srgb, var(--pine) 11%, transparent); }
+  [data-standout="true"] svg { display: block; }
+  .note { border-top: 1px solid var(--line); padding-top: 1.05rem; }
+  @media (prefers-reduced-motion: no-preference) {
+    .bar { transition: width 480ms cubic-bezier(.22,.7,.28,1), background-color 200ms; }
+    label, .result { transition: background-color 200ms, color 200ms, border-color 200ms; }
+    [data-standout="true"] svg { animation: spark 430ms ease-out; }
+    @keyframes spark { from { opacity: .2; transform: scale(.48) rotate(-38deg); } }
   }
   @media (max-width: 60rem) {
-    figure {
-      grid-template-columns: minmax(0, 1fr);
+    .controls { display: grid; grid-template-columns: 1fr 1fr; }
+    label { flex: 1; padding-inline: .2rem; font-size: .88rem; }
+    .row { grid-template-columns: 7rem minmax(0,1fr) 9rem; font-size: .8rem; }
+    .axis { font-size: .7rem; }
+  }
+  @media (max-width: 49rem) {
+    .controls { grid-template-columns: minmax(0,1fr); }
+    .choices { max-width: 27rem; }
+    .summary { align-items: start; flex-direction: column; gap: .75rem; }
+    .mean { gap: .9rem; }
+    .score b { font-size: 1.4rem; }
+    .detail { margin-top: .35rem; }
+  }
+  @media (max-width: 42rem) {
+    .controls { margin-bottom: 1.1rem; padding-bottom: 1.1rem; gap: .9rem; }
+    label { font-size: clamp(.72rem, 3.4vw, .9rem); min-height: 2.45rem; padding-inline: .15rem; }
+    .summary {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: .6rem .8rem;
+      align-items: baseline;
     }
-    .row {
-      font-size: 0.77rem;
-      grid-template-columns: 7rem 1fr;
-    }
-    .row > div {
-      grid-template-columns: 1fr 3.45rem;
-    }
-    .axis {
-      margin: 0;
-    }
+    .mean, .mean > div, .score { display: contents; }
+    h3 { grid-row: 1; grid-column: 1/-1; font-size: 1.3rem; }
+    strong, .score b { grid-row: 2; font-size: 2.3rem; line-height: 1; }
+    .mean p, .score > span { grid-row: 3; font-size: .86rem; line-height: 1.3; text-wrap: balance; }
+    .detail { font-size: .74rem; margin-top: .8rem; }
+    .chart { margin-top: 1.2rem; }
+    .row { grid-template-columns: 1fr auto; }
+    .axis > span { display: none; }
+    .ticks { grid-column: 1/-1; }
+    .ticks span:first-child { transform: translateX(-18%); }
+    .ticks span:last-child { transform: translateX(-78%); }
+    .sample { row-gap: .38rem; margin-top: .76rem; }
+    .track { grid-column: 1/-1; grid-row: 2; height: 1.05rem; }
+    .winner { font-size: .88rem; }
+    .result { padding-block: .13rem; }
   }
 </style>

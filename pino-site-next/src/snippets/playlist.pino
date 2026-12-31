@@ -1,0 +1,10 @@
+fn add_track(mut list []string, song string) {
+  list:push(song)
+}
+
+val chill = ["Pine Wind", "Rain on Glass"]
+var roadtrip = chill
+add_track(mut roadtrip, "Night Drive")
+
+println(chill)
+println(roadtrip)

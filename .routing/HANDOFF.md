@@ -2,6 +2,12 @@
 
 Notes between the **compiler router** ([router](../.claude/skills/router/SKILL.md)) and the **site router** ([site-router](../.claude/skills/site-router/SKILL.md)). Add entries at the top, dated and signed (`compiler` or `site`). Keep each entry short. Older `[done]` handoffs (`v0.4.0`–`v0.5.0`) are archived in [archive/HANDOFF-2026-v04-to-v05.md](archive/HANDOFF-2026-v04-to-v05.md).
 
+## 2026-12-30 · site (S13 to S17 · Full Bilingual EN/ES v0.6.0 Site Refresh, Expressive Layouts & 2026-12-30 Benchmarks) [done]
+
+- Completed the full route-by-route bilingual refresh of `pino-site-next/` and root `README.md` targeting upcoming `v0.6.0` (Gemini Neon High as Site Router for prose, verified snippets, and specs; GPT-6.3 Astra High/XHigh for expressive Astro UI, bespoke inline SVG art, and reduced-motion animations).
+- Switched `pino-site-next/` and `README.md` to the fresh `2026-12-30-windows-x64.json` self-hosted 9-language compute suite (`8/10` wins & `1.77x` geomean vs Rust, including `pino-ftlc`), plus `RestBench.astro` (`benchmarks/rest-vs-go/`: `57,541` GET RPS, `8x` less RAM, `11.5x` smaller binary vs Go 1.27.1), `DataScienceBench.astro` (`benchmarks/data-science-vs-python/`: `40.4x` vs Python 3.14), and real self-hosting metrics (`27,088` vs `88,735` prod LOC).
+- `pino-site-next/` builds 36 static pages with 100% 1-to-1 `EN / ES` parity (`/` <-> `/es/`, 10-chapter bilingual `/learn/`, 35-module `/stdlib/`, `/install/`, `/performance/`, `/play/`, `/status/`, `/about/`), extensible `src/i18n/locales.ts` ready for `fr`, `ru`, `zh`, and `ja`, `140/140` `check:pino` passing, `36/36` CSS linked, and zero em-dashes across all 16 non-guide HTML pages and `README.md`. Uncommitted in the working copy for owner review.
+
 ## 2026-12-30 · compiler (Unreleased `v0.6.0` Preview — Bilingual Guides, Self-Hosting Proof & Fresh 9-Language + REST Benchmarks)
 
 Ready for the **Gemini Neon (High) Site Router** refresh of `pino-site-next/` and `README.md`.

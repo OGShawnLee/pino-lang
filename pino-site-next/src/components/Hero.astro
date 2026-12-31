@@ -9,8 +9,8 @@ const { label = `Pino v${version}`, title } = Astro.props;
 ---
 
 <div class="hero">
+  <PineTexture />
   <div class="wrap">
-    <PineTexture />
     <div class="intro">
       <p class="label kicker">{label}</p>
       <h1>{title}</h1>
@@ -26,6 +26,7 @@ const { label = `Pino v${version}`, title } = Astro.props;
 </div>
 <style>
   .hero {
+    position: relative;
     overflow: hidden;
   }
   .wrap {

@@ -74,13 +74,25 @@
 *::after {
   box-sizing: border-box;
 }
-[hidden] {
+/* Reserve the space for controls while their client modules load. */
+[hidden]:not([data-reserve]) {
   display: none !important;
+}
+[hidden][data-reserve] {
+  visibility: hidden;
+}
+@media not (scripting: enabled) {
+  [hidden] {
+    display: none !important;
+  }
 }
 html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
-  scroll-padding-top: 1.5rem;
+  scroll-padding-top: 6rem;
+}
+body > .skip:focus {
+  z-index: 31;
 }
 body {
   margin: 0;
@@ -291,5 +303,22 @@ pre {
   }
   pre {
     font-size: 0.8rem;
+  }
+}
+
+/* Content is visible at rest, including before the observer runs. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-reveal=""].entered {
+    animation: arrive 540ms cubic-bezier(.22, .7, .28, 1);
+  }
+  [data-reveal].entered .measure-fill {
+    transform-origin: left;
+    animation: measure 760ms cubic-bezier(.22, .7, .28, 1);
+  }
+  @keyframes arrive {
+    from { opacity: .65; translate: 0 .75rem; }
+  }
+  @keyframes measure {
+    from { transform: scaleX(0); }
   }
 }

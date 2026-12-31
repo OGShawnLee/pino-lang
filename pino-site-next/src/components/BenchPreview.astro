@@ -1,0 +1,134 @@
+---
+import { dictionaries, pagePath, type ActiveLocale } from "../i18n/locales";
+import { work } from "../lib/benchmarks";
+
+interface Props {
+  locale: ActiveLocale;
+}
+const { locale } = Astro.props;
+const { chart } = dictionaries[locale].home.efficiency;
+const series = [
+  { engine: "pino-gcc", label: "Pino high" },
+  { engine: "rust", label: "Rust" },
+  { engine: "go", label: "Go" },
+];
+const groups = Object.entries(chart.workloads).map(([name, label]) => {
+  const bars = series.map(({ engine, label }) => ({ engine, label, ms: work(name, engine) }));
+  return { label, bars, slowest: Math.max(...bars.map(({ ms }) => ms)) };
+});
+---
+
+<figure aria-labelledby="preview-title">
+  <h3 id="preview-title">{chart.title}</h3>
+  <div class="legend" aria-hidden="true">
+    {series.map(({ engine, label }) => <><span class={engine}>{label}</span>{" "}</>)}
+  </div>
+  {groups.map(({ label, bars, slowest }) => (
+    <div class="workload" role="group" aria-label={label} data-reveal="bars">
+      <p>{label}</p>
+      <dl>
+        {bars.map(({ engine, label, ms }) => (
+          <div class={engine}>
+            <dt class="visually-hidden">{label}</dt>
+            <dd>
+              <span class="track" aria-hidden="true">
+                <span class="bar" style={{ width: `${(ms / slowest) * 100}%` }}></span>
+              </span>
+              <span>{ms.toFixed(ms < 10 ? 3 : 2)} ms</span>
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  ))}
+  <figcaption>
+    {chart.caption} <a href={pagePath(locale, "/performance/")}>{chart.link}</a>
+  </figcaption>
+</figure>
+
+<style>
+  figure {
+    --rule: color-mix(in srgb, var(--ink) 16%, transparent);
+    padding: clamp(1.25rem, 3vw, 2.25rem);
+    background: color-mix(in srgb, var(--wash) 72%, var(--bg));
+    border-block: 1px solid var(--line);
+    color: var(--ink);
+  }
+  .pino-gcc {
+    --tone: var(--pine);
+    color: var(--pine);
+    font-weight: 500;
+  }
+  .rust {
+    --tone: light-dark(#b16c45, #dfa078);
+  }
+  .go {
+    --tone: light-dark(#15809d, #6ec7df);
+  }
+  .legend,
+  .legend span {
+    display: flex;
+    align-items: center;
+  }
+  .legend {
+    gap: 1.4rem;
+    margin-block: 1rem 1.4rem;
+    font-size: 0.95rem;
+  }
+  .legend span::before {
+    content: "";
+    width: 0.65rem;
+    height: 0.65rem;
+    margin-right: 0.45rem;
+    background: var(--tone);
+    border-radius: 50%;
+  }
+  .workload {
+    padding-block: 1rem;
+    border-top: 1px solid var(--rule);
+  }
+  .workload p {
+    font-weight: 500;
+    margin-bottom: 0.45rem;
+  }
+  dd {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 9ch;
+    align-items: center;
+    gap: 1rem;
+    text-align: right;
+    font-family: var(--font-code);
+    font-size: 0.83rem;
+    line-height: 1.8;
+    white-space: nowrap;
+  }
+  .track {
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+  }
+  .bar {
+    display: block;
+    height: 0.55rem;
+    background: var(--tone);
+    transform-origin: left;
+  }
+  figcaption {
+    border-top: 1px solid var(--rule);
+    padding-top: 1.2rem;
+    font-size: 0.93rem;
+    color: var(--soft);
+  }
+  figcaption a {
+    color: var(--pine);
+  }
+  figcaption a:hover {
+    text-decoration-thickness: 2px;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .workload.entered .bar {
+      animation: grow 850ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    @keyframes grow {
+      from { transform: scaleX(0); }
+    }
+  }
+</style>

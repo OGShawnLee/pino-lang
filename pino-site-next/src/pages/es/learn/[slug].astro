@@ -1,0 +1,13 @@
+---
+import type { InferGetStaticPropsType } from "astro";
+import LearnChapterPage from "../../../components/LearnChapterPage.astro";
+import { guidePaths } from "../../../lib/guide";
+
+export function getStaticPaths() {
+  return guidePaths("es");
+}
+
+type Props = InferGetStaticPropsType<typeof getStaticPaths>;
+---
+
+<LearnChapterPage {...Astro.props} />

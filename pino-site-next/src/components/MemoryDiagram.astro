@@ -1,0 +1,78 @@
+---
+import type { ActiveLocale } from "../i18n/locales";
+interface Props { locale: ActiveLocale }
+const es = Astro.props.locale === "es";
+const steps = es ? [
+  ["Copia de un valor", "Al copiar una estructura, una lista o un mapa, puedes cambiar la copia sin alterar el original."],
+  ["Datos compartidos", "Las dos copias pueden compartir espacio. Pino separa los datos cuando una escritura lo requiere."],
+  ["Último uso", "Al compilar, Pino detecta el último uso de cada valor y puede moverlo o reutilizar su espacio."],
+  ["Liberación determinista", "Cuando desaparece la última referencia, Pino libera la memoria sin pausar el programa para recorrerla toda."],
+] : [
+  ["Value copy", "Copy a struct, list, or map and you can change the copy without changing the original."],
+  ["Shared until write", "Both values can share storage. Pino makes a separate copy when a write needs one."],
+  ["Last-use analysis", "At compile time, Pino finds the last use of a value and can move it or reuse its space."],
+  ["Deterministic free", "When the last reference goes away, Pino frees the storage without pausing to scan the entire heap."],
+];
+---
+<ol data-reveal>
+  {steps.map(([title, description], i) => (
+    <li>
+      <svg viewBox="0 0 160 100" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+        {i === 0 && <>
+          {[15,93].map(x => <g transform={`translate(${x} 21)`}>
+            <rect width="52" height="59" rx="5" fill="var(--bg)" />
+            <path d="M11 39h30M11 48h21" />
+            <path class="accent" d="M12 29Q12 9 36 9Q35 29 12 29Zm0 0 13-11"/>
+          </g>)}
+          <path class="accent" d="M73 51h14m-5-5 5 5-5 5" />
+        </>}
+        {i === 1 && <>
+          <path class="accent" d="M41 29v10q0 6 6 6h66q6 0 6-6V29M80 45v14"/>
+          <rect x="21" y="11" width="40" height="18" rx="4" fill="var(--bg)"/>
+          <rect x="99" y="11" width="40" height="18" rx="4" fill="var(--bg)"/>
+          <rect x="29" y="59" width="102" height="28" rx="5" fill="var(--bg)"/>
+          <path d="M63 59v28m34-28v28"/>
+          {[46,80,114].map(x => <circle cx={x} cy="73" r="4" fill="currentColor"/>)}
+        </>}
+        {i === 2 && <>
+          <rect x="19" y="39" width="42" height="39" rx="5" stroke-dasharray="4 5"/>
+          <rect x="99" y="39" width="42" height="39" rx="5" fill="var(--bg)"/>
+          <path d="M40 31Q80-7 120 31m0-12v12h-12" class="accent" />
+          <path d="M108 68q0-19 24-19-1 19-24 19Zm0 0 13-11"/>
+          <path class="accent" d="M68 60h23m-7-7 7 7-7 7"/>
+        </>}
+        {i === 3 && <>
+          <path d="M30 52v21q0 6 6 6h88q6 0 6-6V52" />
+          <path d="M38 34h84v33H38Z" stroke-dasharray="3 6" opacity=".7"/>
+          <path class="accent" d="M63 42 76 55 100 27" stroke-width="3"/>
+          <path d="m55 20-8-8m28 9V8m36 11 5-7"/>
+        </>}
+      </svg>
+      {i < steps.length-1 && <svg class="arrow" viewBox="0 0 80 12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+        <path d="M1 6h77" stroke-dasharray="4 5"/><path d="m72 1 6 5-6 5"/>
+      </svg>}
+      <h3>{title}</h3>
+      <p>{description}</p>
+    </li>
+  ))}
+</ol>
+<style>
+  ol { padding: clamp(1rem, 3vw, 2.3rem); list-style: none; background: var(--wash); border-radius: .9rem; display: grid; grid-template-columns: repeat(4, 1fr); gap: 2rem; margin: 2rem 0; }
+  li { position: relative; }
+  svg { width: 8rem; display: block; margin: 0 auto; color: var(--pine); }
+  .accent, .arrow { color: var(--accent); }
+  .arrow { width: 28%; position: absolute; top: 2.35rem; left: calc(86% + 1rem); }
+  h3 { font: 500 1.15rem/1.3 var(--font-text); margin: 1rem 0 .55rem; letter-spacing: -.01em; }
+  p { font-size: .99rem; color: var(--soft); }
+  @media (prefers-reduced-motion: no-preference) {
+    .arrow path:first-child { animation: travel 2s linear infinite; }
+    @keyframes travel { to { stroke-dashoffset: -36; } }
+  }
+  @media (max-width: 53rem) {
+    ol { grid-template-columns: minmax(0, 1fr); }
+    li { display: grid; grid-template-columns: 25% 1fr; column-gap: 1rem; }
+    svg { width: 100%; max-width: 8rem; grid-row: 1/3; align-self: center; }
+    h3 { margin-top: 0; }
+    .arrow { top: calc(100% + .75rem); width: 2.5rem; left: calc(12.5% - 1.25rem); transform: rotate(90deg); }
+  }
+</style>

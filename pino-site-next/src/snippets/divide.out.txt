@@ -1,2 +1,0 @@
-error: division by zero
--1

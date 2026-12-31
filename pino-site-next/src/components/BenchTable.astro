@@ -1,34 +1,42 @@
 ---
 import { names, compute, metrics, engines, measurement } from "../lib/benchmarks";
+import type { ActiveLocale } from "../i18n/locales";
+
+interface Props {
+  locale: ActiveLocale;
+}
+const { locale } = Astro.props;
+const es = locale === "es";
 ---
 
-<div class="switch" role="group" aria-label="Measurement" hidden>
+<div class="switch" data-metrics role="group" aria-label={es ? "Medición" : "Measurement"} hidden data-reserve>
   {
     metrics.map(({ label, key }, index) => (
       <button type="button" aria-pressed={index === 0 ? "true" : "false"} aria-controls={key}>
-        {label}
+        {label[locale]}
       </button>
     ))
   }
 </div>
 {
   metrics.map(({ label, key, note, digits, unit }) => {
+    const caption = `${label[locale]} ${es ? "en" : "in"} ${unit}`;
     const rows = key === "work_median_ms" ? compute : names;
     const columns = engines.filter(([engine]) => measurement(rows[0], engine, key) !== undefined);
     return (
       <div id={key} class="metric">
         <h3>
-          {label} ({unit})
+          {label[locale]} ({unit})
         </h3>
-        <p>{note}</p>
-        <div class="scroll" tabindex="0" role="region" aria-label={`${label} in ${unit}`}>
+        <p>{note[locale]}</p>
+        <div class="scroll" tabindex="0" role="region" aria-label={caption}>
           <table>
             <caption class="visually-hidden">
-              {label} in {unit}, lower is better
+              {caption}, {es ? "cuanto menos, mejor" : "lower is better"}
             </caption>
             <thead>
               <tr>
-                <th scope="col">Workload</th>
+                <th scope="col">{es ? "Prueba" : "Workload"}</th>
                 {columns.map(([, title]) => (
                   <th scope="col">{title}</th>
                 ))}
@@ -39,7 +47,7 @@ import { names, compute, metrics, engines, measurement } from "../lib/benchmarks
                 <tr>
                   <th scope="row">{name}</th>
                   {columns.map(([engine]) => (
-                    <td>{measurement(name, engine, key)?.toFixed(digits) ?? "—"}</td>
+                    <td class:list={{ native: engine.startsWith("pino-") }}>{measurement(name, engine, key)?.toFixed(digits) ?? "–"}</td>
                   ))}
                 </tr>
               ))}
@@ -51,27 +59,21 @@ import { names, compute, metrics, engines, measurement } from "../lib/benchmarks
   })
 }
 <script>
-  const control = document.querySelector<HTMLElement>(".switch")!;
-  const buttons = Array.from(control.querySelectorAll("button"));
-  function choose(selected: HTMLButtonElement) {
-    for (const item of buttons) {
-      item.setAttribute("aria-pressed", String(item === selected));
-      document.getElementById(item.getAttribute("aria-controls")!)!.hidden = item !== selected;
-    }
-  }
-  buttons.forEach((button) => button.addEventListener("click", () => choose(button)));
-  choose(buttons[0]);
-  control.hidden = false;
+  import { onPage } from "../lib/onPage";
+  import { bindPanels } from "../lib/panels";
+
+  onPage("[data-metrics]", bindPanels);
 </script>
 <style>
   .switch {
+    margin-block: 2.4rem 1.35rem;
     display: flex;
     gap: 0.45rem;
     flex-wrap: wrap;
   }
   button {
     border: 1px solid var(--line);
-    padding: 0.58rem 1rem;
+    padding: 0.58rem .72rem;
     font-size: 0.98rem;
     border-radius: 0.4rem;
     font-weight: 500;
@@ -84,9 +86,11 @@ import { names, compute, metrics, engines, measurement } from "../lib/benchmarks
     color: var(--bg);
     border-color: var(--pine);
   }
+  .metric + .metric { margin-top: 1.5rem; }
   .metric p {
     margin: 0.6rem 0 1.3rem;
     font-size: 0.98rem;
+    color: var(--soft);
   }
   .scroll {
     overflow: auto;
@@ -120,8 +124,7 @@ import { names, compute, metrics, engines, measurement } from "../lib/benchmarks
   td {
     font: 400 0.84rem var(--font-code);
   }
-  tr > :nth-child(2),
-  tr > :nth-child(3) {
+  .native {
     color: var(--pine);
     background: var(--wash);
   }

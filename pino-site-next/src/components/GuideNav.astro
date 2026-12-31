@@ -1,77 +1,125 @@
 ---
+import Icon from "./Icon.astro";
+import { dictionaries, pagePath, type ActiveLocale } from "../i18n/locales";
+
 interface NavItem {
   slug: string;
   title: string;
 }
 
 interface Props {
+  locale: ActiveLocale;
+  variant: "compact" | "prominent";
   prev?: NavItem;
   next?: NavItem;
 }
 
-const { prev, next } = Astro.props;
+const { locale, variant, prev, next } = Astro.props;
+const { guide } = dictionaries[locale];
+const compact = variant === "compact";
+const links = [
+  { rel: "prev", page: prev, label: guide.previous },
+  { rel: "next", page: next, label: guide.next },
+] as const;
 ---
 
 {
   (prev || next) && (
-    <nav class="guide-nav" aria-label="Guide pages">
-      <div class="item">
-        {prev && (
-          <>
-            <p class="label">Previous</p>
-            <a href={`/learn/${prev.slug}/`}>{prev.title}</a>
-          </>
-        )}
-      </div>
-      <div class="item next">
-        {next && (
-          <>
-            <p class="label">Next</p>
-            <a href={`/learn/${next.slug}/`}>{next.title}</a>
-          </>
-        )}
-      </div>
+    <nav class:list={["guide-nav", variant]} aria-label={guide.label}>
+      {links.map(({ rel, page, label }) => page && (
+        <a rel={rel} href={pagePath(locale, `/learn/${page.slug}/`)}>
+          <Icon name="arrow" size={compact ? 16 : 24} />
+          <span class="destination">
+            <span class:list={{ label: !compact }}>{label}</span>
+            <span class={compact ? "visually-hidden" : "title"}>{page.title}</span>
+          </span>
+        </a>
+      ))}
     </nav>
   )
 }
 
 <style>
   .guide-nav {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 1.5rem 2rem;
-    margin-top: 3.5rem;
-    padding-top: 1.5rem;
+    display: flex;
     border-top: 1px solid var(--line);
   }
-  .item {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0.4rem;
-  }
-  .next {
-    align-items: flex-end;
-    text-align: right;
-  }
   a {
-    font-size: 0.8rem;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
     text-decoration: none;
-    border-bottom: 1px solid currentColor;
-    padding-bottom: 0.15rem;
+    transition: background-color 150ms ease, color 150ms ease;
   }
-  a:hover {
+  a[rel="prev"] :global(svg) {
+    transform: rotate(180deg);
+  }
+  a[rel="next"] {
+    flex-direction: row-reverse;
+    text-align: right;
+    margin-left: auto;
+  }
+  .compact {
+    color: var(--soft);
+    font-size: 0.92rem;
+    padding-block: 0.25rem;
+  }
+  .compact a {
+    min-height: 2.75rem;
+  }
+  .compact a:is(:hover, :focus-visible) {
+    color: var(--pine);
+    text-decoration: underline;
+  }
+  .prominent {
+    margin-top: 3.5rem;
+    border-bottom: 1px solid var(--line);
+  }
+  .prominent a {
+    flex: 1 1 0;
+    min-width: 0;
+    gap: 1.1rem;
+    padding: 1.6rem;
+  }
+  .prominent a + a {
+    border-left: 1px solid var(--line);
+  }
+  .prominent a:is(:hover, :focus-visible) {
+    color: var(--pine);
+    background: var(--wash);
+  }
+  .prominent :global(svg) {
     color: var(--pine);
   }
-  @media (max-width: 40rem) {
-    .guide-nav {
-      grid-template-columns: minmax(0, 1fr);
+  .prominent [rel="next"] :global(svg) {
+    color: var(--accent);
+  }
+  .destination {
+    display: grid;
+    gap: 0.5rem;
+  }
+  .title {
+    font: clamp(1.45rem, 2.2vw, 1.85rem)/1.15 var(--font-display);
+    letter-spacing: -0.025em;
+    text-wrap: balance;
+  }
+  @media (min-width: 64rem) {
+    .compact {
+      margin-bottom: 1.25rem;
     }
-    .next {
-      align-items: flex-start;
-      text-align: left;
+  }
+  @media (max-width: 40rem) {
+    .prominent {
+      flex-direction: column;
+    }
+    .prominent a {
+      flex: auto;
+      padding: 1.4rem 1.1rem;
+      margin-left: 0;
+    }
+    .prominent a + a {
+      border-left: 0;
+      border-top: 1px solid var(--line);
     }
   }
 </style>

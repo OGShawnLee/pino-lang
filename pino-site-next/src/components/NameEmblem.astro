@@ -1,0 +1,34 @@
+---
+interface Props { motif: "terminal" | "pine" | "cogito" }
+const { motif } = Astro.props;
+---
+<svg viewBox="0 0 96 96" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <circle cx="48" cy="48" r="42" fill="var(--wash)" stroke="var(--line)" />
+  <circle cx="48" cy="48" r="37" stroke-dasharray="1 5" opacity=".5"/>
+  {motif === "terminal" && <>
+    <rect x="19" y="28" width="57" height="40" rx="5" fill="var(--bg)"/>
+    <path d="M19 38h57M26 33h1m5 0h1m5 0h1M30 46l8 7-8 7m13 0h10"/>
+    <path class="earth" d="M64 13q2 19 19 20-17 2-19 21-2-19-19-21 17-1 19-20Z" fill="var(--bg)"/>
+    <path class="earth" d="M60 31v1m8-1v1m-7 4q3 4 6 0M35 74h25"/>
+  </>}
+  {motif === "pine" && <>
+    <circle class="earth" cx="59" cy="34" r="12" fill="var(--bg)"/>
+    <path d="M18 63Q47 41 78 63Q48 93 18 63Z" fill="var(--bg)" />
+    <path d="M25 69Q49 57 71 69M30 72q18-8 35 0M48 59v16"/>
+    <path d="M40 17Q36 30 28 35l5-1-10 13 9-2-13 14q19 7 42 0L49 45l8 2-11-13 6 1Z" fill="currentColor"/>
+    <path d="M40 31v30m-6-21 6 4 5-4m-16 9 11 6 11-6" stroke="var(--bg)"/>
+    <path d="m60 56 9-16 9 16-9-2Z" fill="var(--pine)"/>
+    <path d="M69 51v7"/>
+  </>}
+  {motif === "cogito" && <>
+    <path class="earth" d="M33 33C13 4 39 4 41 29q8-2 15 0C56 4 80 4 64 33Q78 42 75 61q-24 18-53 0-3-18 11-28Z" fill="var(--bg)"/>
+    <path d="M28 56q0-21 20-21t21 21q-3 9-21 9t-20-9Z" fill="var(--wash)"/>
+    <path d="M28 49q3-14 20-14t21 14H54l-2-8v8h-9l-1-7-2 7Z" fill="currentColor"/>
+    <path d="M36 55q3-3 6 0m12 0q3-3 6 0m-16 4q4 4 8 0"/>
+    <path class="earth" d="M48 72c-8-11-17 3 0 10 17-7 8-21 0-10Z" fill="currentColor"/>
+  </>}
+</svg>
+<style>
+  svg { width: 100%; color: var(--pine); }
+  .earth { color: var(--accent); }
+</style>

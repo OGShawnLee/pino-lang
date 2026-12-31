@@ -1,0 +1,272 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import PineTexture from "./PineTexture.astro";
+import Commands from "./Commands.astro";
+import Modes from "./Modes.astro";
+import Icon from "./Icon.astro";
+import { pagePath, type ActiveLocale } from "../i18n/locales";
+import { release, blob, tree } from "../lib/release";
+
+interface Props {
+  locale: ActiveLocale;
+}
+const { locale } = Astro.props;
+const es = locale === "es";
+const steps = [
+  ["install", es ? "Descarga" : "Download"],
+  ["start", es ? "Primer proyecto" : "First project"],
+  ["editors", es ? "Conecta tu editor" : "Connect editor"],
+];
+const raw = "https://raw.githubusercontent.com/OGShawnLee/pino-lang/main";
+const vscode = `${tree}/vscode-pino#build--install-locally`;
+const zed = `${tree}/zed-pino`;
+---
+
+<BaseLayout
+  locale={locale}
+  title={es ? "Instalar" : "Install"}
+  description={es
+    ? "Instala Pino con un solo comando. Portable, autocontenido y listo en Windows, Linux y macOS."
+    : "Install Pino with a single command. Portable, self-contained, and ready on Windows, Linux, and macOS."}
+>
+  <header>
+    <PineTexture />
+    <div class="wrap">
+      <p class="kicker label">{es ? "Instalar Pino" : "Install Pino"} · v0.5.0</p>
+      <h1>{es ? "Listo en " : "Up and running in "}<span class="poem">{es ? "un solo comando" : "one command"}</span></h1>
+      <p class="intro">{es
+        ? "Una sola descarga incluye el compilador, el formateador, las pruebas y el servidor para editores. No necesitas configurar un IDE."
+        : "One small download gives you the compiler, formatter, test runner, and editor server. No IDE setup required."}</p>
+    </div>
+  </header>
+  <div class="wrap studio">
+    <nav aria-label={es ? "Pasos de instalación" : "Installation steps"}>
+      {steps.map(([id, label], i) => (
+        <>
+          {i > 0 && <svg viewBox="0 0 100 10" fill="none" stroke="currentColor" aria-hidden="true">
+            <path d="M0 5H99m-5-4 5 4-5 4" vector-effect="non-scaling-stroke"/>
+          </svg>}
+          <a href={`#${id}`}><span>0{i+1}</span> {label}</a>
+        </>
+      ))}
+    </nav>
+    <section class="panel" id="install">
+      <h2>{es ? "Elige tu sistema" : "Choose your platform"}</h2>
+      <Commands variant="platforms" locale={locale} items={[
+        { label: "Windows x64 · PowerShell", lang: "powershell", code: `irm ${raw}/install.ps1 | iex` },
+        {
+          label: es ? "Linux x64 · macOS Intel y Apple silicon" : "Linux x64 · macOS Intel and Apple silicon",
+          lang: "bash",
+          code: `curl -fsSL ${raw}/install.sh | bash`,
+        },
+      ]} />
+      <div class="verification">
+        <p class="note">
+          {es ? "Los instaladores de " : "The "}<a href={`${blob}/install.ps1`}>PowerShell</a>
+          {es ? " y " : " and "}<a href={`${blob}/install.sh`}>Bash</a>
+          {es ? " descargan la última versión, verifican el archivo contra " : " installers fetch the latest release, verify the download against "}
+          <code class="badge"><svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M10 2 3 5v5q0 5 7 8 7-3 7-8V5ZM6.5 10l2.5 2.5 5-5"/></svg>SHA256SUMS</code>{es ? " e instalan todo limpiamente en " : ", and place everything cleanly in "}<code class="badge">~/.pino/</code>.
+        </p>
+        <a class="more" href={release}>
+          {es ? "Descargar archivos manualmente" : "Download archives manually"} <Icon name="external" />
+        </a>
+      </div>
+    </section>
+    <section id="start">
+      <div class="flow">
+        <p class="label">02 / {steps[1][1]}</p>
+        <h2>{es ? "Crea tu primer proyecto" : "Create your first project"}</h2>
+        {es ? (
+          <p>Abre una terminal nueva para que tome <code>~/.pino/</code> en tu <code>PATH</code> y prueba un proyecto pequeño.</p>
+        ) : (
+          <p>Open a new terminal so your shell picks up <code>~/.pino/</code> on <code>PATH</code>, then try a small project.</p>
+        )}
+        {es ? (
+          <p>
+            Edita <code>main.pino</code> y usa <code>pino watch</code> para volver a ejecutar el programa cada vez que guardes.
+            Usa <code>pino repl</code> si solo quieres probar una expresión rápida.
+          </p>
+        ) : (
+          <p>
+            Edit <code>main.pino</code> and run <code>pino watch</code> to rerun your code automatically whenever you save.
+            Use <code>pino repl</code> when you just want to test a single expression.
+          </p>
+        )}
+        <a class="button" href={pagePath(locale, "/learn/first-program/")}>
+          {es ? "Empezar el primer capítulo de la guía" : "Start chapter one of the guide"} <Icon name="arrow" />
+        </a>
+      </div>
+      <Commands variant="window" locale={locale} items={[{
+        label: "Terminal · hello/",
+        lang: "bash",
+        code: `pino version
+pino init hello
+cd hello
+pino run main.pino
+pino test`,
+      }]} />
+    </section>
+    <div class="kit">
+      <section class="panel flow" id="editors" data-reveal>
+        <div class="marks">
+          <span class="label">03 / {steps[2][1]}</span>
+          <svg viewBox="0 0 88 38" aria-hidden="true" width="88" stroke-linejoin="round">
+            <path d="M3 10 8 7l21 16V12L8 31l-5-3L25 3l10 4v24l-10 4Z" fill="var(--pine)" fill-rule="evenodd"/>
+            <path d="M55 7h23L55 30h23M52 24 65 11H52V4h29M82 12 69 26h13v7H53" fill="none" stroke="var(--accent)" stroke-width="2.3"/>
+          </svg>
+        </div>
+        <h3>{es ? "Conecta VS Code o Zed" : "Connect VS Code or Zed"}</h3>
+        {es ? (
+          <>
+            <p>
+              Con <code>pino</code> en tu <code>PATH</code>, instala la <a href={vscode}>extensión de VS Code</a> o carga
+              <a href={zed}>zed-pino</a> como extensión de desarrollo en Zed. Ambas inician <code class="badge">pino lsp</code>
+              automáticamente para avisos en vivo, autocompletado, tipos al pasar el cursor, ir a definición y formateo.
+            </p>
+            <p>
+              Ejecuta <code class="badge">pino fmt</code> para formatear archivos directamente, o <code>pino fmt --check</code>
+              en integración continua para mantener el estilo limpio.
+            </p>
+          </>
+        ) : (
+          <>
+            <p>
+              Once <code>pino</code> is on your <code>PATH</code>, install the <a href={vscode}>VS Code extension</a> or load
+              <a href={zed}>zed-pino</a> as a dev extension in Zed. Both start <code class="badge">pino lsp</code> automatically for live
+              diagnostics, completions, hover types, go-to-definition, and formatting.
+            </p>
+            <p>
+              Run <code class="badge">pino fmt</code> to format files in place, or <code>pino fmt --check</code> in continuous
+              integration to keep code style consistent.
+            </p>
+          </>
+        )}
+      </section>
+      <section class="panel flow" id="modes" data-reveal>
+        <p class="label">{es ? "Opcional / Binarios nativos" : "Optional / Native builds"}</p>
+        <h3>{es ? "Elige el nivel de optimización" : "Choose an optimization level"}</h3>
+        <p>{es
+          ? "Usa pino build para generar un ejecutable independiente. El nivel predeterminado es low."
+          : "Use pino build for a standalone executable. The default level is low."}</p>
+        <Modes locale={locale} />
+        {es ? (
+          <p>
+            En Debian o Ubuntu, instala el compilador C del sistema con <code>sudo apt install build-essential</code>.
+            En macOS, ejecuta <code>xcode-select --install</code>. En Windows, añade GCC o Clang a tu <code>PATH</code>
+            cuando quieras compilaciones medium o high.
+          </p>
+        ) : (
+          <p>
+            On Debian or Ubuntu, install the system C compiler with <code>sudo apt install build-essential</code>.
+            On macOS, run <code>xcode-select --install</code>. On Windows, add GCC or Clang to <code>PATH</code>
+            when you want medium or high optimization.
+          </p>
+        )}
+        <Commands locale={locale} items={[{
+          label: es ? "Compilar un binario nativo" : "Build a native binary",
+          lang: "bash",
+          code: `pino run --c --opt medium main.pino
+pino build --opt high main.pino`,
+        }]} />
+        {es ? (
+          <p>
+            Agrega <code>--check-memory</code> a <code>run</code>, <code>build</code>, <code>watch</code> o
+            <code>repl</code> cuando quieras verificar que tu programa no tenga fugas de memoria.
+          </p>
+        ) : (
+          <p>
+            Add <code>--check-memory</code> to <code>run</code>, <code>build</code>, <code>watch</code>, or
+            <code>repl</code> whenever you want Pino to check for memory leaks.
+          </p>
+        )}
+      </section>
+      <section class="panel flow" id="tools" data-reveal>
+        <div class="marks">
+          <code class="badge">pino mcp</code>
+          <svg viewBox="0 0 64 36" width="64" fill="none" stroke="var(--pine)" stroke-width="1.6" aria-hidden="true">
+            <path d="M10 18h14q7 0 9-6t9-6h9M24 18q7 0 9 6t9 6h9"/>
+            <circle cx="6" cy="18" r="4"/><circle cx="55" cy="6" r="4"/><circle cx="55" cy="30" r="4"/>
+            <path d="M20 18Q21 5 33 5Q32 16 20 18Z" stroke="var(--accent)"/>
+          </svg>
+        </div>
+        <h3>{es ? "Asistentes de código" : "Coding assistants"}</h3>
+        <p>{es
+          ? "Pino incluye un servidor Model Context Protocol integrado para que tus asistentes puedan revisar tu código y explicar errores usando el compilador real en vez de adivinar."
+          : "Pino includes a built-in Model Context Protocol server so coding assistants can check your code and explain compiler errors directly through the real compiler instead of guessing."}</p>
+        {es ? (
+          <p>Configura tu cliente MCP con el comando <code>pino</code> y los argumentos <code>["mcp"]</code>.</p>
+        ) : (
+          <p>Configure your MCP client with command <code>pino</code> and arguments <code>["mcp"]</code>.</p>
+        )}
+
+        <h3 id="upgrade">{es ? "Mantén Pino al día" : "Keep Pino up to date"}</h3>
+        {es ? (
+          <p>
+            Ejecuta <code class="badge">pino update</code> en cualquier momento para instalar la versión más reciente. Si actualizas desde
+            0.3, vuelve a correr el instalador de arriba para que <code>PATH</code> apunte a <code>~/.pino/</code>.
+          </p>
+        ) : (
+          <p>
+            Run <code class="badge">pino update</code> at any time to fetch the newest release. If you are upgrading from 0.3,
+            rerun the installer script above so <code>PATH</code> points to <code>~/.pino/</code>.
+          </p>
+        )}
+      </section>
+    </div>
+  </div>
+</BaseLayout>
+<style>
+  header { position: relative; overflow: hidden; }
+  header .wrap { position: relative; padding-block: calc(var(--space) * .75) 2.5rem; }
+  h1 { font-size: clamp(2.55rem, 5vw, 4.25rem); max-width: 90%; }
+  .intro { max-width: 39rem; margin-top: 1.3rem; color: var(--soft); font-size: 1.12rem; }
+  .studio { padding-bottom: var(--space); }
+  nav, nav a, .marks, .verification { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+  nav { margin-bottom: 1.6rem; }
+  nav a { text-decoration: none; font-weight: 500; line-height: 1.3; }
+  nav a:hover { text-decoration: underline; }
+  nav span {
+    width: 2.35rem;
+    height: 2.35rem;
+    aspect-ratio: 1;
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    border: 1px solid var(--line);
+    border-radius: 50%;
+    font: .85rem/1 var(--font-code);
+    color: var(--pine);
+  }
+  nav a:first-child span, nav a:hover span { background: var(--pine); color: var(--bg); }
+  nav svg { flex: 1; width: 0; height: 1rem; color: var(--accent); }
+  .panel { padding: clamp(1.15rem, 3vw, 2.2rem); border: 1px solid var(--line); border-radius: .9rem; }
+  #install { background: color-mix(in srgb, var(--bg), var(--wash) 35%); box-shadow: 0 16px 60px -40px #1a332954; }
+  #install h2 { font-size: 1.8rem; margin-bottom: 1.45rem; }
+  .verification { margin-top: 1.2rem; }
+  .verification .more { flex: none; font-size: .94rem; }
+  .badge { display: inline-flex; align-items: center; gap: .3rem; background: var(--wash); padding: .1rem .55rem; border-radius: .35rem; vertical-align: middle; }
+  #start, .kit { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #start { gap: clamp(2rem, 6vw, 5rem); margin-block: var(--space); align-items: center; }
+  .kit { gap: 1.2rem; font-size: 1rem; }
+  .kit .panel { gap: .95rem; }
+  #editors { background: color-mix(in srgb, var(--wash) 55%, var(--bg)); }
+  #modes { grid-column: 2; grid-row: 1/3; }
+  #tools { background: color-mix(in srgb, var(--accent) 4%, var(--bg)); }
+  #upgrade { border-top: 1px solid var(--line); padding-top: 1.4rem; }
+  @media (prefers-reduced-motion: no-preference) {
+    .kit .panel { transition: border-color 220ms, transform 220ms; }
+    .kit .panel:hover { transform: translateY(-2px); border-color: var(--pine); }
+  }
+  @media (max-width: 55rem) {
+    #start, .kit { grid-template-columns: minmax(0, 1fr); }
+    #modes { grid-column: auto; grid-row: auto; }
+    .verification { display: block; }
+    .verification a.more { margin-top: .7rem; }
+  }
+  @media (max-width: 39rem) {
+    nav { gap: 0; align-items: start; }
+    nav a { width: 27%; flex-direction: column; text-align: center; gap: .55rem; font-size: .88rem; }
+    nav svg { margin-top: .75rem; }
+    h1 { max-width: 100%; }
+  }
+</style>

@@ -1,19 +1,31 @@
 ---
 import Icon from "./Icon.astro";
+import MenuIcon from "./MenuIcon.astro";
+import day from "../assets/images/inner-pines-day.webp";
+import night from "../assets/images/inner-pines-night.webp";
 import { repo } from "../lib/release";
+import { menuRoutes } from "../i18n/types";
+import { ACTIVE_LOCALES, alternateLocalePath, dictionaries, locales, pagePath, type ActiveLocale } from "../i18n/locales";
 
-const links = ["Learn", "Install", "Performance", "Status", "Games", "About"].map((label) => ({
-  label,
-  href: label === "Games" ? "/play/" : `/${label.toLowerCase()}/`,
+interface Props {
+  locale: ActiveLocale;
+}
+const { locale } = Astro.props;
+const { nav, common } = dictionaries[locale];
+const links = menuRoutes.map((route) => ({
+  route,
+  label: nav[route],
+  href: pagePath(locale, route),
 }));
+const desktopLinks = links.filter(({ route }) => route !== "status");
 ---
 
-<header>
+<header transition:name="site-header" transition:animate="none">
   <div class="wrap bar">
-    <a class="wordmark" href="/" aria-label="Pino, home">Pino</a>
-    <nav aria-label="Main" id="nav">
+    <a class="wordmark" href={pagePath(locale, "/")} aria-label={nav.home}>Pino</a>
+    <nav aria-label={nav.main} id="nav">
       {
-        links.map(({ href, label }) => (
+        desktopLinks.map(({ href, label }) => (
           <a href={href} aria-current={Astro.url.pathname.startsWith(href) ? "page" : undefined}>
             {label}
           </a>
@@ -21,70 +33,169 @@ const links = ["Learn", "Install", "Performance", "Status", "Games", "About"].ma
       }
     </nav>
     <div class="tools">
+      <div class="languages" role="group" aria-label={nav.language}>
+        {ACTIVE_LOCALES.map((code, index) => (
+          <>
+            {index > 0 && <span aria-hidden="true">/</span>}
+            <a href={alternateLocalePath(Astro.url.pathname, code)}
+              lang={code} hreflang={code} aria-label={locales[code].nativeName}
+              aria-current={locale === code ? "page" : undefined}>{locales[code].label}</a>
+          </>
+        ))}
+      </div>
       <a class="github" aria-label="GitHub" href={repo}
         ><Icon name="github" size={21} /> GitHub <Icon name="external" size={13} /></a
       >
-      <button type="button" id="theme" aria-label="Toggle dark mode" hidden>
+      <button type="button" id="theme" aria-label={nav.theme} data-light={nav.lightMode} data-dark={nav.darkMode} hidden data-reserve>
         <span class="moon"><Icon name="moon" size={21} /></span>
         <span class="sun"><Icon name="sun" size={21} /></span>
       </button>
-      <button type="button" id="menu" aria-label="Menu" aria-controls="nav" aria-expanded="false" hidden>
-        <Icon name="menu" size={21} /><Icon name="close" size={21} />
+      <button type="button" id="menu" aria-label={nav.menu} aria-controls="drawer" aria-haspopup="dialog" aria-expanded="false" hidden data-reserve>
+        <Icon name="menu" size={21} />
       </button>
     </div>
   </div>
 </header>
+<dialog id="drawer" aria-label={nav.menu} style={`--day:url('${day.src}'); --night:url('${night.src}')`}>
+  <div class="wrap bar">
+    <a class="wordmark" href={pagePath(locale, "/")} aria-label={nav.home}>Pino</a>
+    <button type="button" id="close-menu" aria-label={nav.closeMenu} autofocus>
+      <Icon name="close" size={20} />
+    </button>
+  </div>
+  <div class="wrap sheet">
+    <nav aria-label={nav.main}>
+      {links.map(({ route, href, label }, index) => (
+        <a href={href} aria-current={Astro.url.pathname.startsWith(href) ? "page" : undefined}
+          style={`--delay:${index * 30}ms`}>
+          <MenuIcon route={route} />
+          <span>
+            {label}
+            <small>{nav.subtitles[route]}</small>
+          </span>
+          <Icon name="arrow" size={18} />
+        </a>
+      ))}
+    </nav>
+    <div class="dock">
+      <div class="switch" role="group" aria-label={nav.language}>
+        {ACTIVE_LOCALES.map((code) => (
+          <>
+            <a href={alternateLocalePath(Astro.url.pathname, code)}
+              lang={code} hreflang={code} aria-label={locales[code].nativeName}
+              aria-current={locale === code ? "page" : undefined}>{locales[code].label}</a>{" "}
+          </>
+        ))}
+      </div>
+      <button type="button" id="drawer-theme">
+        <span class="moon"><Icon name="moon" size={18} />{nav.dark}</span>
+        <span class="sun"><Icon name="sun" size={18} />{nav.light}</span>
+      </button>
+      <a class="source" href={repo}>
+        <Icon name="github" size={19} /> GitHub <Icon name="external" size={13} />
+      </a>
+      <span class="version">{common.version}</span>
+    </div>
+  </div>
+</dialog>
 <script>
-  const root = document.documentElement;
-  const theme = document.querySelector<HTMLButtonElement>("#theme")!;
-  const menu = document.querySelector<HTMLButtonElement>("#menu")!;
-  const nav = document.querySelector("nav")!;
-  const system = matchMedia("(prefers-color-scheme: dark)");
-  function syncTheme() {
-    const dark = getComputedStyle(root).colorScheme === "dark";
-    theme.setAttribute("aria-pressed", String(dark));
-    theme.title = dark ? "Switch to light mode" : "Switch to dark mode";
-  }
-  syncTheme();
-  system.addEventListener("change", syncTheme);
-  theme.hidden = menu.hidden = false;
-  theme.addEventListener("click", () => {
-    const next = theme.getAttribute("aria-pressed") === "true" ? "light" : "dark";
-    root.dataset.theme = next;
-    try {
-      localStorage.setItem("pino-theme", next);
-    } catch {}
-    syncTheme();
+  import { onPage } from "../lib/onPage";
+
+  onPage("body > header", (header, signal) => {
+    const drawer = document.querySelector<HTMLDialogElement>("#drawer")!;
+    let origin = window.scrollY;
+    function show() {
+      origin = window.scrollY;
+      if (header.dataset.hidden !== "false") header.dataset.hidden = "false";
+    }
+    show();
+    // A direct fragment URL can scroll after the initial mount.
+    document.addEventListener("astro:page-load", show, { once: true, signal });
+    header.addEventListener("focusin", show, { signal });
+    drawer.addEventListener("focusin", show, { signal });
+    window.addEventListener("scroll", () => {
+      const y = window.scrollY;
+      if (y <= 24 || drawer.open || header.contains(document.activeElement)) {
+        show();
+        return;
+      }
+
+      // Measure from the last turn so small trackpad movements add up.
+      if (header.dataset.hidden === "true") {
+        origin = Math.max(origin, y);
+        if (origin - y > 6) show();
+      } else {
+        origin = Math.min(origin, y);
+        if (y - origin > 8 && y > header.offsetHeight + 16) {
+          header.dataset.hidden = "true";
+          origin = y;
+        }
+      }
+    }, { passive: true, signal });
   });
 
-  function toggleMenu(open: boolean) {
-    menu.setAttribute("aria-expanded", String(open));
-    nav.classList.toggle("open", open);
-  }
-  menu.addEventListener("click", () => {
-    const open = !nav.classList.contains("open");
-    toggleMenu(open);
-    if (open) nav.querySelector("a")?.focus();
-  });
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && nav.classList.contains("open")) {
-      toggleMenu(false);
-      menu.focus();
+  onPage<HTMLDialogElement>("#drawer", (drawer, signal) => {
+    const root = document.documentElement;
+    const theme = document.querySelector<HTMLButtonElement>("#theme")!;
+    const menu = document.querySelector<HTMLButtonElement>("#menu")!;
+    const drawerTheme = document.querySelector<HTMLButtonElement>("#drawer-theme")!;
+    const mobile = matchMedia("(max-width: 63rem)");
+    const system = matchMedia("(prefers-color-scheme: dark)");
+    function syncTheme() {
+      const dark = getComputedStyle(root).colorScheme === "dark";
+      theme.setAttribute("aria-pressed", String(dark));
+      drawerTheme.dataset.dark = String(dark);
+      theme.title = dark ? theme.dataset.light! : theme.dataset.dark!;
     }
-  });
-  document.addEventListener("click", (event) => {
-    if (!(event.target as Element).closest("header")) toggleMenu(false);
+    syncTheme();
+    system.addEventListener("change", syncTheme, { signal });
+    theme.hidden = menu.hidden = false;
+    function toggleTheme() {
+      const next = theme.getAttribute("aria-pressed") === "true" ? "light" : "dark";
+      root.dataset.theme = next;
+      try {
+        localStorage.setItem("pino-theme", next);
+      } catch {}
+      syncTheme();
+    }
+    theme.addEventListener("click", toggleTheme, { signal });
+    drawerTheme.addEventListener("click", toggleTheme, { signal });
+
+    menu.addEventListener("click", () => {
+      drawer.showModal();
+      menu.setAttribute("aria-expanded", "true");
+      drawer.querySelector(".sheet")!.scrollTop = 0;
+    }, { signal });
+    drawer.querySelector("#close-menu")!.addEventListener("click", () => drawer.close(), { signal });
+    drawer.addEventListener("close", () => {
+      if (drawer.open) return;
+      menu.setAttribute("aria-expanded", "false");
+      (mobile.matches ? menu : theme).focus({ preventScroll: true });
+    }, { signal });
+    mobile.addEventListener("change", () => {
+      if (!mobile.matches) drawer.close();
+    }, { signal });
+    signal.addEventListener("abort", () => drawer.close());
   });
 </script>
 <style>
   header {
     border-bottom: 1px solid var(--line);
-    position: relative;
-    z-index: 2;
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: var(--bg);
+    background: color-mix(in srgb, var(--bg) 92%, transparent);
+    backdrop-filter: blur(10px);
+    transform: translateY(0);
+  }
+  header[data-hidden="true"] {
+    transform: translateY(-100%);
   }
   .bar,
   nav,
   .tools,
+  .languages,
   .github,
   button,
   button span {
@@ -98,15 +209,31 @@ const links = ["Learn", "Install", "Performance", "Status", "Games", "About"].ma
     font-weight: 500;
     font-size: 0.965rem;
   }
-  nav {
-    gap: clamp(1rem, 2.5vw, 2.3rem);
+  #nav {
+    gap: clamp(1rem, 2vw, 1.9rem);
+  }
+  .languages {
+    font: 500 0.8rem var(--font-code);
+    margin-right: 1rem;
+    color: var(--soft);
+  }
+  .languages a {
+    padding: 0.75rem 0.42rem;
+  }
+  .languages a[aria-current] {
+    color: var(--pine);
+    text-decoration: underline;
+    text-underline-offset: 0.3rem;
+  }
+  .languages span {
+    color: var(--line);
   }
   a {
     text-decoration: none;
     padding-block: 0.5rem;
   }
-  nav a[aria-current],
-  nav a:hover {
+  #nav a[aria-current],
+  #nav a:hover {
     color: var(--pine);
     text-decoration: underline;
     text-underline-offset: 0.48rem;
@@ -132,18 +259,18 @@ const links = ["Learn", "Install", "Performance", "Status", "Games", "About"].ma
   }
   button[aria-pressed="true"] .moon,
   button[aria-pressed="false"] .sun,
-  #menu[aria-expanded="true"] :global(svg:first-child),
-  #menu[aria-expanded="false"] :global(svg:last-child),
+  button[data-dark="true"] .moon,
+  button[data-dark="false"] .sun,
   #menu {
     display: none;
   }
-  @media (max-width: 55rem) {
+  @media (max-width: 63rem) {
     .bar {
       min-height: 4.35rem;
       flex-wrap: wrap;
       gap: 0;
     }
-    nav {
+    #nav {
       order: 3;
       width: 100%;
       flex-wrap: wrap;
@@ -153,8 +280,13 @@ const links = ["Learn", "Install", "Performance", "Status", "Games", "About"].ma
     #menu {
       display: flex;
     }
-    .bar:has(#menu:not([hidden])) nav:not(.open) {
+    .bar:has(#menu:not([hidden])) #nav {
       display: none;
+    }
+    @media (scripting: enabled) {
+      #nav {
+        display: none;
+      }
     }
     .github {
       font-size: 0;
@@ -165,6 +297,201 @@ const links = ["Learn", "Install", "Performance", "Status", "Games", "About"].ma
     }
     .github::after {
       margin-inline: 0.9rem 0.35rem;
+    }
+  }
+  @media (width < 40rem) {
+    .github {
+      display: none;
+    }
+  }
+  @media (max-width: 23rem) {
+    .languages {
+      margin-right: 0.45rem;
+    }
+  }
+
+  :global(html:has(#drawer[open])) {
+    overflow: hidden;
+  }
+  dialog {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    width: 100%;
+    height: 100dvh;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: var(--bg);
+    color: var(--ink);
+  }
+  dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+  dialog::backdrop {
+    background: var(--bg);
+  }
+  dialog::before {
+    content: "";
+    position: absolute;
+    inset: auto 0 0 auto;
+    width: min(100%, 36rem);
+    height: min(48%, 23rem);
+    background: var(--day) right center / cover no-repeat;
+    mask-image: radial-gradient(ellipse at 100% 90%, black 10%, transparent 74%);
+    opacity: 0.28;
+    pointer-events: none;
+  }
+  dialog:has([data-dark="true"])::before {
+    background-image: var(--night);
+  }
+  dialog .bar {
+    flex: none;
+    box-shadow: 0 1px var(--line);
+    margin-bottom: 1px;
+  }
+  #close-menu {
+    border: 1px solid var(--line);
+    color: var(--pine);
+  }
+  .sheet {
+    position: relative;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+  .sheet nav {
+    flex: 1 0 auto;
+    flex-direction: column;
+    align-items: stretch;
+    padding-block: clamp(0.5rem, 2dvh, 1.5rem);
+  }
+  .sheet nav a {
+    flex: 1 0 auto;
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    gap: clamp(0.7rem, 3.8vw, 1.75rem);
+    align-items: center;
+    min-height: 3.5rem;
+    padding: 0.55rem 0.25rem;
+    font: 400 clamp(1.5rem, 3.9vw, 2rem)/1.05 var(--font-display);
+    letter-spacing: -0.03em;
+  }
+  .sheet nav a + a {
+    border-top: 1px solid var(--line);
+  }
+  .sheet nav small {
+    display: block;
+    margin-top: 0.2rem;
+    font: 400 clamp(0.8125rem, 3.6vw, 0.9375rem)/1.3 var(--font-text);
+    letter-spacing: normal;
+    color: color-mix(in srgb, var(--soft) 55%, var(--ink));
+  }
+  .sheet nav a:is([aria-current], :hover, :focus-visible) {
+    --detail: var(--accent);
+    color: var(--pine);
+    position: relative;
+    isolation: isolate;
+  }
+  .sheet nav a:is([aria-current], :hover, :focus-visible)::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: 0 -0.6rem;
+    border-radius: 0.45rem;
+    background: var(--wash);
+  }
+  .sheet nav :global(svg:last-child) {
+    color: var(--detail, var(--pine));
+  }
+  .dock {
+    display: grid;
+    grid-template-columns: auto auto;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    border-top: 1px solid var(--line);
+    padding-top: 1rem;
+    font-size: 0.9375rem;
+    font-weight: 500;
+  }
+  .switch,
+  .version,
+  .source,
+  #drawer-theme {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: fit-content;
+    border-radius: 2rem;
+  }
+  .switch,
+  #drawer-theme {
+    border: 1px solid var(--line);
+    background: var(--bg);
+    height: 2.75rem;
+  }
+  .switch {
+    padding: 0.2rem;
+    font: 500 0.8125rem var(--font-code);
+  }
+  .switch a {
+    display: grid;
+    place-items: center;
+    height: 100%;
+    width: 2.9rem;
+    border-radius: inherit;
+  }
+  .switch a[aria-current] {
+    background: var(--pine);
+    color: var(--bg);
+  }
+  #drawer-theme,
+  .version {
+    justify-self: end;
+  }
+  #drawer-theme {
+    padding-inline: 0.9rem;
+  }
+  #drawer-theme:hover {
+    background: var(--wash);
+  }
+  #drawer-theme span,
+  .source {
+    gap: 0.5rem;
+  }
+  .source {
+    min-height: 2.75rem;
+    padding-inline: 0.4rem;
+  }
+  .version {
+    padding: 0.38rem 0.65rem;
+    background: var(--wash);
+    font: 400 0.75rem var(--font-code);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    header {
+      transition: transform 200ms ease-out;
+    }
+    dialog[open]::backdrop,
+    dialog[open] {
+      animation: fade 180ms ease-out;
+    }
+    .sheet nav a,
+    .dock {
+      animation: rise 320ms cubic-bezier(.22, .7, .28, 1) var(--delay, 210ms) backwards;
+    }
+    @keyframes fade {
+      from { opacity: 0; }
+    }
+    @keyframes rise {
+      from { opacity: 0; transform: translateY(0.6rem); }
     }
   }
 </style>

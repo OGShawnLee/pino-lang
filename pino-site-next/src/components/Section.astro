@@ -16,6 +16,7 @@ const { label, id, title, wide } = Astro.props;
       <slot name="aside" />
     </div>
     <div class="flow"><slot /></div>
+    <slot name="below" />
   </div>
 </section>
 <style>

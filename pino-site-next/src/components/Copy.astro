@@ -1,30 +1,49 @@
 ---
 import Icon from "./Icon.astro";
+import { en } from "../i18n/en";
+
+interface Props {
+  copyLabel?: string;
+  copiedLabel?: string;
+  selectLabel?: string;
+}
+const {
+  copyLabel = en.common.copyLabel,
+  copiedLabel = en.common.copiedLabel,
+  selectLabel = en.common.selectLabel,
+} = Astro.props;
 ---
 
-<button type="button" aria-label="Copy code" title="Copy code" hidden>
+<button type="button" data-copy={copyLabel} data-copied={copiedLabel} data-select={selectLabel} hidden data-reserve>
   <Icon name="copy" size={17} />
-  <span aria-live="polite">Copy</span>
+  <span aria-live="polite">{copyLabel}</span>
 </button>
 <script>
-  document.querySelectorAll<HTMLButtonElement>("figure button[aria-label='Copy code']").forEach((button) => {
+  import { onPage } from "../lib/onPage";
+
+  onPage<HTMLButtonElement>("figure button[data-copy]", (button, signal) => {
     if (!navigator.clipboard) return;
     button.hidden = false;
     const label = button.querySelector("span")!;
     let timer: number;
+    signal.addEventListener("abort", () => clearTimeout(timer));
     button.addEventListener("click", async () => {
       const code = button.closest("figure")!.querySelector("pre")!;
       try {
         await navigator.clipboard.writeText(code.textContent ?? "");
-        label.textContent = "Copied";
+        if (signal.aborted) return;
+        label.textContent = button.dataset.copied!;
+        button.classList.add("copied");
       } catch {
-        label.textContent = "Select to copy";
+        if (signal.aborted) return;
+        label.textContent = button.dataset.select!;
       }
       clearTimeout(timer);
       timer = window.setTimeout(() => {
-        label.textContent = "Copy";
+        button.classList.remove("copied");
+        label.textContent = button.dataset.copy!;
       }, 2200);
-    });
+    }, { signal });
   });
 </script>
 <style>
@@ -40,5 +59,9 @@ import Icon from "./Icon.astro";
   }
   button:hover {
     text-decoration: underline;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .copied { animation: copied 360ms ease-out; }
+    @keyframes copied { 45% { transform: translateY(-2px) scale(1.04); } }
   }
 </style>

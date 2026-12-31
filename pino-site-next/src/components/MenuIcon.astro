@@ -1,0 +1,46 @@
+---
+import type { MenuRoute } from "../i18n/types";
+
+interface Props {
+  route: MenuRoute;
+}
+
+// Each engraving has a second stroke that picks up the active link's accent.
+const paths: Record<MenuRoute, [string, string]> = {
+  learn: [
+    "M12 6Q8 3 2 4v15q6-1 10 2 4-3 10-2V4q-6-1-10 2v15",
+    "M16 4.3V12l2-1.6 2 1.6V4",
+  ],
+  stdlib: [
+    "M3 4h4v16H3zM7 6h4v14H7zM13 5l4-1 4 15-4 1z",
+    "M3 8h4m0 8h4m5-1 4-1",
+  ],
+  install: [
+    "M3 14v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4",
+    "M12 3v12m-5-5 5 5 5-5",
+  ],
+  performance: [
+    "M4 18a10 10 0 1 1 16 0H4zM5 12h1.5M8 7l1 1.5M13 6l-.3 1.5M18 13h1.5",
+    "M13.4 13.6 18 8m-4 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0",
+  ],
+  play: [
+    "M8 6h8q4 0 5 6l1 5q0 4-3.5 2L15 16H9l-3.5 3Q2 21 2 17l1-5q1-6 5-6ZM6 11h4m-2-2v4",
+    "M15 12h.6m1.8-2h.6",
+  ],
+  status: [
+    "M3 12a9 9 0 0 1 17.5-3M21 12a9 9 0 0 1-17.5 3",
+    "M2 12h5l2-4 4 9 2-5h7",
+  ],
+  about: [
+    "M12 2 6 10h3l-6 8h18l-6-8h3z",
+    "M12 22V11m-3 2 3 3 3-3",
+  ],
+};
+const [outline, detail] = paths[Astro.props.route];
+---
+
+<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--pine)"
+  stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d={outline} />
+  <path d={detail} stroke="var(--detail, var(--pine))" />
+</svg>

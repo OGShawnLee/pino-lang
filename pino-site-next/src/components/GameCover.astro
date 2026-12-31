@@ -1,0 +1,185 @@
+---
+interface Props { game: "star_pino" | "jade_temple" | "sable" }
+const { game } = Astro.props;
+// Deterministic scatter keeps each printed sky identical across locales and builds.
+const points = (n: number) => Array.from({ length: n }, (_, i) => i);
+const scatter = (i: number) => Math.abs(Math.sin(i * 78.233 + 1) * 43758.5453) % 1;
+---
+<svg viewBox="0 0 600 440" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+  <defs>
+    <filter id={game + "-paper"}>
+      <feTurbulence type="fractalNoise" baseFrequency=".72" numOctaves="3" stitchTiles="stitch"/>
+      <feColorMatrix type="saturate" values="0"/>
+    </filter>
+  </defs>
+  {game === "star_pino" && <>
+    <defs>
+      <radialGradient id="galaxy" cx=".28" cy=".73" r=".9">
+        <stop stop-color="#397777"/><stop offset=".5" stop-color="#20354c"/><stop offset="1" stop-color="#10152e"/>
+      </radialGradient>
+      <radialGradient id="gas" cx=".25" cy=".17" r=".82">
+        <stop stop-color="#ffdda0"/><stop offset=".58" stop-color="#d77955"/><stop offset=".85" stop-color="#9a4846"/><stop offset="1" stop-color="#452b44"/>
+      </radialGradient>
+      <clipPath id="bands"><circle r="103"/></clipPath>
+      <path id="spark" d="M0-10Q1-1 7 0Q1 1 0 10Q-1 1-7 0Q-1-1 0-10" />
+    </defs>
+    <path fill="url(#galaxy)" d="M0 0h600v440H0z"/>
+    <g fill="#ffefd2">
+      {points(148).map(i => <circle cx={Math.floor(600 * scatter(i))} cy={Math.floor(440 * scatter(i + 200))}
+        r={i % 8 === 0 ? 1.7 : .9} opacity={.3 + i % 7 / 10}/>)}
+      <path d="M55 165 136 79 193 100 234 68M437 342l47-50 38 17 33-59" stroke="#cbe9dc" fill="none" opacity=".45"/>
+      {[[55,165],[136,79],[193,100],[234,68],[437,342],[484,292],[522,309],[555,250],[78,305],[314,323],[478,86],[162,193]].map(([x,y],i) =>
+        <use href="#spark" x={x} y={y} class="star" style={{"animation-delay": `-${i * .33}s`}}/>)}
+    </g>
+    <circle cx="173" cy="245" r="31" fill="#fddca1"/>
+    <circle cx="183" cy="255" r="32" fill="#233b51"/>
+    <g transform="translate(344 192) rotate(-23)" fill="none">
+      <ellipse rx="202" ry="35" stroke="#eec78f" stroke-width="7"/>
+      <ellipse rx="174" ry="27" stroke="#b2cfc3" stroke-width="2"/>
+      <ellipse rx="221" ry="42" stroke="#f9d6ae"/>
+      <circle r="103" fill="url(#gas)"/>
+      <g clip-path="url(#bands)">
+        {[-76,-70,-43,-36,-18,0,19,29,48,61,72,86].map((y,i) => (
+          <path d={`M-118 ${y}q90 36 232-6`} stroke={i%3 === 0 ? "#ffd499" : "#672e46"} stroke-width={i%4 === 0 ? 11 : 4} opacity=".35"/>
+        ))}
+        <path d="M64-109Q106 61-102 56L-60 126H139V-124Z" fill="#181f38" opacity=".47"/>
+      </g>
+      <path d="M-202 0a202 35 0 0 0 404 0" stroke="#ecc48c" stroke-width="7"/>
+      <path d="M-174 0a174 27 0 0 0 348 0" stroke="#c1ded0" stroke-width="2"/>
+      <path d="M-221 0a221 42 0 0 0 442 0" stroke="#f9d6ae"/>
+    </g>
+    <path d="M-28 206C42 386 210 423 310 362S514 178 638 238" fill="none" stroke="#f8efcb" stroke-width="1.6" stroke-dasharray="4 7"/>
+    <g transform="translate(240 386) rotate(-14)">
+      <path d="m-15-3-56-4 53 10-45 3 49 2" fill="#f08f53"/>
+      <path d="m-23-14 58 14-58 14 11-14Z" fill="#f9e6bf"/>
+      <path d="m-12 0 47 0-58 14Z" fill="#c46a4a"/>
+    </g>
+    <path d="m0 366 40-20 26 28 17-4 30 27 31 9 24 34H0ZM374 440l54-38 27 8 62-55 29 9 54-77v153" fill="#111d31"/>
+    <path d="m0 366 40-20 21 24-21-11-18 4ZM455 410l62-55 29 9 54-77v20l-51 67-29-6Z" fill="#53646d"/>
+  </>}
+  {game === "jade_temple" && <>
+    <defs>
+      <linearGradient id="mist" x2="0" y2="1">
+        <stop stop-color="#82ae9c"/><stop offset=".7" stop-color="#f7e6bc"/><stop offset="1" stop-color="#f4c09c"/>
+      </linearGradient>
+      <linearGradient id="jade-hill" x2="0" y2="1">
+        <stop stop-color="#397564"/><stop offset=".8" stop-color="#c3ceb0"/>
+      </linearGradient>
+      <radialGradient id="glow">
+        <stop stop-color="#ffd081" stop-opacity=".85"/><stop offset="1" stop-color="#f69655" stop-opacity="0"/>
+      </radialGradient>
+      <g id="eaves">
+        <path d="M-59-2Q-29 6 0-27Q29 6 59-2L48 7H-48Z" fill="#173e35"/>
+        <path d="M-53 3H53M-47 10H47" fill="none" stroke="#bd6542" stroke-width="3"/>
+        {[-35,-11,11,35].map(x => <path d={`M${x} 6v32`} stroke="#302f29" stroke-width="6"/>)}
+      </g>
+      <g id="frond">
+        <path d="M0 0q28-31 79-18" fill="none" stroke="currentColor" stroke-width="1.7"/>
+        <path fill="currentColor" d="M15-12Q20-42 42-53Q34-24 15-12M19-13Q53-14 56 16Q40-1 19-13M40-20Q65-48 88-47Q61-24 40-20M54-22Q89-22 107 8Q74-4 54-22M68-21Q108-29 131-12Q95-10 68-21"/>
+      </g>
+    </defs>
+    <path d="M0 0h600v440H0z" fill="url(#mist)"/>
+    <circle cx="265" cy="135" r="63" fill="#eb9361"/>
+    <path d="M0 186 55 110l32 36 47-72 57 99 23-22 86 76 72-102 18 14 36-75 61 89 44-60 69 62V440H0" fill="#91ae93"/>
+    <path d="M0 193 65 158l24 9 32-38 50 104 53 34 46-22 28 9 68-75 24-4 66-79 76 118 68-44V440H0" fill="url(#jade-hill)"/>
+    <path d="M0 170Q124 184 249 155l-87 21 101-6Q129 204 0 188M600 201l-203 11 80 4-207 18 330-9M100 278l200 2-189 11" fill="#f9efda" opacity=".57"/>
+    <path d="M0 193Q117 224 195 315Q330 372 458 262L600 203v237H0Z" fill="#45806b"/>
+    <path d="M0 270Q144 273 264 382L600 234v206H0Z" fill="#235643"/>
+    <g transform="translate(343 234)">
+      <path d="M-60 0h120v72H-60ZM-39-44h78v44H-39Z" fill="#9c5434"/>
+      <path d="M-26-89h52v50H-26Z" fill="#d8aa65"/>
+      <path d="M0-95v-62" stroke="#2a4539" stroke-width="3"/>
+      <circle cy="-138" r="5" fill="#334e3b"/>
+      <use href="#eaves" transform="translate(0 -92) scale(.77)"/>
+      <use href="#eaves" transform="translate(0 -45) scale(1.06)"/>
+      <use href="#eaves" transform="scale(1.55)"/>
+      <path d="M-39 28H39V68H-39Z" fill="#f3b659"/>
+      <path d="M-29 28v40M-21 28v40M21 28v40M29 28v40M-39 47h78" stroke="#753c2b" stroke-width="3"/>
+      <path d="M-14 27h28v45h-28Z" fill="#322f25"/>
+      <path d="M-93 77H93M-82 69H82M-89 44H89m-174 0v25M85 44v25" stroke="#142f2b" stroke-width="5"/>
+    </g>
+    <path d="M0 360 146 319l46 17 54-31 193 5 161-62v192H0Z" fill="#173e35"/>
+    {points(12).map(i => <path d={`M${320-i*6} ${311+i*9}h${47+i*6}`} stroke="#92a285" stroke-width="4"/>)}
+    <g fill="#112f27" color="#112f27" class="bamboo">
+      {[0,1,2].map((i) => (
+        <g transform={`translate(${64+i*38} 460) rotate(${i*9-14})`}>
+          <path d="M-12 0 0-490H12L5 0Z"/>
+          {points(6).map(j => <path d={`M${j*2-14} -${j*81+35}h${23-j}`} stroke="#274f3d" stroke-width="5"/>)}
+        </g>
+      ))}
+      <use href="#frond" transform="translate(96 125) rotate(-22)"/>
+      <use href="#frond" transform="translate(82 199) rotate(28)"/>
+      <use href="#frond" transform="translate(120 340) rotate(-18)"/>
+      <use href="#frond" transform="translate(115 60) scale(-.9 1)"/>
+    </g>
+    <path d="M462 28Q531 46 600 0v72H502Z" fill="#102e27"/>
+    <path d="M526 57v77m0 59v32" stroke="#713822" stroke-width="3"/>
+    <circle class="lantern" cx="526" cy="168" r="85" fill="url(#glow)"/>
+    <ellipse cx="526" cy="165" rx="25" ry="33" fill="#d85f38"/>
+    <ellipse cx="526" cy="165" rx="15" ry="33" fill="#f59452"/>
+    <path d="M511 133h30m-30 64h30" stroke="#562f26" stroke-width="6"/>
+    <path d="M526 138v52" stroke="#ffce70" stroke-width="4"/>
+    <path d="M600 283Q484 343 403 440h197Z" fill="#112f27"/>
+    <use href="#frond" transform="translate(594 323) scale(-1.26 1.15)" color="#112f27"/>
+    <path d="M223 110q8-4 13 4 1-9 11-11M254 94q8-4 13 4 1-9 11-11" stroke="#364f3d" fill="none" stroke-width="2"/>
+  </>}
+  {game === "sable" && <>
+    <defs>
+      <pattern id="sectors" width="32" height="32" patternUnits="userSpaceOnUse">
+        <path d="M32 0H0V32" fill="none" stroke="#97b7a1" opacity=".32"/>
+        <path d="M0 0h3M0 0v3" stroke="#bed9c0"/>
+      </pattern>
+      <pattern id="warning" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+        <path d="M0 0V6" stroke="#ffb45e" stroke-width="2"/>
+      </pattern>
+      <radialGradient id="orbital" cx=".52" cy=".54" r=".69">
+        <stop stop-color="#476453"/><stop offset=".6" stop-color="#172f2a"/><stop offset="1" stop-color="#0d1c1e"/>
+      </radialGradient>
+      <clipPath id="earth"><circle cx="301" cy="216" r="76"/></clipPath>
+    </defs>
+    <path d="M0 0h600v440H0z" fill="url(#orbital)"/>
+    <path d="M0 0h600v440H0z" fill="url(#sectors)"/>
+    <g fill="url(#warning)" opacity=".68">
+      {[[1,7],[2,6],[3,8],[5,11],[16,3],[14,5],[13,3],[15,2],[17,4],[12,1],[17,10],[18,11]].map(([x,y]) => <rect x={32*x+3} y={32*y+3} width="26" height="26"/>)}
+    </g>
+    <g fill="none" stroke="#d6dfb9" transform="translate(301 216)">
+      <circle r="166" stroke-dasharray="1 7" stroke-width="5"/>
+      <circle r="134" stroke-width=".8"/>
+      <circle r="118" stroke-dasharray="38 8" opacity=".56"/>
+      <ellipse rx="230" ry="69" transform="rotate(32)" stroke="#f6b059" stroke-width="1.6"/>
+      <ellipse rx="187" ry="68" transform="rotate(-48)"/>
+      {points(24).map(i => <path d="M0-146v8" transform={`rotate(${15*i})`}/>)}
+      <path d="M0-185v50M0 135v50M-212 0h77m270 0h77"/>
+      <path d="M-162-38A166 166 0 0 1-30-163M143 85A166 166 0 0 1 30 163" stroke="#f0a84e" stroke-width="3"/>
+    </g>
+    <circle cx="301" cy="216" r="76" fill="#182d27" stroke="#f8d191" stroke-width="2"/>
+    <g clip-path="url(#earth)">
+      {[-60,-40,-20,0,20,40,60].map(y => <path d={`M215 ${208+y}q92 20 172-3`} stroke="#93ac84" opacity=".65" fill="none"/>)}
+      {[22,46,65].map(rx => <ellipse cx="301" cy="216" rx={rx} ry="76" stroke="#93ac84" fill="none" opacity=".7"/>)}
+      <path d="M201 276 393 112v232H201Z" fill="url(#warning)" opacity=".4"/>
+      <path d="M301 251Q262 217 258 188Q298 190 301 225Q302 181 345 179Q345 212 308 229L301 251Z" fill="#f7cb77"/>
+      <path d="m271 199 30 31 30-37" fill="none" stroke="#38442f" stroke-width="2"/>
+    </g>
+    <g fill="#f6b059">
+      <circle cx="496" cy="338" r="6"/><circle cx="106" cy="94" r="6"/>
+      <circle cx="426" cy="77" r="5"/>
+      <circle class="ping" cx="426" cy="77" r="28" fill="none" stroke="#ffcb86" stroke-width="2.5"/>
+      {points(7).map(i => <rect x={53 + i*13} y="370" width="9" height="16" opacity={i<4 ? 1 : .3}/>)}
+    </g>
+    <path d="M44 318h41l8-6 6 26 8-50 6 30h65M423 130h61l9-9 6 17 8-34 5 26h57" fill="none" stroke="#ffc270" stroke-width="1.5"/>
+    <path d="M39 80V43h40M521 43h40v37M39 360v37h40M521 397h40v-37" fill="none" stroke="#dde6c8" stroke-width="2"/>
+  </>}
+  <rect width="600" height="440" filter={`url(#${game}-paper)`} opacity=".14" style="mix-blend-mode:soft-light"/>
+</svg>
+<style>
+  svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  @media (prefers-reduced-motion: no-preference) {
+    .star { animation: twinkle 3.4s infinite alternate ease-in-out; }
+    .bamboo { transform-origin: 100px 440px; animation: sway 6s infinite alternate ease-in-out; }
+    .lantern { animation: twinkle 2.3s infinite alternate ease-in-out; }
+    .ping { transform-origin: 426px 77px; animation: telemetry 3.2s infinite ease-out; }
+    @keyframes twinkle { from { opacity: .35; } to { opacity: 1; } }
+    @keyframes sway { to { transform: rotate(1.5deg); } }
+    @keyframes telemetry { from { opacity: 1; transform: scale(.18); } to { opacity: 0; transform: scale(1.6); } }
+  }
+</style>

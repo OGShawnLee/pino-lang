@@ -1,0 +1,16 @@
+union Delivery {
+  Preparing
+  OnTheWay(int)
+  Delivered(string)
+}
+
+fn describe(status Delivery) string {
+  return match status {
+    when Delivery::Preparing -> "Packing your order."
+    when Delivery::OnTheWay(mins) -> "Arriving in $mins minutes."
+    when Delivery::Delivered(who) -> "Left with $who."
+  }
+}
+
+println(describe(Delivery::OnTheWay(12)))
+println(describe(Delivery::Delivered("Sofia")))

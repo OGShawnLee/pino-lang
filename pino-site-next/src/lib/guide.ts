@@ -1,101 +1,72 @@
-import path from "node:path";
-import { getCollection, type CollectionEntry } from "astro:content";
+import { getCollection, getEntry, type CollectionEntry } from "astro:content";
+import type { ActiveLocale } from "../i18n/locales";
 
 export interface GuidePage {
   entry: CollectionEntry<"guide">;
+  number: number;
   slug: string;
   title: string;
   description: string;
 }
 
-function stripMarkdown(text: string): string {
-  return text
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/(\*\*|__)(.*?)\1/g, "$2")
-    .replace(/(\*|_)(.*?)\1/g, "$2")
-    .replace(/\s+/g, " ")
-    .trim();
+interface GuideSection {
+  title: string;
+  pages: GuidePage[];
 }
 
-function extractTitle(body: string, fallback: string): string {
-  const match = body.match(/^#\s+(.+)$/m);
-  return match ? stripMarkdown(match[1]) : fallback;
+function prefix(locale: ActiveLocale) {
+  return locale === "es" ? "es/" : "";
 }
 
-function extractFirstParagraph(body: string, truncate: boolean): string {
-  const normalized = body.replace(/\r\n/g, "\n");
-  const afterHeading = normalized.replace(/^#\s+.+\n+/, "");
-  const blocks = afterHeading.split(/\n{2,}/);
-  const first = blocks.find((block) => {
-    const trimmed = block.trim();
-    return trimmed.length > 0 && !trimmed.startsWith("#") && !trimmed.startsWith("<!--");
-  });
-  if (!first) return "";
-  const plain = stripMarkdown(first);
-  if (truncate && plain.length > 200) {
-    const sentence = plain.match(/^.+?[.!?](?=\s|$)/);
-    if (sentence) return sentence[0];
-  }
-  return plain;
+async function readme(locale: ActiveLocale) {
+  const entry = await getEntry("guide", prefix(locale) + "readme");
+  if (!entry?.body) throw new Error("Missing guide index for " + locale);
+  return entry.body.replace(/\r\n/g, "\n");
 }
 
-function entrySlug(entry: CollectionEntry<"guide">): string {
-  if (entry.filePath) {
-    return path.basename(entry.filePath, ".md");
-  }
-  return entry.id;
+export async function guideIntro(locale: ActiveLocale) {
+  const body = await readme(locale);
+  return body.split(/\n{2,}/)[1].replace(/\s+/g, " ").trim();
 }
 
-function readmeOrder(body: string): string[] {
-  const order: string[] = [];
-  const seen = new Set<string>();
-  const re = /\[[^\]]+\]\(([^)#/]+)\.md(?:#[^)]*)?\)/gi;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(body)) !== null) {
-    const slug = match[1];
-    if (slug.toLowerCase() !== "readme" && !seen.has(slug)) {
-      seen.add(slug);
-      order.push(slug);
+export async function guideSections(locale: ActiveLocale): Promise<GuideSection[]> {
+  const body = await readme(locale);
+  const entries = new Map((await getCollection("guide")).map((entry) => [entry.id, entry]));
+  const sections: GuideSection[] = [];
+
+  for (const line of body.split("\n")) {
+    if (line.startsWith("## ")) {
+      sections.push({ title: line.slice(3).trim(), pages: [] });
+      continue;
     }
-  }
-  return order;
-}
-
-export async function guidePages(): Promise<GuidePage[]> {
-  const entries = await getCollection("guide");
-  const readme = entries.find((e) => entrySlug(e).toLowerCase() === "readme");
-  const order = readme ? readmeOrder(readme.body ?? "") : [];
-  const orderIndex = new Map(order.map((slug, idx) => [slug, idx]));
-
-  const pages: GuidePage[] = entries
-    .filter((e) => entrySlug(e).toLowerCase() !== "readme")
-    .map((entry) => {
-      const slug = entrySlug(entry);
-      const body = entry.body ?? "";
-      return {
-        entry,
-        slug,
-        title: extractTitle(body, slug),
-        description: extractFirstParagraph(body, true),
-      };
+    const chapter = line.match(/^(\d+)\. \[([^\]]+)\]\(([^/]+)\.md\)\s*\u2014\s*(.*)$/);
+    if (!chapter) {
+      if (/^\d+\./.test(line)) throw new Error("Invalid guide entry: " + line);
+      continue;
+    }
+    const [, number, title, slug, summary] = chapter;
+    const entry = entries.get(prefix(locale) + slug);
+    const section = sections.at(-1);
+    if (!entry || !section) throw new Error("Invalid guide chapter: " + line);
+    section.pages.push({
+      entry,
+      number: Number(number),
+      slug,
+      title,
+      description: summary.replace(/`/g, ""),
     });
-
-  pages.sort((a, b) => {
-    const ai = orderIndex.get(a.slug);
-    const bi = orderIndex.get(b.slug);
-    if (ai !== undefined && bi !== undefined) return ai - bi;
-    if (ai !== undefined) return -1;
-    if (bi !== undefined) return 1;
-    return a.slug.localeCompare(b.slug);
-  });
-
-  return pages;
+  }
+  return sections;
 }
 
-export async function guideIntro(): Promise<string> {
-  const entries = await getCollection("guide");
-  const readme = entries.find((e) => entrySlug(e).toLowerCase() === "readme");
-  if (!readme) return "";
-  return extractFirstParagraph(readme.body ?? "", false);
+export async function guidePages(locale: ActiveLocale) {
+  return (await guideSections(locale)).flatMap((section) => section.pages);
+}
+
+export async function guidePaths(locale: ActiveLocale) {
+  const pages = await guidePages(locale);
+  return pages.map((page, index) => ({
+    params: { slug: page.slug },
+    props: { locale, page, total: pages.length, prev: pages[index - 1], next: pages[index + 1] },
+  }));
 }

@@ -1,201 +1,148 @@
 # Pino
 
-*A small, fast language for people and for AI.*
+*Small, fast, and human. A language that feels good to write.*
 
-[Install](https://pino-lang.vercel.app/install/) · [Learn](https://pino-lang.vercel.app/learn/) · [Benchmarks](https://pino-lang.vercel.app/performance/) · [Status](https://pino-lang.vercel.app/status/) · [About](https://pino-lang.vercel.app/about/) · [v0.5.0 release](https://github.com/OGShawnLee/pino-lang/releases/tag/v0.5.0)
+[Website](https://pino-lang.vercel.app/) · [Install](https://pino-lang.vercel.app/install/) · [Learn (EN)](./docs/guide/README.md) · [Guía (ES)](./docs/guide/es/README.md) · [Standard Library](https://pino-lang.vercel.app/stdlib/) · [Benchmarks](https://pino-lang.vercel.app/performance/) · [About](https://pino-lang.vercel.app/about/)
 
-Pino is a statically typed language for scripts, command-line tools, terminal games and compilers. Run a single file on the built-in VM or compile it to a native executable through C99. The same CLI checks your code, runs tests and answers questions from your editor or AI agent.
+Pino is a clean, statically typed programming language with batteries included. Inspired by the simplicity of Go and V, it compiles straight to fast, standalone native executables without a tracing garbage collector, heavy runtimes, or multi-gigabyte IDEs.
 
-You can tell which value a function may change by reading the call.
+In a world where AI writes more code every day, clarity for human readers matters more than ever. Pino keeps syntax compact, explicit, and easy to follow at a glance, even on a modest 4 GB laptop.
+
+## See how Pino reads
+
+Model distinct states with `union` and handle every branch with `match` instead of building heavy object-oriented class hierarchies. The compiler checks that no case is forgotten, and string interpolation keeps output clear.
 
 ```pino
-fn award(mut scores []int, points int) {
-  scores:push(points)
+union Delivery {
+  Preparing
+  OnTheWay(int)
+  Delivered(string)
 }
 
-val first_round = [8, 13]
-var scores = first_round
-award(mut scores, 21)
+fn describe(status Delivery) string {
+  return match status {
+    when Delivery::Preparing -> "Packing your order."
+    when Delivery::OnTheWay(mins) -> "Arriving in $mins minutes."
+    when Delivery::Delivered(who) -> "Left with $who."
+  }
+}
 
-println(first_round)  # [8, 13]
-println(scores)       # [8, 13, 21]
+println(describe(Delivery::OnTheWay(12)))
+println(describe(Delivery::Delivered("Sofia")))
 ```
 
-`val` keeps the original scores fixed. `var` lets you change or replace the new value. Both the parameter and the argument say `mut`, so a reviewer can spot the update without opening `award`.
+Pino has no `null` and no exception hierarchies. Missing values and failures are ordinary unions (`Option` and `Result`) that stay visible right where you read the code, without exception unwinding overhead. Propagate errors cleanly with `?`, or recover on the spot with `or`.
 
-## Get started
+```pino
+fn read_minutes(text string) Result[int, string] {
+  val mins = int(text:trim())?
+  if mins <= 0 { return Result::Failure("must be positive") }
+  return Result::Success(mins)
+}
 
-The [v0.5.0 release](https://github.com/OGShawnLee/pino-lang/releases/tag/v0.5.0) includes a self-contained NativeAOT CLI for Windows x64, Linux x64 and macOS on Intel and Apple silicon. The VM needs neither a C compiler nor a .NET installation.
+val brew = read_minutes("4") or { yield 3 }
+val fallback = read_minutes("soon") or {
+  println("Using default ($err).")
+  yield 3
+}
+println("Brewing for $brew min, fallback $fallback min.")
+```
 
-**Windows · PowerShell**
+Aggressive type inference removes boilerplate without hiding intent. Write a full block with explicit types, a short arrow lambda with inferred parameters, or a direct expression using implicit `it`.
+
+```pino
+val scores = [12, 7, 24, 9, 18, 5]
+
+val evens = scores:filter(fn (n int) { return n % 2 == 0 })
+val boosted = scores:map(fn (n) -> n + 5)
+val top = scores:filter(it >= 15)
+
+println(evens)
+println(boosted)
+println(top)
+```
+
+Values stay independent when copied, so editing a new list never mutates the original behind your back. Whenever a function modifies an argument, both the function and the call mark it with `mut`.
+
+## Get started in one command
+
+Pino is designed to be portable and self-contained. One small download gives you the compiler, formatter, test runner, language server, and optional MCP server, with no heavy IDE or runtime chain to configure first.
+
+Windows x64 (PowerShell):
 
 ```powershell
 irm https://raw.githubusercontent.com/OGShawnLee/pino-lang/main/install.ps1 | iex
 ```
 
-**Linux and macOS**
+Linux x64 and macOS (Intel and Apple silicon):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/OGShawnLee/pino-lang/main/install.sh | bash
 ```
 
-The installers ([PowerShell](./install.ps1), [Bash](./install.sh)) fetch the latest release, verify the archive against `SHA256SUMS` and install it in `~/.pino/`. Open a new terminal and try a project.
+Both installers ([install.ps1](./install.ps1) and [install.sh](./install.sh)) fetch the latest release, verify the archive against `SHA256SUMS`, and install cleanly into `~/.pino/`. Open a new terminal and create a small project.
 
 ```sh
 pino version
-pino init scoreboard
-cd scoreboard
+pino init hello
+cd hello
 pino run main.pino
 pino test
 ```
 
-Replace `main.pino` with the example above and run `pino watch` to see the output change as you save. Use `pino repl` for a single expression. To upgrade from 0.4 or later, run `pino update`. From 0.3, rerun the installer to replace the old `~/.pino/bin` path.
+Run `pino fmt` to format files, `pino watch` to rerun on save, `pino repl` for quick experiments, and `pino update` whenever you want the newest release. Editor extensions live in [vscode-pino](./vscode-pino/) and [zed-pino](./zed-pino/).
 
-### Learn Pino in five chapters
+## Learn Pino at a calm pace
 
-1. [Getting started](./docs/guide/getting-started.md) builds a scorekeeper from a one-line script.
-2. [Values and mutation](./docs/guide/values-and-mutation.md) explains `val`, `val mut`, `var` and copy-on-write.
-3. [Things that surprise newcomers](./docs/guide/surprises.md) covers division, indexing, loops and other differences you may notice.
-4. [Testing](./docs/guide/testing.md) shows how assertions report values and how each test gets fresh state.
-5. [Idiomatic patterns](./docs/guide/patterns.md) covers modules, error handling, reusable buffers and links between records.
+The ten-chapter guide is written natively in both [English](./docs/guide/README.md) and [Spanish](./docs/guide/es/README.md). The first five chapters start completely from zero, even if you have never programmed before. The next five walk through real projects, modules, testing, JSON web services, and concurrency.
 
-## Write and test a function
-
-Use `Option[T]` for a value that might be missing. Pino has no `null`. When the reason for a failure matters, return `Result[T, E]`. The caller can pass a failure up with `?` or handle it locally with `or`.
-
-```pino
-fn per_player(points int, players int) Result[int, string] {
-  if players == 0 { return Result::Failure("no players yet") }
-  return Result::Success(points // players)
-}
-
-val share = per_player(24, 0) or {
-  println(err)  # no players yet
-  yield 0
-}
-println(share)  # 0
-
-test "shares whole points" {
-  val each = per_player(25, 4) or { yield -1 }
-  assert(each == 6)
-}
-```
-
-Save this as `main.pino`. `pino run` executes the script and skips the test. `pino test main.pino` runs the test. The `//` operator uses floor division, while `/` returns a float.
-
-## Tools in v0.5.0
-
-### Editors and formatting
-
-The [VS Code extension](./vscode-pino/) and [Zed extension](./zed-pino/) launch `pino lsp`. Both use the compiler for diagnostics, completions, hover information, go-to-definition, document symbols, signature help, type hints and formatting. VS Code ships the 0.5 TextMate grammar. Zed uses Tree-sitter.
-
-Run `pino fmt` to format files in place, `pino fmt --check` to check formatting in CI, or `pino fmt --stdin` to format a buffer. `pino check --json --stdin` and `pino test --json` return machine-readable results.
-
-### AI agents and MCP
-
-The CLI includes a Model Context Protocol server. Configure your AI client to run `pino mcp` over standard input and output, with `pino` as the command and `["mcp"]` as its arguments.
-
-| Tool | What you can ask it to do |
+| Part | Chapters |
 | --- | --- |
-| `pino_check` | Check a snippet and return diagnostics with source locations. |
-| `pino_run` | Run trusted code on the VM or through C. Programs can access local files. |
-| `pino_ir` | Show the intermediate code for a function after a compiler pass. |
-| `pino_explain` | Look up an explanation for a diagnostic code. |
-| `pino_spec_lookup` | Find rules by ID or text. Launch the server inside this repository so it can find [`spec/rules.json`](./spec/rules.json). |
+| Starting from zero | [First program](./docs/guide/first-program.md), [Values and types](./docs/guide/values-and-types.md), [Decisions](./docs/guide/decisions.md), [Loops and lists](./docs/guide/loops-and-lists.md), [Functions](./docs/guide/functions.md) |
+| Building real projects | [Structs and match](./docs/guide/structs-and-match.md), [Missing values and errors](./docs/guide/missing-values-and-errors.md), [Values and mutation](./docs/guide/values-and-mutation.md), [Projects and testing](./docs/guide/projects-and-testing.md), [Services and concurrency](./docs/guide/services-and-concurrency.md) |
 
-In the project's [Windows x64 NativeAOT measurements](https://github.com/OGShawnLee/pino-lang/blob/v0.5.0/.routing/PROGRESS.md?plain=1#L58), median round trips for the five sample requests ranged from **0.06 to 0.34 ms**. Larger programs, native compilation and program execution can take longer.
+## Batteries included for v0.6.0
 
-### Standard library
+You should not spend an afternoon hunting for packages just to parse CSV, start a web server, or query a database. On the road to v0.6.0, Pino ships with 35 standard library modules under [stdlib/](./stdlib/), and anything your program does not import adds zero bytes to your executable.
 
-- [Bytes](./spec/decisions/D-192-byte-type.md) give you `byte`, `[]byte` and access to UTF-8 through `s:byte_len`, `s:byte_at(i)` and `s:bytes()`.
-- [Math](./spec/decisions/D-191-math-builtins.md) adds `sqrt`, `abs`, `floor`, `ceil`, `round`, `min`, `max`, `pow`, `sin`, `cos` and `log`.
-- [OS and file operations](./spec/decisions/D-193-os-and-fs-builtins.md) include `args`, `env`, `exit`, `cwd`, `list_dir`, `make_dir`, `is_dir`, `append_file` and `remove_file`.
-- [Vectors, maps and sets](./spec/decisions/D-194-collection-clear-reserve-and-rand-seed.md) support `:reserve(n)` and `:clear()`. Clearing a collection with a single owner preserves its capacity. Use `rand_seed(seed)` to replay a random sequence.
+| Area | Built-in modules |
+| --- | --- |
+| Web and APIs | `REST`, `WS`, `SSE`, `URL`, `Webhook`, `Template`, `AI` |
+| Databases and storage | `SQLite` (opt-in embedded), `Postgres`, `MySQL`, `Redis`, `S3` |
+| Data and science | `Math`, `Stats`, `DataFrame`, `Tensor`, `Plot` |
+| Files, text, and formats | `CSV`, `TOML`, `YAML`, `GZIP`, `Search`, `Diff`, `Validate` |
+| Security and operations | `Crypto`, `JWT`, `Cache`, `Jobs`, `Log`, `Metrics`, `Env`, `Time` |
+| Desktop and terminal | `CLI`, `TUI`, `Desktop` (opt-in Windows WebView2) |
 
-### Games
+Browse the searchable catalog at [pino-lang.vercel.app/stdlib/](https://pino-lang.vercel.app/stdlib/).
 
-The three [terminal games](./games/) were refactored for 0.5. Trade and mine in [StarPino Odyssey](./games/star_pino.pino), choose a martial arts path in [Jade Temple](./games/jade_temple.pino), or manage a seven-cycle evacuation in the Spanish-language [Sable: Protocolo Semilla](./games/sable.pino).
+## Performance and footprint
+
+Fast native executables keep software responsive on modest hardware and avoid burning electricity in slow interpreted runtimes like Python.
+
+On the [December 30, 2026 nine-language compute suite](./benchmarks/results/2026-12-30-windows-x64.md) (unreleased v0.6.0 self-hosted compiler on Windows x64, Intel Core i3-N305), Pino high (`-O3 -flto`) reached a geometric mean 1.77x faster than Rust 1.92 across the 10 compute workloads, beating Rust on 8 of 10 (`regex`, `binary-trees`, `string-build`, `mandelbrot`, `lexer`, `word-count`, `fib`, and `spectral-norm`) while Rust led on `nbody` and `sort`. Pino medium (`-O2`) was 1.74x faster than Rust geomean, and Pino FTLC was 1.53x faster while compiling benchmarks in 262 to 533 ms. Standalone binaries stayed between 279.7 and 409.3 KB, and peak memory stayed between 3.70 and 5.96 MB.
+
+On our [concurrent REST microservice benchmark](./benchmarks/rest-vs-go/README.md) (`STD::REST` + `@@JSON` vs Go 1.27.1 `net/http` + `encoding/json`, 360,000 timed local loopback requests, zero errors), Pino with FTLC served 57,541 GET requests/sec and 52,413 POST requests/sec (1.95x GET and 1.61x POST faster than Go) using 6.52 MB RAM (8.0x less than Go's 52.09 MB) with a 1.08 s build (8.7x faster than Go's 9.37 s). Stripped Pino GCC builds weighed 579 KB (11.5x smaller than Go's 6.66 MB).
+
+On our [data science benchmark](./benchmarks/data-science-vs-python/README.md) comparing Pino's built-in standard library against pure Python 3.14 standard library (identical verified checksums, no pip packages), Pino ran 40.4x faster on 128x128 matrix multiplication (5.17 ms vs 208.97 ms), up to 15.2x faster on regression and k-means (7.20 ms vs 109.60 ms), up to 8.8x faster on small neural network training (64.00 ms vs 560.74 ms), and up to 2.8x faster on CSV and DataFrame ETL (6.00 ms vs 16.84 ms).
+
+Explore all tables and reproduction steps at [pino-lang.vercel.app/performance/](https://pino-lang.vercel.app/performance/) or in [benchmarks/README.md](./benchmarks/README.md).
+
+## Terminal games
+
+Three complete, single-file terminal games live in [games/](./games/): [StarPino Odyssey](./games/star_pino.pino), [Jade Temple](./games/jade_temple.pino), and the Spanish-language strategy game [Sable: Protocolo Semilla](./games/sable.pino).
 
 ```sh
 pino play update
 pino play star_pino
-pino play --headless --seed 42 jade_temple
 ```
 
-`--headless` skips delays and screen clears. Use the same seed and the same input to replay a session.
+## Story and craft
 
-## Run or compile
+Pino began between late 2023 and early 2024 during university, after watching someone close struggle through an introductory C++ course on a modest 4 GB laptop: heavy IDEs that barely opened, brittle libraries to install, and a missing semicolon that cost an entire semester. That experience planted the desire to create a calm, fast language with batteries included that works gently on modest hardware. Later in 2024, that same wish inspired adding built-in data science tools as well.
 
-The compiler checks your program once and lowers it to a typed intermediate representation (PIR). The VM executes PIR directly. The native backend translates it to C99 and links it with [Pino's runtime](./runtime-re/).
+The name is short and friendly in the terminal, tied to pine trees, minimalism, and caring for the earth. It also honors Pino from *Ergo Proxy*, the AutoReiv who awakened a soul through the Cogito virus and carried playfulness and warmth even through dark times, reminding us that software is crafted with soul and heart rather than cold logic alone.
 
-| Command | How it runs |
-| --- | --- |
-| `pino run --vm` | The default for `pino run`. Uses the built-in VM. |
-| `pino build --opt low` | The default native build. Only the Windows release bundles TinyCC. Linux and macOS use the system C compiler with `-O0`. |
-| `pino build --opt medium` | GCC or Clang with `-O2`. Caches compiled runtime objects for subsequent builds. |
-| `pino build --opt high` | GCC or Clang with `-O3 -flto`. Equivalent to `pino build --release`. |
+Today Pino compiles itself in pure Pino under [self-host/](./self-host/). Compared to the earlier C# compiler, the self-hosted implementation needed roughly 3 to 4 times fewer lines of code and cut typical development cycles from 25 to 40 minutes down to 7 to 13 minutes.
 
-`pino build` writes an executable. To compile and run in one step, use `pino run --c --opt medium`. The same three levels work with `pino watch --c`. For system compiler setup, see [Install](https://pino-lang.vercel.app/install/).
-
-### Memory and latency
-
-Two copies of a collection can share storage until a write requires them to diverge. The compiler uses Perceus reference counting to infer borrows, move values and reuse storage when it can prove the old value is no longer needed. For graphs or game entities, use `Pool[T]` and generation-checked `Handle[T]` IDs.
-
-The native runtime stores strings up to 22 bytes inline on 64-bit systems. Its slab allocator reuses small allocations and releases excess empty slabs. There is no tracing garbage collector in the native runtime. Allocating, copying and releasing data still take time, especially when the last reference to a large structure goes away.
-
-- Use `--check-memory` with `run`, `watch`, `build` or `repl` to diagnose leaks. `pino test --strict` treats leaks as failures.
-- Run `pino run --c --stats` to see allocation and reference-counting counters. Inspect a compiler pass with `pino ir main.pino --pass rc`.
-
-## Performance
-
-On **2026-12-25**, Pino took less time than Rust on **7 of 10** in-process workloads at both medium (`pino-medium`) and high (`pino-gcc`) optimization. Rust took less time on `sort`, `regex` and `lexer`. These results cover small, single-threaded programs on one Intel Core i3-N305 running Windows 11 x64 with GCC 16.1.0 for both Pino builds.
-
-**In-process time in milliseconds** excludes startup and file I/O. Each cell is the median of five timed runs after one warm-up, with identical inputs and checked output. Lower is faster.
-
-| Workload | Pino medium (`-O2`) | Pino high (`-O3 -flto`) | Go | Rust |
-| --- | ---: | ---: | ---: | ---: |
-| fib | 1.938 | 2.318 | 3.588 | 2.425 |
-| binary-trees | 8.082 | 9.501 | 24.290 | 44.734 |
-| nbody | 1.669 | 1.624 | 1.651 | 1.975 |
-| spectral-norm | 5.553 | 5.481 | 5.204 | 6.087 |
-| mandelbrot | 11.314 | 12.338 | 16.294 | 18.985 |
-| sort | 6.400 | 6.071 | 5.054 | 2.779 |
-| word-count | 5.237 | 5.580 | 5.201 | 5.894 |
-| string-build | 1.340 | 1.368 | 35.257 | 3.210 |
-| regex | 8.433 | 8.473 | 43.260 | 4.741 |
-| lexer | 1.595 | 1.726 | 2.098 | 0.766 |
-
-**Wall-clock time** includes process startup and I/O. Build time is measured separately. For example, `fib` with `pino-medium` took **1.938 ms** in process and **11.811 ms** end to end. The separate `hello` startup benchmark took 10.1 ms with TinyCC and 25.4 ms on the VM.
-
-**Memory and executable size.** Across all 11 programs, including `hello`, `pino-gcc` used **4.15–6.61 MB** of peak resident memory (RSS) and produced **140.3–224.4 KB** executables. Both figures were lower than Go's in each case.
-
-**Reference counting.** Separate `pino-gcc` runs with `-DPINO_STATS` showed **0 observed RC leaks** across the 11 programs (`allocs == frees` in each). Seven of the ten compute programs recorded zero reference-count increments.
-
-The v0.5.0 suite ran at `56c41af`, before the version string changed at `6ae5b53`. The raw file therefore reports `pino 0.4.0`. The compiler and runtime code used for the measurements match the release.
-
-[Method and reproduction steps](./benchmarks/README.md) · [Full tables for all six languages](./benchmarks/results/2026-12-25-windows-x64.md) · [Raw JSON](./benchmarks/results/2026-12-25-windows-x64.json)
-
-## Status and roadmap
-
-**Released in v0.5.0.** Both engines pass all 717 [conformance cases](./conformance/STATUS.md). The [specification](./spec/SPEC.md) has 618 [indexed rules](./spec/rules.json). Pino still has a small standard library and no package ecosystem. The release runs single-threaded programs.
-
-**Planned for 0.6.** The design covers JSON parsing and serialization, blocking TCP streams and listeners, sequential HTTP/1.1, and isolated tasks with `spawn`, `Task[T]` and bounded FIFO `Channel[T]` queues. These APIs are unavailable in v0.5.0. The [FTLC experiment on Linux x64](./.github/workflows/ftlc-experiment.yml) evaluates a possible additional C compiler. It is separate from the shipping build modes.
-
-## About Pino
-
-Pino began in 2024 as a hand-written C++ prototype. The goal was to make programming accessible, enjoyable and efficient even on a modest laptop. The name comes from Pino, the AutoReiv in *Ergo Proxy*.
-
-The compiler moved to C#. Version 0.4 introduced the replacement compiler with a shared intermediate representation for the VM and C backend. Version 0.5.0 pairs the NativeAOT CLI with Perceus optimizations and built-in tools for editors and agents.
-
-Pino is an independent project. The maintainer makes the [language decisions](./spec/decisions/) and writes the [self-hosted compiler](./projects/pino-compiler/) by hand. That compiler is still in progress. AI tools have contributed to the C# migration, compiler, specification, tests, games and documentation. The commit history credits the models involved.
-
-### Build from source
-
-To work on the [current compiler](./pino-csharp-re/), install the .NET 11 SDK and run these commands from the repository root.
-
-```sh
-dotnet build pino-csharp-re/Pino.sln
-dotnet run --project pino-csharp-re/Pino.Cli -- run games/star_pino.pino
-```
-
-[Design proposals](./proposals/) · [Archived language reference](./docs/archive/LANGUAGE_REFERENCE.md) · [Archived architecture notes](./docs/archive/ARCHITECTURE.md) · [MIT license](./LICENSE)
+Pino is an independent open-source project under the [MIT license](./LICENSE). Its creator makes the [language decisions](./spec/decisions/), while AI tools have helped accelerate compiler engineering, testing, standard library modules, games, and documentation, with contributing models credited openly in the commit history.

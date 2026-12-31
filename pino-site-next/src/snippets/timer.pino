@@ -1,0 +1,12 @@
+fn read_minutes(text string) Result[int, string] {
+  val mins = int(text:trim())?
+  if mins <= 0 { return Result::Failure("must be positive") }
+  return Result::Success(mins)
+}
+
+val brew = read_minutes("4") or { yield 3 }
+val fallback = read_minutes("soon") or {
+  println("Using default ($err).")
+  yield 3
+}
+println("Brewing for $brew min, fallback $fallback min.")

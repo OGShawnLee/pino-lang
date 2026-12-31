@@ -1,159 +1,80 @@
 ---
 import CodeBlock from "./CodeBlock.astro";
-import ErrorBlock from "./ErrorBlock.astro";
-import Icon from "./Icon.astro";
-const examples = [
-  {
-    id: "values",
-    title: "Values and mutation",
-    detail:
-      "Changing the copy leaves the original scores intact. Both the function and its caller mark the change with `mut`.",
-  },
-  {
-    id: "divide",
-    title: "Handling errors",
-    detail:
-      "A `Result` carries a value or an error. If division fails, the `or` block prints the reason and yields a fallback.",
-  },
-  {
-    id: "buffer",
-    title: "Reusable collections",
-    detail:
-      "Reserve space before a loop. Clearing a vector with a single owner keeps the buffer for the next batch.",
-  },
-  {
-    id: "immutable",
-    title: "Compiler messages",
-    detail:
-      "Try to push a name into an immutable vector. The checker points to its declaration and shows two ways to fix it.",
-  },
-];
+import { dictionaries, type ActiveLocale } from "../i18n/locales";
+
+interface Props {
+  locale: ActiveLocale;
+}
+
+const { locale } = Astro.props;
+const { home: { showcase }, common } = dictionaries[locale];
 ---
 
 <section class="wrap" id="examples" aria-labelledby="example-title">
-  <div class="samples">
+  <header>
     <div>
-      <p class="label kicker">The language</p>
-      <h2 id="example-title">Pino by example</h2>
-      <div class="choices">
-        {
-          examples.map(({ id, title, detail }) => (
-            <div class="choice">
-              <a href={`#sample-${id}`}>
-                {title}
-                <Icon name="arrow" />
-              </a>
-              <p>
-                {detail.split("`").map((part, i) => (i % 2 ? <code>{part}</code> : part))}
-              </p>
-            </div>
-          ))
-        }
-      </div>
+      <p class="label kicker">{showcase.kicker}</p>
+      <h2 id="example-title">{showcase.title}</h2>
     </div>
-    <div class="panels">
-      {
-        examples.map(({ id, title }) => (
-          <div id={`sample-${id}`} role="region" aria-label={title}>
-            {id === "immutable" ? <ErrorBlock name={id} /> : <CodeBlock name={id} />}
-          </div>
-        ))
-      }
-    </div>
-  </div>
+    <p>{showcase.intro}</p>
+  </header>
+  {
+    Object.entries(showcase.examples).map(([name, example]) => (
+      <article id={`sample-${name}`} aria-labelledby={`title-${name}`} data-reveal>
+        <div>
+          <p class="label">{example.tag}</p>
+          <h3 id={`title-${name}`}>{example.title}</h3>
+          <p>{example.p1}</p>
+          <p>{example.p2}</p>
+        </div>
+        <CodeBlock name={name} outputLabel={common.outputLabel}
+          copyLabel={common.copyLabel} copiedLabel={common.copiedLabel} selectLabel={common.selectLabel} />
+      </article>
+    ))
+  }
 </section>
-<script>
-  const links = document.querySelectorAll<HTMLAnchorElement>(".choice a");
-  function select(index: number) {
-    links.forEach((link, i) => {
-      link.setAttribute("aria-current", String(i === index));
-      document.getElementById(link.hash.slice(1))!.hidden = i !== index;
-    });
-  }
-  const initial = Array.from(links).findIndex((link) => link.hash === location.hash);
-  select(Math.max(0, initial));
-  links.forEach((link, i) =>
-    link.addEventListener("click", (event) => {
-      if (event.ctrlKey || event.metaKey || event.shiftKey) return;
-      event.preventDefault();
-      select(i);
-    }),
-  );
-</script>
+
 <style>
-  .samples {
+  header,
+  article {
     display: grid;
-    grid-template-columns: minmax(0, 0.79fr) minmax(0, 1.21fr);
-    gap: clamp(2rem, 6vw, 6rem);
-    padding-block: var(--space);
+    grid-template-columns: minmax(0, 0.77fr) minmax(0, 1.23fr);
+    gap: 1.8rem clamp(2rem, 4vw, 3.5rem);
+    align-items: start;
+    padding-block: clamp(2.8rem, 5vw, 4.6rem);
   }
-  .choices {
-    margin-top: 1.7rem;
+  header {
+    align-items: end;
+    padding-top: var(--space);
   }
-  .choice {
+  header > p {
+    max-width: 32em;
+    font-size: clamp(1.1rem, 1.55vw, 1.26rem);
+  }
+  article {
     border-top: 1px solid var(--line);
   }
-  .choice a {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-size: 1.14rem;
-    text-decoration: none;
-    font-weight: 500;
-    padding-block: 0.85rem;
+  article:last-child {
+    padding-bottom: var(--space);
   }
-  .choice a[aria-current="true"] {
-    color: var(--pine);
+  h3 {
+    font-size: clamp(1.85rem, 2.65vw, 2.3rem);
+    margin-block: 1rem 1.4rem;
+    letter-spacing: -0.035em;
   }
-  .choice p {
-    font-size: 1rem;
-    margin: -0.35rem 1rem 1.2rem 0;
+  p:not(.label) {
     color: var(--soft);
   }
-  .choice a[aria-current="false"] + p {
-    display: none;
+  p + p {
+    margin-top: 1rem;
   }
-  .choice a[aria-current="false"]:not(:hover) :global(svg) {
-    opacity: 0;
-  }
-  .panels {
-    display: grid;
-    gap: 1rem;
-    grid-template-columns: minmax(0, 1fr);
-    align-content: start;
-  }
-  @media (max-width: 53rem) {
-    .samples {
+  @media (max-width: 55rem) {
+    header,
+    article {
       grid-template-columns: minmax(0, 1fr);
-      gap: 1.45rem;
     }
-    .choices {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 0.35rem;
-      margin-top: 1.35rem;
-    }
-    .choice {
-      display: contents;
-    }
-    .choice a {
-      font-size: 0.92rem;
-      padding: 0.55rem 0.25rem;
-      border-bottom: 2px solid var(--line);
-      justify-content: center;
-      text-align: center;
-    }
-    .choice a[aria-current="true"] {
-      border-color: var(--pine);
-    }
-    .choice a :global(svg) {
-      display: none;
-    }
-    .choice p {
-      grid-column: span 2;
-      order: 2;
-      margin: 0.65rem 0 0;
-      font-size: 0.95rem;
+    header {
+      gap: 1.2rem;
     }
   }
 </style>

@@ -1,0 +1,69 @@
+---
+import { blob } from "../lib/release";
+import type { ActiveLocale } from "../i18n/locales";
+interface Props { locale: ActiveLocale }
+const es = Astro.props.locale === "es";
+// Median throughput and peak working set from benchmarks/rest-vs-go/README.md.
+const metrics = [
+  { title: "GET /text", unit: "RPS", values: [57541, 47543, 29521], ratio: "1.95x" },
+  { title: "POST JSON", unit: "RPS", values: [52413, 47744, 32558], ratio: "1.61x" },
+  { title: es ? "Memoria pico" : "Peak memory", unit: "MB", values: [6.52, 6.12, 52.09], ratio: "8.5x" },
+];
+const servers = ["Pino FTLC", "Pino GCC", "Go 1.27.1"];
+---
+
+<p class="intro">{es
+  ? "Un servidor de cuatro trabajadores con STD::REST y @@JSON frente a Go con net/http y encoding/json. Las 360,000 solicitudes medidas terminaron sin errores HTTP."
+  : "A four-worker server using STD::REST and @@JSON against Go with net/http and encoding/json. All 360,000 timed requests completed with zero HTTP errors."}</p>
+<div class="grid">
+  {metrics.map(({ title, unit, values, ratio }) => (
+    <article data-reveal>
+      <header>
+        <h3>{title}</h3>
+        <strong>{ratio} {unit === "MB" ? (es ? "menos RAM" : "less RAM") : (es ? "más rápido" : "faster")}</strong>
+      </header>
+      <dl>
+        {servers.map((server, i) => (
+          <div>
+            <dt>{server}</dt>
+            <dd>
+              <span aria-hidden="true"><i class="measure-fill" style={{width: `${values[i] / Math.max(...values) * 100}%`}}></i></span>
+              {values[i].toLocaleString("en-US")} {unit}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </article>
+  ))}
+  <article data-reveal>
+    <header><h3>{es ? "Binario y compilación" : "Binary and build"}</h3></header>
+    <div class="pair">
+      <p><b>11.5x</b> {es ? "más pequeño" : "smaller"}<br/>GCC · 579 KB<br/>Go · 6,661 KB</p>
+      <p><b>8.7x</b> {es ? "más rápido" : "faster"}<br/>FTLC · 1.08 s<br/>Go · 9.37 s</p>
+    </div>
+  </article>
+</div>
+<p class="note">
+  {es
+    ? "RPS son solicitudes por segundo. En esta prueba local de ciclo cerrado, cada una de las cuatro conexiones espera una respuesta antes de enviar la siguiente solicitud. El resultado incluye el tiempo del cliente y del sistema operativo."
+    : "RPS means requests per second. In this closed-loop test on the same machine, each of four loopback connections waits for a response before sending the next request. The times include the client and OS."}{" "}
+  <a href={`${blob}/benchmarks/rest-vs-go/README.md`}>{es ? "Ver la prueba REST" : "Read the REST benchmark"}</a>
+</p>
+<style>
+  .intro { max-width: 49rem; color: var(--soft); }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line); border-block: 1px solid var(--line); margin: 1.7rem 0 1rem; }
+  article { padding: clamp(1rem, 2.6vw, 2rem); background: var(--bg); }
+  header, .pair { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; }
+  header { margin-bottom: 1rem; }
+  strong { color: var(--pine); font: 500 .86rem var(--font-code); }
+  dl div, dd { display: grid; align-items: center; gap: .6rem; }
+  dl div { grid-template-columns: 5rem 1fr; font: 500 .96rem/2.4 var(--font-text); }
+  dd { grid-template-columns: minmax(0, 1fr) 10ch; font: .82rem var(--font-code); text-align: right; }
+  span { background: var(--wash); }
+  i { display: block; height: .58rem; background: var(--pine); }
+  dl div:nth-child(2) i { background: color-mix(in srgb, var(--pine) 64%, var(--bg)); }
+  dl div:last-child i { background: var(--accent); }
+  .pair p { flex: 1; font-size: .96rem; color: var(--soft); }
+  b { display: block; font: 2rem/1.1 var(--font-display); color: var(--pine); }
+  @media (max-width: 51rem) { .grid { grid-template-columns: minmax(0, 1fr); } article { padding-inline: 0; } }
+</style>

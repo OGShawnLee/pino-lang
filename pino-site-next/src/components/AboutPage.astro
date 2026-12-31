@@ -1,0 +1,216 @@
+---
+import { Image } from "astro:assets";
+import trio from "../assets/images/trio_watercolor_pure.jpg";
+import BaseLayout from "../layouts/BaseLayout.astro";
+import NameEmblem from "./NameEmblem.astro";
+import PineTexture from "./PineTexture.astro";
+import Icon from "./Icon.astro";
+import { pagePath, type ActiveLocale } from "../i18n/locales";
+import { tree, repo } from "../lib/release";
+
+interface Props {
+  locale: ActiveLocale;
+}
+const { locale } = Astro.props;
+const es = locale === "es";
+const comparisons = [
+  [es ? "Líneas del compilador" : "Compiler source", "88,735 LOC", "27,088 LOC", 27088 / 88735],
+  [es ? "Ciclo de desarrollo" : "Development cycle", "25–40 min", "7–13 min", 13 / 40],
+  [es ? "RAM al revisarse" : "Self-check RAM", "800 MB", "53 MB", 53 / 800],
+] as const;
+---
+
+<BaseLayout
+  locale={locale}
+  title={es ? "Acerca" : "About"}
+  description={es
+    ? "La historia, el nombre y los valores detrás de Pino, un lenguaje de programación claro, rápido y humano."
+    : "The story, name, and values behind Pino, a calm, fast, and human programming language."}
+>
+  <header>
+    <PineTexture />
+    <div class="wrap">
+      <p class="label kicker">{es ? "El proyecto" : "The project"}</p>
+      <h1>{es ? "Sobre" : "About"} <span class="poem">Pino</span></h1>
+      <p>{es
+        ? "Pino nació del deseo de que programar fuera claro, placentero y lo bastante ligero para disfrutarlo incluso en una laptop modesta."
+        : "A language born from a quiet wish to make programming clear, joyful, and light enough to shine even on a modest laptop."}</p>
+    </div>
+  </header>
+  <div class="wrap magazine">
+    <section id="story">
+      <h2>{es ? "Cómo nació Pino" : "Where Pino came from"}</h2>
+      <div class="prose">
+        {es ? (
+          <>
+            <p>
+              Pino nació entre finales de 2023 y principios de 2024, durante mis primeros semestres en la
+              universidad. Todo comenzó al ver de cerca a alguien especial luchar con un curso introductorio de C++
+              en una laptop sencilla de 4 GB de RAM. Los entornos pesados apenas abrían, las librerías eran difíciles de
+              instalar y un punto y coma perdido le costó repetir la materia.
+            </p>
+            <p>
+              Aquello me dejó con ganas de crear un lenguaje rápido, limpio y con baterías incluidas que
+              corriera bien en cualquier computadora modesta y que protegiera a quien aprende de la frustración
+              innecesaria. La vida tomó otros caminos antes de terminar siquiera aquel primer prototipo escrito a
+              mano en C++, pero la intención se quedó.
+            </p>
+            <p>
+              Meses después, ese mismo deseo de acercar herramientas amables a personas con otros intereses inspiró
+              sumar ciencia de datos a la librería estándar.
+            </p>
+          </>
+        ) : (
+          <>
+            <p>
+              Pino began between late 2023 and early 2024, during my first year at university. It started after
+              watching someone close struggle through an introductory C++ course on a modest 4 GB laptop. The IDEs barely opened, the libraries were hard to configure, and a missing semicolon cost an entire semester.
+            </p>
+            <p>
+              That experience made me want to build a fast, calm language with batteries included that runs
+              comfortably on modest hardware and shields learners from unnecessary friction. Life moved on before
+              that first hand-written C++ prototype was finished, yet the intention stayed.
+            </p>
+            <p>
+              Later in 2024, that same desire to make useful tools welcoming inspired adding data science support
+              to the standard library.
+            </p>
+          </>
+        )}
+      </div>
+      <blockquote data-reveal>{es
+        ? "“Paciencia, minimalismo, honestidad y software hecho para servir a las personas.”"
+        : "“Patience, minimalism, honesty, and software built to serve people well.”"}</blockquote>
+    </section>
+    <section id="name">
+      <div>
+        <p class="label kicker">{es ? "El nombre" : "The name"}</p>
+        <h2>{es ? "¿Por qué Pino?" : "Why Pino?"}</h2>
+        <figure>
+          <Image src={trio} width={860} format="webp" quality={85}
+            alt={es ? "Re-L, Vincent y Pino en acuarela." : "Re-L, Vincent, and Pino in watercolor."} />
+          <figcaption>Re-L · Vincent · Pino &nbsp; / &nbsp; <em>Ergo Proxy</em></figcaption>
+        </figure>
+      </div>
+      <div class="triptych">
+        <article data-reveal>
+          <NameEmblem motif="terminal"/>
+          <div>
+            <h3>{es ? "Una terminal amable" : "Terminal warmth"}</h3>
+            <p>{es
+              ? "Primero, Pino es un nombre corto, juguetón y amigable para escribir a diario en la terminal."
+              : "First, Pino is short, playful, and friendly to type in the terminal every day."}</p>
+          </div>
+        </article>
+        <article data-reveal>
+          <NameEmblem motif="pine"/>
+          <div>
+            <h3>{es ? "Pino y tierra" : "Pine and earth"}</h3>
+            <p>{es
+              ? "También está conectado con los árboles de pino, el minimalismo y volver a la tierra: un recordatorio de crear software más ligero y respetuoso con el hardware modesto y el medio ambiente."
+              : "It also connects to pine trees, minimalism, and returning to the earth: a reminder to write lighter, greener software that respects both modest hardware and the planet."}</p>
+          </div>
+        </article>
+        <article data-reveal>
+          <NameEmblem motif="cogito"/>
+          <div>
+            <h3>{es ? "Alma y corazón" : "Soul and heart"}</h3>
+            {es ? (
+              <>
+                <p>El nombre viene además de Pino, la AutoReiv de <em>Ergo Proxy</em> que despierta un alma gracias al virus Cogito. Incluso en los momentos más oscuros y apocalípticos de esa historia, ella siempre lleva curiosidad, humor y alegría.</p>
+                <p>Ese espíritu vive en el centro de este lenguaje. Programar no consiste solo en lógica fría, reglas rígidas y números secos. En su mejor versión, el software se construye con paciencia, alma y corazón.</p>
+              </>
+            ) : (
+              <>
+                <p>The name also comes from Pino, the AutoReiv in <em>Ergo Proxy</em> who awakens a soul through the Cogito virus. Even in the darkest, most apocalyptic moments of that world, she brings curiosity, humor, and warmth.</p>
+                <p>That spirit sits at the heart of this language. Software is not only cold logic, rigid rules, and dry numbers. At its best, programming is something human, built with patience, soul, and heart.</p>
+              </>
+            )}
+          </div>
+        </article>
+      </div>
+    </section>
+    <section id="craft">
+      <p class="label kicker">{es ? "Diseño y evolución" : "Design and evolution"} · main</p>
+      <h2>{es ? "Inspirado en Go y V, compilado por sí mismo" : "Inspired by Go and V, built with itself"}</h2>
+      <p>{es
+        ? "Pino adopta la simplicidad y claridad de Go y V. Tras nacer como un prototipo a mano en C++ y madurar con un compilador en C#, hoy Pino se compila a sí mismo en Pino puro."
+        : "Pino draws its love of simplicity and readability from Go and V. After starting as a hand-written C++ prototype and growing through a C# compiler, Pino now compiles itself in pure Pino."}</p>
+      <div class="proof" data-reveal="bars">
+        {comparisons.map(([title, old, current, fraction]) => (
+          <div>
+            <h3>{title}</h3>
+            <p>C# <span>{old}</span></p><i class="measure-fill"></i>
+            <p>Pino <span>{current}</span></p><i class="measure-fill" style={{width: `${100 * fraction}%`}}></i>
+          </div>
+        ))}
+      </div>
+      <p class="note">{es
+        ? "El compilador anterior en C# tiene 3.28x las líneas del actual. El compilador de Pino y los 35 módulos estándar suman 42,811 líneas. Las barras de tiempo muestran el extremo superior de cada intervalo."
+        : "The frozen C# compiler has 3.28x as many lines. The Pino compiler and all 35 standard modules together total 42,811 lines. Time bars compare the upper end of each range."}</p>
+      <a class="more" href={pagePath(locale, "/status/")}>{es ? "Ver el estado y próximos pasos" : "Explore the roadmap"} <Icon name="arrow" /></a>
+    </section>
+  </div>
+  <section id="development">
+    <div class="wrap">
+      <h2>{es ? "Desarrollo abierto" : "Open development"}</h2>
+      {es ? (
+        <p>
+          Pino es un proyecto independiente de código abierto. Su creador define la dirección y las
+          <a href={`${tree}/spec/decisions`}>decisiones del lenguaje</a>, mientras herramientas de IA han
+          ayudado a acelerar la ingeniería del compilador, las pruebas, los módulos de la librería estándar,
+          los juegos y la documentación. El <a href={`${repo}/commits/main/`}>historial de commits</a>
+          acredita abiertamente a los modelos involucrados.
+        </p>
+      ) : (
+        <p>
+          Pino is an independent open-source project. Its creator sets the language direction and
+          <a href={`${tree}/spec/decisions`}>design decisions</a>, while AI tools have helped accelerate
+          compiler engineering, testing, standard library modules, games, and documentation. The
+          <a href={`${repo}/commits/main/`}>commit history</a> credits the models involved openly.
+        </p>
+      )}
+
+    </div>
+  </section>
+</BaseLayout>
+<style>
+  header { position: relative; overflow: hidden; }
+  header .wrap { position: relative; padding-block: var(--space); }
+  h1 { font-size: clamp(4rem, 8.7vw, 7.7rem); }
+  header p:last-child { margin-top: 1.35rem; max-width: 35rem; color: var(--soft); font-size: 1.21rem; }
+  .magazine { color: var(--soft); }
+  h2, h3 { color: var(--ink); }
+  h2 { margin-bottom: 1.6rem; }
+  #story, #name, #craft { padding-block: var(--space); border-top: 1px solid var(--line); }
+  #story { padding-inline: 13%; }
+  .prose { max-width: 40rem; margin-inline: auto; font: 1.18rem/1.76 var(--font-display); color: var(--ink); }
+  .prose p:first-child::first-letter { float: left; margin: .07em .09em 0 0; font: 4.4rem/.86 var(--font-display); color: var(--accent); }
+  .prose p + p { margin-top: 1.3rem; }
+  blockquote { font: italic 500 clamp(2.4rem, 4.3vw, 3.9rem)/1.05 var(--font-poem); text-align: center; letter-spacing: -.032em; text-wrap: balance; color: var(--pine); margin: 3rem auto 0; }
+  #name { display: grid; grid-template-columns: .85fr 1fr; align-items: center; gap: clamp(2.2rem, 5vw, 5rem); }
+  figure { margin-top: 2rem; transform: rotate(-1.6deg); }
+  figure img { padding: .6rem; background: #fffdf5; box-shadow: 0 12px 38px -20px #131a17a0; }
+  figcaption { font: .8rem/1.4 var(--font-code); text-align: center; margin-top: 1.3rem; }
+  article { display: grid; grid-template-columns: 18% 1fr; gap: 1.2rem; font-size: 1rem; }
+  article + article { margin-top: 1.6rem; border-top: 1px solid var(--line); padding-top: 1.6rem; }
+  article p { margin-top: .7rem; }
+  #craft > p { max-width: 45rem; }
+  .proof { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2.7rem; padding: clamp(1.2rem, 3vw, 2rem); background: var(--wash); margin-block: 2rem 1rem; }
+  .proof h3 { font-size: 1.42rem; }
+  .proof p { display: flex; justify-content: space-between; font: .91rem var(--font-code); margin: 1.3rem 0 .65rem; }
+  .proof i { display: block; height: .54rem; background: var(--accent); }
+  .proof i:last-child { background: var(--pine); }
+  #craft .more { margin-top: 1.4rem; }
+  #development { background: linear-gradient(var(--wash), transparent); }
+  #development .wrap { display: grid; grid-template-columns: 1fr 1.7fr; gap: 1rem; padding-block: calc(var(--space) * .75); }
+  #development p { color: var(--soft); }
+  @media (max-width: 54rem) {
+    #story { padding-inline: 0; }
+    #name, .proof, #development .wrap { grid-template-columns: minmax(0, 1fr); }
+    #name figure { max-width: 26rem; margin-inline: auto; }
+    article { grid-template-columns: min(18%, 5rem) 1fr; gap: .8rem; }
+    .prose { font-size: 1.08rem; }
+    #development h2 { margin: 0; }
+  }
+</style>

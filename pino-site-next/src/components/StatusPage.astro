@@ -1,0 +1,150 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import PillarIcon from "./PillarIcon.astro";
+import MemoryDiagram from "./MemoryDiagram.astro";
+import Icon from "./Icon.astro";
+import { pagePath, type ActiveLocale } from "../i18n/locales";
+import { release } from "../lib/release";
+
+interface Props {
+  locale: ActiveLocale;
+}
+const { locale } = Astro.props;
+const es = locale === "es";
+const capabilities = [
+  ["compiler", es ? "Compilador propio" : "Self-hosted compiler",
+    es ? "Pino se compila a sí mismo en 6 a 11 s. Sus 27,088 líneas de Pino generan C99 para crear ejecutables independientes."
+       : "Pino rebuilds itself in 6 to 11 s. Its 27,088 lines of Pino generate C99 for standalone executables."],
+  ["web", es ? "Web y APIs" : "Web & APIs",
+    es ? "Crea un servicio con STD::REST y convierte el cuerpo de cada solicitud en datos tipados con @@JSON."
+       : "Build a service with STD::REST and turn requests into typed data with @@JSON."],
+  ["databases", es ? "Bases de datos" : "Databases",
+    es ? "Guarda datos con SQLite integrado o conéctate a Postgres, MySQL y Redis."
+       : "Keep data local with embedded SQLite or connect to Postgres, MySQL, and Redis."],
+  ["science", es ? "Ciencia de datos" : "Data science",
+    es ? "Limpia filas con DataFrame, multiplica matrices con Tensor y dibuja los resultados con Plot."
+       : "Clean rows with DataFrame, multiply matrices with Tensor, and chart the results with Plot."],
+  ["concurrency", es ? "Concurrencia" : "Concurrency",
+    es ? "Inicia tareas con spawn, espera el resultado con Task y comparte mensajes por Channel."
+       : "Start work with spawn, await the result through Task, and pass messages over a Channel."],
+  ["terminal", es ? "Terminal y escritorio" : "Terminal and desktop",
+    es ? "Crea herramientas CLI, interfaces TUI, juegos de un solo archivo y ventanas nativas en Windows."
+       : "Write CLI tools, interactive TUIs, single-file games, and native desktop windows on Windows."],
+] as const;
+---
+
+<BaseLayout
+  locale={locale}
+  title={es ? "Estado" : "Status"}
+  description={es
+    ? "Qué puedes construir hoy con Pino rumbo a v0.6.0, qué sigue siendo temprano y cómo funciona la memoria en palabras claras."
+    : "What you can build with Pino today on the road to v0.6.0, what is still early, and how memory works in plain terms."}
+>
+  <div class="wrap status">
+    <header>
+      <div>
+        <p class="label kicker">{es ? "Estado del proyecto" : "Project status"}</p>
+        <h1>{es ? "Qué puedes construir hoy" : "What you can build today"}</h1>
+      </div>
+      <p class="intro">
+        <span>main · {es ? "Adelanto v0.6.0" : "v0.6.0 preview"}</span>
+        {es
+          ? "Pino incluye 35 módulos estándar, el formateador pino fmt, pruebas integradas y soporte para VS Code y Zed."
+          : "Pino comes with 35 standard modules, the pino fmt formatter, built-in tests, and support for VS Code and Zed."}
+      </p>
+    </header>
+    <div class="tiles" id="today">
+      {capabilities.map(([icon, title, detail]) => (
+        <article data-reveal>
+          <PillarIcon name={icon} />
+          <h2>{title}</h2>
+          <p>{detail}</p>
+        </article>
+      ))}
+    </div>
+    <div class="actions">
+      <a class="more" href={pagePath(locale, "/stdlib/")}>
+        {es ? "Explorar los 35 módulos estándar" : "Explore all 35 standard modules"} <Icon name="arrow" />
+      </a>
+      <a class="more" href={release}>
+        {es ? "Última versión publicada" : "Latest published release"} · v0.5.0 <Icon name="external" />
+      </a>
+    </div>
+    <section id="memory">
+      <p class="label kicker">{es ? "Modelo de memoria" : "Memory model"}</p>
+      <h2>{es ? "Qué pasa al copiar un valor" : "What happens when you copy a value"}</h2>
+      <MemoryDiagram locale={locale} />
+      <div class="notes">
+        <p>{es
+          ? "Pino no necesita un recolector de basura que detenga el programa. Liberar una estructura muy grande de golpe aún puede tomar tiempo."
+          : "Pino needs no stop-the-world garbage collector. Releasing a very large structure all at once can still take time."}</p>
+        <p>{es ? "Para grafos o entidades de un juego, usa " : "For graphs or game entities, use "}<code>Pool[T]</code>
+          {es ? " con identificadores seguros " : " with generation-checked "}<code>Handle[T]</code>{es
+            ? ". Para detectar fugas al ejecutar o compilar, agrega " : " IDs. Check for leaks during a run or build with "}<code>--check-memory</code>.</p>
+      </div>
+      <a class="more" href={`${pagePath(locale, "/performance/")}#memory`}>
+        {es ? "Ver uso real de memoria" : "See measured memory use"} <Icon name="arrow" />
+      </a>
+    </section>
+    <div class="road">
+      <section id="limits" data-reveal>
+        <p class="label">{es ? "Límites actuales" : "Honest limits"}</p>
+        <h2>{es ? "Qué sigue siendo temprano" : "What is still early"}</h2>
+        <ul>
+          <li>{es ? "Todavía no hay un registro de paquetes de terceros." : "There is no third-party package registry yet."}</li>
+          <li><code>STD::Desktop</code> {es ? "funciona hoy en Windows con WebView2." : "currently runs on Windows with WebView2."}</li>
+          <li>{es ? "Las novedades de v0.6.0 viven en main. El instalador descarga v0.5.0." : "The latest v0.6.0 features live on main. The installer downloads v0.5.0."}</li>
+        </ul>
+      </section>
+      <section id="next" data-reveal>
+        <p class="label">{es ? "Rumbo a v0.6.0 y más allá" : "Road to v0.6.0 and beyond"}</p>
+        <h2>{es ? "Qué estamos puliendo ahora" : "What we are polishing next"}</h2>
+        <ul>
+          <li>{es ? "Preparar el compilador propio y los módulos estándar para descargar en Windows, Linux y macOS." : "Package the self-hosted compiler and standard modules in prebuilt archives for Windows, Linux, and macOS."}</li>
+          <li>{es ? "Llevar las ventanas de escritorio a Linux y macOS." : "Bring desktop windows to Linux and macOS."}</li>
+          <li>{es ? "Traducir la guía al francés, ruso, chino y japonés." : "Translate the guide into French, Russian, Chinese, and Japanese."}</li>
+        </ul>
+        <a class="more" href={pagePath(locale, "/learn/")}>{es ? "Leer la guía" : "Read the guide"} <Icon name="arrow" /></a>
+      </section>
+    </div>
+  </div>
+</BaseLayout>
+<style>
+  .status { padding-block: calc(var(--space) * .8) var(--space); }
+  header { display: grid; grid-template-columns: 1.45fr 1fr; align-items: end; gap: 2rem; margin-bottom: 2.5rem; }
+  .intro, .notes, article p, ul { color: var(--soft); }
+  .intro span { display: block; font: .87rem var(--font-code); color: var(--pine); margin-bottom: .85rem; }
+  .intro span::before { content: ""; display: inline-block; width: .5rem; height: .5rem; background: var(--pine); border-radius: 50%; margin-right: .65rem; }
+  .tiles { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 1rem; }
+  article { grid-column: span 4; border: 1px solid var(--line); border-radius: .85rem; padding: clamp(1.3rem, 2.45vw, 2rem); }
+  article:first-child, article:last-child { grid-column: span 5; background: var(--wash); }
+  article:nth-child(3), article:nth-child(4) { grid-column: span 3; }
+  article:nth-child(4) { background: color-mix(in srgb, var(--accent) 6%, var(--bg)); }
+  article h2 { font-size: 1.65rem; margin-bottom: .75rem; }
+  article p { font-size: 1rem; }
+  .actions { margin-top: 1.2rem; justify-content: space-between; }
+  #memory, .road { margin-top: var(--space); }
+  .notes, .road { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 1.3rem; }
+  .notes { gap: 2.5rem; }
+  #memory .more { margin-top: .8rem; }
+  .road section { padding: clamp(1.5rem, 3vw, 2.5rem); background: var(--wash); border-top: 2px solid var(--pine); }
+  #limits { background: color-mix(in srgb, var(--accent) 6%, var(--bg)); border-color: var(--accent); }
+  #limits .label, #limits li::marker { color: var(--accent); }
+  .road h2 { font-size: clamp(1.85rem, 2.5vw, 2.3rem); margin: 1.1rem 0 1.5rem; }
+  ul { padding-left: 1.25rem; }
+  li + li { margin-top: .85rem; }
+  li::marker { color: var(--pine); }
+  @media (prefers-reduced-motion: no-preference) {
+    article, article :global(svg) { transition: transform 250ms, border-color 250ms; }
+    article:hover { transform: translateY(-3px); border-color: var(--pine); }
+    article:hover :global(svg) { transform: rotate(-6deg); }
+  }
+  @media (max-width: 60rem) {
+    .tiles { grid-template-columns: repeat(2, minmax(0,1fr)); }
+    .tiles article:nth-child(n) { grid-column: auto; }
+  }
+  @media (max-width: 43rem) {
+    .tiles, .notes, .road, header { grid-template-columns: minmax(0,1fr); gap: 1rem; }
+    article :global(svg) { float: right; margin: 0 0 .4rem .7rem; }
+  }
+</style>

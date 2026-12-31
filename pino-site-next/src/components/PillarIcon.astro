@@ -1,0 +1,81 @@
+---
+import type { Pillar } from "../i18n/types";
+
+interface Props {
+  name: Pillar | "ops" | "compiler";
+}
+const { name } = Astro.props;
+---
+
+<svg viewBox="0 0 40 40" width="40" height="40" fill="none" stroke="currentColor"
+  stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  {name === "compiler" && (
+    <>
+      <path d="m20 3 17 9-17 9-17-9ZM3 20l17 9 17-9M3 28l17 9 17-9" />
+      <path class="bud" d="M14 14q0-6 12-6q-2 7-12 6Z" />
+    </>
+  )}
+  {name === "web" && (
+    <>
+      <circle cx="18" cy="22" r="14" />
+      <ellipse cx="18" cy="22" rx="6.5" ry="14" />
+      <path d="M4 22h28M7 14q11 4 22 0M7 30q11-4 22 0" />
+      <path class="bud" d="M26 10Q26 3 36 3Q35 11 26 10Z" />
+    </>
+  )}
+  {name === "databases" && (
+    <>
+      <ellipse cx="19" cy="10" rx="13" ry="5" />
+      <path d="M6 10v20a13 5 0 0 0 26 0V10M6 20a13 5 0 0 0 26 0" />
+      <path class="bud" d="M13 10q6-4 12 0q-6 4-12 0Z" />
+    </>
+  )}
+  {name === "science" && (
+    <>
+      <path d="M5 5v29h30M11 27v-3m8 3v-9m8 9v-5" />
+      <path d="m10 18 9-8 8 5 4-4" />
+      <path class="bud" d="M30 12q-1-7 7-9q1 8-7 9Z" />
+    </>
+  )}
+  {name === "files" && (
+    <>
+      <path d="M8 4h16l8 8v24H8zM24 4v8h8M14 15h5m-5 5h9m-9 5h5" />
+      <path d="m20 33 6-6" />
+      <path class="bud" d="M24 29q-1-7 8-9q0 8-8 9Z" />
+    </>
+  )}
+  {name === "ops" && (
+    <>
+      <path d="M20 3Q14 8 6 9v9q0 12 14 19q14-7 14-19V9Q26 8 20 3Z" />
+      <path d="M14 26l9-9" />
+      <path class="bud" d="M17 23q-1-10 11-11q-1 12-11 11Z" />
+    </>
+  )}
+  {name === "concurrency" && (
+    <>
+      <circle cx="6" cy="20" r="3" />
+      <circle cx="34" cy="20" r="3" />
+      <path d="M9 20c7 0 4-11 11-11s4 11 11 11M9 20c7 0 4 11 11 11s4-11 11-11" />
+      <path class="bud" d="M15 20q5-6 10 0q-5 6-10 0Z" />
+    </>
+  )}
+  {name === "terminal" && (
+    <>
+      <rect x="4" y="6" width="32" height="23" rx="2" />
+      <path d="M20 29v6m-7 0h14M10 13l5 4-5 4m8 0h5" />
+      <path class="bud" d="M26 15q-1-7 7-9q0 8-7 9Z" />
+    </>
+  )}
+</svg>
+
+<style>
+  svg {
+    display: block;
+    color: var(--pine);
+    margin-bottom: 1rem;
+  }
+  .bud {
+    stroke: var(--accent);
+    fill: var(--bg);
+  }
+</style>

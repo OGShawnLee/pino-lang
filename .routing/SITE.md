@@ -2,6 +2,35 @@
 
 The tracker for the [site router](../.claude/skills/site-router/SKILL.md) covers `pino-site-next/` and the root README. Keep one short entry per finished ticket.
 
+## v0.6.0 bilingual refresh · 2026-12-30
+
+- **Role split (owner, 2026-12-30):** Gemini Neon (High) acts as Site Router authoring all human-written copy (`pino-prose`, zero em-dashes), verified Pino snippets, and route plans; GPT-6.3 Astra (`high`) implements Astro UI, CSS, animations, and layout checks strictly from router specs.
+- **S13 + S13b · Foundation, extensible i18n, and Landing Page (`/` and `/es/`):**
+  - Fixed `PineTexture.astro` abrupt right-edge cutoff by moving it full-width inside `.hero` with dual soft fade masks.
+  - Added extensible i18n architecture (`src/i18n/locales.ts`, ready for `en`, `es`, `fr`, `ru`, `zh`, `ja`, shipping `en` and `es` now) with `EN / ES` header switching.
+  - Replaced tabbed `Examples.astro` with 5 open scrollable editorial bands (`delivery.pino`, `timer.pino`, `playlist.pino`, `lambdas.pino`, `rest_api.pino`), added the Go/V + self-hosted compiler compactness/speed story, bespoke botanical SVG icons (`PillarIcon.astro`), and a data-driven benchmark preview chart (`BenchPreview.astro`).
+- **S14 + S14b · Bilingual Learn Guide and 35-Module Standard Library (`/learn/`, `/stdlib/` in EN and ES):**
+  - Wired `src/content.config.ts`, `src/lib/guide.ts`, and `src/lib/remark-guide-links.mjs` to render all 10 EN and 10 ES chapters from `docs/guide/` directly at build time, grouped into their two parts with 1-to-1 `EN / ES` switching, matching horizontal card padding (`1.6rem`), and compact top + prominent bottom chapter navigation (`GuideNav.astro`).
+  - Created `/stdlib/` and `/es/stdlib/` (`src/data/stdlib.ts`, `StdlibPage.astro`) cataloging all 35 `STD::` modules in 6 categories with accent-normalized live search, category pills, progressive no-JS fallback, and direct GitHub links.
+- **S15 · Bilingual Install, Performance, and Games (`/install/`, `/performance/`, `/play/` in EN and ES):**
+  - Rewrote `/install/` around single-command portability, fixed the broken link to `first-program`, and removed internal repo references (`.routing/PROGRESS.md`).
+  - Rewrote `/performance/` around modest laptops and greener computing, added `DataScienceBench.astro` (verified Pino stdlib vs Python 3.14), localized all charts/tables, and tucked hardware/commits/raw files into a collapsible methodology block.
+  - Rewrote `/play/` cleanly for human players, removing `--headless` and `--seed`.
+- **S16 · Bilingual Status, About, and README Sync (`/status/`, `/about/` in EN and ES + `README.md`):**
+  - Rewrote `/status/` around honest v0.6.0 capabilities and plain-language memory explanations, and `/about/` with the anonymous poetic origin story, the three meanings of the name Pino (terminal friendliness, pine trees and earth, and Pino from *Ergo Proxy*), Go/V + self-host craft, and localized `ErrorBlock.astro`.
+  - Synced root `README.md` (`pino-prose`, zero em-dashes, 3 verified snippets).
+- **S17 · Expressive Inner-Page Redesign, Bespoke SVG Art, Motion, and Fresh 2026-12-30 Benchmarks:**
+  - Switched `src/lib/benchmarks.ts` and all charts/tables to `benchmarks/results/2026-12-30-windows-x64.json` (unreleased v0.6.0 self-hosted compiler, 9 languages incl. `pino-ftlc`, `8/10` wins and `1.77x` geomean vs Rust) and added `RestBench.astro` (Pino `STD::REST` + `@@JSON` vs Go 1.27.1: `57,541` GET RPS, `8x` less RAM, `11.5x` smaller binary) alongside `DataScienceBench.astro` and updated `README.md`.
+  - Replaced uniform stacked `<Section>` rows across `/install/`, `/performance/`, `/play/`, `/status/`, and `/about/` (EN and ES) with page-specific expressive layouts, interactive OS/mode switchers, animated terminal & memory flow (`MemoryDiagram.astro`), illustrated game covers (`GameCover.astro`), editorial pull-quote + *Ergo Proxy* / pine / terminal emblems (`NameEmblem.astro`), and reduced-motion-safe animations (Clipen MCP was unavailable in Codex, so Astra XHigh hand-crafted multi-layered inline SVGs).
+  - Full site verified at 36/36 bilingual pages (0 warnings, 36/36 CSS linked, 140/140 `check:pino` passing, 0 em-dashes across all 16 non-guide HTML pages and `README.md`, fresh 2026-12-30 tokens confirmed, 0 stale 2026-12-25 claims).
+- **S17b + S18 · Final Polish (Play dev SSR fix, 15-combo interactive benchmarks, Day/Night inner-hero engravings, and Fullscreen Mobile Menu):**
+  - Fixed `/play/` and `/es/play/` SSR module loading (`16/16` live dev routes returning `200 OK`), removed the out-of-place `ErrorBlock` from `/about/`, upgraded `TimeRatios.astro` with sleek single-line controls and all 15 `(Pino high/medium/FTLC) x (Rust/Go/Bun/C#/Python)` interactive comparisons, and replaced legacy `pine_branches_texture.jpg` with fresh Day/Night ImageGen engravings (`inner-pines-day.webp`, `inner-pines-night.webp`).
+  - Upgraded mobile navigation (`<= 63rem`) in `Header.astro` to a native fullscreen `<dialog>` drawer with bespoke dual-tone `MenuIcon.astro` SVGs, localized subtitles, staggered motion, ambient day/night pines, and a synced utility dock while leaving desktop pixel-identical.
+  - Enabled Astro `<ClientRouter />` (`astro:transitions`) in `BaseLayout.astro` with `astro:before-swap` theme persistence and `onPage` `AbortController` lifecycle cleanup across every interactive script (CLS `0` mobile / `< 0.0003` desktop across 192 navigations), and updated Go's bar in `BenchPreview.astro` to crisp Go cyan-blue (`light-dark(#15809d, #6ec7df)`).
+- **S19 · Sticky Header & Install/Performance Polish:**
+  - Made `Header.astro` sticky with smooth hide-on-scroll-down / reveal-on-scroll-up via `onPage` (`AbortController`), keyboard-focus protection, drawer support, and `scroll-padding-top` in `global.css`.
+  - Fixed `/install/` step badges to exact circles (`width === height`), replaced the detached optimization gradient bar in `Modes.astro` with per-level badges and 3-pip meters, and removed `<Modes />` from `/performance/` Methodology while rewriting it in plain EN/ES prose with a link to `/install/#modes`.
+
 ## v0.5.0 · 2026-12-26
 
 - **S12 · One release pass for #12 and #14.** GPT-6.3 Astra (XHigh) directed the design, implemented the Astro site and verified the integrated result. Two native Astra (XHigh) workers covered the README and the snippet checker. No Gemini model was used. The owner authorized the redesign and limited writes to the site, README and these two routing files, so this entry replaces a separate ticket folder.

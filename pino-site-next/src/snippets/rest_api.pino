@@ -1,0 +1,25 @@
+from STD::REST import Context, Router, Server
+
+@@JSON(rename_all = "camelCase")
+struct TeaOrder {
+  order_id int
+  tea_name string
+  iced bool
+}
+
+fn create_order(c Context) HTTPResponse {
+  val order = c:json[TeaOrder]() or {
+    return c:status(400):send_text("Invalid JSON.")
+  }
+  return c:status(201):send_json(order)
+}
+
+fn routes() Result[fn (HTTPRequest) -> HTTPResponse, IOError] {
+  val mut r = Router::new()
+  r:post("/orders", create_order)
+  return r:freeze()
+}
+
+fn main() Result[void, IOError] {
+  return Server::new(routes):listen(":8080")
+}

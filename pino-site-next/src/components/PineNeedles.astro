@@ -16,12 +16,14 @@
 </style>
 
 <script>
+  import { onPage } from "../lib/onPage";
+
   type Needle = {
     x: number; y: number; vy: number; a: number; va: number;
     sway: number; ph: number; n: number; len: number; o: number;
   };
 
-  function start(canvas: HTMLCanvasElement) {
+  onPage<HTMLCanvasElement>("canvas.needles", (canvas, signal) => {
     const ctx = canvas.getContext("2d");
     const box = canvas.parentElement;
     if (!ctx || !box) return;
@@ -77,16 +79,22 @@
       draw();
       frame = visible && !reduce.matches && !document.hidden ? requestAnimationFrame(step) : 0;
     };
-    const resume = () => { if (!frame && visible && !reduce.matches && !document.hidden) frame = requestAnimationFrame(step); };
+    const resume = () => {
+      if (!signal.aborted && !frame && visible && !reduce.matches && !document.hidden) frame = requestAnimationFrame(step);
+    };
 
     draw();
     resume();
-    new IntersectionObserver(([e]) => { visible = e.isIntersecting; resume(); }).observe(canvas);
-    document.addEventListener("visibilitychange", resume);
-    reduce.addEventListener("change", resume);
-    addEventListener("resize", () => { resize(); draw(); });
-    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { resize(); draw(); });
-  }
-
-  document.querySelectorAll<HTMLCanvasElement>("canvas.needles").forEach(start);
+    const observer = new IntersectionObserver(([e]) => { visible = e.isIntersecting; resume(); });
+    observer.observe(canvas);
+    document.addEventListener("visibilitychange", resume, { signal });
+    reduce.addEventListener("change", resume, { signal });
+    const redraw = () => { resize(); draw(); };
+    window.addEventListener("resize", redraw, { signal });
+    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", redraw, { signal });
+    signal.addEventListener("abort", () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    });
+  });
 </script>

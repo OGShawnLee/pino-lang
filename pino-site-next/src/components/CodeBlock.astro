@@ -3,10 +3,15 @@ import { highlight } from "../lib/highlight";
 import { snippet } from "../lib/snippets";
 import Copy from "./Copy.astro";
 import Icon from "./Icon.astro";
+import { en } from "../i18n/en";
 interface Props {
   name: string;
+  outputLabel?: string;
+  copyLabel?: string;
+  copiedLabel?: string;
+  selectLabel?: string;
 }
-const { name } = Astro.props;
+const { name, outputLabel = en.common.outputLabel, copyLabel, copiedLabel, selectLabel } = Astro.props;
 const { code, output } = snippet(name);
 const html = await highlight(code);
 ---
@@ -14,22 +19,22 @@ const html = await highlight(code);
 <figure>
   <figcaption>
     <span><Icon name="file" size={16} />{name}.pino</span>
-    <Copy />
+    <Copy copyLabel={copyLabel} copiedLabel={copiedLabel} selectLabel={selectLabel} />
   </figcaption>
   <div class="source" set:html={html} />
   {
     output && (
       <div class="output">
-        <>
-          <span class="label">Output</span>
-          <pre>{output.trimEnd()}</pre>
-        </>
+        <span class="label">{outputLabel}</span>
+        <pre>{output.trimEnd()}</pre>
       </div>
     )
   }
 </figure>
 <style>
   figure {
+    container-type: inline-size;
+    min-width: 0;
     --shiki-foreground: #f2f3e6;
     --shiki-token-keyword: #ffab8a;
     --shiki-token-string: #f9d891;
@@ -62,15 +67,22 @@ const html = await highlight(code);
   }
   .source :global(pre) {
     counter-reset: n;
-    padding: 1.45rem 1rem 1.45rem 0;
+    padding: 1.45rem 1rem 1.45rem 3.6rem;
+    font-size: clamp(0.77rem, 2.05cqi, 0.835rem);
     line-height: 1.72;
+  }
+  .source :global(pre),
+  .output pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   .source :global(.line)::before {
     counter-increment: n;
     content: counter(n);
     display: inline-block;
-    width: 3rem;
-    margin-right: 1.4rem;
+    width: 2.5rem;
+    margin-left: -3.6rem;
+    margin-right: 1.1rem;
     text-align: right;
     color: #8eaa9a;
     user-select: none;
@@ -85,7 +97,15 @@ const html = await highlight(code);
   .output span {
     color: #b6d5ba;
   }
-  @media (max-width: 38rem) {
+  @container (max-width: 34rem) {
+    .output {
+      flex-direction: column;
+      gap: 0.5rem;
+    }
+    .output pre {
+      max-width: 100%;
+      font-size: 0.8rem;
+    }
     figcaption,
     .output {
       padding-inline: 1rem;
@@ -93,9 +113,14 @@ const html = await highlight(code);
     .source :global(.line)::before {
       display: none;
     }
+    /* Prefer a break between highlighted tokens over splitting an identifier. */
+    .source :global(.line > span) {
+      display: inline-block;
+      max-width: 100%;
+      vertical-align: top;
+    }
     .source :global(pre) {
       padding: 1rem;
-      font-size: 0.77rem;
     }
   }
 </style>
